@@ -28,14 +28,12 @@ class GoogleInteractionsUpdateTest {
             useInteractionsApi = true, builtIn = true,
             models = listOf(Model(modelId = "concurrent-model")),
             customHeaders = listOf(CustomHeader("X-Latest", "secret")),
-            description = {},
         )
         val next = merge(latest, body) as ProviderSetting.Google
         assertTrue(next.useInteractionsApi)
         assertEquals(latest.models, next.models)
         assertEquals(latest.customHeaders, next.customHeaders)
         assertEquals(latest.balanceOption, next.balanceOption)
-        assertEquals(latest.description, next.description)
         assertTrue(next.builtIn)
     }
 

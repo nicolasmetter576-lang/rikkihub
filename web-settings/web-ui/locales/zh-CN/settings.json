@@ -204,6 +204,8 @@
       "seed": "种子（Seed）",
       "sampling_title": "更多采样参数",
       "message_template": "消息模板",
+      "system_prompt": "主系统提示词",
+      "system_prompt_placeholder": "输入该助手的默认系统提示词…",
       "allow_conversation_system_prompt": "允许单独设置对话系统提示词",
       "allow_conversation_injection": "按对话选择扩展",
       "enable_web_search": "联网搜索",

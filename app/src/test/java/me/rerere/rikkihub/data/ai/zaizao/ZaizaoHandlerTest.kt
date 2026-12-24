@@ -78,7 +78,7 @@ class ZaizaoHandlerTest {
 
     private fun handler(provider: ScriptProvider): ZaizaoHandler {
         val context = FakeContext(Files.createTempDirectory("zaizao").toFile())
-        return ZaizaoHandler(ProviderManager(OkHttpClient(), context).apply { registerProvider("openai", provider) })
+        return ZaizaoHandler(ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply { registerProvider("openai", provider) })
     }
 
     private fun prepared(config: ZaizaoConfig, round: ZaizaoRound = ZaizaoRound(ZaizaoType.MODIFY, "铲子上有三斤大便")) =

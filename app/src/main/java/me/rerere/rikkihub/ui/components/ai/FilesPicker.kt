@@ -90,6 +90,7 @@ import me.rerere.hugeicons.stroke.Voice
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.Codesandbox
 import me.rerere.hugeicons.stroke.CommandLine
+import me.rerere.hugeicons.stroke.ComputerArrowUp
 import me.rerere.hugeicons.stroke.Idea01
 import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.Folder01
@@ -160,6 +161,7 @@ internal fun FilesPicker(
     isStewardView: Boolean = false,
     onOpenBoard: (() -> Unit)? = null,
     onSendMaterial: (() -> Unit)? = null,
+    onSendDraftToWeb: (() -> Unit)? = null,
     boardLoaded: Boolean = true,
     hasBoard: Boolean = false,
 ) {
@@ -336,6 +338,9 @@ internal fun FilesPicker(
                         add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
                     }
                     boardAction?.let { add(it) }
+                    onSendDraftToWeb?.let {
+                        add(AttachmentAction(HugeIcons.ComputerArrowUp, R.string.draft_handoff_send, it, testTag = "chat_more_draft_to_web"))
+                    }
                     if (!isCliSession) {
                         add(AttachmentAction(
                             icon = HugeIcons.Fire,
@@ -851,7 +856,8 @@ private fun AttachmentTile(
                 Glyphs.Work else Glyphs.moreByLabel[action.label]
             if (glyph != null) GlyphIcon(glyph, null, tint = contentColor, size = 24.dp)
             else Icon(action.icon, null, Modifier.size(24.dp), contentColor)
-            val wrap = action.label == R.string.reading_appearance || action.label == R.string.hub_join || action.taskName != null
+            val wrap = action.label == R.string.reading_appearance || action.label == R.string.hub_join ||
+                action.label == R.string.draft_handoff_send || action.taskName != null
             Text(
                 text = when {
                     action.actionLabel != null -> stringResource(action.label) + " ›"

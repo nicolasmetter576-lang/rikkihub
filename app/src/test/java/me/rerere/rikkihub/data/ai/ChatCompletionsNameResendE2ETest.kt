@@ -205,7 +205,7 @@ class ChatCompletionsNameResendE2ETest {
      */
     private fun realOpenAiLoop(context: FakeContext): GenerationLoop = GenerationLoop(
         context = context,
-        providerManager = me.rerere.ai.provider.ProviderManager(okhttp3.OkHttpClient(), context),
+        providerManager = me.rerere.ai.provider.ProviderManager(okhttp3.OkHttpClient(), context.cacheDir, context.filesDir),
         json = me.rerere.rikkihub.utils.JsonInstant,
     ).apply {
         statusStrings = StatusStringResolver { resId, args -> "status:$resId" }

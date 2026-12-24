@@ -20,6 +20,7 @@ import {
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
 import { getAssistantDisplayName } from "~/lib/display";
+import { hasCapability } from "~/lib/runtime-capabilities";
 import { isDefaultAssistant } from "@overlay/lib/settings";
 import { promptPreviewText } from "@overlay/lib/tavern";
 import { createId } from "@overlay/lib/id";
@@ -100,7 +101,9 @@ async function checkImport(operation: string) {
 export default function SettingsAssistantsPage() {
   const { t } = useTranslation("settings");
   const navigate = useNavigate();
-  const stored = useSettingsStore(state => state.settings?.assistants);
+  const settings = useSettingsStore(state => state.settings);
+  const stored = settings?.assistants;
+  const canTavern = hasCapability(settings, "tavern");
   const [order, setOrder] = useSettingsDraft<string[] | undefined>("assistant-order", undefined);
   const [query, setQuery] = useSettingsDraft<string | null>("assistant-search", null);
   const saved = stored ?? NO_ASSISTANTS;
@@ -132,6 +135,7 @@ export default function SettingsAssistantsPage() {
   };
   const importing = !!controller;
   React.useEffect(() => {
+    if (!canTavern) return;
     const check = () => {
       let id = useTransfer.getState().operation;
       if (!id) {
@@ -147,11 +151,11 @@ export default function SettingsAssistantsPage() {
     check();
     window.addEventListener("online", check);
     return () => window.removeEventListener("online", check);
-  }, []);
+  }, [canTavern]);
   const present = operation && assistants.some((a) => a.id === operation);
   React.useEffect(() => {
-    if (present && operation && !importing && !receipt) void checkImport(operation);
-  }, [present, operation, importing, receipt]);
+    if (canTavern && present && operation && !importing && !receipt) void checkImport(operation);
+  }, [canTavern, present, operation, importing, receipt]);
 
   const importPreset = async (file: File, id = createId()) => {
     const job = new AbortController();
@@ -237,26 +241,30 @@ export default function SettingsAssistantsPage() {
             >
               {query === null ? <Search /> : <X />}
             </Button>
-            <input
-              ref={presetInput}
-              type="file"
-              accept=".json,application/json"
-              className="hidden"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                event.target.value = "";
-                if (file) void importPreset(file);
-              }}
-            />
-            <Button
-              type="button"
-              variant="outline"
-              disabled={importing}
-              onClick={() => presetInput.current?.click()}
-            >
-              <Upload className="size-4" />
-              {importing ? t("assistants.importing_preset") : t("assistants.import_preset")}
-            </Button>
+            {canTavern ? (
+              <>
+                <input
+                  ref={presetInput}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) void importPreset(file);
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={importing}
+                  onClick={() => presetInput.current?.click()}
+                >
+                  <Upload className="size-4" />
+                  {importing ? t("assistants.importing_preset") : t("assistants.import_preset")}
+                </Button>
+              </>
+            ) : null}
             <Button type="button" onClick={() => setCreateOpen(true)}>
               <Plus className="size-4" />
               {t("assistants.new")}

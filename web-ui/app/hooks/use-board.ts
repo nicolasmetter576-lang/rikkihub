@@ -30,8 +30,10 @@ import {
   type BoardThemeMode,
   type ResolvedBoardThemeVars,
 } from "~/lib/board-theme";
+import { hasCapability, hasLoadedCapability } from "~/lib/runtime-capabilities";
 import api, { ApiError, onWebAuthRequired, WEB_LOGOUT_EVENT } from "~/services/api";
 import { EVENT_BOARD_CHANGED, subscribeToEvent, type BoardChangedEvent } from "~/services/events";
+import { useSettingsStore } from "~/stores";
 
 const BOARD_LABEL_KEYS = [
   "empty",
@@ -225,6 +227,8 @@ export function useBoard(options: UseBoardOptions) {
   const { t, i18n } = useTranslation("board");
   const queryClient = useQueryClient();
   const hostTheme = useHostBoardTheme();
+  const boardSupported = useSettingsStore((state) => hasCapability(state.settings, "board"));
+  const boardQueryEnabled = useSettingsStore((state) => hasLoadedCapability(state.settings, "board"));
 
   const pathKey = React.useMemo(() => pathIds.join(","), [pathIds]);
 
@@ -232,7 +236,7 @@ export function useBoard(options: UseBoardOptions) {
     queryKey: ["board", conversationId, pathKey, diceSignature],
     queryFn: ({ signal }) =>
       api.get<WebBoardEnvelope>(`conversations/${conversationId}/board`, { signal }),
-    enabled: Boolean(conversationId),
+    enabled: boardQueryEnabled && Boolean(conversationId),
     placeholderData: (previousData, previousQuery) =>
       previousQuery &&
       previousQuery.queryKey[1] === conversationId &&
@@ -245,33 +249,32 @@ export function useBoard(options: UseBoardOptions) {
     retry: 1,
   });
 
-  const board: WebBoardSnapshotDto | null = conversationId
-    ? (boardQuery.data?.board ?? null)
-    : null;
+  const board: WebBoardSnapshotDto | null =
+    boardSupported && conversationId ? (boardQuery.data?.board ?? null) : null;
 
   const wasGenerating = React.useRef(false);
   React.useEffect(() => {
     const ended = wasGenerating.current && !generating;
     wasGenerating.current = generating;
-    if (!ended || !conversationId) return;
+    if (!ended || !conversationId || !boardQueryEnabled) return;
     const timer = window.setTimeout(() => {
       void queryClient.invalidateQueries({ queryKey: ["board", conversationId] });
     }, 2200);
     return () => window.clearTimeout(timer);
-  }, [conversationId, generating, queryClient]);
+  }, [boardQueryEnabled, conversationId, generating, queryClient]);
 
   const iconRevision = board?.iconRevision ?? 0;
   const iconsQuery = useQuery({
     queryKey: ["board-icons", iconRevision],
     queryFn: ({ signal }) => api.get<WebBoardIconsResponse>("board/icons", { signal }),
-    enabled: Boolean(board),
+    enabled: boardQueryEnabled && Boolean(board),
     staleTime: Infinity,
     retry: 1,
   });
 
   // Subscribe to multiplexed `/api/events` `board_changed` SSE to stay in sync with App/steward updates.
   React.useEffect(() => {
-    if (!conversationId) return;
+    if (!conversationId || !boardQueryEnabled) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const unsubscribe = subscribeToEvent<BoardChangedEvent>(EVENT_BOARD_CHANGED, () => {
       if (timer !== null) return;
@@ -285,7 +288,7 @@ export function useBoard(options: UseBoardOptions) {
       unsubscribe();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [conversationId, queryClient]);
+  }, [boardQueryEnabled, conversationId, queryClient]);
 
   const [tool, showTool] = React.useState<BoardTool | null>(null);
   const [fieldRequest, setFieldRequest] = React.useState<{ scope: string; label: string } | null>(null);

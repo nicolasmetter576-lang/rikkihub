@@ -17,7 +17,7 @@ import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.db.entity.ReplyChoiceEntity
 import me.rerere.rikkihub.data.db.entity.ReplyTailEntity
 import me.rerere.rikkihub.data.db.entity.ReplyTailNodeEntity
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
+import me.rerere.ai.ui.decodeStoredMessages
 import me.rerere.rikkihub.data.favorite.NodeFavoriteAdapter
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode

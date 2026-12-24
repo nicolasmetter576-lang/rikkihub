@@ -343,7 +343,7 @@ class WorkspaceSubagentPresetRuntimeTest {
                 return scripted.streamText(providerSetting, messages, params)
             }
         }
-        val loop = GenerationLoop(context, ProviderManager(OkHttpClient(), context).apply {
+        val loop = GenerationLoop(context, ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
             registerProvider("openai", provider)
         }, JsonInstant).apply { statusStrings = StatusStringResolver { _, _ -> "test" } }
         val preset = role().copy(maxSteps = 2, generationConfig = SubagentPresetGenerationConfig(0.2f, 0.6f, 321))

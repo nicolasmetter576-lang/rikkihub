@@ -20,7 +20,8 @@ import {
 } from "@overlay/components/settings/settings-ui";
 import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
 import { getDisplayName } from "~/lib/display";
-import { isBuiltInProvider, PROVIDER_TYPES, type ProviderType } from "@overlay/lib/settings";
+import { supportedProviderTypes } from "~/lib/runtime-capabilities";
+import { isBuiltInProvider, type ProviderType } from "@overlay/lib/settings";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import type { ProviderProfile } from "@overlay/types/settings";
@@ -28,7 +29,9 @@ import type { ProviderProfile } from "@overlay/types/settings";
 export default function SettingsProvidersPage() {
   const { t } = useTranslation("settings");
   const navigate = useNavigate();
-  const providers = useSettingsStore((state) => state.settings?.providers);
+  const settings = useSettingsStore((state) => state.settings);
+  const providers = settings?.providers;
+  const availableTypes = React.useMemo(() => supportedProviderTypes(settings), [settings]);
   const [filter, setFilter] = useSettingsDraft<string | null>("providers-filter", null);
   const [selection, setSelection] = useSettingsDraft<string | null>("providers-selection", null);
   const search = React.useRef<HTMLButtonElement>(null);
@@ -144,7 +147,7 @@ export default function SettingsProvidersPage() {
             label={t("providers.create_type")}
             value={createType}
             onValueChange={(value) => setCreateType(value as ProviderType)}
-            options={PROVIDER_TYPES.map((type) => ({
+            options={availableTypes.map((type) => ({
               value: type,
               label: t(`provider_types.${type}`),
             }))}

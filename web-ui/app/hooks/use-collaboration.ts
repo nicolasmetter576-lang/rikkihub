@@ -1,5 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
+import { hasLoadedCapability } from "~/lib/runtime-capabilities";
 import api, { ApiError } from "~/services/api";
+import { useSettingsStore } from "~/stores";
 
 export type CollaborationScope = "assistants" | "conversations";
 export type CollaborationMode = "SOLO" | "FUSION" | "TRINE";
@@ -55,6 +57,9 @@ export function useSpecialistPreview(
   settingsKey: string,
   includeUnselected = false,
 ) {
+  const collaborationEnabled = useSettingsStore((state) =>
+    hasLoadedCapability(state.settings, "collaboration"),
+  );
   return useQuery({
     queryKey: ["specialist-preview", id, key, versions, settingsKey, includeUnselected],
     queryFn: async ({ signal }) => {
@@ -63,7 +68,7 @@ export function useSpecialistPreview(
       if (result.key !== key) throw new ApiError("Collaboration settings changed", 409);
       return result;
     },
-    enabled: !!key,
+    enabled: collaborationEnabled && !!key,
     retry: false,
     gcTime: 0,
     staleTime: Infinity,
@@ -73,10 +78,13 @@ export function useSpecialistPreview(
 }
 
 export function useCollaboration(scope: CollaborationScope, id: string | undefined) {
+  const collaborationEnabled = useSettingsStore((state) =>
+    hasLoadedCapability(state.settings, "collaboration"),
+  );
   return useQuery({
     queryKey: ["collaboration", scope, id],
     queryFn: () => api.get<CollaborationState>(`${scope}/${id}/collaboration`),
-    enabled: !!id,
+    enabled: collaborationEnabled && !!id,
     refetchInterval: 15_000,
   });
 }
@@ -122,9 +130,13 @@ export interface WebSubagents {
 }
 
 export function useSubagents(scope: CollaborationScope, id: string) {
+  const collaborationEnabled = useSettingsStore((state) =>
+    hasLoadedCapability(state.settings, "collaboration"),
+  );
   return useQuery({
     queryKey: ["collaboration", scope, id, "subagents"],
     queryFn: ({ signal }) => api.get<WebSubagents>(`${scope}/${id}/collaboration/subagents`, { signal, retry: 0 }),
+    enabled: collaborationEnabled && !!id,
     refetchInterval: (query) => query.state.data?.generating ? 2000 : 15_000,
     gcTime: 0,
     retry: false,

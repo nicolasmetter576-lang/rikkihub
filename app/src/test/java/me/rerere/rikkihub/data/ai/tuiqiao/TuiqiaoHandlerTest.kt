@@ -77,7 +77,7 @@ class TuiqiaoHandlerTest {
 
     private fun handler(provider: PromptProvider): TuiqiaoHandler {
         val context = FakeContext(Files.createTempDirectory("tuiqiao").toFile())
-        return TuiqiaoHandler(ProviderManager(OkHttpClient(), context).apply { registerProvider("openai", provider) })
+        return TuiqiaoHandler(ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply { registerProvider("openai", provider) })
     }
 
     @Test

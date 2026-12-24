@@ -45,9 +45,12 @@ import { useCompanion } from "~/hooks/use-companion";
 import { WorkPanel, WorkProgress, WorkToggle } from "~/components/work-panel";
 import { useWork, WorkContactContext, type WorkDetail, type WorkVersion } from "~/hooks/use-work";
 import { ReadingSurface } from "~/components/reading-surface";
+import { ReplyNotesChip, ReplyNotesLayer } from "~/components/reply-notes";
+import { holdsNotes, partsWithNotes } from "~/lib/reply-notes";
 import { ConversationSettingsMenu } from "~/components/conversation-settings-menu";
 import { NewConversationDelegation } from "~/components/collaboration-settings";
 import { CONVERSATION_SIDEBAR_STYLE, ConversationSidebar } from "~/components/conversation-sidebar";
+import { DesktopOnboardingCard } from "~/components/desktop-onboarding-card";
 import {
   Conversation,
   ConversationContent,
@@ -55,6 +58,8 @@ import {
   ConversationScrollButton,
 } from "~/components/extended/conversation";
 import { ChatInput } from "~/components/input/chat-input";
+import { IncomingDraft } from "~/components/input/draft-handoffs";
+import { useDraftHandoffs } from "~/lib/draft-handoff";
 import { EditRecovery, rawMessageText } from "~/components/edit-recovery";
 import { CliPicker } from "~/components/cli-picker";
 import { CompressDialog, CompressReviewDialog, compressErrorKey, compressionRunKey, formatCompressResultMeta } from "~/components/compress-dialog";
@@ -125,6 +130,13 @@ import {
   updateConversationCli,
 } from "~/lib/cli";
 import { downloadMarkdown, exportConversationToMarkdownAsync } from "~/lib/export-markdown";
+import { isImeComposingEnter, useDesktopShortcuts } from "~/lib/desktop-shortcuts";
+import {
+  attachReadingPosition,
+  type ReadingAnchor,
+  type ReadingPositionController,
+} from "~/lib/reading-position";
+import { hasCapability, hasLoadedCapability, isDesktopHost } from "~/lib/runtime-capabilities";
 import { readSidebarOpen, writeSidebarOpen } from "~/lib/sidebar-state";
 import { fitPanelLayout, widenPanelLayout } from "~/lib/panel-layout";
 import { cn } from "~/lib/utils";
@@ -276,7 +288,7 @@ function createHomeDraftId() {
 }
 
 function hasHomeDraft(draft: Draft | undefined): draft is Draft {
-  return Boolean(draft && (draft.title || draft.text || draft.parts.length ||
+  return Boolean(draft && (draft.title || draft.text || draft.parts.length || draft.notes?.length ||
     draft.modeInjectionIds?.length || draft.lorebookIds?.length || draft.diceIds?.length));
 }
 
@@ -434,6 +446,8 @@ function shouldDeleteAttachmentFileOnRemove(part: UIMessagePart): boolean {
     draft.parts.some(other => (other !== part || draft.recovery) && other.metadata?.fileId === fileId)
   );
 }
+
+const isOriginalAttachment = (part: UIMessagePart) => !!part.metadata?.[EDIT_DRAFT_ATTACHMENT_MARK];
 
 function stripEditDraftMetadata(parts: UIMessagePart[]): UIMessagePart[] {
   return parts.map((part) => {
@@ -868,6 +882,9 @@ function useDraftInputController({
       const source = visit.current;
       if (!source || source.changing) throw new Error(i18n.t("page:conversations.cli.picker_changed"));
 
+      if (!skip && !holdsNotes(useChatInputStore.getState().drafts[draftKey]?.text ?? "", !!expectedCliAgentId)) {
+        useChatInputStore.getState().mergeNotes(draftKey);
+      }
       const store = useChatInputStore.getState();
       if (skip && blockedSendChanged(skip, draftKey, store.drafts[draftKey], latestAttached.current, expectedWorkspace, binding)) {
         throw new Error(i18n.t("input:workspace.blocked_changed"));
@@ -1144,7 +1161,10 @@ function useDraftInputController({
 
   const getCurrentSubmitParts = React.useCallback(() => {
     if (!draftKey) return [];
-    return getSubmitParts(draftKey);
+    // 预览的内容要和真正发出的一致
+    const notes = useChatInputStore.getState().drafts[draftKey]?.notes;
+    const parts = getSubmitParts(draftKey);
+    return notes?.length ? partsWithNotes(notes, parts) : parts;
   }, [draftKey, getSubmitParts]);
 
   return {
@@ -1675,7 +1695,6 @@ export function CliSessionBadge({
 }
 
 const captureReadingPosition = new Map<string, () => void>();
-type ReadingAnchor = { anchorId: string; nodeId?: string; offset: number };
 
 function ReadingPosition({ id, branch, legacy, previous, busy }: {
   busy: boolean;
@@ -1685,91 +1704,47 @@ function ReadingPosition({ id, branch, legacy, previous, busy }: {
   previous: React.MutableRefObject<{ id: string; anchor: ReadingAnchor } | null>;
 }) {
   const { scrollRef, stopScroll, state } = useStickToBottomContext();
+  const draftsReady = useChatInputStore((store) => store.draftsReady);
+  const controllerRef = React.useRef<ReadingPositionController | null>(null);
+  const prevDraftsReadyRef = React.useRef(draftsReady);
   const canFollow = React.useEffectEvent(() => !busy && useChatInputStore.getState().jump?.id !== id);
   React.useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (!viewport) return;
-    const positions = useChatInputStore.getState().readingPositions;
     const session = panelSession();
-    const key = "chat-reading/" + branch;
-    const saved = positions[branch] ?? getPanelDraft<ReadingAnchor>(key) ??
-      (legacy && (positions[legacy] ?? getPanelDraft<ReadingAnchor>("chat-reading/" + legacy))) ??
-      (previous.current?.id === id ? previous.current.anchor : null);
-    const jumping = useChatInputStore.getState().jump?.id === id;
-    if (saved?.anchorId || jumping) stopScroll();
-    let rendered = false;
-    const frame = requestAnimationFrame(() => {
-      rendered = true;
-      if (jumping || !saved?.anchorId) return;
-      const anchor = document.getElementById(saved.anchorId) ??
-        (saved.nodeId && viewport.querySelector(`[data-chat-node="${CSS.escape(saved.nodeId)}"]`));
-      if (anchor && viewport.contains(anchor)) {
-        stopScroll();
-        viewport.scrollTop += anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top - saved.offset;
-      }
+    const controller = attachReadingPosition({
+      id,
+      branch,
+      legacy,
+      viewport,
+      stickState: state,
+      stopScroll,
+      canFollow,
+      store: useChatInputStore,
+      previous,
+      readPanelDraft: (key) => getPanelDraft<ReadingAnchor>(key),
+      writePanelDraft: (key, value) => setPanelDraft(key, value, { persist: true, expectedSession: session }),
     });
-    // The stick library observes message content. The composer changes only the viewport.
-    const atBottom = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 4;
-    let height = viewport.clientHeight;
-    let bottom = atBottom() ? viewport.scrollTop : null;
-    const keepBottom = () => {
-      if (bottom === null || !rendered || !state.isAtBottom || !canFollow()) return false;
-      const selection = window.getSelection();
-      if (selection && !selection.isCollapsed && selection.containsNode(viewport, true)) return false;
-      return viewport.scrollTop === bottom || (viewport.clientHeight > height && atBottom());
-    };
-    const measure = () => {
-      const next = viewport.clientHeight;
-      if (next === height) return;
-      if (keepBottom()) {
-        state.scrollTop = state.calculatedTargetScrollTop;
-        bottom = viewport.scrollTop;
-      } else {
-        bottom = null;
-      }
-      height = next;
-    };
-    // A growing viewport can clamp scrollTop before ResizeObserver runs. Let the
-    // library recognize that adjustment before it handles the scroll as a user escape.
-    const onScroll = (event: Event) => {
-      if (event.target !== viewport) return;
-      measure();
-      bottom = atBottom() ? viewport.scrollTop : null;
-    };
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    viewport.addEventListener("scroll", onScroll, true);
-    const capture = () => {
-      if (!rendered) return;
-      const top = viewport.getBoundingClientRect().top;
-      // Crossing the mobile breakpoint can unmount the old pane before its resize callback.
-      const atEnd = atBottom() || (viewport.clientHeight !== height && keepBottom());
-      const anchor = !atEnd && Array.from(viewport.querySelectorAll('[id^="message-anchor-"]'))
-        .find(element => element.getBoundingClientRect().bottom > top);
-      useChatInputStore.setState(state => {
-        const readingPositions = { ...state.readingPositions };
-        if (anchor) readingPositions[branch] = {
-          anchorId: anchor.id, nodeId: anchor.getAttribute("data-chat-node") ?? undefined,
-          offset: anchor.getBoundingClientRect().top - top,
-        };
-        else delete readingPositions[branch];
-        return { readingPositions };
-      });
-      const position = useChatInputStore.getState().readingPositions[branch];
-      previous.current = position ? { id, anchor: position } : null;
-      setPanelDraft(key, position ?? { anchorId: "", offset: 0 }, { persist: true, expectedSession: session });
-    };
-    window.addEventListener("pagehide", capture);
-    captureReadingPosition.set(branch, capture);
+    controllerRef.current = controller;
+    captureReadingPosition.set(branch, controller.capture);
     return () => {
-      window.removeEventListener("pagehide", capture);
-      viewport.removeEventListener("scroll", onScroll, true);
-      observer.disconnect();
-      cancelAnimationFrame(frame);
-      captureReadingPosition.delete(branch);
-      capture();
+      if (captureReadingPosition.get(branch) === controller.capture) {
+        captureReadingPosition.delete(branch);
+      }
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+      controller.destroy();
     };
   }, [id, branch, legacy, previous, scrollRef, stopScroll, state]);
+
+  React.useLayoutEffect(() => {
+    const becameReady = !prevDraftsReadyRef.current && draftsReady;
+    prevDraftsReadyRef.current = draftsReady;
+    if (becameReady) {
+      controllerRef.current?.onDraftsReady();
+    }
+  }, [draftsReady]);
   return null;
 }
 
@@ -1798,6 +1773,8 @@ const ConversationTimeline = React.memo(
     translatingIds,
     contentClassName,
     onQuote,
+    noteDraftKey,
+    canAnnotate,
     onInsertDraft,
     expectedWorkspace,
     onEdit,
@@ -1836,20 +1813,22 @@ const ConversationTimeline = React.memo(
     translatingIds: ReadonlySet<string>;
     contentClassName?: string;
     onQuote: (text: string) => void;
+    noteDraftKey?: string | null;
+    canAnnotate: boolean;
     onInsertDraft?: InsertDraft;
     expectedWorkspace?: WorkspaceTarget;
     onEdit?: (message: MessageDto) => void | Promise<void>;
     onDelete: (messageId: string, impact?: MessageDeletionImpact) => Promise<void>;
-    onFork: (messageId: string) => Promise<void>;
+    onFork?: (messageId: string) => Promise<void>;
     onRegenerate: (messageId: string) => Promise<void>;
     onRerollDice: (messageId: string) => Promise<void>;
     onSelectBranch: (nodeId: string, selectIndex: number, expected?: {
       expectedCurrentId: string;
       expectedTargetId: string;
     }) => Promise<void>;
-    onToggleFavorite: (nodeId: string) => Promise<void>;
-    onTranslate: (messageId: string, language: string) => Promise<void>;
-    onClearTranslation: (messageId: string) => Promise<void>;
+    onToggleFavorite?: (nodeId: string) => Promise<void>;
+    onTranslate?: (messageId: string, language: string) => Promise<void>;
+    onClearTranslation?: (messageId: string) => Promise<void>;
     onToolApproval: ToolApprovalHandler;
     onOpenContextUsage?: (messageId: string) => void;
     ambientBackground?: (state: { showImage: boolean; pureBlack: boolean }) => React.ReactNode;
@@ -1907,8 +1886,10 @@ const ConversationTimeline = React.memo(
       <ReadingSurface scene="chat" className="flex min-h-0 flex-1 flex-col" ambient={ambientBackground}>
       <Conversation key={readingKey ?? activeId} className="relative z-10 flex-1 min-h-0">
         <ConversationContent
-          className={cn("mx-auto w-full max-w-3xl gap-4 px-4 py-6", contentClassName)}
+          className={cn("relative mx-auto w-full max-w-3xl gap-4 px-4 py-6", contentClassName)}
         >
+          {visible && noteDraftKey && <ReplyNotesLayer key={noteDraftKey} draftKey={noteDraftKey} canAnnotate={canAnnotate}
+            messages={selectedNodeMessages} onQuote={onQuote} />}
           {!activeId && !isHomeRoute && (
             <ConversationEmptyState
               icon={<MessageSquare className="size-10" />}
@@ -2139,7 +2120,7 @@ export default function ConversationsPage() {
   );
 }
 
-function ChatTitle({ title, fallback, onSave, cli, disabled }: {
+export function ChatTitle({ title, fallback, onSave, cli, disabled }: {
   title: string;
   fallback: string;
   onSave: (value: string) => Promise<void>;
@@ -2189,6 +2170,10 @@ function ChatTitle({ title, fallback, onSave, cli, disabled }: {
         aria-label={t("conversation_sidebar.edit_title_prompt")} autoFocus value={value}
         onChange={event => setValue(event.target.value)} disabled={saving}
         onKeyDown={event => {
+          if (isImeComposingEnter(event.nativeEvent)) {
+            event.preventDefault();
+            return;
+          }
           if (event.key === "Escape" && !event.nativeEvent.isComposing) setValue(null);
         }}/>
       <Button type="submit" size="icon-sm" disabled={saving} aria-label={t("settings:common.save")}><Check /></Button>
@@ -2206,6 +2191,19 @@ function ConversationsPageInner() {
   const { panel, closePanel } = useWorkbench();
 
   const { settings, assistants, currentAssistantId, currentAssistant } = useCurrentAssistant();
+  const isDesktop = isDesktopHost(settings);
+  const canWork = hasCapability(settings, "work");
+  const canBoard = hasCapability(settings, "board");
+  const canCompanion = hasCapability(settings, "companion");
+  const canCollaboration = hasCapability(settings, "collaboration");
+  const canWorkspaces = hasCapability(settings, "workspaces");
+  const canWorkspacesQuery = hasLoadedCapability(settings, "workspaces");
+  const canCompression = hasCapability(settings, "compression");
+  const canContext = hasCapability(settings, "context");
+  const canFork = hasCapability(settings, "fork");
+  const canFavorites = hasCapability(settings, "favorites");
+  const canTranslate = hasCapability(settings, "translator");
+  const canTavern = hasLoadedCapability(settings, "tavern");
   const { currentModel, currentProvider } = useCurrentModel();
   const {
     folders,
@@ -2318,7 +2316,7 @@ function ConversationsPageInner() {
   );
   const translatingTimersRef = React.useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const jump = useChatInputStore(state => state.jump);
-  const [preview, setPreview] = React.useState<{ id: string; nodeId: string; messageId?: string; query?: string } | null>(null);
+  const [preview, setPreview] = React.useState<{ id: string; nodeId: string; messageId?: string; query?: string; matchOffset?: number } | null>(null);
   const [locating, setLocating] = React.useState(false);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = React.useState(false);
   const [sidebarOpen, setSidebarOpen] = React.useState(() => readSidebarOpen());
@@ -2410,6 +2408,7 @@ function ConversationsPageInner() {
   }, [detail, t]);
   const branch = activeId && detail?.id === activeId ? selectedBranch(detail) : undefined;
   const mainKey = detail && branch !== undefined ? conversationDraftKey(detail, detail.replyPathKey ?? branch) : undefined;
+  const hasNotes = useChatInputStore(state => Boolean(mainKey && state.drafts[mainKey]?.notes?.length));
   const legacyKey = detail?.replyPathKey != null && branch != null && branch !== detail.replyPathKey
     ? conversationDraftKey(detail, branch) : undefined;
   const draftsReady = useChatInputStore(state => state.draftsReady);
@@ -2612,12 +2611,12 @@ function ConversationsPageInner() {
   const homeWorkspace = useQuery({
     queryKey: workspaceQueryKeys.list,
     queryFn: () => workspaceApi.list(),
-    enabled: isNewChat && !!currentAssistant?.workspaceId,
+    enabled: canWorkspacesQuery && isNewChat && !!currentAssistant?.workspaceId,
     staleTime: 30_000,
     select: items => items.find(item => item.id === currentAssistant?.workspaceId),
   }).data;
   // A workspace-specific Antigravity default can exist without an assistant-wide default.
-  const checkHomeCli = isNewChat &&
+  const checkHomeCli = canWorkspacesQuery && isNewChat &&
     !!currentAssistantId && !!(homeDefault || (currentAssistant?.workspaceId &&
       (!homeWorkspace || homeWorkspace.mode === "freehand")));
   const homeCli = useQuery({
@@ -2650,7 +2649,7 @@ function ConversationsPageInner() {
   const runtimeQuery = useQuery({
     queryKey: runtimeKey,
     queryFn: ({ signal }) => fetchCliRuntime(activeId!, signal),
-    enabled: Boolean(activeId && cliAgent && !scopedRuntime),
+    enabled: Boolean(canWorkspacesQuery && activeId && cliAgent && !scopedRuntime),
     gcTime: 0,
     retry: false,
   });
@@ -2768,8 +2767,8 @@ function ConversationsPageInner() {
     (open: boolean) => setContextUsageFor(open ? activeId : null),
     [activeId],
   );
-  const contextAvailable = true;
-  const canCompress = detail && !isCliSession && detail.messages.length >= 2 && !compressRunning;
+  const contextAvailable = canContext;
+  const canCompress = canCompression && detail && !isCliSession && detail.messages.length >= 2 && !compressRunning;
   const canCompact = cliAgent === "builtin:agy" && cliSnapshot?.compactSupported && !compressRunning;
   const inspectReply = React.useCallback(
     (anchor: string) => setContextTarget({ tab: "records", anchor }),
@@ -3009,19 +3008,19 @@ function ConversationsPageInner() {
   const chatSuggestions = detail?.chatSuggestions ?? EMPTY_SUGGESTIONS;
 
   React.useEffect(() => {
-    const base = t("conversations.meta.title");
+    const base = t(isDesktop ? "conversations.meta.desktop_title" : "conversations.meta.title");
     document.title = activeConversation?.title ? `${activeConversation.title} - ${base}` : base;
     return () => {
       document.title = base;
     };
-  }, [activeConversation?.title, t]);
+  }, [activeConversation?.title, isDesktop, t]);
   const showSuggestions =
     Boolean(activeId) && !detailLoading && !detailError && chatSuggestions.length > 0;
   const displaySuggestions = showSuggestions ? chatSuggestions : EMPTY_SUGGESTIONS;
 
   const handleSelect = React.useCallback(
-    (id: string, nodeId?: string, messageId?: string, query?: string) => {
-      useChatInputStore.setState({ jump: nodeId ? { id, nodeId, messageId, query } : null });
+    (id: string, nodeId?: string, messageId?: string, query?: string, matchOffset?: number) => {
+      useChatInputStore.setState({ jump: nodeId ? { id, nodeId, messageId, query, matchOffset } : null });
       setPreview(null);
       setActiveId(id);
       if (routeId !== id) {
@@ -3069,7 +3068,10 @@ function ConversationsPageInner() {
       return;
     }
     if (hit.id !== current.id) setPreview({ ...jump, nodeId: node!.id, messageId: hit.id });
-    scrollToConversationMessage(current.id, { query: hit === current ? jump.query : undefined });
+    scrollToConversationMessage(current.id, {
+      query: hit === current ? jump.query : undefined,
+      matchOffset: hit === current ? jump.matchOffset : undefined,
+    });
   }, [activeId, detail, jump, t]);
 
   // A finished translation lands via node updates; release the pending flag.
@@ -3751,6 +3753,11 @@ function ConversationsPageInner() {
     },
     [activeId, detail, retained, setEditingSession, t],
   );
+  const handoffs = useDraftHandoffs({
+    detail: detail?.id === activeId ? detail : undefined,
+    mainKey, session: editingSession, held: !!retained, ready: draftsReady,
+    isOriginal: isOriginalAttachment, startEdit: handleStartEdit,
+  });
 
   const handleCancelEdit = React.useCallback(() => {
     if (editSaving) return;
@@ -4232,6 +4239,15 @@ function ConversationsPageInner() {
     setActiveId(null);
     if (routeId) navigate("/");
   }, [homeDraftId, isNewChat, closePanel, navigate, routeId, setActiveId]);
+
+  const handleOpenSearchShortcut = React.useCallback(() => {
+    document.querySelector<HTMLButtonElement>("[data-desktop-search-trigger] button")?.click();
+  }, []);
+  useDesktopShortcuts({
+    enabled: isDesktop,
+    onSearch: handleOpenSearchShortcut,
+    onNewConversation: handleCreateConversation,
+  });
 
   const handleStop = async () => {
     if (!activeId) return;
@@ -4807,13 +4823,22 @@ function ConversationsPageInner() {
   const waitInTimeline = chatWait && selectedNodeMessages.some(({ message }) =>
     message.id === (chatWait.messageId ?? chatWait.replyId));
 
+  const displaySyncNotice =
+    isDesktop && syncStatus === "retrying" && detail
+      ? t("conversations.desktop.disconnected_retrying")
+      : syncNotice;
+  const displayDetailError =
+    isDesktop && syncStatus === "retrying" && !detail
+      ? t("conversations.desktop.disconnected_retrying")
+      : detailError;
+
   const chatContent = (
     <div
       className={cn("flex flex-1 flex-col min-h-0 overflow-hidden", isNewChat && "justify-center")}
     >
-      {syncNotice ? (
+      {displaySyncNotice ? (
         <p role="status" data-sync-status={syncStatus} className="px-4 py-2 text-center text-xs text-muted-foreground">
-          {syncNotice}
+          {displaySyncNotice}
         </p>
       ) : null}
       {!isNewChat && (
@@ -4825,7 +4850,7 @@ function ConversationsPageInner() {
                 legacyReadingKey={legacyKey}
                 isHomeRoute={isHomeRoute}
                 detailLoading={detailLoading}
-                detailError={detailError}
+                detailError={displayDetailError}
                 selectedNodeMessages={selectedNodeMessages}
                 refine={refine}
                 isGenerating={!syncing && (detail?.isGenerating ?? false)}
@@ -4843,21 +4868,27 @@ function ConversationsPageInner() {
                 translatingIds={translatingIds}
                 onEdit={handleStartEdit}
                 onQuote={handleQuote}
+                noteDraftKey={mainKey}
+                canAnnotate={!editingSession}
                 onInsertDraft={handleInsertDraft}
                 expectedWorkspace={expectedWorkspace}
                 onDelete={handleDeleteMessage}
-                onFork={handleForkMessage}
+                onFork={canFork ? handleForkMessage : undefined}
                 onRegenerate={handleMessageRegenerate}
                 onRerollDice={handleRerollDice}
                 onSelectBranch={handleTimelineSelectBranch}
-                onToggleFavorite={handleToggleFavorite}
-                onTranslate={handleTranslateMessage}
-                onClearTranslation={handleClearTranslation}
+                onToggleFavorite={canFavorites ? handleToggleFavorite : undefined}
+                onTranslate={canTranslate ? handleTranslateMessage : undefined}
+                onClearTranslation={canTranslate ? handleClearTranslation : undefined}
                 onToolApproval={handleToolApproval}
                 onOpenContextUsage={detail && contextAvailable ? inspectReply : undefined}
-                ambientBackground={({ showImage, pureBlack }) => (
-                  <BoardBackgroundLayer controller={board} suppressed={showImage || pureBlack} />
-                )}
+                ambientBackground={
+                  canBoard
+                    ? ({ showImage, pureBlack }) => (
+                        <BoardBackgroundLayer controller={board} suppressed={showImage || pureBlack} />
+                      )
+                    : undefined
+                }
               />
             </ActiveCharacterContext.Provider>
         </div>
@@ -4873,6 +4904,15 @@ function ConversationsPageInner() {
             </div>
             <p className="text-lg text-muted-foreground">{t("conversations.welcome_prompt")}</p>
           </div>
+        )}
+        {isNewChat && (
+          <DesktopOnboardingCard
+            onComplete={() => {
+              requestAnimationFrame(() => {
+                document.querySelector<HTMLTextAreaElement>('textarea[data-desktop-composer="true"]')?.focus();
+              });
+            }}
+          />
         )}
         {activeId && !isNewChat && detail?.characterId && conversationAssistant && conversationAssistant.tavernMode !== true ? (
           // a character chat on an assistant with SillyTavern mode off: the card is not sent
@@ -4895,11 +4935,11 @@ function ConversationsPageInner() {
             isCliSession={isCliSession}
             cancelling={cancellingCompress !== null && cancellingCompress === compressOperation}
             onCancelCompression={() => void handleCancelCompression()}
-            onOpenCompress={openContextCompression}
+            onOpenCompress={canCompression ? openContextCompression : undefined}
             compressSuggestion={compressSuggestion}
             onDismissSuggestion={() => void api.delete(`conversations/${activeId}/compress/suggestion`).catch(() => undefined)}
             onDismissGenerationError={handleDismissGenerationError}
-            onCompressAndRetry={handleCompressAndRetry}
+            onCompressAndRetry={canCompression ? handleCompressAndRetry : undefined}
             onOpenReview={() => setReviewFor(compressOperation)}
             onDismissFailure={() => setCompressFailure(null)}
             onDismissSizeWarning={() => setSizeWarningDismissedFor(activeId)}
@@ -4942,8 +4982,8 @@ function ConversationsPageInner() {
             className="pb-2"
           />
         ) : null}
-        <WorkProgress work={work} composerStop={!!activeId && !!detail?.isGenerating} />
-        {!companion.open && <SpecialistMemoryReviews c={companion} />}
+        {canWork ? <WorkProgress work={work} composerStop={!!activeId && !!detail?.isGenerating} /> : null}
+        {canCompanion && !companion.open && <SpecialistMemoryReviews c={companion} />}
         {isNewChat && pendingFirstSend && (
           <div role="status" className="mx-auto mb-2 flex max-w-3xl flex-wrap items-center gap-2 px-4 text-xs">
             <span className="min-w-40 flex-1">{t("conversations.first_send_pending")}</span>
@@ -4970,7 +5010,7 @@ function ConversationsPageInner() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
-        <BoardDock controller={board} />
+        {canBoard ? <BoardDock controller={board} /> : null}
         {forkNotice}
         {resolvingCli && (
           <div role="status" className="flex items-center justify-center gap-2 px-3 text-xs text-muted-foreground">
@@ -5027,11 +5067,14 @@ function ConversationsPageInner() {
             retryFork={detail?.canRetryFork ? () => api.post(`conversations/${detail.id}/fork/retry`, {}, { retry: 0, timeout: false }) : undefined}
             status={attachedSend?.holdReason && !detail?.canRetryFork ? undefined : detail?.historyStatus} onReview={reviewHistory} />
         )}
+        {handoffs.waiting && <div className="mx-auto w-full max-w-3xl px-4"><IncomingDraft handoffs={handoffs} /></div>}
         <ChatInput
           quoteRef={quoteRef}
           insertDraftRef={insertDraftRef}
           value={inputText}
           attachments={inputAttachments}
+          notes={!editingSession && mainKey ? <ReplyNotesChip draftKey={mainKey} messages={selectedNodeMessages} /> : undefined}
+          hasNotes={!editingSession && hasNotes}
           conversation={inputConversation}
           homeCliAgentId={homeCliAgent}
           freehandAgy={effectiveFreehand}
@@ -5057,7 +5100,7 @@ function ConversationsPageInner() {
           onRemovePart={handleRemoveInputPart}
           onSend={handleSend}
           onSendNoAnswer={activeId ? handleSendNoAnswer : undefined}
-          companion={companion.data?.model && companion.data.mode !== "SOLO" ? {
+          companion={canCompanion && companion.data?.model && companion.data.mode !== "SOLO" ? {
             label: t("companion.route", { role: companion.role }),
             disabled: companion.busy,
             send: companion.sendDraft,
@@ -5076,6 +5119,7 @@ function ConversationsPageInner() {
               ? openContextCompression
               : undefined
           }
+          onSendDraftToPhone={handoffs.send}
           onOpenContextBreakdown={
             detail && contextAvailable ? () => setContextTarget({ tab: "preview" }) : undefined
           }
@@ -5214,7 +5258,7 @@ function ConversationsPageInner() {
               event.preventDefault();
               const body = document.getElementById("search-version-preview");
               body?.focus({ preventScroll: true });
-              if (body && preview?.query) scrollToMatch(body, preview.query);
+              if (body && preview?.query) scrollToMatch(body, preview.query, { matchOffset: preview.matchOffset });
             }}>
               <DialogHeader>
                 <DialogTitle>{divergence ? t("conversations.cli.in_following", { index: divergence.index + 1 })
@@ -5531,7 +5575,7 @@ function ConversationsPageInner() {
   const pickerAssistantId = isNewChat ? currentAssistantId : detail?.id === routeId ? detail?.assistantId : null;
   const hasHistory = !!detail?.messages.length;
   const picker: React.ComponentProps<typeof CliPicker> | undefined =
-    pickerAssistantId ? {
+    canWorkspaces && pickerAssistantId ? {
       assistantId: pickerAssistantId,
       conversationId: activeId ?? undefined,
       agentId: effectiveAgent,
@@ -5633,10 +5677,10 @@ function ConversationsPageInner() {
             )}
           </>}
         </div>
-        <WorkToggle work={work} />
-        <BoardToggle controller={board} />
-        <CompanionToggle controller={companion} />
-        {isNewChat && currentAssistantId && (!effectiveAgent || effectiveAgent === "builtin:agy") && (
+        {canWork ? <WorkToggle work={work} /> : null}
+        {canBoard ? <BoardToggle controller={board} /> : null}
+        {canCompanion ? <CompanionToggle controller={companion} /> : null}
+        {canCollaboration && isNewChat && currentAssistantId && (!effectiveAgent || effectiveAgent === "builtin:agy") && (
           <Popover key={homeDraftId}>
             <PopoverTrigger asChild>
               <Button type="button" variant="ghost" size="icon-sm"
@@ -5688,11 +5732,11 @@ function ConversationsPageInner() {
                 !lastMsg.parts.some((p) => p.type === "text" && p.text.trim());
               return !isClear;
             })()}
-            onOpenCompress={effectiveFreehand ? () => setContextTarget({ tab: "preview" }) : openContextCompression}
-            onMaterials={companion.openMaterials}
-            onOpenContextRecords={() => setContextTarget({ tab: "records" })}
-            onOpenContextUsage={() => setContextTarget({ tab: "preview" })}
-            onClearContext={() => setClearConfirmOpen(true)}
+            onOpenCompress={canCompression ? (effectiveFreehand ? () => setContextTarget({ tab: "preview" }) : openContextCompression) : undefined}
+            onMaterials={canCompanion ? companion.openMaterials : undefined}
+            onOpenContextRecords={contextAvailable ? () => setContextTarget({ tab: "records" }) : undefined}
+            onOpenContextUsage={contextAvailable ? () => setContextTarget({ tab: "preview" }) : undefined}
+            onClearContext={contextAvailable ? () => setClearConfirmOpen(true) : undefined}
           />
         ) : null}
       </div>
@@ -5715,10 +5759,10 @@ function ConversationsPageInner() {
       ) : null}
       <WorkContactContext.Provider value={work}>
       <CompanionFrame
-        progress={<WorkProgress work={work} />}
+        progress={canWork ? <WorkProgress work={work} /> : null}
         controller={companion}
         assistantId={detail?.assistantId}
-        onOpenBoard={board.board ? () => board.setPaneOpen(true) : undefined}
+        onOpenBoard={canBoard && board.board ? () => board.setPaneOpen(true) : undefined}
       >
         {chatContent}
       </CompanionFrame>
@@ -5734,14 +5778,16 @@ function ConversationsPageInner() {
       className="h-svh overflow-hidden"
       style={CONVERSATION_SIDEBAR_STYLE}
     >
-      <WorkPanel
-        work={work}
-        onLocate={handleSelect}
-        chats={conversations}
-        companion={companion}
-        onInsertMainDraft={handleWorkInsertMainDraft}
-        onUndoMainDraft={handleWorkUndoMainDraft}
-      />
+      {canWork ? (
+        <WorkPanel
+          work={work}
+          onLocate={handleSelect}
+          chats={conversations}
+          companion={companion}
+          onInsertMainDraft={handleWorkInsertMainDraft}
+          onUndoMainDraft={handleWorkUndoMainDraft}
+        />
+      ) : null}
       <ConversationSidebar
         conversations={conversations}
         activeId={activeId}
@@ -5772,7 +5818,7 @@ function ConversationsPageInner() {
         onRenameFolder={handleRenameFolder}
         onDeleteFolder={handleDeleteFolder}
         onMoveToFolder={handleMoveConversationToFolder}
-        onStartCharacterChat={handleStartCharacterChat}
+        onStartCharacterChat={canTavern ? handleStartCharacterChat : undefined}
       />
       <SidebarInset className="flex min-h-svh flex-col overflow-hidden">
         {!isMobile ? (

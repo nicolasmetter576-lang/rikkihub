@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand";
 
 import { insertAtCursor, shiftInsertUndos, trackManualEdit, undoLastInsert } from "~/lib/draft-insertion";
+import { draftWithNotes } from "~/lib/reply-notes";
 import type { AppStoreState, ChatInputSlice, Draft } from "~/stores/slices/types";
 import type { ConversationDto, UIMessagePart } from "~/types";
 
@@ -141,6 +142,19 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
     });
     return ok;
   },
+  setNotes: (draftKey, update) => {
+    set((state) => {
+      const draft = getDraft(state.drafts, draftKey);
+      const notes = update(draft.notes ?? []);
+      return { drafts: { ...state.drafts, [draftKey]: { ...draft, notes: notes.length ? notes : undefined } } };
+    });
+  },
+  mergeNotes: (draftKey) => {
+    set((state) => {
+      const draft = state.drafts[draftKey];
+      return draft?.notes?.length ? { drafts: { ...state.drafts, [draftKey]: draftWithNotes(draft) } } : state;
+    });
+  },
   addParts: (conversationId, parts) => {
     if (parts.length === 0) return;
 
@@ -232,6 +246,7 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
       const drafts = { ...state.drafts, [key]: {
         text: previous.text, parts: previous.parts, recovery: { owner, kind },
         ...(previous.insertUndos && { insertUndos: previous.insertUndos }),
+        ...(previous.notes && { notes: previous.notes }),
         ...(previous.history && { history: previous.history }),
         ...(previous.workspaceNotice && { workspaceNotice: previous.workspaceNotice }),
       } };
@@ -266,6 +281,9 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
           if (item.recovery?.owner === sourceKey) drafts[id] = { ...item, recovery: { ...item.recovery, owner: targetKey } };
         }
       }
+      // Notes are merged into the text before sending, so any left here belong to the next message.
+      const notes = current.notes?.length ? { notes: current.notes } : undefined;
+      if (notes) drafts[targetKey] = { text: "", parts: [], ...notes };
       // A new draft object means the user edited it, even if they typed the same text again.
       if (current !== submitted) {
         const parts = current.parts.filter((part) => !submitted.parts.includes(part));
@@ -278,7 +296,7 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
           const removed = current.text.length - text.length;
           const insertUndos = removed && current.insertUndos
             ? shiftInsertUndos(current.insertUndos, 0, removed, 0) : current.insertUndos;
-          drafts[targetKey] = { text, parts, ...(insertUndos?.length && { insertUndos }) };
+          drafts[targetKey] = { text, parts, ...(insertUndos?.length && { insertUndos }), ...notes };
         }
       }
       const draftPositions = { ...state.draftPositions };
@@ -299,7 +317,7 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
   isEmpty: (conversationId) => {
     const draft = get().drafts[conversationId];
     if (!draft) return true;
-    return draft.text.trim().length === 0 && draft.parts.length === 0;
+    return draft.text.trim().length === 0 && draft.parts.length === 0 && !draft.notes?.length;
   },
   getSubmitParts: (conversationId) => {
     const draft = get().drafts[conversationId];

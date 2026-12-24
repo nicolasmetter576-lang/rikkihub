@@ -1,17 +1,15 @@
 package me.rerere.ai.util
 
-import android.graphics.BitmapFactory
-import android.util.Log
-import androidx.core.net.toUri
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import org.slf4j.LoggerFactory
 import java.io.File
 import kotlin.math.sqrt
 
-private const val TAG = "ImageSend"
+private val logger = LoggerFactory.getLogger("ImageSend")
 
 /** 长截图按宽度保字，长边放宽到各家接口普遍接受的上限。 */
 internal const val LONG_IMAGE_EDGE = 8_000
@@ -66,7 +64,7 @@ fun ImageCompression.fit(width: Int, height: Int): Pair<Int, Int> {
     }
 }
 
-internal fun fitImageSize(width: Int, height: Int, maxEdge: Int, maxPixels: Long): Pair<Int, Int> {
+fun fitImageSize(width: Int, height: Int, maxEdge: Int, maxPixels: Long): Pair<Int, Int> {
     val scale = minOf(
         1.0,
         maxEdge.toDouble() / maxOf(width, height),
@@ -170,7 +168,7 @@ internal fun List<UIMessage>.fitImages(limits: ImageLimits): List<UIMessage> {
     }
 
     if (adjusted.isEmpty()) return this
-    Log.i(TAG, "Reduced ${adjusted.size} of ${images.size} images to fit $limits")
+    logger.info("Reduced ${adjusted.size} of ${images.size} images to fit $limits")
     return map { message ->
         if (message.parts.images().none(adjusted::containsKey)) message
         else message.copy(parts = message.parts.replaceImages(adjusted))
@@ -199,7 +197,7 @@ private fun UIMessagePart.Image.localFacts(send: ImageSend?): ImageFacts? {
     if (!url.startsWith("file://")) return null
     // 缺失或损坏的图留给编码那一步，按各接口原有方式报告
     return runCatching {
-        val file = File(checkNotNull(url.toUri().path))
+        val file = checkNotNull(fileUriToFile(url))
         val effective = if (originalDetail) send?.copy(compression = null) else send
         // 原图直接用文件大小估算，省得每轮多读一遍
         if (effective != null && file.sendsOriginal(effective)) file.imageFacts() else file.imageFacts(effective)
@@ -208,20 +206,18 @@ private fun UIMessagePart.Image.localFacts(send: ImageSend?): ImageFacts? {
 
 /** 图片本身的宽高和体积，不解码像素。读不出时返回 null。 */
 fun File.imageFacts(): ImageFacts? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(absolutePath, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    return ImageFacts(bounds.outWidth, bounds.outHeight, length())
+    val (width, height) = PlatformImageCodecs.current.probeDimensions(this) ?: return null
+    if (width <= 0 || height <= 0) return null
+    return ImageFacts(width, height, length())
 }
 
 /** 按 [send] 处理后实际发出的宽高和体积。GIF 总是原样发送。 */
 fun File.imageFacts(send: ImageSend?): ImageFacts? {
     val sent = sendableImage(send)
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    when (sent) {
-        is SendableImage.Stored -> BitmapFactory.decodeFile(sent.file.absolutePath, bounds)
-        is SendableImage.Encoded -> BitmapFactory.decodeByteArray(sent.bytes, 0, sent.bytes.size, bounds)
-    }
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    return ImageFacts(bounds.outWidth, bounds.outHeight, sent.size)
+    val (width, height) = when (sent) {
+        is SendableImage.Stored -> PlatformImageCodecs.current.probeDimensions(sent.file)
+        is SendableImage.Encoded -> PlatformImageCodecs.current.probeDimensions(sent.bytes)
+    } ?: return null
+    if (width <= 0 || height <= 0) return null
+    return ImageFacts(width, height, sent.size)
 }

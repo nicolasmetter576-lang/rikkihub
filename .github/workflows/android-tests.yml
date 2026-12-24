@@ -31,7 +31,7 @@ jobs:
           - name: app
             tasks: ":app:testDebugUnitTest"
           - name: modules
-            tasks: "testDebugUnitTest :tavern:test :lansync:test -x :app:testDebugUnitTest"
+            tasks: "testDebugUnitTest :common:test :ai:test :web:test :desktop:test :tavern:test :lansync:test -x :app:testDebugUnitTest"
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -146,6 +146,10 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           adb install -r -g app/build/outputs/apk/debug/app-debug.apk
           adb install -r -g app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          # A cold app start on this slow emulator can hit the process start timeout.
+          adb shell cmd package compile -m verify -f me.rerere.rikkihub.debug
+          adb shell am wait-for-broadcast-idle > /dev/null
+          nohup adb logcat -b main,system,crash > logcat.txt 2>&1 &
           scripts/mock-openai/mockctl.sh start
           adb shell am instrument -w -r -e class "$CLASSES" \
             me.rerere.rikkihub.debug.test/androidx.test.runner.AndroidJUnitRunner | tee instrument.txt
@@ -157,5 +161,6 @@ jobs:
           path: |
             instrument.txt
             emulator.log
+            logcat.txt
           if-no-files-found: warn
           retention-days: 1

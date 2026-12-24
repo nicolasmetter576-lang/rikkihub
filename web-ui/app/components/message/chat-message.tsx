@@ -42,6 +42,7 @@ import type { InsertDraft } from "~/lib/draft-insertion";
 import { getImageStage, isRemoteHttpUrl, isTemporaryImagePart } from "~/lib/files";
 import { stripTitleFromParts } from "~/lib/message-title";
 import { downloadMarkdown, exportMessageToMarkdownAsync } from "~/lib/export-markdown";
+import { hasCapability } from "~/lib/runtime-capabilities";
 import { cn } from "~/lib/utils";
 import { messageUsageStats, reportedTokenCount, type UsageMessage } from "~/lib/message-usage";
 import { Button } from "~/components/ui/button";
@@ -167,11 +168,11 @@ function buildCopyText(parts: UIMessagePart[], t: TFunction): string {
     .trim();
 }
 
-const nonBodyContent = 'button, [role="button"], [role="alert"], [hidden], [inert], script, style, .code-block-header, .katex-mathml';
+export const nonBodyContent = 'button, [role="button"], [role="alert"], [hidden], [inert], script, style, .code-block-header, .katex-mathml';
 
 // Read the rendered text without moving the user's selection. A range can span several
 // text parts with tool calls in between, and either end may fall inside a Markdown node.
-function readBodyText(parts: HTMLElement[], range?: Range): string {
+export function readBodyText(parts: HTMLElement[], range?: Range): string {
   let result = "";
   let separator = "";
   const append = (text: string) => {
@@ -426,6 +427,8 @@ const ChatMessageActionsRow = React.memo(
     onOpenContextUsage?: (messageId: string) => void;
   }) => {
     const { t } = useTranslation("message");
+    const canQubagu = useSettingsStore((state) => hasCapability(state.settings, "qubagu"));
+    const canContext = useSettingsStore((state) => hasCapability(state.settings, "context"));
     const [regenerating, setRegenerating] = React.useState(false);
     const [switchingBranch, setSwitchingBranch] = React.useState(false);
     const [deleting, setDeleting] = React.useState(false);
@@ -551,7 +554,7 @@ const ChatMessageActionsRow = React.memo(
           return;
         }
         const impactQuery = node.messages.length > 1 ? "?deletionImpact=true" : "";
-        const result = conversationId && (onOpenContextUsage || impactQuery)
+        const result = canContext && conversationId && (onOpenContextUsage || impactQuery)
           ? await api.get<{ related: boolean; deletionImpact?: MessageDeletionImpact }>(
               `conversations/${conversationId}/context/related/${message.id}${impactQuery}`,
               { cache: "no-store", retry: 0 },
@@ -566,7 +569,7 @@ const ChatMessageActionsRow = React.memo(
       } finally {
         setDeleting(false);
       }
-    }, [conversationId, message.id, node.messages.length, onDelete, onOpenContextUsage, skipDeleteConfirm, confirmDeletion, t]);
+    }, [canContext, conversationId, message.id, node.messages.length, onDelete, onOpenContextUsage, skipDeleteConfirm, confirmDeletion, t]);
 
     const handleFork = React.useCallback(async () => {
       const fork = forkAtOpen.current;
@@ -608,7 +611,7 @@ const ChatMessageActionsRow = React.memo(
     );
     const actionDisabled =
       loading || switchingBranch || regenerating || deleting || forking || favoriting;
-    const canReview = message.role === "ASSISTANT";
+    const canReview = message.role === "ASSISTANT" && canQubagu;
     const hasReviewActions = Boolean(activations || canReview);
     const hasReplyActions = Boolean(onToggleFavorite || onRegenerate);
     const hasResultVersion = canSwitchBranch && resultVersion >= 0;

@@ -4,8 +4,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { v4 as uuid } from "uuid";
+import { hasCapability, hasLoadedCapability } from "~/lib/runtime-capabilities";
 import api, { ApiError } from "~/services/api";
 import { EVENT_WORK_CHANGED, subscribeToEvent } from "~/services/events";
+import { useSettingsStore } from "~/stores";
 
 export type WorkStatus = "QUEUED" | "RUNNING" | "SLEEPING" | "PAUSED" | "STOPPING" | "STOPPED"
   | "COMPLETED" | "FAILED" | "INTERRUPTED" | "UNKNOWN";
@@ -279,6 +281,8 @@ export function useStopPress(key: string | undefined, click: () => void, tree?: 
 export function useWork(conversationId?: string) {
   const { t } = useTranslation("page", { keyPrefix: "work" });
   const cache = useQueryClient();
+  const workSupported = useSettingsStore((state) => hasCapability(state.settings, "work"));
+  const workQueryEnabled = useSettingsStore((state) => hasLoadedCapability(state.settings, "work"));
   const [tab, setTab] = React.useState<WorkTab>();
   const [selected, setSelected] = React.useState<WorkTask>();
   const [preview, setPreview] = React.useState<WorkTask[]>();
@@ -291,22 +295,26 @@ export function useWork(conversationId?: string) {
   const refresh = React.useCallback(() => {
     void cache.invalidateQueries({ queryKey: ["work"] });
   }, [cache]);
-  React.useEffect(() => subscribeToEvent(EVENT_WORK_CHANGED, refresh), [refresh]);
+  React.useEffect(
+    () => (workQueryEnabled ? subscribeToEvent(EVENT_WORK_CHANGED, refresh) : undefined),
+    [workQueryEnabled, refresh],
+  );
 
   const active = useQuery({
     queryKey: ["work", "active"],
     queryFn: ({ signal }) => api.get<WorkTask[]>("work", { signal, cache: "no-store", retry: 0 }),
+    enabled: workQueryEnabled,
     retry: false, gcTime: 0,
   });
   const denied = active.error instanceof ApiError && [401, 403, 404].includes(active.error.code);
-  const allowed = !denied && !!active.data;
-  const available = !denied && (active.isFetched || active.isPaused);
+  const allowed = workSupported && !denied && !!active.data;
+  const available = workSupported && !denied && (active.isFetched || active.isPaused);
   const live = allowed ? active.data! : [];
   const scope = selected?.conversationId ?? conversationId;
   const history = useQuery({
     queryKey: ["work", "history", scope],
     queryFn: ({ signal }) => api.get<WorkTask[]>(`work?conversationId=${scope}`, { signal, cache: "no-store", retry: 0 }),
-    enabled: available && !!scope && (!!selected || tab === "current"),
+    enabled: workQueryEnabled && available && !!scope && (!!selected || tab === "current"),
     retry: false, gcTime: 0,
   });
   const tasks = history.error instanceof ApiError && [401, 403].includes(history.error.code) ? [] : history.data ?? [];

@@ -38,6 +38,7 @@ class ServiceAccountTokenProviderTest {
         private val executor = Executors.newSingleThreadExecutor()
         private var socket: Socket? = null
         val started = CountDownLatch(1)
+        val bodyOpened = CountDownLatch(1)
         val disconnected = CountDownLatch(1)
         val bodyClosed = AtomicBoolean()
         val calls = CopyOnWriteArrayList<Call>()
@@ -55,6 +56,7 @@ class ServiceAccountTokenProviderTest {
                 val source = object : ForwardingSource(body.source()) {
                     override fun close() { bodyClosed.set(true); super.close() }
                 }.buffer()
+                bodyOpened.countDown()
                 response.newBuilder().body(object : ResponseBody() {
                     override fun contentType() = body.contentType()
                     override fun contentLength() = body.contentLength()
@@ -156,7 +158,8 @@ class ServiceAccountTokenProviderTest {
         TokenSocket(bodyStarted).use { fixture ->
             val provider = ServiceAccountTokenProvider(fixture.client)
             val task = launch(Dispatchers.Default) { provider.fetchAccessToken(EMAIL, pem) }
-            assertTrue(withContext(Dispatchers.IO) { fixture.started.await(5, TimeUnit.SECONDS) })
+            val ready = if (bodyStarted) fixture.bodyOpened else fixture.started
+            assertTrue(withContext(Dispatchers.IO) { ready.await(5, TimeUnit.SECONDS) })
             val start = System.nanoTime()
             task.cancel()
             withTimeout(2_000) { task.join() }

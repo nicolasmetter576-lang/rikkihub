@@ -171,7 +171,7 @@ class PromptPolishTest {
 
     private fun handler(provider: ScriptProvider): PromptPolishHandler {
         val context = FakeContext(Files.createTempDirectory("polish").toFile())
-        return PromptPolishHandler(ProviderManager(OkHttpClient(), context).apply { registerProvider("openai", provider) })
+        return PromptPolishHandler(ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply { registerProvider("openai", provider) })
     }
 
     @Test

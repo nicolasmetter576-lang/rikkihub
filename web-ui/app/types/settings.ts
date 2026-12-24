@@ -15,6 +15,7 @@ export type {
   ClaudePromptCacheTtl,
   ClaudeProviderProfile,
   CodexProviderProfile,
+  DesktopRuntimeInfo,
   DevinProviderProfile,
   DisplaySetting,
   GoogleProviderProfile,

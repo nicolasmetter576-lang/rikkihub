@@ -145,7 +145,7 @@ internal fun testGenerationLoop(
     context: FakeContext,
 ): GenerationLoop = GenerationLoop(
     context = context,
-    providerManager = ProviderManager(OkHttpClient(), context).apply {
+    providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
         registerProvider("openai", provider)
     },
     json = JsonInstant,

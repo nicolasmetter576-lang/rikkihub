@@ -86,7 +86,7 @@ class GenerationLoopRateLimitRetryTest {
         val context = FakeContext(tempFolder.newFolder())
         return GenerationLoop(
             context = context,
-            providerManager = ProviderManager(OkHttpClient(), context).apply {
+            providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
                 registerProvider("google", GoogleProvider(vertexClient(limitedCount, status, retryAfter)))
             },
             json = JsonInstant,
@@ -213,7 +213,7 @@ class GenerationLoopRateLimitRetryTest {
                     .build()
             }.build()
 
-            val pm = ProviderManager(client, context)
+            val pm = ProviderManager(client, context.cacheDir, context.filesDir)
             val loop = GenerationLoop(context = context, providerManager = pm, json = JsonInstant).apply {
                 statusStrings = StatusStringResolver { resId, args -> "status:$resId:" + args.joinToString(",") }
             }
@@ -306,7 +306,7 @@ class GenerationLoopRateLimitRetryTest {
             val context = FakeContext(tempFolder.newFolder())
             val loop = GenerationLoop(
                 context = context,
-                providerManager = ProviderManager(OkHttpClient(), context).apply {
+                providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
                     registerProvider("codex", limitCodex)
                 },
                 json = JsonInstant,
@@ -358,7 +358,7 @@ class GenerationLoopRateLimitRetryTest {
             val postToolCodex = CodexProvider(postToolClient, postToolRepo, Json, scope)
             val postToolLoop = GenerationLoop(
                 context = context,
-                providerManager = ProviderManager(OkHttpClient(), context).apply {
+                providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
                     registerProvider("codex", postToolCodex)
                 },
                 json = JsonInstant,

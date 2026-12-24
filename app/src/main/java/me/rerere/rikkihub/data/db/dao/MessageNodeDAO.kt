@@ -6,7 +6,7 @@ import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import me.rerere.rikkihub.data.db.entity.INLINE_NODE_BYTES
+import me.rerere.ai.ui.INLINE_NODE_BYTES
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
 import java.nio.charset.CharacterCodingException
 

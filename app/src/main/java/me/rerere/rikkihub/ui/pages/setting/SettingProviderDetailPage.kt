@@ -165,7 +165,7 @@ internal fun ProviderDraft<ProviderSetting>.mergeConfiguration(current: Provider
         )
     }
     return mergeObjectEdits(ProviderSetting.serializer(), base, edited, current).copyProvider(
-        builtIn = current.builtIn, description = current.description, shortDescription = current.shortDescription,
+        builtIn = current.builtIn,
     )
 }
 
@@ -1914,7 +1914,6 @@ private fun ProviderOverrideSettings(
                         id = Uuid.random(),
                         builtIn = false,
                         models = emptyList(), // 这里必须设置为空，不然会导致循环依赖JSON
-                        description = {},
                     )
                     showProviderConfig = true
                 },

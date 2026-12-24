@@ -85,7 +85,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
-import me.rerere.common.android.appTempFolder
+import me.rerere.rikkihub.utils.appTempFolder
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.MemoryToolNames

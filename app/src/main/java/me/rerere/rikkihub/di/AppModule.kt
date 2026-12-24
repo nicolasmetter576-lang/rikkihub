@@ -593,6 +593,7 @@ val appModule = module {
                 context = get(), templates = get(), registry = get(), codec = get(), renderer = get(), worker = get(),
             ),
             boardMediaGenCoordinator = get(),
+            draftHandoffs = get(),
             boardChanges = merge(
                 get<me.rerere.rikkihub.data.db.AppDatabase>().invalidationTracker.createFlow(
                     "board",

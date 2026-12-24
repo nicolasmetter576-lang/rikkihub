@@ -956,7 +956,43 @@
   "conversations": {
     "meta": {
       "title": "RikkiHub Web",
-      "description": "RikkiHub 网页客户端"
+      "desktop_title": "RikkiHub",
+      "description": "RikkiHub 网页客户端",
+      "desktop_description": "RikkiHub 桌面客户端"
+    },
+    "desktop": {
+      "disconnected_retrying": "本机服务已断开，正在重连…",
+      "reply_pending_save": "回复已暂存本机，空间恢复后将继续保存，不会重发问题。",
+      "title_auto_hint": "未指定时自动使用快速模型或当前聊天模型生成标题。",
+      "onboarding": {
+        "title": "连接你的第一个模型",
+        "description": "填写 OpenAI 兼容、Claude 或 Google 接口即可开始聊天，支持本机与局域网地址。",
+        "provider_type": "接口协议",
+        "type_openai": "OpenAI 兼容",
+        "type_claude": "Claude",
+        "type_google": "Google Gemini",
+        "name": "服务名称",
+        "name_placeholder": "例如：本地 Ollama / OpenAI",
+        "base_url": "Base URL",
+        "base_url_placeholder": "https://api.openai.com/v1 或 http://127.0.0.1:11434/v1",
+        "api_key": "API Key",
+        "api_key_placeholder": "sk-...（本机免鉴权服务可留空）",
+        "show_key": "显示 API Key",
+        "hide_key": "隐藏 API Key",
+        "model_id": "模型 ID",
+        "model_id_placeholder": "例如：gpt-4o-mini / deepseek-chat",
+        "probe_models": "一键拉取模型",
+        "probing": "正在拉取…",
+        "probed_count": "已拉取 {{count}} 个模型，点选填入：",
+        "probe_empty": "接口已连通，但未返回可用模型，请手动输入模型 ID。",
+        "probe_failed": "拉取模型失败",
+        "submit": "连接并开始聊天",
+        "submitting": "正在配置…",
+        "setup_failed": "配置模型失败",
+        "base_url_required": "请填写 Base URL",
+        "model_id_required": "请填写或选择一个模型 ID",
+        "advanced_settings": "前往完整提供商设置"
+      }
     },
     "preview": {
       "empty_message": "空消息",

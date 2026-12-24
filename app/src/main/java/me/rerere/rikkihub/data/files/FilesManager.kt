@@ -19,7 +19,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -162,7 +164,31 @@ class FilesManager(
         )
     }
 
-    private suspend fun resolveUploadRef(token: String): Pair<ManagedFileEntity, File>? {
+    /** 草稿里的附件还没进对话，靠续租保护，免得被清理。取消后放手。 */
+    internal suspend fun holdDraftAttachments(attachments: Flow<List<String>>) {
+        val owner = "app:${Uuid.random()}"
+        try {
+            attachments.collectLatest { urls ->
+                // Android may return a local attachment before its managed file row is committed.
+                val paths = urls.mapNotNull(::extractUploadRelativePath).toSet()
+                if (paths.isEmpty()) {
+                    attachmentLeases.releaseExcept(owner, emptySet())
+                    return@collectLatest
+                }
+                while (true) {
+                    attachmentLeases.withLeaseLock {
+                        paths.forEach { attachmentLeases.renew(it, owner = owner) }
+                        attachmentLeases.releaseExcept(owner, paths)
+                    }
+                    delay(3 * 60 * 1000L)
+                }
+            }
+        } finally {
+            attachmentLeases.releaseExcept(owner, emptySet())
+        }
+    }
+
+    internal suspend fun resolveUploadRef(token: String): Pair<ManagedFileEntity, File>? {
         val id = token.toLongOrNull()
         if (id != null) {
             return resolveUploadEntity(id)

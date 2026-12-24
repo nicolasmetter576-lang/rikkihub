@@ -1,21 +1,22 @@
 package me.rerere.rikkihub.ui.pages.search
 
+import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.data.db.fts.IndexRebuildState
 import me.rerere.rikkihub.data.db.fts.MessageSearchResult
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -24,27 +25,27 @@ import me.rerere.rikkihub.ui.hooks.writeStringPreference
 import kotlin.uuid.Uuid
 
 private const val SORT_ORDER_PREF_KEY = "search_page_sort_order"
+private const val SEARCH_PAGE_SIZE = 50
 
 enum class MessageSearchScope {
     CURRENT_ASSISTANT,
     ALL_ASSISTANTS,
 }
 
-private data class SearchRequest(
-    val query: String,
-    val sort: MessageSearchSort,
-    val scope: MessageSearchScope,
-    val assistantId: Uuid?,
-    val debounce: Boolean,
-)
+private fun MessageSearchResult.tripleKey(): String = "$conversationId:$nodeId:$messageId"
 
 class SearchVM(
     private val context: Application,
     private val conversationRepo: ConversationRepository,
     private val settingsStore: SettingsStore,
+    private val appScope: AppScope,
 ) : ViewModel() {
-    private val searchRequests = Channel<SearchRequest>(Channel.CONFLATED)
     private var currentAssistantId: Uuid? = null
+    private var requestSerial = 0L
+    private var nextOffset = 0
+    private var activeJob: Job? = null
+
+    val indexRebuild: StateFlow<IndexRebuildState> = conversationRepo.indexRebuild
 
     var searchQuery by mutableStateOf("")
         private set
@@ -62,18 +63,39 @@ class SearchVM(
         private set
     var isLoading by mutableStateOf(false)
         private set
+    var isLoadingMore by mutableStateOf(false)
+        private set
+    var hasMore by mutableStateOf(false)
+        private set
+    var hasSearched by mutableStateOf(false)
+        private set
     var searchFailed by mutableStateOf(false)
         private set
-    var isRebuilding by mutableStateOf(false)
+    var loadMoreFailed by mutableStateOf(false)
         private set
     var rebuildFailed by mutableStateOf(false)
-        private set
-    var rebuildProgress by mutableStateOf(0 to 0)
         private set
 
     init {
         viewModelScope.launch {
-            searchRequests.receiveAsFlow().collectLatest { request -> performSearch(request) }
+            try {
+                conversationRepo.loadIndexRebuildState()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Keep search usable if reading persisted rebuild state fails.
+            }
+        }
+        viewModelScope.launch {
+            var wasRunning = conversationRepo.indexRebuild.value.running
+            conversationRepo.indexRebuild.collect { state ->
+                if (state.running) {
+                    rebuildFailed = false
+                } else if (wasRunning && searchQuery.isNotBlank()) {
+                    search()
+                }
+                wasRunning = state.running
+            }
         }
         viewModelScope.launch {
             settingsStore.settingsFlow
@@ -82,7 +104,7 @@ class SearchVM(
                 .collect { assistantId ->
                     if (searchQuery.isNotEmpty() && currentAssistantId != null) return@collect
                     currentAssistantId = assistantId
-                    if (searchScope == MessageSearchScope.CURRENT_ASSISTANT) {
+                    if (searchScope == MessageSearchScope.CURRENT_ASSISTANT && searchQuery.isNotBlank()) {
                         search()
                     }
                 }
@@ -91,81 +113,140 @@ class SearchVM(
 
     fun onQueryChange(query: String) {
         searchQuery = query
-        requestSearch(debounce = true)
+        startFirstPage(debounce = true)
     }
 
     fun onScopeChange(scope: MessageSearchScope) {
         if (searchScope == scope) return
         searchScope = scope
-        search()
+        startFirstPage(debounce = false)
     }
 
     fun onSortChange(sort: MessageSearchSort) {
         if (sortOrder == sort) return
         sortOrder = sort
         context.writeStringPreference(SORT_ORDER_PREF_KEY, sort.name)
-        search()
+        startFirstPage(debounce = false)
     }
 
     fun search() {
-        requestSearch()
+        startFirstPage(debounce = false)
     }
 
-    private fun requestSearch(debounce: Boolean = false) {
-        if (isRebuilding) return
-        val assistantId = when (searchScope) {
+    fun loadMore() {
+        if (isLoading || isLoadingMore || !hasMore) return
+        val trimmed = searchQuery.trim()
+        val scope = searchScope
+        val sort = sortOrder
+        val assistantId = when (scope) {
             MessageSearchScope.CURRENT_ASSISTANT -> currentAssistantId
             MessageSearchScope.ALL_ASSISTANTS -> null
         }
-        searchRequests.trySend(
-            SearchRequest(
-                query = searchQuery,
-                sort = sortOrder,
-                scope = searchScope,
-                assistantId = assistantId,
-                debounce = debounce,
-            )
-        )
+        if (trimmed.isEmpty() || (scope == MessageSearchScope.CURRENT_ASSISTANT && assistantId == null)) {
+            return
+        }
+        val serial = requestSerial
+        val offset = nextOffset
+        isLoadingMore = true
+        loadMoreFailed = false
+        activeJob = viewModelScope.launch {
+            try {
+                val fetched = conversationRepo.searchMessages(
+                    keyword = trimmed,
+                    sort = sort,
+                    assistantId = assistantId,
+                    offset = offset,
+                    limit = SEARCH_PAGE_SIZE + 1,
+                )
+                if (serial != requestSerial) return@launch
+                val page = fetched.take(SEARCH_PAGE_SIZE)
+                val seen = results.mapTo(HashSet(results.size + page.size)) { it.tripleKey() }
+                val appended = page.filter { seen.add(it.tripleKey()) }
+                results = results + appended
+                nextOffset = offset + page.size
+                hasMore = fetched.size > SEARCH_PAGE_SIZE
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (serial == requestSerial) {
+                    loadMoreFailed = true
+                }
+            } finally {
+                if (serial == requestSerial) {
+                    isLoadingMore = false
+                }
+            }
+        }
     }
 
     fun rebuildIndex() {
-        viewModelScope.launch {
-            isRebuilding = true
-            rebuildFailed = false
-            rebuildProgress = 0 to 0
+        if (conversationRepo.indexRebuild.value.running) return
+        rebuildFailed = false
+        appScope.launch {
             try {
-                conversationRepo.rebuildAllIndexes { current, total ->
-                    rebuildProgress = current to total
-                }
+                conversationRepo.rebuildAllIndexes()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
                 rebuildFailed = true
-            } finally {
-                isRebuilding = false
             }
-            search()
         }
     }
 
-    private suspend fun performSearch(request: SearchRequest) {
+    private fun startFirstPage(debounce: Boolean) {
+        val serial = ++requestSerial
+        activeJob?.cancel()
+        activeJob = null
         results = emptyList()
+        nextOffset = 0
+        hasMore = false
+        hasSearched = false
         searchFailed = false
-        if (request.query.isBlank() ||
-            (request.scope == MessageSearchScope.CURRENT_ASSISTANT && request.assistantId == null)
-        ) {
+        loadMoreFailed = false
+        isLoadingMore = false
+
+        val trimmed = searchQuery.trim()
+        val scope = searchScope
+        val sort = sortOrder
+        val assistantId = when (scope) {
+            MessageSearchScope.CURRENT_ASSISTANT -> currentAssistantId
+            MessageSearchScope.ALL_ASSISTANTS -> null
+        }
+        if (trimmed.isEmpty() || (scope == MessageSearchScope.CURRENT_ASSISTANT && assistantId == null)) {
+            isLoading = false
             return
         }
         isLoading = true
-        try {
-            if (request.debounce) delay(300L)
-            results = conversationRepo.searchMessages(request.query, request.sort, request.assistantId)
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            searchFailed = true
-        } finally {
-            isLoading = false
+        activeJob = viewModelScope.launch {
+            try {
+                if (debounce) delay(300L)
+                if (serial != requestSerial) return@launch
+                val fetched = conversationRepo.searchMessages(
+                    keyword = trimmed,
+                    sort = sort,
+                    assistantId = assistantId,
+                    offset = 0,
+                    limit = SEARCH_PAGE_SIZE + 1,
+                )
+                if (serial != requestSerial) return@launch
+                val page = fetched.take(SEARCH_PAGE_SIZE)
+                val seen = HashSet<String>(page.size)
+                results = page.filter { seen.add(it.tripleKey()) }
+                nextOffset = page.size
+                hasMore = fetched.size > SEARCH_PAGE_SIZE
+                hasSearched = true
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (serial == requestSerial) {
+                    searchFailed = true
+                    hasSearched = true
+                }
+            } finally {
+                if (serial == requestSerial) {
+                    isLoading = false
+                }
+            }
         }
     }
 }

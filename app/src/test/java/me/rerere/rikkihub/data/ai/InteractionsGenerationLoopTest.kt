@@ -81,7 +81,7 @@ class InteractionsGenerationLoopTest {
                     .toResponseBody((if (stream) "text/event-stream" else "application/json").toMediaType())).build()
         }.build()
         val context = FakeContext(temporary.newFolder())
-        val manager = ProviderManager(client, context).apply { registerProvider("google", GoogleProvider(client)) }
+        val manager = ProviderManager(client, context.cacheDir, context.filesDir).apply { registerProvider("google", GoogleProvider(client)) }
         val loop = GenerationLoop(context, manager, codec).apply { statusStrings = StatusStringResolver { _, _ -> "status" } }
         val setting = ProviderSetting.Google(baseUrl = "https://offline.invalid/v1beta", apiKey = "test", useInteractionsApi = true, models = listOf(model))
         val settings = Settings(providers = listOf(setting))

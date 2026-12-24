@@ -579,4 +579,6 @@ export interface MessageSearchResultDto {
   title: string;
   updateAt: number;
   snippet: string;
+  matchText?: string;
+  matchOffset?: number;
 }

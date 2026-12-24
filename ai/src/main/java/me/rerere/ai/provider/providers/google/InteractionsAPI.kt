@@ -1,7 +1,7 @@
 package me.rerere.ai.provider.providers.google
 
 import me.rerere.ai.util.httpFailure
-import android.util.Log
+import org.slf4j.LoggerFactory
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -84,7 +84,7 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 
-private const val TAG = "InteractionsAPI"
+private val logger = LoggerFactory.getLogger("InteractionsAPI")
 
 /**
  * Gemini Interactions API (`POST /v1beta/interactions`)。
@@ -176,7 +176,7 @@ internal class InteractionsAPI(
                 data: String
             ) {
                 if (!params.sensitiveContent) {
-                    Log.d(TAG, "onEvent: $id/$type $data")
+                    logger.debug("onEvent: $id/$type $data")
                 }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
@@ -184,9 +184,9 @@ internal class InteractionsAPI(
                     if (result.completed) close()
                 } catch (e: Throwable) {
                     if (params.sensitiveContent) {
-                        Log.e(TAG, "Failed to parse stream event (${e.javaClass.simpleName})")
+                        logger.error("Failed to parse stream event (${e.javaClass.simpleName})")
                     } else {
-                        Log.e(TAG, "Failed to parse stream event: $data", e)
+                        logger.error("Failed to parse stream event: $data", e)
                     }
                     decoder.abort()
                     close(e)
@@ -208,9 +208,9 @@ internal class InteractionsAPI(
                     }
                 } catch (e: Throwable) {
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                        logger.warn("onFailure: failed to parse error response (${e.javaClass.simpleName})")
                     } else {
-                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
+                        logger.warn("onFailure: failed to parse from $bodyRaw")
                     }
                 } finally {
                     close(httpFailure(exception, response, bodyRaw) ?: Exception("Stream failed"))

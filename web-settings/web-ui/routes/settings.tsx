@@ -7,51 +7,61 @@ import { AppearanceIcon, settingIcons } from "~/components/appearance-icon";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { useTranslation } from "react-i18next";
 
-import { useChatInputStore } from "~/stores";
+import { hasCapability } from "~/lib/runtime-capabilities";
+import { useChatInputStore, useSettingsStore } from "~/stores";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
+import type { Settings } from "~/types";
 
 const NAV_GROUPS = [
   {
     title: "nav.conversation",
     items: [
-      { to: "/settings/assistants", slot: "setting_page_assistant" },
-      { to: "/settings/subagent-presets", slot: "subagent_library_page_title" },
-      { to: "/settings/extensions", slot: "web_extensions" },
-      { to: "/settings/global-memory", slot: "global_memory_title" },
-      { to: "/settings/compression", slot: "setting_compression_title" },
+      { to: "/settings/assistants", slot: "setting_page_assistant", capability: "assistants" },
+      { to: "/settings/subagent-presets", slot: "subagent_library_page_title", capability: "subagentPresets" },
+      { to: "/settings/extensions", slot: "web_extensions", capability: "extensions" },
+      { to: "/settings/global-memory", slot: "global_memory_title", capability: "memory" },
+      { to: "/settings/compression", slot: "setting_compression_title", capability: "compression" },
     ],
   },
   {
     title: "nav.services",
     items: [
-      { to: "/settings/models", slot: "setting_page_models" },
-      { to: "/settings/providers", slot: "setting_page_providers" },
-      { to: "/settings/cache-keep-alive", slot: "setting_page_cache_keep_alive" },
-      { to: "/settings/skills", slot: "extensions_page_agent_skills" },
-      { to: "/settings/tool-execution", slot: "setting_page_tools" },
-      { to: "/settings/prompt-templates", slot: "prompt_tpl_title" },
-      { to: "/settings/stats", slot: "web_stats" },
-      { to: "/settings/lan-sync", slot: "lan_sync_title" },
+      { to: "/settings/models", slot: "setting_page_models", capability: "models" },
+      { to: "/settings/providers", slot: "setting_page_providers", capability: "providers" },
+      { to: "/settings/cache-keep-alive", slot: "setting_page_cache_keep_alive", capability: "cacheKeepAlive" },
+      { to: "/settings/skills", slot: "extensions_page_agent_skills", capability: "skills" },
+      { to: "/settings/tool-execution", slot: "setting_page_tools", capability: "toolExecution" },
+      { to: "/settings/prompt-templates", slot: "prompt_tpl_title", capability: "promptTemplates" },
+      { to: "/settings/stats", slot: "web_stats", capability: "stats" },
+      { to: "/settings/lan-sync", slot: "lan_sync_title", capability: "lanSync" },
     ],
   },
   {
     title: "nav.tavern",
     items: [
-      { to: "/settings/characters", slot: "character_page_title" },
-      { to: "/settings/persona", slot: "persona_page_title" },
+      { to: "/settings/characters", slot: "character_page_title", capability: "tavern" },
+      { to: "/settings/persona", slot: "persona_page_title", capability: "tavern" },
     ],
   },
   {
     title: "nav.writing",
     items: [
-      { to: "/settings/prompt-polish", slot: "prompt_polish_title" },
-      { to: "/settings/tuiqiao", slot: "tuiqiao_title" },
-      { to: "/settings/zaizao", slot: "zaizao_title" },
-      { to: "/settings/qubagu", slot: "qubagu_title" },
+      { to: "/settings/prompt-polish", slot: "prompt_polish_title", capability: "promptPolish" },
+      { to: "/settings/tuiqiao", slot: "tuiqiao_title", capability: "tuiqiao" },
+      { to: "/settings/zaizao", slot: "zaizao_title", capability: "zaizao" },
+      { to: "/settings/qubagu", slot: "qubagu_title", capability: "qubagu" },
     ],
   },
 ] as const;
+
+export function getVisibleSettingsNavGroups(settings: Pick<Settings, "runtime"> | null | undefined) {
+  return NAV_GROUPS.map((group) => ({
+    title: group.title,
+    items: group.items.filter((item) => hasCapability(settings, item.capability)),
+    showGlobalScripts: group.title === "nav.tavern" && hasCapability(settings, "tavern"),
+  })).filter((group) => group.items.length > 0 || group.showGlobalScripts);
+}
 
 export type DrawerCloseReason = "dismiss" | "navigate" | "scripts";
 
@@ -117,6 +127,8 @@ export function handleDrawerCloseAutoFocus(
 
 export default function SettingsLayout() {
   const chatPath = useChatInputStore(state => state.chatPath);
+  const settings = useSettingsStore(state => state.settings);
+  const visibleGroups = React.useMemo(() => getVisibleSettingsNavGroups(settings), [settings]);
   const { t } = useTranslation("settings");
 
   const [open, setOpen] = React.useState(false);
@@ -170,12 +182,12 @@ export default function SettingsLayout() {
 
   useSettingsPosition(main, pathname + search);
 
-  const current = NAV_GROUPS.map(group => group.items).flat()
+  const current = visibleGroups.map(group => group.items).flat()
     .find(item => section === item.to || section.startsWith(item.to + "/"));
 
   const navigation = (
     <nav className="rk-settings-nav" aria-label={t("nav.title")} onClickCapture={rememberNavigation}>
-      {NAV_GROUPS.map(group => (
+      {visibleGroups.map(group => (
         <section key={group.title}>
           <h2 className="mb-1 px-2 text-xs font-medium text-muted-foreground">{t(group.title)}</h2>
           {group.items.map(item => (
@@ -193,7 +205,7 @@ export default function SettingsLayout() {
               {t(`nav.${settingIcons[item.slot][0]}`)}
             </NavLink>
           ))}
-          {group.title === "nav.tavern" && (
+          {group.showGlobalScripts && (
             <button
               className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-accent/60"
               type="button"

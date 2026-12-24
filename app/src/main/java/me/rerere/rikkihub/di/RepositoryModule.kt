@@ -20,6 +20,7 @@ import me.rerere.rikkihub.ui.pages.files.FileManagerPicks
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.data.repository.DraftHandoffStore
 import me.rerere.rikkihub.data.repository.FavoriteRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
 import me.rerere.rikkihub.data.repository.CharacterRepository
@@ -70,6 +71,8 @@ val repositoryModule = module {
             FreehandTranscriptStore.clear(root, id)
         }
     }
+
+    single { DraftHandoffStore(get(), get(), get()) }
 
     single {
         FolderRepository(get(), get())

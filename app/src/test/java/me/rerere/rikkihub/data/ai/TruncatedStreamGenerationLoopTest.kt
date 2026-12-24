@@ -95,7 +95,7 @@ class TruncatedStreamGenerationLoopTest {
             val context = FakeContext(tempFolder.newFolder())
             val loop = GenerationLoop(
                 context = context,
-                providerManager = ProviderManager(OkHttpClient(), context).apply {
+                providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
                     registerProvider("openai", OpenAIProvider(client))
                 },
                 json = JsonInstant,
@@ -174,7 +174,7 @@ class TruncatedStreamGenerationLoopTest {
             val context = FakeContext(tempFolder.newFolder())
             val loop = GenerationLoop(
                 context = context,
-                providerManager = ProviderManager(OkHttpClient(), context).apply {
+                providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
                     registerProvider("claude", ClaudeProvider(client))
                 },
                 json = JsonInstant,

@@ -16,6 +16,7 @@ import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
+import { Textarea } from "~/components/ui/textarea";
 import { GenericSubagentSettings, WorkerSourceAccess } from "~/components/subagent-access";
 import { useCollaboration, type CollaborationState } from "~/hooks/use-collaboration";
 import { CollaborationSettingsDialog } from "~/components/collaboration-settings";
@@ -33,7 +34,9 @@ import {
 } from "@overlay/components/settings/settings-ui";
 import { AssistantMemoryPanel } from "@overlay/components/settings/assistant-memory-panel";
 import { AssistantPromptSection } from "@overlay/components/tavern/assistant-prompt-section";
-import { isUuid } from "@overlay/lib/tavern";
+import { GLOBAL_ORDER_ID, isUuid, MARKER_MAIN } from "@overlay/lib/tavern";
+import type { PromptEntry, PromptPreset } from "@overlay/types/tavern";
+import { hasCapability, hasLoadedCapability } from "~/lib/runtime-capabilities";
 import { presetExportHref, startDownload } from "@overlay/lib/characters";
 import { SamplingFields } from "@overlay/components/settings/assistant-sampling";
 import { skillTitle, type SkillSummary } from "@overlay/lib/skills";
@@ -99,6 +102,55 @@ function difference(items: unknown[], exclude: unknown[]) {
   return items.filter((item) => !keys.has(JSON.stringify(item)));
 }
 
+export function readMainSystemPrompt(preset: PromptPreset | undefined): string {
+  const entry = preset?.prompts?.find((item) => item.identifier === MARKER_MAIN);
+  return entry?.content ?? "";
+}
+
+export function writeMainSystemPrompt(
+  preset: PromptPreset | undefined,
+  content: string,
+): PromptPreset {
+  const existingPrompts = Array.isArray(preset?.prompts) ? preset.prompts : [];
+  const hasMain = existingPrompts.some((item) => item.identifier === MARKER_MAIN);
+  const prompts: PromptEntry[] = hasMain
+    ? existingPrompts.map((item) =>
+        item.identifier === MARKER_MAIN ? { ...item, content } : item,
+      )
+    : [
+        {
+          identifier: MARKER_MAIN,
+          name: "Main Prompt",
+          role: "system",
+          content,
+          system_prompt: true,
+          marker: false,
+        },
+        ...existingPrompts,
+      ];
+  const existingOrders = Array.isArray(preset?.prompt_order) ? preset.prompt_order : [];
+  const hasGlobalOrder = existingOrders.some(
+    (list) => String(list.character_id) === String(GLOBAL_ORDER_ID),
+  );
+  const prompt_order = hasGlobalOrder
+    ? existingOrders.map((list) => {
+        if (String(list.character_id) !== String(GLOBAL_ORDER_ID)) return list;
+        const hasMainOrder = list.order.some((item) => item.identifier === MARKER_MAIN);
+        return hasMainOrder
+          ? list
+          : { ...list, order: [{ identifier: MARKER_MAIN, enabled: true }, ...list.order] };
+      })
+    : [
+        ...existingOrders,
+        { character_id: GLOBAL_ORDER_ID, order: [{ identifier: MARKER_MAIN, enabled: true }] },
+      ];
+  return {
+    ...preset,
+    prompts,
+    prompt_order,
+  };
+}
+
 export default function SettingsAssistantDetailPage() {
   const { id } = useParams();
   return <AssistantEditor key={id} id={id} />;
@@ -129,7 +181,22 @@ function AssistantEditor({ id }: { id?: string }) {
   const [collaborationOpen, setCollaborationOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
-  const workspaceList = useQuery({ queryKey: workspaceQueryKeys.list, queryFn: workspaceApi.list, retry: false });
+  const canTavern = hasCapability(settings, "tavern");
+  const canWorkspaces = hasCapability(settings, "workspaces");
+  const canSkills = hasCapability(settings, "skills");
+  const canMemory = hasCapability(settings, "memory");
+  const canCollaboration = hasCapability(settings, "collaboration");
+  const canLocalTools = hasCapability(settings, "localTools");
+  const canWebSearch = hasCapability(settings, "webSearch");
+  const canMcp = hasCapability(settings, "mcp");
+  const canExtensions = hasCapability(settings, "extensions");
+  const canQuickMessages = hasCapability(settings, "quickMessages");
+  const workspaceList = useQuery({
+    queryKey: workspaceQueryKeys.list,
+    queryFn: workspaceApi.list,
+    enabled: hasLoadedCapability(settings, "workspaces"),
+    retry: false,
+  });
   const workspaces = workspaceList.data ?? [];
   const [tagCreateOpen, setTagCreateOpen] = React.useState(false);
   const [tagCreating, setTagCreating] = React.useState(false);
@@ -331,10 +398,12 @@ function AssistantEditor({ id }: { id?: string }) {
         description={assistant.id}
         actions={
           <>
-            <Button type="button" size="sm" variant="outline" onClick={() => dirty ? setAction("export") : void continueWith("export")}>
-              <Download className="size-4" />
-              {t("assistants.export_preset")}
-            </Button>
+            {canTavern ? (
+              <Button type="button" size="sm" variant="outline" onClick={() => dirty ? setAction("export") : void continueWith("export")}>
+                <Download className="size-4" />
+                {t("assistants.export_preset")}
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="outline"
@@ -372,25 +441,41 @@ function AssistantEditor({ id }: { id?: string }) {
 
       {defaultLocked ? <Badge variant="secondary">{t("assistants.default_badge")}</Badge> : null}
 
-      {draft.promptPreset ? (
-        <AssistantPromptSection
-          key={draft.id}
-          assistantId={draft.id}
-          preset={draft.promptPreset}
-          onChange={(promptPreset) => updateDraft({ promptPreset })}
-          modelContextLength={modelContextLength}
-          messageTemplate={draft.messageTemplate}
-          hasPresetMessages={Array.isArray(draft.presetMessages) && draft.presetMessages.length > 0}
-          tavernMode={draft.tavernMode === true}
-          onTavernModeChange={(tavernMode) => updateDraft({ tavernMode })}
-        />
-      ) : null}
-      <SettingsField label={t("assistants.fields.message_template")} hint={t("assistants.hints.message_template")}>
-        <Input
-          value={draft.messageTemplate ?? "{{ message }}"}
-          onChange={(event) => updateDraft({ messageTemplate: event.target.value })}
-        />
-      </SettingsField>
+      {canTavern ? (
+        <>
+          {draft.promptPreset ? (
+            <AssistantPromptSection
+              key={draft.id}
+              assistantId={draft.id}
+              preset={draft.promptPreset}
+              onChange={(promptPreset) => updateDraft({ promptPreset })}
+              modelContextLength={modelContextLength}
+              messageTemplate={draft.messageTemplate}
+              hasPresetMessages={Array.isArray(draft.presetMessages) && draft.presetMessages.length > 0}
+              tavernMode={draft.tavernMode === true}
+              onTavernModeChange={(tavernMode) => updateDraft({ tavernMode })}
+            />
+          ) : null}
+          <SettingsField label={t("assistants.fields.message_template")} hint={t("assistants.hints.message_template")}>
+            <Input
+              value={draft.messageTemplate ?? "{{ message }}"}
+              onChange={(event) => updateDraft({ messageTemplate: event.target.value })}
+            />
+          </SettingsField>
+        </>
+      ) : (
+        <SettingsField label={t("assistants.fields.system_prompt")}>
+          <Textarea
+            data-testid="assistant-main-system-prompt"
+            rows={6}
+            value={readMainSystemPrompt(draft.promptPreset)}
+            placeholder={t("assistants.fields.system_prompt_placeholder")}
+            onChange={(event) =>
+              updateDraft({ promptPreset: writeMainSystemPrompt(draft.promptPreset, event.target.value) })
+            }
+          />
+        </SettingsField>
+      )}
 
       <div className="grid gap-4 md:grid-cols-2">
         <div className="min-w-0 space-y-2">
@@ -409,46 +494,50 @@ function AssistantEditor({ id }: { id?: string }) {
             }
           />
         </SettingsField>
-        <SettingsField label={t("workspace:collaboration.title")} hint={t("workspace:collaboration.assistant_hint")}>
-          <Button variant="outline" type="button" onClick={() => setCollaborationOpen(true)}>
-            {t("workspace:collaboration.edit")}
-          </Button>
-          <CollaborationSettingsDialog scope="assistants" id={assistant.id}
-            open={collaborationOpen} onOpenChange={setCollaborationOpen} />
-        </SettingsField>
-        <div className="min-w-0 space-y-1">
-        <SettingsReadStatus error={workspaceList.error} stale={!!workspaceList.data} retry={() => void workspaceList.refetch()} />
-        {(workspaceList.data || draft.workspaceId) && <SettingsSelectField
-          label={t("assistants.fields.workspace")}
-          value={draft.workspaceId || "__none__"}
-          onValueChange={(value) => updateDraft({ workspaceId: value === "__none__" ? null : value })}
-          options={[
-            { value: "__none__", label: t("assistants.fields.no_workspace") },
-            ...(draft.workspaceId && !workspaces.some(item => item.id === draft.workspaceId) ? [{
-              value: draft.workspaceId,
-              label: t(workspaceList.data && !workspaceList.error ? "assistants.workspace_missing" : "assistants.workspace_unknown"),
-            }] : []),
-            ...workspaces.map((workspace) => ({
-              value: workspace.id,
-              label: workspace.name,
-            })),
-          ]}
-        />}
-        {workspaceChanged && !saving && (
-          <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
-            <span>{t("input:workspace.settings_changed", { name: assistant.workspaceId
-              ? workspaces.find(item => item.id === assistant.workspaceId)?.name ?? t("assistants.workspace_unknown")
-              : t("input:workspace.unbound") })}</span>
-            <Button size="sm" variant="outline" onClick={() => setEdits(current => ({
-              ...current, workspaceId: { ...current.workspaceId, workspace: workspaceExpectation(assistant) },
-            }))}>{t("input:workspace.keep_edit")}</Button>
-            <Button size="sm" variant="outline" onClick={() => updateDraft({ workspaceId: assistant.workspaceId ?? null })}>
-              {t("input:workspace.use_current")}
+        {canCollaboration ? (
+          <SettingsField label={t("workspace:collaboration.title")} hint={t("workspace:collaboration.assistant_hint")}>
+            <Button variant="outline" type="button" onClick={() => setCollaborationOpen(true)}>
+              {t("workspace:collaboration.edit")}
             </Button>
+            <CollaborationSettingsDialog scope="assistants" id={assistant.id}
+              open={collaborationOpen} onOpenChange={setCollaborationOpen} />
+          </SettingsField>
+        ) : null}
+        {canWorkspaces ? (
+          <div className="min-w-0 space-y-1">
+          <SettingsReadStatus error={workspaceList.error} stale={!!workspaceList.data} retry={() => void workspaceList.refetch()} />
+          {(workspaceList.data || draft.workspaceId) && <SettingsSelectField
+            label={t("assistants.fields.workspace")}
+            value={draft.workspaceId || "__none__"}
+            onValueChange={(value) => updateDraft({ workspaceId: value === "__none__" ? null : value })}
+            options={[
+              { value: "__none__", label: t("assistants.fields.no_workspace") },
+              ...(draft.workspaceId && !workspaces.some(item => item.id === draft.workspaceId) ? [{
+                value: draft.workspaceId,
+                label: t(workspaceList.data && !workspaceList.error ? "assistants.workspace_missing" : "assistants.workspace_unknown"),
+              }] : []),
+              ...workspaces.map((workspace) => ({
+                value: workspace.id,
+                label: workspace.name,
+              })),
+            ]}
+          />}
+          {workspaceChanged && !saving && (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+              <span>{t("input:workspace.settings_changed", { name: assistant.workspaceId
+                ? workspaces.find(item => item.id === assistant.workspaceId)?.name ?? t("assistants.workspace_unknown")
+                : t("input:workspace.unbound") })}</span>
+              <Button size="sm" variant="outline" onClick={() => setEdits(current => ({
+                ...current, workspaceId: { ...current.workspaceId, workspace: workspaceExpectation(assistant) },
+              }))}>{t("input:workspace.keep_edit")}</Button>
+              <Button size="sm" variant="outline" onClick={() => updateDraft({ workspaceId: assistant.workspaceId ?? null })}>
+                {t("input:workspace.use_current")}
+              </Button>
+            </div>
+          )}
           </div>
-        )}
-        </div>
-        {draft.enableTimeReminder ? (
+        ) : null}
+        {canLocalTools && draft.enableTimeReminder ? (
           <SettingsField
             label={t("assistants.fields.time_reminder_interval")}
             hint={t("assistants.hints.time_reminder_interval")}
@@ -478,68 +567,84 @@ function AssistantEditor({ id }: { id?: string }) {
           checked={draft.streamOutput !== false}
           onCheckedChange={(checked) => updateDraft({ streamOutput: checked })}
         />
-        <SettingsSwitchRow
-          label={t("assistants.fields.message_title")}
-          checked={draft.enableMessageTitle === true}
-          onCheckedChange={(checked) => updateDraft({ enableMessageTitle: checked })}
-        />
-        <GenerationContinuation id={assistant.id} />
-        <SettingsSwitchRow
-          label={t("assistants.fields.enable_web_search")}
-          checked={draft.enableWebSearch === true}
-          onCheckedChange={(checked) => updateDraft({ enableWebSearch: checked })}
-        />
-        <WorkerSourceAccess id={assistant.id} source="web" />
+        {canTavern ? (
+          <SettingsSwitchRow
+            label={t("assistants.fields.message_title")}
+            checked={draft.enableMessageTitle === true}
+            onCheckedChange={(checked) => updateDraft({ enableMessageTitle: checked })}
+          />
+        ) : null}
+        {canCollaboration ? <GenerationContinuation id={assistant.id} /> : null}
+        {canWebSearch ? (
+          <SettingsSwitchRow
+            label={t("assistants.fields.enable_web_search")}
+            checked={draft.enableWebSearch === true}
+            onCheckedChange={(checked) => updateDraft({ enableWebSearch: checked })}
+          />
+        ) : null}
+        {canCollaboration ? <WorkerSourceAccess id={assistant.id} source="web" /> : null}
         <SettingsSwitchRow
           label={t("assistants.fields.allow_conversation_system_prompt")}
           checked={draft.allowConversationSystemPrompt === true}
           onCheckedChange={(checked) => updateDraft({ allowConversationSystemPrompt: checked })}
         />
-        <SettingsSwitchRow
-          label={t("assistants.fields.allow_conversation_injection")}
-          checked={draft.allowConversationPromptInjection === true}
-          onCheckedChange={(checked) => updateDraft({ allowConversationPromptInjection: checked })}
-        />
-        <SettingsSwitchRow
-          label={t("assistants.fields.use_assistant_avatar")}
-          checked={draft.useAssistantAvatar === true}
-          onCheckedChange={(checked) => updateDraft({ useAssistantAvatar: checked })}
-        />
-        <SettingsSwitchRow
-          label={t("assistants.fields.enable_memory")}
-          checked={draft.enableMemory === true}
-          onCheckedChange={(checked) => updateDraft({ enableMemory: checked })}
-        />
-        <WorkerSourceAccess id={assistant.id} source="memory" />
-        <SettingsSwitchRow
-          label={t("assistants.fields.use_global_memory")}
-          checked={draft.useGlobalMemory === true}
-          onCheckedChange={(checked) => updateDraft({ useGlobalMemory: checked })}
-          disabled={draft.enableMemory !== true}
-        />
-        <SettingsSwitchRow
-          label={t("assistants.fields.auto_consolidate_memory")}
-          checked={draft.autoConsolidateMemory !== false}
-          onCheckedChange={(checked) => updateDraft({ autoConsolidateMemory: checked })}
-          disabled={draft.enableMemory !== true}
-        />
-        <SettingsSwitchRow
-          label={t("assistants.fields.enable_recent_chats")}
-          checked={draft.enableRecentChatsReference === true}
-          onCheckedChange={(checked) => updateDraft({ enableRecentChatsReference: checked })}
-        />
-        <SettingsSwitchRow
-          label={t("assistants.fields.enable_time_reminder")}
-          checked={draft.enableTimeReminder === true}
-          onCheckedChange={(checked) => updateDraft({ enableTimeReminder: checked })}
-        />
+        {canExtensions ? (
+          <SettingsSwitchRow
+            label={t("assistants.fields.allow_conversation_injection")}
+            checked={draft.allowConversationPromptInjection === true}
+            onCheckedChange={(checked) => updateDraft({ allowConversationPromptInjection: checked })}
+          />
+        ) : null}
+        {canTavern ? (
+          <SettingsSwitchRow
+            label={t("assistants.fields.use_assistant_avatar")}
+            checked={draft.useAssistantAvatar === true}
+            onCheckedChange={(checked) => updateDraft({ useAssistantAvatar: checked })}
+          />
+        ) : null}
+        {canMemory ? (
+          <>
+            <SettingsSwitchRow
+              label={t("assistants.fields.enable_memory")}
+              checked={draft.enableMemory === true}
+              onCheckedChange={(checked) => updateDraft({ enableMemory: checked })}
+            />
+            {canCollaboration ? <WorkerSourceAccess id={assistant.id} source="memory" /> : null}
+            <SettingsSwitchRow
+              label={t("assistants.fields.use_global_memory")}
+              checked={draft.useGlobalMemory === true}
+              onCheckedChange={(checked) => updateDraft({ useGlobalMemory: checked })}
+              disabled={draft.enableMemory !== true}
+            />
+            <SettingsSwitchRow
+              label={t("assistants.fields.auto_consolidate_memory")}
+              checked={draft.autoConsolidateMemory !== false}
+              onCheckedChange={(checked) => updateDraft({ autoConsolidateMemory: checked })}
+              disabled={draft.enableMemory !== true}
+            />
+            <SettingsSwitchRow
+              label={t("assistants.fields.enable_recent_chats")}
+              checked={draft.enableRecentChatsReference === true}
+              onCheckedChange={(checked) => updateDraft({ enableRecentChatsReference: checked })}
+            />
+          </>
+        ) : null}
+        {canLocalTools ? (
+          <SettingsSwitchRow
+            label={t("assistants.fields.enable_time_reminder")}
+            checked={draft.enableTimeReminder === true}
+            onCheckedChange={(checked) => updateDraft({ enableTimeReminder: checked })}
+          />
+        ) : null}
       </div>
 
-      <AssistantMemoryPanel
-        assistantId={draft.id}
-        savedUseGlobal={assistant?.useGlobalMemory === true}
-        draftUseGlobal={draft.useGlobalMemory === true}
-      />
+      {canMemory ? (
+        <AssistantMemoryPanel
+          assistantId={draft.id}
+          savedUseGlobal={assistant?.useGlobalMemory === true}
+          draftUseGlobal={draft.useGlobalMemory === true}
+        />
+      ) : null}
 
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
@@ -585,92 +690,106 @@ function AssistantEditor({ id }: { id?: string }) {
           )}
         </div>}
       </div>
-      <SettingsCheckboxGroup
-        manage="/settings/extensions?tab=mcp"
-        label={t("assistants.fields.mcp")}
-        selected={draft.mcpServers ?? []}
-        onChange={(mcpServers) => updateDraft({ mcpServers })}
-        items={(settings?.mcpServers ?? []).map((server) => ({
-          id: server.id,
-          label: server.commonOptions.name || t("common.unnamed"),
-        }))}
-      />
-      <WorkerSourceAccess id={assistant.id} source="mcp" />
-      <SettingsCheckboxGroup
-        manage="/settings/extensions?tab=library"
-        label={t("assistants.fields.mode_injections")}
-        selected={draft.libraryEntryIds ?? []}
-        onChange={(libraryEntryIds) => updateDraft({ libraryEntryIds })}
-        items={(settings?.promptLibrary ?? [])
-          .filter((item) => isUuid(item.identifier))
-          .map((item) => ({
-            id: item.identifier,
-            label: item.name || t("common.unnamed"),
+      {canMcp ? (
+        <SettingsCheckboxGroup
+          manage="/settings/extensions?tab=mcp"
+          label={t("assistants.fields.mcp")}
+          selected={draft.mcpServers ?? []}
+          onChange={(mcpServers) => updateDraft({ mcpServers })}
+          items={(settings?.mcpServers ?? []).map((server) => ({
+            id: server.id,
+            label: server.commonOptions.name || t("common.unnamed"),
           }))}
-      />
-      <SettingsCheckboxGroup
-        manage="/settings/extensions?tab=lorebook"
-        label={t("assistants.fields.lorebooks")}
-        selected={draft.lorebookIds ?? []}
-        onChange={(lorebookIds) => updateDraft({ lorebookIds })}
-        items={(settings?.lorebooks ?? []).map((item) => ({
-          id: item.id,
-          label: item.name || t("common.unnamed"),
-        }))}
-      />
-      <SettingsCheckboxGroup
-        manage="/settings/extensions?tab=dice"
-        label={t("assistants.fields.dice")}
-        selected={draft.diceIds ?? []}
-        onChange={(diceIds) => updateDraft({ diceIds })}
-        items={(settings?.dice ?? []).map((item) => ({
-          id: item.id,
-          label: item.name || t("common.unnamed"),
-        }))}
-      />
-      <SettingsCheckboxGroup
-        manage="/settings/extensions?tab=quick"
-        label={t("assistants.fields.quick_messages")}
-        selected={draft.quickMessageIds ?? []}
-        onChange={(quickMessageIds) => updateDraft({ quickMessageIds })}
-        items={(settings?.quickMessages ?? []).map((item) => ({
-          id: item.id,
-          label: item.title?.trim() || t("input:chat.quick_message_default_title"),
-        }))}
-      />
+        />
+      ) : null}
+      {canCollaboration ? <WorkerSourceAccess id={assistant.id} source="mcp" /> : null}
+      {canExtensions ? (
+        <>
+          <SettingsCheckboxGroup
+            manage="/settings/extensions?tab=library"
+            label={t("assistants.fields.mode_injections")}
+            selected={draft.libraryEntryIds ?? []}
+            onChange={(libraryEntryIds) => updateDraft({ libraryEntryIds })}
+            items={(settings?.promptLibrary ?? [])
+              .filter((item) => isUuid(item.identifier))
+              .map((item) => ({
+                id: item.identifier,
+                label: item.name || t("common.unnamed"),
+              }))}
+          />
+          <SettingsCheckboxGroup
+            manage="/settings/extensions?tab=lorebook"
+            label={t("assistants.fields.lorebooks")}
+            selected={draft.lorebookIds ?? []}
+            onChange={(lorebookIds) => updateDraft({ lorebookIds })}
+            items={(settings?.lorebooks ?? []).map((item) => ({
+              id: item.id,
+              label: item.name || t("common.unnamed"),
+            }))}
+          />
+          <SettingsCheckboxGroup
+            manage="/settings/extensions?tab=dice"
+            label={t("assistants.fields.dice")}
+            selected={draft.diceIds ?? []}
+            onChange={(diceIds) => updateDraft({ diceIds })}
+            items={(settings?.dice ?? []).map((item) => ({
+              id: item.id,
+              label: item.name || t("common.unnamed"),
+            }))}
+          />
+        </>
+      ) : null}
+      {canQuickMessages ? (
+        <SettingsCheckboxGroup
+          manage="/settings/extensions?tab=quick"
+          label={t("assistants.fields.quick_messages")}
+          selected={draft.quickMessageIds ?? []}
+          onChange={(quickMessageIds) => updateDraft({ quickMessageIds })}
+          items={(settings?.quickMessages ?? []).map((item) => ({
+            id: item.id,
+            label: item.title?.trim() || t("input:chat.quick_message_default_title"),
+          }))}
+        />
+      ) : null}
 
-      {list.isError && <SettingsReadStatus error={list.error} retry={() => void list.refetch()} stale={!!skills} />}
-      {(!list.isError || skills) && <AssistantSkillsField skills={skills} selected={selected} onChange={toggle} />}
+      {canSkills ? (
+        <>
+          {list.isError && <SettingsReadStatus error={list.error} retry={() => void list.refetch()} stale={!!skills} />}
+          {(!list.isError || skills) && <AssistantSkillsField skills={skills} selected={selected} onChange={toggle} />}
+        </>
+      ) : null}
 
-      <div className="flex flex-col gap-2">
-        <span className="text-sm font-medium">{t("assistants.local_tools.title")}</span>
-        <GenericSubagentSettings key={assistant.id} id={assistant.id} />
-        <p className="text-xs text-muted-foreground">{t("assistants.local_tools.hint")}</p>
-        <div className="flex flex-col gap-1 rounded-md border p-2">
-          {LOCAL_TOOL_TYPES.map((toolType) => {
-            const enabled = hasLocalTool(draft.localTools, toolType);
-            return (
-              <div key={toolType} className="flex items-center justify-between gap-3 rounded-sm px-1 py-1.5">
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm">{t(`assistants.local_tools.${toolType}.label`)}</div>
-                  <div className="text-xs text-muted-foreground">
-                    {t(`assistants.local_tools.${toolType}.desc`)}
+      {canLocalTools ? (
+        <div className="flex flex-col gap-2">
+          <span className="text-sm font-medium">{t("assistants.local_tools.title")}</span>
+          {canCollaboration ? <GenericSubagentSettings key={assistant.id} id={assistant.id} /> : null}
+          <p className="text-xs text-muted-foreground">{t("assistants.local_tools.hint")}</p>
+          <div className="flex flex-col gap-1 rounded-md border p-2">
+            {LOCAL_TOOL_TYPES.map((toolType) => {
+              const enabled = hasLocalTool(draft.localTools, toolType);
+              return (
+                <div key={toolType} className="flex items-center justify-between gap-3 rounded-sm px-1 py-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm">{t(`assistants.local_tools.${toolType}.label`)}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {t(`assistants.local_tools.${toolType}.desc`)}
+                    </div>
                   </div>
+                  <Switch
+                    aria-label={t(`assistants.local_tools.${toolType}.label`)}
+                    checked={enabled}
+                    onCheckedChange={(checked) =>
+                      updateDraft({
+                        localTools: toggleLocalToolOption(draft.localTools, toolType, checked === true),
+                      })
+                    }
+                  />
                 </div>
-                <Switch
-                  aria-label={t(`assistants.local_tools.${toolType}.label`)}
-                  checked={enabled}
-                  onCheckedChange={(checked) =>
-                    updateDraft({
-                      localTools: toggleLocalToolOption(draft.localTools, toolType, checked === true),
-                    })
-                  }
-                />
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {!cliModel && (
         <div className="grid gap-x-5 gap-y-3 lg:grid-cols-2">

@@ -33,7 +33,7 @@ import me.rerere.ai.util.ImageFacts
 import me.rerere.ai.util.ImageSend
 import me.rerere.ai.util.imageFacts
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.datastore.ImageOverLimit
+import me.rerere.ai.util.ImageOverLimit
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.hooks.ChatInputState

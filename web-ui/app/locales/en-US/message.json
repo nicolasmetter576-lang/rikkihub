@@ -455,5 +455,48 @@
       "reference": "Reference only",
       "unknown": "Delivery unconfirmed"
     }
+  },
+  "notes": {
+    "annotate": "Comment",
+    "translate": "Translate",
+    "quote": "Quote",
+    "copy": "Copy",
+    "copied": "Copied",
+    "close": "Close",
+    "placeholder": "Write your comment",
+    "keys": "Enter to add, Esc to cancel",
+    "save": "Add",
+    "undo": "Undo",
+    "count": "Comments: {{count}}",
+    "removed": "Comments removed: {{count}}",
+    "remove": "Delete comment",
+    "remove_all": "Remove all comments",
+    "source_gone": "That reply is not in the current conversation.",
+    "presets": "Quick comments",
+    "manage": "Manage quick comments",
+    "add_preset": "Add quick comment",
+    "edit_preset": "Edit quick comment",
+    "delete_preset": "Delete {{name}}",
+    "move_up": "Move {{name}} up",
+    "move_down": "Move {{name}} down",
+    "title_hint": "Leave empty to show the start of the content",
+    "preset_content": "Comment added when clicked",
+    "presets_empty": "No quick comments yet. Save phrases you use often here, then add them with one click.",
+    "language": "Translate into",
+    "translating": "Translating…",
+    "copy_translation": "Copy translation",
+    "translate_failed": "The translation did not finish. Try again.",
+    "no_model": "No translation model is available. Choose one in Settings first.",
+    "retry": "Retry",
+    "preset": {
+      "ok": "OK",
+      "ok_content": "This works, go with it.",
+      "no": "No",
+      "no_content": "I don't want this one. Remove it.",
+      "more": "Explain more",
+      "more_content": "Explain this in more detail: how exactly would it work, are there other ways to do it, and what does each one cost?",
+      "plain": "Plain words",
+      "plain_content": "This is hard to follow. Say it again in plain words."
+    }
   }
 }

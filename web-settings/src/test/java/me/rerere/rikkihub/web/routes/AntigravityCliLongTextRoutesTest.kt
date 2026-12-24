@@ -178,7 +178,7 @@ class AntigravityCliLongTextRoutesTest {
         val data = PreferenceDataStoreFactory.create(scope = scope) { root.resolve("store.preferences_pb") }
         val store = SettingsStore.forTesting(data, MutationRuntime(root.resolve("runtime"), root.resolve("restore")), scope)
         val provider = ScriptedProvider(ArrayDeque(listOf(textStepScript("译文", finishReason = "end_turn"))))
-        val manager = ProviderManager(OkHttpClient(), FakeContext(root)).apply { registerProvider("antigravity_cli", provider) }
+        val manager = ProviderManager(OkHttpClient(), cacheDir = root, identityDir = root).apply { registerProvider("antigravity_cli", provider) }
         try {
             store.update { settings }
             application {

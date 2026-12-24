@@ -793,8 +793,6 @@ internal fun mergeProvider(
                 responsesPath = next.responsesPath,
                 models = existing.models,
                 builtIn = existing.builtIn,
-                description = existing.description,
-                shortDescription = existing.shortDescription,
                 balanceOption = existing.balanceOption,
             )
         }
@@ -862,8 +860,6 @@ internal fun mergeProvider(
                 serviceAccounts = nextServiceAccounts as List<VertexServiceAccount>,
                 models = existing.models,
                 builtIn = existing.builtIn,
-                description = existing.description,
-                shortDescription = existing.shortDescription,
                 balanceOption = existing.balanceOption,
             )
         }
@@ -883,8 +879,6 @@ internal fun mergeProvider(
                 promptCacheTtl = next.promptCacheTtl,
                 models = existing.models,
                 builtIn = existing.builtIn,
-                description = existing.description,
-                shortDescription = existing.shortDescription,
                 balanceOption = existing.balanceOption,
             )
         }
@@ -903,8 +897,6 @@ internal fun mergeProvider(
                 customHeaders = mergedHeaders,
                 models = existing.models,
                 builtIn = existing.builtIn,
-                description = existing.description,
-                shortDescription = existing.shortDescription,
                 balanceOption = existing.balanceOption,
             )
         }
@@ -918,8 +910,6 @@ internal fun mergeProvider(
                 clientVersion = next.clientVersion,
                 models = existing.models,
                 builtIn = existing.builtIn,
-                description = existing.description,
-                shortDescription = existing.shortDescription,
                 balanceOption = existing.balanceOption,
             )
         }
@@ -933,8 +923,6 @@ internal fun mergeProvider(
                 clientVersion = next.clientVersion,
                 models = existing.models,
                 builtIn = existing.builtIn,
-                description = existing.description,
-                shortDescription = existing.shortDescription,
                 balanceOption = existing.balanceOption,
             )
         }

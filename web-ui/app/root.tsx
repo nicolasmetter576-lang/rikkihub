@@ -16,7 +16,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Route } from "./+types/root";
 import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
 import { useAttachmentDraftLeases } from "@overlay/hooks/use-attachment-draft-leases";
-import { useChatInputStore, useSettingsSubscription } from "~/stores";
+import { connectDesktopDraftStorage } from "~/lib/desktop-draft-sync";
+import { isDesktopHost, usesServerDraftStorage } from "~/lib/runtime-capabilities";
+import { useChatInputStore, useSettingsStore, useSettingsSubscription } from "~/stores";
 import "./app.css";
 import "./navigation.css";
 import "./i18n";
@@ -74,12 +76,14 @@ const pageTitles: Record<string, string> = {
 
 function PageTitle({ error }: { error?: string }) {
   const { t } = useTranslation();
+  const isDesktop = useSettingsStore((state) => isDesktopHost(state.settings));
   const route = useMatches().at(-1)?.id ?? "";
   const key = pageTitles[route] ?? (route.startsWith("routes/settings.")
     ? `settings:nav.${route.slice("routes/settings.".length).replaceAll("-", "_")}`
     : null);
   const name = error ?? (key && t(key));
-  const title = name && `${name} · ${t("page:conversations.meta.title")}`;
+  const brand = t(isDesktop ? "page:conversations.meta.desktop_title" : "page:conversations.meta.title");
+  const title = name && `${name} · ${brand}`;
 
   // The conversation effect resets the title during unmount, after the new head is rendered.
   useEffect(() => {
@@ -101,8 +105,17 @@ function DraftLeases() {
 function AppContent() {
   const { i18n } = useTranslation();
   const settingsPage = useMatch("/settings/*");
+  const draftMode = useSettingsStore((state) =>
+    state.settings === null ? "pending" : usesServerDraftStorage(state.settings) ? "server" : "indexeddb",
+  );
   useSettingsSubscription();
-  useEffect(() => connectDraftStorage(() => toast.error(i18n.t("page:companion.storageFailed"))), [i18n]);
+  useEffect(() => {
+    if (draftMode === "pending") return;
+    const onError = () => toast.error(i18n.t("page:companion.storageFailed"));
+    return draftMode === "server"
+      ? connectDesktopDraftStorage(onError)
+      : connectDraftStorage(onError);
+  }, [draftMode, i18n]);
   return (
     <ThemeProvider defaultTheme="system">
       <PageTitle />

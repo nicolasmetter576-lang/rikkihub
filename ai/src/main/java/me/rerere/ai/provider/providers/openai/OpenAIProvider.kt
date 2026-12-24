@@ -1,6 +1,6 @@
 package me.rerere.ai.provider.providers.openai
 
-import android.util.Log
+import org.slf4j.LoggerFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -56,7 +56,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.IOException
 
-private const val TAG = "OpenAIProvider"
+private val logger = LoggerFactory.getLogger("OpenAIProvider")
 
 class OpenAIProvider(
     private val client: OkHttpClient,
@@ -279,7 +279,7 @@ class OpenAIProvider(
                 .mergeCustomBody(params.customBody)
         )
 
-        Log.i(TAG, "generateImage: $requestBody")
+        logger.info("generateImage: $requestBody")
 
         val items = withContext(Dispatchers.IO) {
             credentialPool.executeWithFailover(

@@ -62,7 +62,7 @@ class VertexGenerationRollbackTest(
             val context = FakeContext(temp.newFolder())
             val model = testChatModel()
             val settings = Settings(providers = listOf(ProviderSetting.Google(vertexAI = true, models = listOf(model))))
-            val manager = ProviderManager(client, context).apply { registerProvider("google", GoogleProvider(client)) }
+            val manager = ProviderManager(client, context.cacheDir, context.filesDir).apply { registerProvider("google", GoogleProvider(client)) }
             val loop = GenerationLoop(context, manager, JsonInstant).apply {
                 statusStrings = StatusStringResolver { _, _ -> "status" }
             }

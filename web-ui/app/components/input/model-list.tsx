@@ -4,6 +4,7 @@ import { AccountPicker } from "./codex-controls";
 
 import { Check, ChevronDown, Heart, LoaderCircle, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
@@ -303,8 +304,19 @@ export function ModelPicker({
 
           <div>
             {sections.length === 0 && favoriteModels.length === 0 ? (
-              <div className="px-2 py-4 text-center text-sm text-muted-foreground">
-                {t("model_list.empty")}
+              <div className="space-y-2 px-2 py-4 text-center text-sm text-muted-foreground">
+                <p>{t("model_list.empty")}</p>
+                {searchKeywords.trim().length === 0 && (
+                  <Button
+                    asChild
+                    size="sm"
+                    variant="outline"
+                    data-testid="model-list-configure-providers"
+                    onClick={() => setOpen(false)}
+                  >
+                    <Link to="/settings/providers">{t("model_list.configure_providers")}</Link>
+                  </Button>
+                )}
               </div>
             ) : (
               <div className="flex min-h-0 flex-col gap-2">

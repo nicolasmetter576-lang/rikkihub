@@ -94,7 +94,7 @@ fun SettingCCDisguisePage(vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val settings by vm.settings.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val identity = remember { ClaudeCodeIdentity(context) }
+    val identity = remember { ClaudeCodeIdentity(context.filesDir) }
 
     var initialConfig by remember(settings.ccDisguiseConfig) { mutableStateOf(settings.ccDisguiseConfig) }
 

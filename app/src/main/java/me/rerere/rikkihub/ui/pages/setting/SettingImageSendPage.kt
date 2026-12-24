@@ -22,9 +22,9 @@ import me.rerere.ai.util.ImageCompression
 import me.rerere.ai.util.ImageSendFormat
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
-import me.rerere.rikkihub.data.datastore.ImageOverLimit
-import me.rerere.rikkihub.data.datastore.ImagePlan
-import me.rerere.rikkihub.data.datastore.ImageSendSetting
+import me.rerere.ai.util.ImageOverLimit
+import me.rerere.ai.util.ImagePlan
+import me.rerere.ai.util.ImageSendSetting
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.CardGroup

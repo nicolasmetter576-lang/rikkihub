@@ -1,10 +1,10 @@
 package me.rerere.ai.util
 
-import android.util.Log
+import org.slf4j.LoggerFactory
 import java.io.File
 import java.security.MessageDigest
 
-private const val TAG = "ImageEncodeCache"
+private val logger = LoggerFactory.getLogger("ImageEncodeCache")
 
 /**
  * 发送给模型前处理好的图片（JPEG、PNG 或 WebP 字节）的磁盘缓存，文件名统一用 .jpg。
@@ -75,7 +75,7 @@ object ImageEncodeCache {
             }
             recordPutAndTrim(parent, target.name, bytes.size.toLong(), maxBytes)
         }.onFailure {
-            Log.w(TAG, "Failed to write encoded image cache", it)
+            logger.warn("Failed to write encoded image cache", it)
         }
     }
 

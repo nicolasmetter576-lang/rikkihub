@@ -27,6 +27,7 @@ import me.rerere.rikkihub.data.ai.CliLongText
 import me.rerere.rikkihub.data.ai.LongTextInputDelivery
 import me.rerere.rikkihub.data.ai.TranslationHandler
 import me.rerere.rikkihub.data.ai.prompts.MARKDOWN_TRANSLATION_RULE
+import me.rerere.rikkihub.data.ai.prompts.translationContextRule
 import me.rerere.rikkihub.data.ai.translationModel
 import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoFormat
@@ -80,6 +81,8 @@ data class TranslatorTranslateRequest(
     val taskId: String? = null,
     val resumeFromTaskId: String? = null,
     val sourceVersion: String? = null,
+    /** 划词翻译时选中的字所在的句子，只用来判断词义。 */
+    val sentence: String? = null,
 
 )
 
@@ -303,7 +306,9 @@ fun Route.translatorRoutes(
 
             // per-request 覆盖只作用于传给 handler 的副本，不持久化
             val effectiveSettings = settings.copy(translateModeId = model.id, translateCliEffort =
-                request.cliEffort ?: settings.translateCliEffort.takeIf { request.modelId.isNullOrBlank() })
+                request.cliEffort ?: settings.translateCliEffort.takeIf { request.modelId.isNullOrBlank() },
+                translatePrompt = request.sentence?.takeIf { it.isNotBlank() }?.let { translationContextRule(it.take(1000)) }.orEmpty() +
+                    settings.translatePrompt)
             if (request.editorFormat != null && effectiveSettings.translationModel() == null) {
                 throw BadRequestException("The selected model does not support text translation")
             }

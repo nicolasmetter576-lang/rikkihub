@@ -1,7 +1,7 @@
 package me.rerere.ai.provider.providers.openai
 
 import me.rerere.ai.util.httpFailure
-import android.util.Log
+import org.slf4j.LoggerFactory
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -99,7 +99,7 @@ import kotlin.time.Clock
 /** OpenAI Responses API 的 `max_output_tokens` 最小值。 */
 private const val RESPONSES_MIN_OUTPUT_TOKENS = 16
 
-private const val TAG = "ResponseAPI"
+private val logger = LoggerFactory.getLogger("ResponseAPI")
 
 class ResponseAPI(
     private val client: Call.Factory,
@@ -249,9 +249,9 @@ class ResponseAPI(
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                        logger.warn("onEvent: chunk dropped (${e?.javaClass?.simpleName})")
                     } else {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                        logger.warn("onEvent: chunk dropped (${e?.message})")
                     }
                 }
             }
@@ -265,7 +265,7 @@ class ResponseAPI(
                 data: String
             ) {
                 if (!params.sensitiveContent) {
-                    Log.d(TAG, "onEvent: $id/$type $data")
+                    logger.debug("onEvent: $id/$type $data")
                 }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
@@ -282,9 +282,9 @@ class ResponseAPI(
                 var exception = t
 
                 if (params.sensitiveContent) {
-                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} / HTTP ${response?.code}")
+                    logger.error("[onFailure] 发生错误: ${t?.javaClass?.name} / HTTP ${response?.code}")
                 } else {
-                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                    logger.error("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
                 }
 
                 val bodyRaw = response?.body?.stringSafe()
@@ -292,18 +292,18 @@ class ResponseAPI(
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
                         if (!params.sensitiveContent) {
-                            Log.i(TAG, "onFailure: $bodyElement")
+                            logger.info("onFailure: $bodyElement")
                         }
                         exception = bodyElement.parseErrorDetail()
                         if (!params.sensitiveContent) {
-                            Log.i(TAG, "onFailure: $exception")
+                            logger.info("onFailure: $exception")
                         }
                     }
                 } catch (e: Throwable) {
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                        logger.warn("onFailure: failed to parse error response (${e.javaClass.simpleName})")
                     } else {
-                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                        logger.warn("onFailure: failed to parse from $bodyRaw", e)
                     }
                 } finally {
                     val error = httpFailure(exception, response, bodyRaw)
@@ -325,7 +325,7 @@ class ResponseAPI(
             .newEventSource(request, listener)
 
         awaitClose {
-            Log.d(TAG, "[awaitClose] 关闭eventSource ")
+            logger.debug("[awaitClose] 关闭eventSource ")
             eventSource.cancel()
         }
         // trySendBlocking + 无界 buffer, 保证 SSE 回调线程不会被背压丢弃 delta (#1295)
@@ -616,9 +616,9 @@ class ResponseAPI(
                                                         )
                                                     }
                                         if (sensitiveContent || part.url.startsWith("data:")) {
-                                                        Log.w(TAG, "encode tool result image failed (${it.javaClass.simpleName})")
+                                                        logger.warn("encode tool result image failed (${it.javaClass.simpleName})")
                                                     } else {
-                                                        Log.w(TAG, "encode tool result image failed: ${tool.toolCallId}", it)
+                                                        logger.warn("encode tool result image failed: ${tool.toolCallId}", it)
                                                     }
                                                     put("type", "input_text")
                                                     put("text", "Error: Failed to encode image to base64")
@@ -731,9 +731,9 @@ class ResponseAPI(
                                             )
                                         }
                                         if (sensitiveContent || part.url.startsWith("data:")) {
-                                            Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                                            logger.warn("encode image failed (${it.javaClass.simpleName})")
                                         } else {
-                                            Log.w(TAG, "encode image failed: ${part.url}", it)
+                                            logger.warn("encode image failed: ${part.url}", it)
                                         }
                                         put("type", "input_text")
                                         put("text", "Error: Failed to encode image to base64")

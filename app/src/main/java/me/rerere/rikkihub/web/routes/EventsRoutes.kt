@@ -68,6 +68,7 @@ internal fun AcpSessionManager.webRuntime(
  *  - `conversation_list_invalidate` -> the conversation list for an assistant changed
  *  - `folders`                      -> the folder list for an assistant changed
  *  - `workspace_update`             -> workspace rows changed (ids only), App/Web 修改互可见
+ *  - `draft_handoffs`               -> 手机传给网页的草稿有增减
  *
  * Per-conversation streaming (generation updates) keeps its own dedicated connection
  * at `/api/conversations/{id}/stream`.
@@ -82,6 +83,7 @@ fun Route.eventsRoutes(
     subagentPresetRepository: SubagentPresetRepository? = null,
     acpSessionManager: AcpSessionManager? = null,
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
+    draftHandoffChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
     get("/settings/snapshot") {
@@ -274,6 +276,7 @@ fun Route.eventsRoutes(
             skillEvents,
             cliRuntimeEvents,
             sharedRuntimeEvents,
+            draftHandoffChanges?.map { EventPayload("draft_handoffs", "{}") } ?: emptyFlow(),
         ).collect { payload ->
             send(data = payload.json, event = payload.event)
         }

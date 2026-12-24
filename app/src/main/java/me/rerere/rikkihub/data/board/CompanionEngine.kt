@@ -109,7 +109,7 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
-import me.rerere.rikkihub.data.datastore.withImageSend
+import me.rerere.ai.util.withImageSend
 import me.rerere.rikkihub.data.db.dao.BoardStewardDAO
 import me.rerere.rikkihub.data.db.entity.BoardEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardEntity

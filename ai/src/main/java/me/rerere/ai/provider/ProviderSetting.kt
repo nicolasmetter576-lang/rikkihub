@@ -1,6 +1,5 @@
 package me.rerere.ai.provider
 
-import androidx.compose.runtime.Composable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -267,8 +266,6 @@ sealed class ProviderSetting {
     abstract val customHeaders: List<CustomHeader>
 
     abstract val builtIn: Boolean
-    abstract val description: @Composable() () -> Unit
-    abstract val shortDescription: @Composable() () -> Unit
 
     abstract fun addModel(model: Model): ProviderSetting
     abstract fun editModel(model: Model): ProviderSetting
@@ -282,8 +279,6 @@ sealed class ProviderSetting {
         balanceOption: BalanceOption = this.balanceOption,
         customHeaders: List<CustomHeader> = this.customHeaders,
         builtIn: Boolean = this.builtIn,
-        description: @Composable (() -> Unit) = this.description,
-        shortDescription: @Composable (() -> Unit) = this.shortDescription,
     ): ProviderSetting
 
     @Serializable
@@ -296,8 +291,6 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = false,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
         val apiKey: String = "",
         val apiKeys: List<ApiKeyEntry> = emptyList(),
         val rotationStrategy: CredentialRotationStrategy = CredentialRotationStrategy.ROUND_ROBIN,
@@ -337,8 +330,6 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-            description: @Composable (() -> Unit),
-            shortDescription: @Composable (() -> Unit),
         ): ProviderSetting {
             return this.copy(
                 id = id,
@@ -347,9 +338,7 @@ sealed class ProviderSetting {
                 models = models,
                 customHeaders = customHeaders,
                 builtIn = builtIn,
-                description = description,
                 balanceOption = balanceOption,
-                shortDescription = shortDescription
             )
         }
     }
@@ -364,8 +353,6 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = false,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
         val apiKey: String = "",
         val apiKeys: List<ApiKeyEntry> = emptyList(),
         val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
@@ -411,8 +398,6 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-            description: @Composable (() -> Unit),
-            shortDescription: @Composable (() -> Unit),
         ): ProviderSetting {
             return this.copy(
                 id = id,
@@ -421,9 +406,7 @@ sealed class ProviderSetting {
                 models = models,
                 customHeaders = customHeaders,
                 builtIn = builtIn,
-                description = description,
-                shortDescription = shortDescription,
-                balanceOption = balanceOption
+                balanceOption = balanceOption,
             )
         }
     }
@@ -438,8 +421,6 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = false,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
         val apiKey: String = "",
         val apiKeys: List<ApiKeyEntry> = emptyList(),
         val rotationStrategy: CredentialRotationStrategy = CredentialRotationStrategy.ROUND_ROBIN,
@@ -477,8 +458,6 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-            description: @Composable (() -> Unit),
-            shortDescription: @Composable (() -> Unit),
         ): ProviderSetting {
             return this.copy(
                 id = id,
@@ -488,8 +467,6 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
-                description = description,
-                shortDescription = shortDescription,
             )
         }
     }
@@ -504,8 +481,6 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = true,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting = copy(models = models + model)
 
@@ -530,8 +505,6 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-            description: @Composable (() -> Unit),
-            shortDescription: @Composable (() -> Unit),
         ): ProviderSetting {
             return copy(
                 id = id,
@@ -541,8 +514,6 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
-                description = description,
-                shortDescription = shortDescription,
             )
         }
     }
@@ -557,8 +528,6 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = true,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
     ) : ProviderSetting() {
         override fun addModel(model: Model) = copy(models = models + model)
         override fun editModel(model: Model) = copy(models = models.map { if (it.id == model.id) model else it })
@@ -573,9 +542,7 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-            description: @Composable () -> Unit,
-            shortDescription: @Composable () -> Unit,
-        ) = copy(id, enabled, name, models, balanceOption, customHeaders, builtIn, description, shortDescription)
+        ) = copy(id, enabled, name, models, balanceOption, customHeaders, builtIn)
     }
 
     @Serializable
@@ -588,8 +555,6 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = true,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
         val clientVersion: String = "3000.10.23",
         val deviceSeed: String = "",
     ) : ProviderSetting() {
@@ -616,8 +581,6 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-            description: @Composable (() -> Unit),
-            shortDescription: @Composable (() -> Unit),
         ): ProviderSetting {
             return copy(
                 id = id,
@@ -627,8 +590,6 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
-                description = description,
-                shortDescription = shortDescription,
             )
         }
     }
@@ -643,8 +604,6 @@ sealed class ProviderSetting {
         override val balanceOption: BalanceOption = BalanceOption(),
         override val customHeaders: List<CustomHeader> = emptyList(),
         @Transient override val builtIn: Boolean = true,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
         /** 上报的 Antigravity 客户端版本；空 = 自动（auto-updater manifest，取不到用 2.9.1）。 */
         val clientVersion: String = "",
     ) : ProviderSetting() {
@@ -671,8 +630,6 @@ sealed class ProviderSetting {
             balanceOption: BalanceOption,
             customHeaders: List<CustomHeader>,
             builtIn: Boolean,
-            description: @Composable (() -> Unit),
-            shortDescription: @Composable (() -> Unit),
         ): ProviderSetting {
             return copy(
                 id = id,
@@ -682,8 +639,6 @@ sealed class ProviderSetting {
                 customHeaders = customHeaders,
                 balanceOption = balanceOption,
                 builtIn = builtIn,
-                description = description,
-                shortDescription = shortDescription,
             )
         }
     }
@@ -702,8 +657,6 @@ sealed class ProviderSetting {
         val catalog: Map<String, CliModelInfo> = emptyMap(),
         val refreshError: String? = null,
         @Transient override val builtIn: Boolean = true,
-        @Transient override val description: @Composable (() -> Unit) = {},
-        @Transient override val shortDescription: @Composable (() -> Unit) = {},
     ) : ProviderSetting() {
         override val customHeaders get() = emptyList<CustomHeader>()
         override val balanceOption get() = BalanceOption()
@@ -729,10 +682,14 @@ sealed class ProviderSetting {
         })
 
         override fun copyProvider(
-            id: Uuid, enabled: Boolean, name: String, models: List<Model>, balanceOption: BalanceOption,
-            customHeaders: List<CustomHeader>, builtIn: Boolean, description: @Composable (() -> Unit),
-            shortDescription: @Composable (() -> Unit),
-        ) = copy(enabled = enabled, name = name, description = description, shortDescription = shortDescription)
+            id: Uuid,
+            enabled: Boolean,
+            name: String,
+            models: List<Model>,
+            balanceOption: BalanceOption,
+            customHeaders: List<CustomHeader>,
+            builtIn: Boolean,
+        ) = copy(enabled = enabled, name = name)
 
         companion object {
             val ID = Uuid.parse("85a25e1e-8035-49fb-a51d-23bc9ecbcac0")

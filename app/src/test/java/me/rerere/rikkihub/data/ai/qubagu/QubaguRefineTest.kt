@@ -125,7 +125,7 @@ class QubaguRefineTest {
 
     private fun refiner(provider: ScriptProvider): QubaguRefiner {
         val context = FakeContext(Files.createTempDirectory("qubagu").toFile())
-        return QubaguRefiner(engine, ProviderManager(OkHttpClient(), context).apply { registerProvider("openai", provider); registerProvider("antigravity_cli", provider) })
+        return QubaguRefiner(engine, ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply { registerProvider("openai", provider); registerProvider("antigravity_cli", provider) })
     }
 
     private fun targets(text: String, config: QubaguConfig = base) = runBlocking {

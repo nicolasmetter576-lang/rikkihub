@@ -1,7 +1,10 @@
 import org.apache.tools.ant.taskdefs.condition.Os
+import org.gradle.language.jvm.tasks.ProcessResources
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
-    id("rikkihub.android.library")
+    id("rikkihub.jvm.library")
+    alias(libs.plugins.kotlin.serialization)
 }
 
 val webUiDir = rootProject.layout.projectDirectory.dir("web-ui")
@@ -37,15 +40,11 @@ val buildWebUi = tasks.register<Exec>("buildWebUi") {
     outputs.dir(webUiDir.dir("build"))
 }
 
-android {
-    namespace = "me.rerere.web"
-
-    defaultConfig {
-        minSdk = 24
-    }
+tasks.withType<KotlinCompile>().configureEach {
+    compilerOptions.optIn.add("kotlin.uuid.ExperimentalUuidApi")
 }
 
-tasks.named("preBuild") {
+tasks.named<ProcessResources>("processResources") {
     dependsOn(buildWebUi)
 }
 
@@ -65,8 +64,8 @@ dependencies {
     api(libs.ktor.server.websockets)
     api(libs.ktor.server.cio)
     api(libs.ktor.server.netty)
+    api(libs.kotlinx.serialization.json)
+    api(libs.ktor.serialization.kotlinx.json)
 
     testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.junit)
-    androidTestImplementation(libs.androidx.espresso.core)
 }

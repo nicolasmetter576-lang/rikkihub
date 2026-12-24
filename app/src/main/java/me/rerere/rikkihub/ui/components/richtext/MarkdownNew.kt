@@ -149,6 +149,18 @@ internal fun MarkdownNew(
     }
 }
 
+/** 节点在文档里的路径，用来认准是哪一块文字。 */
+@Composable
+private fun rememberNodePath(node: Node): IntArray = remember(node) {
+    generateSequence(node) { it.parent() }.map { it.siblingIndex() }.toList().asReversed().toIntArray()
+}
+
+@Composable
+private fun PlainNodeText(node: Node, text: String) {
+    val block = rememberTextBlock(remember(text) { AnnotatedString(text) }, *rememberNodePath(node))
+    Text(text = block.text, modifier = block.modifier, onTextLayout = block.onTextLayout)
+}
+
 // ---- Node dispatching ----
 
 @Composable
@@ -181,7 +193,7 @@ private fun HtmlBodyNode(node: Node, onClickCitation: (String) -> Unit) {
         is Element -> HtmlBlockElement(element = node, onClickCitation = onClickCitation)
         is TextNode -> {
             val text = node.text().trim()
-            if (text.isNotEmpty()) Text(text = text)
+            if (text.isNotEmpty()) PlainNodeText(node, text)
         }
     }
 }
@@ -371,12 +383,14 @@ private fun HtmlParagraphContent(
         text to contents
     }
 
+    val block = rememberTextBlock(annotatedString, *rememberNodePath(element))
     Text(
-        text = annotatedString,
+        text = block.text,
         inlineContent = inlineContents,
         softWrap = true,
         overflow = TextOverflow.Visible,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().then(block.modifier),
+        onTextLayout = block.onTextLayout,
         style = textStyle.copy(
             lineHeight = if (hasInlineMath && enableLatexRendering)
                 TextUnit.Unspecified
@@ -535,15 +549,17 @@ private fun HtmlCodeBlock(element: Element) {
         ?: "plaintext"
     val code = codeElement?.wholeText()?.trimEnd('\n') ?: element.wholeText().trimEnd('\n')
 
-    OriginalBlockTheme {
-        HighlightCodeBlock(
-            code = code,
-            language = language,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 4.dp),
-            completeCodeBlock = true,
-        )
+    TextPath(*rememberNodePath(element)) {
+        OriginalBlockTheme {
+            HighlightCodeBlock(
+                code = code,
+                language = language,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                completeCodeBlock = true,
+            )
+        }
     }
 }
 
@@ -738,7 +754,8 @@ private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit
     }
 
     if (annotatedString.isNotEmpty()) {
-        Text(text = annotatedString, inlineContent = inlineContents)
+        val block = rememberTextBlock(annotatedString, *rememberNodePath(nodes.first()))
+        Text(text = block.text, inlineContent = inlineContents, modifier = block.modifier, onTextLayout = block.onTextLayout)
     }
 }
 
@@ -753,7 +770,7 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
     when (node) {
         is TextNode -> {
             val text = node.text()
-            if (text.isNotEmpty()) Text(text = text)
+            if (text.isNotEmpty()) PlainNodeText(node, text)
         }
 
         is Element -> {
@@ -813,7 +830,8 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
                         }
                         text to contents
                     }
-                    Text(text = annotated, inlineContent = inlineContents)
+                    val block = rememberTextBlock(annotated, *rememberNodePath(node))
+                    Text(text = block.text, inlineContent = inlineContents, modifier = block.modifier, onTextLayout = block.onTextLayout)
                 }
             }
         }
@@ -978,7 +996,7 @@ private fun AnnotatedString.Builder.appendHtmlInlineElement(
         "span" -> {
             if (element.hasClass("math") && element.attr("inline") == "true") {
                 val formula = element.text()
-                if (enableLatexRendering) {
+                if (enableLatexRendering) withSource(formula) {
                     val singleDrawable = getLatexDrawable(
                         latex = formula,
                         fontSize = with(density) { style.fontSize.toPx() },

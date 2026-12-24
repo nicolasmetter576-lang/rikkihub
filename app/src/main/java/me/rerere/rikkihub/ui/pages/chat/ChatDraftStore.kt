@@ -51,8 +51,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -64,7 +62,6 @@ import me.rerere.rikkihub.ui.context.LocalASRState
 import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.ui.pages.notes.NotePaste
 import me.rerere.rikkihub.data.files.FilesManager
-import me.rerere.rikkihub.data.files.extractUploadRelativePath
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.SubagentPolicy
@@ -83,28 +80,8 @@ import me.rerere.workspace.WorkspaceSafeDelete
 import java.io.File
 import kotlin.uuid.Uuid
 
-internal suspend fun FilesManager.maintainDraftLeases(attachments: () -> List<String>) {
-    val owner = "app:${Uuid.random()}"
-    try {
-        snapshotFlow(attachments).collectLatest { urls ->
-            // Android may return a local attachment before its managed file row is committed.
-            val paths = urls.mapNotNull(::extractUploadRelativePath).toSet()
-            if (paths.isEmpty()) {
-                attachmentLeases.releaseExcept(owner, emptySet())
-                return@collectLatest
-            }
-            while (true) {
-                attachmentLeases.withLeaseLock {
-                    paths.forEach { attachmentLeases.renew(it, owner = owner) }
-                    attachmentLeases.releaseExcept(owner, paths)
-                }
-                delay(3 * 60 * 1000L)
-            }
-        }
-    } finally {
-        attachmentLeases.releaseExcept(owner, emptySet())
-    }
-}
+internal suspend fun FilesManager.maintainDraftLeases(attachments: () -> List<String>) =
+    holdDraftAttachments(snapshotFlow(attachments))
 
 internal val Conversation.draftOwner get() = ChatDraft.Owner(id, assistantId, generation, replyPathKey)
 

@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.datastore
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -23,6 +24,41 @@ val DEFAULT_DEVIN_PROVIDER_ID = Uuid.parse("19cdb024-3cd6-49d5-bcaf-c48dc48431b4
 val DEFAULT_ANTIGRAVITY_PROVIDER_ID = Uuid.parse("3f9b2c71-6d4e-4a8b-9c15-7e2d0a6b8f43")
 
 val DEFAULT_ANTIGRAVITY_CLI_PROVIDER_ID = ProviderSetting.AntigravityCli.ID
+
+private val SILICON_FLOW_PROVIDER_ID = Uuid.parse("56a94d29-c88b-41c5-8e09-38a7612d6cf8")
+private val TOKEN_PONY_PROVIDER_ID = Uuid.parse("da020a90-f7b3-4c29-b90e-c511a0630630")
+private val AI_302_PROVIDER_ID = Uuid.parse("da93779f-3956-48cc-82ef-67bb482eaaf7")
+
+@Composable
+fun ProviderSetting.BuiltInDescription() {
+    when (id) {
+        SILICON_FLOW_PROVIDER_ID -> MarkdownBlock(
+            content = """
+                ${stringResource(R.string.silicon_flow_description)}
+                ${stringResource(R.string.silicon_flow_website)}
+            """.trimIndent()
+        )
+        TOKEN_PONY_PROVIDER_ID -> MarkdownBlock(
+            content = """
+                小马算力是一家提供国产模型的API网关服务，使用统一接口接入多种模型
+                官网: [tokenpony.cn](https://www.tokenpony.cn/79clb)
+            """.trimIndent()
+        )
+        AI_302_PROVIDER_ID -> Text(
+            text = buildAnnotatedString {
+                append("企业级AI服务, 官网：")
+                withLink(LinkAnnotation.Url("https://302.ai/")) {
+                    withStyle(SpanStyle(MaterialTheme.colorScheme.primary)) {
+                        append("https://302.ai/")
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun ProviderSetting.BuiltInShortDescription() = Unit
 
 val DEFAULT_PROVIDERS = listOf(
     ProviderSetting.OpenAI(
@@ -60,19 +96,11 @@ val DEFAULT_PROVIDERS = listOf(
         builtIn = true
     ),
     ProviderSetting.OpenAI(
-        id = Uuid.parse("56a94d29-c88b-41c5-8e09-38a7612d6cf8"),
+        id = SILICON_FLOW_PROVIDER_ID,
         name = "硅基流动",
         baseUrl = "https://api.siliconflow.cn/v1",
         apiKey = "",
         builtIn = true,
-        description = {
-            MarkdownBlock(
-                content = """
-                    ${stringResource(R.string.silicon_flow_description)}
-                    ${stringResource(R.string.silicon_flow_website)}
-                """.trimIndent()
-            )
-        },
     ),
     ProviderSetting.OpenAI(
         id = Uuid.parse("f099ad5b-ef03-446d-8e78-7e36787f780b"),
@@ -125,20 +153,12 @@ val DEFAULT_PROVIDERS = listOf(
         )
     ),
     ProviderSetting.OpenAI(
-        id = Uuid.parse("da020a90-f7b3-4c29-b90e-c511a0630630"),
+        id = TOKEN_PONY_PROVIDER_ID,
         name = "小马算力",
         baseUrl = "https://api.tokenpony.cn/v1",
         apiKey = "",
         enabled = false,
         builtIn = true,
-        description = {
-            MarkdownBlock(
-                content = """
-                    小马算力是一家提供国产模型的API网关服务，使用统一接口接入多种模型
-                    官网: [tokenpony.cn](https://www.tokenpony.cn/79clb)
-                """.trimIndent()
-            )
-        }
     ),
     ProviderSetting.OpenAI(
         id = Uuid.parse("f76cae46-069a-4334-ab8e-224e4979e58c"),
@@ -173,24 +193,12 @@ val DEFAULT_PROVIDERS = listOf(
         builtIn = true
     ),
     ProviderSetting.OpenAI(
-        id = Uuid.parse("da93779f-3956-48cc-82ef-67bb482eaaf7"),
+        id = AI_302_PROVIDER_ID,
         name = "302.AI",
         baseUrl = "https://api.302.ai/v1",
         apiKey = "",
         enabled = false,
         builtIn = true,
-        description = {
-            Text(
-                text = buildAnnotatedString {
-                    append("企业级AI服务, 官网：")
-                    withLink(LinkAnnotation.Url("https://302.ai/")) {
-                        withStyle(SpanStyle(MaterialTheme.colorScheme.primary)) {
-                            append("https://302.ai/")
-                        }
-                    }
-                }
-            )
-        }
     ),
     ProviderSetting.OpenAI(
         id = Uuid.parse("ef5d149b-8e34-404b-818c-6ec242e5c3c5"),
@@ -270,19 +278,16 @@ internal fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): Provi
         ProviderSetting.OpenAI::class -> ProviderSetting.OpenAI(
             id = this.id, enabled = this.enabled, name = this.name, models = this.models,
             balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            description = this.description, shortDescription = this.shortDescription,
             apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
         )
         ProviderSetting.Google::class -> ProviderSetting.Google(
             id = this.id, enabled = this.enabled, name = this.name, models = this.models,
             balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            description = this.description, shortDescription = this.shortDescription,
             apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
         )
         ProviderSetting.Claude::class -> ProviderSetting.Claude(
             id = this.id, enabled = this.enabled, name = this.name, models = this.models,
             balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            description = this.description, shortDescription = this.shortDescription,
             apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
         )
         else -> error("Unsupported provider type: $type")

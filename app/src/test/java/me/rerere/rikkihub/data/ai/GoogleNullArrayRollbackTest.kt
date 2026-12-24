@@ -58,7 +58,7 @@ class GoogleNullArrayRollbackTest {
             val model = testChatModel().copy(modelId = "gemini-3-pro")
             val provider = ProviderSetting.Google(apiKey = "test", models = listOf(model), vertexAI = vertex)
             val tool = echoTool().copy(execute = { executions.incrementAndGet(); listOf(UIMessagePart.Text("ran")) })
-            val loop = GenerationLoop(context, ProviderManager(http, context), JsonInstant).apply {
+            val loop = GenerationLoop(context, ProviderManager(http, context.cacheDir, context.filesDir), JsonInstant).apply {
                 statusStrings = StatusStringResolver { id, _ -> "status:$id" }
             }
             val chunks = mutableListOf<GenerationChunk>()

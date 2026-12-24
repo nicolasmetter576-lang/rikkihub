@@ -79,7 +79,7 @@ class WorkspaceSubagentPresetWireTest {
         try {
             val provider = testProviderSetting(model).copy(baseUrl = "https://unit-test.invalid/v1")
             val settings = Settings(providers = listOf(provider))
-            val loop = GenerationLoop(context, ProviderManager(client, context), JsonInstant).apply {
+            val loop = GenerationLoop(context, ProviderManager(client, context.cacheDir, context.filesDir), JsonInstant).apply {
                 statusStrings = StatusStringResolver { _, _ -> "test" }
             }
             val runner = WorkspaceSubagentRunner(loop, { settings }, object : InputMessageTransformer {}, context)

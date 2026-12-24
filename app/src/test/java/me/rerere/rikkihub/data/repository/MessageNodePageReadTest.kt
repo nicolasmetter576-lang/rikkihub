@@ -27,9 +27,9 @@ import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
-import me.rerere.rikkihub.data.db.entity.MessageNodeJson
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
-import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
+import me.rerere.ai.ui.MessageNodeJson
+import me.rerere.ai.ui.decodeStoredMessages
+import me.rerere.ai.ui.encodeStoredMessages
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.extractFtsText
 import me.rerere.rikkihub.data.files.FilesManager

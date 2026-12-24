@@ -1,6 +1,5 @@
 package me.rerere.ai.provider
 
-import android.content.Context
 import me.rerere.ai.ccdisguise.ClaudeCodeDisguiseConfig
 import me.rerere.ai.provider.providers.claude.ClaudeProvider
 import me.rerere.ai.provider.providers.deepseek.DeepSeekTitleClient
@@ -10,13 +9,15 @@ import me.rerere.ai.util.CredentialPool
 import me.rerere.ai.util.ImageEncodeCache
 import okhttp3.Call
 import okhttp3.OkHttpClient
+import java.io.File
 
 /**
  * Provider管理器，负责注册和获取Provider实例
  */
 class ProviderManager(
     client: OkHttpClient,
-    context: Context,
+    cacheDir: File? = null,
+    identityDir: File? = null,
     generationCalls: Call.Factory = client,
     ccDisguiseConfigProvider: () -> ClaudeCodeDisguiseConfig = { ClaudeCodeDisguiseConfig() },
 ) {
@@ -27,11 +28,13 @@ class ProviderManager(
     private val providers = mutableMapOf<String, Provider<*>>()
 
     init {
-        ImageEncodeCache.init(context.cacheDir)
+        if (cacheDir != null) {
+            ImageEncodeCache.init(cacheDir)
+        }
         // 注册默认Provider
         registerProvider("openai", OpenAIProvider(client, credentialPool, generationCalls))
         registerProvider("google", GoogleProvider(client, credentialPool, generationCalls))
-        registerProvider("claude", ClaudeProvider(client, context, ccDisguiseConfigProvider, credentialPool, generationCalls))
+        registerProvider("claude", ClaudeProvider(client, identityDir, ccDisguiseConfigProvider, credentialPool, generationCalls))
     }
 
     /**

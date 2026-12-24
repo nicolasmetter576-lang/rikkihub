@@ -34,7 +34,7 @@ const SORT_OPTIONS: Array<{ value: ConversationSearchSort; labelKey: string }> =
 ];
 
 export interface ConversationSearchButtonProps {
-  onSelect: (id: string, nodeId?: string, messageId?: string, query?: string) => void;
+  onSelect: (id: string, nodeId?: string, messageId?: string, query?: string, matchOffset?: number) => void;
   /**
    * Assistant whose conversations the "current assistant" scope searches.
    * When omitted, that scope is unavailable.
@@ -43,7 +43,20 @@ export interface ConversationSearchButtonProps {
 }
 
 function resultId(item: MessageSearchResultDto) {
-  return JSON.stringify([item.conversationId, item.messageId]);
+  return JSON.stringify([item.conversationId, item.nodeId, item.messageId]);
+}
+
+function resolveMatchQuery(item: MessageSearchResultDto, fallback: string): string {
+  if (item.matchText && item.matchText.trim().length > 0) return item.matchText;
+  const start = item.snippet.indexOf("[");
+  if (start >= 0) {
+    const end = item.snippet.indexOf("]", start + 1);
+    if (end > start + 1) {
+      const highlighted = item.snippet.substring(start + 1, end);
+      if (highlighted.trim().length > 0) return highlighted;
+    }
+  }
+  return fallback;
 }
 
 function SnippetText({ snippet }: { snippet: string }) {
@@ -287,8 +300,9 @@ export function ConversationSearchButton({
             ) : null}
 
             {!searching && !error && current && results.length === 0 ? (
-              <div className="px-2 py-6 text-center text-sm text-muted-foreground">
-                {t("conversation_search.no_results")}
+              <div className="space-y-1 px-2 py-6 text-center text-sm text-muted-foreground">
+                <div>{t("conversation_search.no_results")}</div>
+                <p className="text-xs">{t("conversation_search.no_results_scope")}</p>
               </div>
             ) : null}
 
@@ -301,7 +315,8 @@ export function ConversationSearchButton({
                   className="flex w-full items-start gap-3 rounded-md px-2 py-2 text-left transition hover:bg-muted"
                   onClick={() => {
                     close(false);
-                    onSelect(item.conversationId, item.nodeId, item.messageId, query.trim());
+                    const matchQuery = resolveMatchQuery(item, query.trim());
+                    onSelect(item.conversationId, item.nodeId, item.messageId, matchQuery, item.matchOffset);
                   }}
                 >
                   <div className="min-w-0 flex-1">

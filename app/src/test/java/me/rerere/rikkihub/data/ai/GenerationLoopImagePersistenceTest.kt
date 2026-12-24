@@ -59,7 +59,7 @@ class GenerationLoopImagePersistenceTest {
         persistGeneratedImage: (suspend (UIMessagePart.Image) -> Result<UIMessagePart.Image>)? = null,
     ): GenerationLoop = GenerationLoop(
         context = FakeContext(tempFolder.newFolder()),
-        providerManager = ProviderManager(OkHttpClient(), FakeContext(tempFolder.newFolder())).apply {
+        providerManager = ProviderManager(OkHttpClient(), tempFolder.newFolder()).apply {
             registerProvider("openai", provider)
             registerProvider("codex", provider)
         },

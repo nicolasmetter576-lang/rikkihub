@@ -49,7 +49,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.isReadableName
 import me.rerere.rikkihub.ui.pages.extensions.workspace.workspaceQuote
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.TitleGlyph
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
+import me.rerere.ai.ui.decodeStoredMessages
 import org.koin.compose.koinInject
 import java.io.DataInputStream
 import java.io.File

@@ -7,8 +7,8 @@ import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
-import android.content.Context
-import android.util.Log
+import org.slf4j.LoggerFactory
+import java.io.File
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -107,7 +107,7 @@ import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import kotlin.time.Clock
 
-private const val TAG = "ClaudeProvider"
+private val logger = LoggerFactory.getLogger("ClaudeProvider")
 private const val ANTHROPIC_VERSION = "2023-06-01"
 private const val CLAUDE_PAUSE_TURN = "pause_turn"
 private const val MAX_PAUSE_TURN_CONTINUATIONS = 5
@@ -284,12 +284,12 @@ private fun ServerToolMetadata.maxIndex(): Int? = listOfNotNull(callIndex, resul
 
 class ClaudeProvider(
     private val client: OkHttpClient,
-    context: Context? = null,
+    identityDir: File? = null,
     private val configProvider: () -> ClaudeCodeDisguiseConfig = { ClaudeCodeDisguiseConfig() },
     private val credentialPool: CredentialPool = CredentialPool(),
     private val generationCalls: Call.Factory = client,
 ) : Provider<ProviderSetting.Claude> {
-    val identity = ClaudeCodeIdentity(context)
+    val identity = ClaudeCodeIdentity(identityDir)
 
     override suspend fun listModels(providerSetting: ProviderSetting.Claude): List<Model> =
         withContext(Dispatchers.IO) {
@@ -507,9 +507,9 @@ class ClaudeProvider(
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                        logger.warn("onEvent: chunk dropped (${e?.javaClass?.simpleName})")
                     } else {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                        logger.warn("onEvent: chunk dropped (${e?.message})")
                     }
                 }
             }
@@ -523,7 +523,7 @@ class ClaudeProvider(
                 data: String
             ) {
                 if (!params.sensitiveContent) {
-                    Log.d(TAG, "onEvent: type=$type, data=$data")
+                    logger.debug("onEvent: type=$type, data=$data")
                 }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
@@ -540,9 +540,9 @@ class ClaudeProvider(
                 var exception = t
 
                 if (params.sensitiveContent) {
-                    Log.e(TAG, "onFailure: ${t?.javaClass?.name} / HTTP ${response?.code}")
+                    logger.error("onFailure: ${t?.javaClass?.name} / HTTP ${response?.code}")
                 } else {
-                    Log.e(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                    logger.error("onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
                 }
 
                 val bodyRaw = response?.body?.stringSafe()
@@ -550,15 +550,15 @@ class ClaudeProvider(
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
                         if (!params.sensitiveContent) {
-                            Log.i(TAG, "Error response: $bodyElement")
+                            logger.info("Error response: $bodyElement")
                         }
                         exception = bodyElement.parseErrorDetail()
                     }
                 } catch (e: Throwable) {
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                        logger.warn("onFailure: failed to parse error response (${e.javaClass.simpleName})")
                     } else {
-                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                        logger.warn("onFailure: failed to parse from $bodyRaw", e)
                     }
                 } finally {
                     close(httpFailure(exception, response, bodyRaw))
@@ -579,7 +579,7 @@ class ClaudeProvider(
             .newEventSource(request, listener)
 
         awaitClose {
-            Log.d(TAG, "Closing eventSource")
+            logger.debug("Closing eventSource")
             eventSource.cancel()
         }
         // trySendBlocking + 无界 buffer, 保证 SSE 回调线程不会被背压丢弃 delta (#1295)
@@ -948,9 +948,9 @@ class ClaudeProvider(
                 })
             }.onFailure {
                 if (sensitiveContent || url.startsWith("data:")) {
-                    Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                    logger.warn("encode image failed (${it.javaClass.simpleName})")
                 } else {
-                    Log.w(TAG, "encode image failed: $url", it)
+                    logger.warn("encode image failed: $url", it)
                 }
                 put("type", "text")
                 put("text", "")

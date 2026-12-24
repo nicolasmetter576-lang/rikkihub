@@ -1,7 +1,7 @@
 package me.rerere.ai.provider.providers.openai
 
 import me.rerere.ai.util.httpFailure
-import android.util.Log
+import org.slf4j.LoggerFactory
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -92,7 +92,7 @@ import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import kotlin.time.Clock
 
-private const val TAG = "ChatCompletionsAPI"
+private val logger = LoggerFactory.getLogger("ChatCompletionsAPI")
 
 class ChatCompletionsAPI(
     private val client: Call.Factory,
@@ -256,9 +256,9 @@ class ChatCompletionsAPI(
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                        logger.warn("onEvent: chunk dropped (${e?.javaClass?.simpleName})")
                     } else {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                        logger.warn("onEvent: chunk dropped (${e?.message})")
                     }
                 }
             }
@@ -272,7 +272,7 @@ class ChatCompletionsAPI(
                 data: String
             ) {
                 if (!params.sensitiveContent) {
-                    Log.d(TAG, "onEvent: $data")
+                    logger.debug("onEvent: $data")
                 }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
@@ -289,9 +289,9 @@ class ChatCompletionsAPI(
                 var exception = t
 
                 if (params.sensitiveContent) {
-                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} / HTTP ${response?.code}")
+                    logger.error("[onFailure] 发生错误: ${t?.javaClass?.name} / HTTP ${response?.code}")
                 } else {
-                    Log.e(TAG, "[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
+                    logger.error("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response", t)
                 }
 
                 val bodyRaw = response?.body?.stringSafe()
@@ -299,18 +299,18 @@ class ChatCompletionsAPI(
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
                         if (!params.sensitiveContent) {
-                            Log.i(TAG, "onFailure: $bodyElement")
+                            logger.info("onFailure: $bodyElement")
                         }
                         exception = bodyElement.parseErrorDetail()
                         if (!params.sensitiveContent) {
-                            Log.i(TAG, "onFailure: $exception")
+                            logger.info("onFailure: $exception")
                         }
                     }
                 } catch (e: Throwable) {
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onFailure: failed to parse error response (${e.javaClass.simpleName})")
+                        logger.warn("onFailure: failed to parse error response (${e.javaClass.simpleName})")
                     } else {
-                        Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
+                        logger.warn("onFailure: failed to parse from $bodyRaw", e)
                     }
                     exception = e
                 } finally {
@@ -331,7 +331,7 @@ class ChatCompletionsAPI(
         val eventSource = EventSources.createFactory(client).newEventSource(request, listener)
 
         awaitClose {
-            Log.d(TAG, "[awaitClose] 关闭eventSource ")
+            logger.debug("[awaitClose] 关闭eventSource ")
             eventSource.cancel()
         }
         // trySendBlocking + 无界 buffer, 保证 SSE 回调线程不会被背压丢弃 delta (#1295)
@@ -784,9 +784,9 @@ class ChatCompletionsAPI(
                                         })
                                     }.onFailure {
                                         if (sensitiveContent || part.url.startsWith("data:")) {
-                                            Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                                            logger.warn("encode image failed (${it.javaClass.simpleName})")
                                         } else {
-                                            Log.w(TAG, "encode image failed: ${part.url}", it)
+                                            logger.warn("encode image failed: ${part.url}", it)
                                         }
                                         put("type", "text")
                                         put("text", "")
@@ -845,9 +845,9 @@ class ChatCompletionsAPI(
                                         })
                                     }.onFailure {
                                         if (sensitiveContent || part.url.startsWith("data:")) {
-                                            Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
+                                            logger.warn("encode image failed (${it.javaClass.simpleName})")
                                         } else {
-                                            Log.w(TAG, "encode image failed: ${part.url}", it)
+                                            logger.warn("encode image failed: ${part.url}", it)
                                         }
                                         put("type", "text")
                                         put("text", "")
@@ -900,9 +900,9 @@ class ChatCompletionsAPI(
                                     })
                                 }.onFailure {
                                     if (sensitiveContent || part.url.startsWith("data:")) {
-                                        Log.w(TAG, "encode tool result image failed (${it.javaClass.simpleName})")
+                                        logger.warn("encode tool result image failed (${it.javaClass.simpleName})")
                                     } else {
-                                        Log.w(TAG, "encode tool result image failed: ${part.url}", it)
+                                        logger.warn("encode tool result image failed: ${part.url}", it)
                                     }
                                     put("type", "text")
                                     put("text", "Error: Failed to encode image to base64")

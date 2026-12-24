@@ -1,4 +1,5 @@
 import type { DraftEntry, DraftInsertUndo, StoppedQuote } from "~/lib/draft-insertion";
+import type { ReplyNote } from "~/lib/reply-notes";
 import type { HistoryChoice, Settings, UIMessagePart, WorkspaceTarget } from "~/types";
 
 export interface Draft {
@@ -20,10 +21,12 @@ export interface Draft {
     key: string; operation: string; conversation: string; text: string; parts: UIMessagePart[];
     replaced?: boolean; cleared?: boolean; handled?: boolean; position?: { start: number; end: number; offset: number };
   };
-  recovery?: { owner: string; kind: "withdrawn" | "missing" | "unknown" | "paste" | "queueEdit" };
+  recovery?: { owner: string; kind: "withdrawn" | "missing" | "unknown" | "paste" | "queueEdit" | "handoff" };
   title?: string;
   text: string;
   parts: UIMessagePart[];
+  /** 读回复时写下的批注，发送时并进正文。 */
+  notes?: ReplyNote[];
   modeInjectionIds?: string[];
   lorebookIds?: string[];
   diceIds?: string[];
@@ -77,7 +80,7 @@ export interface ChatInputSlice {
   firstSends: Record<string, { assistantId: string; draft: Draft }>;
   chatPath: string;
   chatFolder: { assistantId: string; folderId: string } | null;
-  jump: { id: string; nodeId: string; messageId?: string; query?: string; afterEpoch?: number } | null;
+  jump: { id: string; nodeId: string; messageId?: string; query?: string; matchOffset?: number; afterEpoch?: number } | null;
   pendingDraftInsert: PendingDraftInsert | null;
   readingPositions: Record<string, { anchorId: string; nodeId?: string; offset: number }>;
   setDraftTitle: (key: string, title: string) => void;
@@ -89,6 +92,9 @@ export interface ChatInputSlice {
     stoppedQuotes?: StoppedQuote[],
   ) => boolean;
   undoDraftInsert: (draftKey: string) => boolean;
+  setNotes: (draftKey: string, update: (notes: ReplyNote[]) => ReplyNote[]) => void;
+  /** 发送前把批注并进草稿文字，之后和普通文字走同一条发送流程。 */
+  mergeNotes: (draftKey: string) => void;
   setPendingDraftInsert: (pending: PendingDraftInsert | null) => void;
   addParts: (conversationId: string, parts: UIMessagePart[]) => void;
   removePartAt: (conversationId: string, index: number) => void;

@@ -16,6 +16,7 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.datastore.BuiltInDescription
 import me.rerere.rikkihub.data.datastore.DEFAULT_PROVIDERS
 import me.rerere.rikkihub.data.datastore.convertTo
 import me.rerere.rikkihub.ui.context.LocalToaster
@@ -116,7 +117,7 @@ private fun ProviderConfigureOpenAI(
 ) {
     val toaster = LocalToaster.current
 
-    provider.description()
+    provider.BuiltInDescription()
 
     CommitOnDoneTextField(
         commitOnChange = true,
@@ -182,7 +183,7 @@ private fun ProviderConfigureClaude(
     provider: ProviderSetting.Claude,
     onEdit: (provider: ProviderSetting.Claude) -> Unit
 ) {
-    provider.description()
+    provider.BuiltInDescription()
 
     CommitOnDoneTextField(
         commitOnChange = true,
@@ -250,7 +251,7 @@ private fun ProviderConfigureGoogle(
     provider: ProviderSetting.Google,
     onEdit: (provider: ProviderSetting.Google) -> Unit
 ) {
-    provider.description()
+    provider.BuiltInDescription()
 
     CommitOnDoneTextField(
         commitOnChange = true,

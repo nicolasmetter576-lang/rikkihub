@@ -491,7 +491,14 @@ export interface ModelChoice {
   cliEffort?: string | null;
 }
 
+export interface DesktopRuntimeInfo {
+  host: "android" | "desktop";
+  capabilities: string[];
+  draftStorage?: "indexeddb" | "server";
+}
+
 export interface Settings {
+  runtime?: DesktopRuntimeInfo;
   dynamicColor: boolean;
   themeId: string;
   translateTargetLanguage?: string;
@@ -527,6 +534,8 @@ export interface Settings {
   mcpServers: McpServerConfig[];
   searchServices: SearchServiceOption[];
   quickMessages?: QuickMessage[];
+  /** 没改过时为 null，由界面给出例子。 */
+  notePresets?: QuickMessage[] | null;
   /** The dice library, in priority order. */
   dice?: Dice[];
   searchServiceSelected: number;

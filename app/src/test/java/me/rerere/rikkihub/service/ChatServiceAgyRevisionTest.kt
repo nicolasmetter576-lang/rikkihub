@@ -15,8 +15,8 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.cli.afterAgyVersionDeletion
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
-import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
+import me.rerere.ai.ui.decodeStoredMessages
+import me.rerere.ai.ui.encodeStoredMessages
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.toMessageNode
 import org.junit.Test

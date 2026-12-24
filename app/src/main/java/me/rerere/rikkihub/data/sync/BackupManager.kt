@@ -722,6 +722,7 @@ class BackupManager(
                 ContextJournal.replyRestoreDirectory(context),
                 File(context.noBackupFilesDir, "configuration-results"),
                 File(context.noBackupFilesDir, "chat-drafts"),
+                File(context.noBackupFilesDir, me.rerere.rikkihub.data.repository.DraftHandoffStore.DIRECTORY),
                 File(context.noBackupFilesDir, "agy-tool-results"),
                 File(context.noBackupFilesDir, "agy-revisions"),
                 File(context.noBackupFilesDir, me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore.SECRETS_DIR_NAME),

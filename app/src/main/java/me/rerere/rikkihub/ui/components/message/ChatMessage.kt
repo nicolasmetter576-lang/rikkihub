@@ -141,7 +141,11 @@ import me.rerere.rikkihub.service.agyBodyParts
 import me.rerere.rikkihub.ui.components.charts.ChartCard
 import me.rerere.rikkihub.ui.components.richtext.LocalFindHighlight
 import me.rerere.rikkihub.ui.components.richtext.ChatMessageBody
+import me.rerere.rikkihub.ui.components.richtext.LocalBodyMarks
 import me.rerere.rikkihub.ui.components.richtext.LocalMessageTextLayout
+import me.rerere.rikkihub.ui.components.richtext.LocalSelectionActions
+import me.rerere.rikkihub.ui.components.richtext.LocalTextPath
+import me.rerere.rikkihub.ui.components.richtext.MessageSelectionContainer
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkihub.ui.components.webview.WebViewContentCache
@@ -1072,8 +1076,16 @@ internal fun MessagePartsBlock(
                             if (loading) {
                                 textContent()
                             } else {
-                                SelectionContainer {
-                                    textContent()
+                                val marks = if (role == MessageRole.ASSISTANT && messageId != null) {
+                                    LocalSelectionActions.current?.marks?.invoke(messageId)
+                                } else null
+                                CompositionLocalProvider(
+                                    LocalBodyMarks provides marks,
+                                    LocalTextPath provides if (marks == null) null else listOf(block.index),
+                                ) {
+                                    MessageSelectionContainer {
+                                        textContent()
+                                    }
                                 }
                             }
                         }

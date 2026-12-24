@@ -32,6 +32,7 @@ import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.FavoriteEntity
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
+import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.favorite.NodeFavoriteAdapter
 import me.rerere.rikkihub.data.files.FileFolders
@@ -571,7 +572,15 @@ class ConversationIncrementalPersistTest {
         private val conversationsFlow = MutableStateFlow<Map<String, ConversationEntity>>(emptyMap())
         private val nodeRows = LinkedHashMap<String, MutableList<MessageNodeEntity>>()
         private val favorites = LinkedHashMap<String, FavoriteEntity>()
-        val ftsDb = InMemoryFtsDatabase()
+        private val receipts = LinkedHashMap<String, OperationReceiptEntity>()
+        val ftsDb = InMemoryFtsDatabase(
+            isActiveConversation = { id ->
+                synchronized(this) { conversationsFlow.value[id]?.let { it.deletedAt == null } == true }
+            },
+            hasNode = { convId, nodeId ->
+                synchronized(this) { nodeRows[convId].orEmpty().any { it.id == nodeId } }
+            },
+        )
 
         var deleteByConversationCalls = 0
         val deletedNodeIds = mutableListOf<String>()
@@ -591,6 +600,7 @@ class ConversationIncrementalPersistTest {
             val conversations: Map<String, ConversationEntity>,
             val nodes: Map<String, List<MessageNodeEntity>>,
             val favorites: Map<String, FavoriteEntity>,
+            val receipts: Map<String, OperationReceiptEntity>,
             val fts: InMemoryFtsDatabase.Snapshot,
         )
 
@@ -633,6 +643,7 @@ class ConversationIncrementalPersistTest {
                 conversations = LinkedHashMap(conversationsFlow.value),
                 nodes = nodeRows.mapValues { (_, list) -> list.toList() },
                 favorites = LinkedHashMap(favorites),
+                receipts = LinkedHashMap(receipts),
                 fts = ftsDb.takeSnapshot(),
             )
         }
@@ -643,6 +654,8 @@ class ConversationIncrementalPersistTest {
             snap.nodes.forEach { (k, v) -> nodeRows[k] = v.toMutableList() }
             favorites.clear()
             favorites.putAll(snap.favorites)
+            receipts.clear()
+            receipts.putAll(snap.receipts)
             ftsDb.restoreSnapshot(snap.fts)
         }
 
@@ -1041,7 +1054,38 @@ class ConversationIncrementalPersistTest {
             override fun operationReceiptDao(): OperationReceiptDAO = Proxy.newProxyInstance(
                 OperationReceiptDAO::class.java.classLoader,
                 arrayOf(OperationReceiptDAO::class.java),
-            ) { _, _, _ -> Unit } as OperationReceiptDAO
+            ) { _, method, args ->
+                when (method.name) {
+                    "upsert", "insert" -> synchronized(this@TestEnvironment) {
+                        val receipt = args!![0] as OperationReceiptEntity
+                        receipts[receipt.operationId] = receipt
+                        Unit
+                    }
+                    "get" -> synchronized(this@TestEnvironment) {
+                        receipts[args!![0] as String]
+                    }
+                    "delete" -> synchronized(this@TestEnvironment) {
+                        if (receipts.remove(args!![0] as String) != null) 1 else 0
+                    }
+                    "deleteByIds" -> synchronized(this@TestEnvironment) {
+                        @Suppress("UNCHECKED_CAST")
+                        val ids = args!![0] as List<String>
+                        var removed = 0
+                        ids.forEach { if (receipts.remove(it) != null) removed++ }
+                        removed
+                    }
+                    "pendingSearchIndexes" -> synchronized(this@TestEnvironment) {
+                        receipts.values
+                            .filter { it.domain == "AGY_SEARCH" && it.phase == "PENDING" }
+                            .map { it.objectKey }
+                    }
+                    "listByObject" -> synchronized(this@TestEnvironment) {
+                        val key = args!![0] as String
+                        receipts.values.filter { it.objectKey == key }
+                    }
+                    else -> Unit
+                }
+            } as OperationReceiptDAO
             override fun attachmentRetentionDao(): AttachmentRetentionDAO = Proxy.newProxyInstance(
                 AttachmentRetentionDAO::class.java.classLoader,
                 arrayOf(AttachmentRetentionDAO::class.java),
@@ -1086,13 +1130,17 @@ class ConversationIncrementalPersistTest {
         }
     }
 
-    private class InMemoryFtsDatabase {
+    private class InMemoryFtsDatabase(
+        private val isActiveConversation: (String) -> Boolean = { true },
+        private val hasNode: (String, String) -> Boolean = { _, _ -> true },
+    ) {
         data class FtsRow(
             val rowid: Long,
             val text: String,
             val nodeId: String,
             val messageId: String,
             val conversationId: String,
+            val updateAt: String? = null,
         )
 
         data class Snapshot(
@@ -1145,14 +1193,43 @@ class ConversationIncrementalPersistTest {
                     selectQueryCount++
                     val sql = args!![0] as String
                     val bindArgs = if (args.size > 1 && args[1] is Array<*>) args[1] as Array<*> else emptyArray<Any?>()
-                    if (sql.contains("FROM message_fts_rowid")) {
-                        val convId = bindArgs[0] as String
-                        val resultRows = rowIdOwners.entries
-                            .filter { it.value == convId }
-                            .mapNotNull { ftsRows[it.key] }
-                        buildCursor(resultRows)
-                    } else {
-                        buildCursor(emptyList())
+                    when {
+                        sql.startsWith("SELECT 1 FROM message_fts_rowid WHERE conversation_id = ?") -> {
+                            val convId = bindArgs[0] as String
+                            val exists = rowIdOwners.values.any { it == convId }
+                            buildExistsCursor(exists)
+                        }
+                        sql.contains("SELECT r.fts_rowid, f.rowid, f.node_id, f.message_id, f.text, f.update_at, f.conversation_id") -> {
+                            val convId = bindArgs[0] as String
+                            val joined = rowIdOwners.entries
+                                .filter { it.value == convId }
+                                .map { it.key to ftsRows[it.key] }
+                            buildJoinedBaselineCursor(joined)
+                        }
+                        sql.contains("SELECT r.fts_rowid, f.rowid, f.conversation_id") -> {
+                            val convId = bindArgs[0] as String
+                            val joined = rowIdOwners.entries
+                                .filter { it.value == convId }
+                                .map { it.key to ftsRows[it.key] }
+                            buildJoinedOwnerCursor(joined)
+                        }
+                        sql.contains("SELECT f.node_id, f.message_id, f.update_at,") -> {
+                            val convId = bindArgs[0] as String
+                            val candidateNodes = bindArgs.drop(2).mapTo(HashSet()) { it as String }
+                            val matched = rowIdOwners.entries
+                                .filter { it.value == convId }
+                                .mapNotNull { ftsRows[it.key] }
+                                .filter { it.conversationId == convId && it.nodeId in candidateNodes }
+                            buildLegacyBoundaryCursor(matched)
+                        }
+                        sql.contains("FROM message_fts_rowid") -> {
+                            val convId = bindArgs[0] as String
+                            val resultRows = rowIdOwners.entries
+                                .filter { it.value == convId }
+                                .mapNotNull { ftsRows[it.key] }
+                            buildCursor(resultRows)
+                        }
+                        else -> buildCursor(emptyList())
                     }
                 }
                 "compileStatement" -> {
@@ -1163,16 +1240,57 @@ class ConversationIncrementalPersistTest {
                     val sql = args!![0] as String
                     val bindArgs = if (args.size > 1 && args[1] is Array<*>) args[1] as Array<*> else emptyArray<Any?>()
                     when {
-                        sql.startsWith("DELETE FROM message_fts WHERE rowid IN") -> {
+                        sql.startsWith("DELETE FROM message_fts WHERE rowid IN (SELECT fts_rowid FROM message_fts_rowid") -> {
                             val convId = bindArgs[0] as String
+                            val ownerCheck = if (bindArgs.size >= 2) bindArgs[1] as String else null
                             rowIdOwners.entries
                                 .filter { it.value == convId }
-                                .forEach { ftsRows.remove(it.key) }
+                                .forEach { entry ->
+                                    val row = ftsRows[entry.key]
+                                    if (row != null && (ownerCheck == null || row.conversationId == ownerCheck)) {
+                                        ftsRows.remove(entry.key)
+                                    }
+                                }
+                        }
+                        sql.startsWith("UPDATE message_fts_rowid") &&
+                            sql.contains("SET conversation_id = (SELECT f.conversation_id FROM message_fts") -> {
+                            val convId = bindArgs[0] as String
+                            val toFix = rowIdOwners.entries
+                                .filter { it.value == convId }
+                                .mapNotNull { entry ->
+                                    val actual = ftsRows[entry.key]?.conversationId
+                                    if (actual != null && actual != convId) entry.key to actual else null
+                                }
+                            for ((rowid, actual) in toFix) {
+                                rowIdOwners[rowid] = actual
+                            }
                         }
                         sql.startsWith("DELETE FROM message_fts_rowid WHERE conversation_id =") -> {
                             val convId = bindArgs[0] as String
                             val toRemove = rowIdOwners.filterValues { it == convId }.keys.toList()
                             toRemove.forEach { rowIdOwners.remove(it) }
+                        }
+                        sql.startsWith("DELETE FROM message_fts_rowid") &&
+                            sql.contains("NOT EXISTS (SELECT 1 FROM message_fts") -> {
+                            val dangling = rowIdOwners.keys.filter { it !in ftsRows }
+                            dangling.forEach { rowIdOwners.remove(it) }
+                        }
+                        sql.startsWith("INSERT OR REPLACE INTO message_fts_rowid(fts_rowid, conversation_id)") &&
+                            sql.contains("FROM message_fts f") -> {
+                            for ((rowid, row) in ftsRows) {
+                                if (rowIdOwners[rowid] != row.conversationId) {
+                                    rowIdOwners[rowid] = row.conversationId
+                                }
+                            }
+                        }
+                        sql.startsWith("DELETE FROM message_fts") &&
+                            sql.contains("FROM message_fts f") -> {
+                            val orphans = ftsRows.entries
+                                .filter { (_, row) ->
+                                    !isActiveConversation(row.conversationId) || !hasNode(row.conversationId, row.nodeId)
+                                }
+                                .map { it.key }
+                            orphans.forEach { ftsRows.remove(it) }
                         }
                         sql == "DELETE FROM message_fts" -> ftsRows.clear()
                         sql == "DELETE FROM message_fts_rowid" -> rowIdOwners.clear()
@@ -1221,6 +1339,7 @@ class ConversationIncrementalPersistTest {
                                     nodeId = strings[2]!!,
                                     messageId = strings[3]!!,
                                     conversationId = strings[4]!!,
+                                    updateAt = strings[5],
                                 )
                                 nextRowId
                             }
@@ -1233,13 +1352,46 @@ class ConversationIncrementalPersistTest {
                         }
                     }
                     "executeUpdateDelete" -> synchronized(this) {
-                        when {
-                            sql == "DELETE FROM message_fts WHERE rowid = ?" -> {
+                        when (sql) {
+                            "DELETE FROM message_fts WHERE rowid = ? AND conversation_id = ?" -> {
+                                deleteCount++
+                                val rowid = longs[1]!!
+                                val owner = strings[2]!!
+                                val existing = ftsRows[rowid]
+                                if (existing != null && existing.conversationId == owner) {
+                                    ftsRows.remove(rowid)
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            "DELETE FROM message_fts WHERE rowid = ?" -> {
                                 deleteCount++
                                 if (ftsRows.remove(longs[1]!!) != null) 1 else 0
                             }
-                            sql == "DELETE FROM message_fts_rowid WHERE fts_rowid = ?" -> {
+                            "DELETE FROM message_fts_rowid WHERE fts_rowid = ? AND conversation_id = ?" -> {
+                                val rowid = longs[1]!!
+                                val owner = strings[2]!!
+                                if (rowIdOwners[rowid] == owner) {
+                                    rowIdOwners.remove(rowid)
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            "DELETE FROM message_fts_rowid WHERE fts_rowid = ?" -> {
                                 if (rowIdOwners.remove(longs[1]!!) != null) 1 else 0
+                            }
+                            "UPDATE message_fts_rowid SET conversation_id = ? WHERE fts_rowid = ? AND conversation_id = ?" -> {
+                                val actualOwner = strings[1]!!
+                                val rowid = longs[2]!!
+                                val oldOwner = strings[3]!!
+                                if (rowIdOwners[rowid] == oldOwner) {
+                                    rowIdOwners[rowid] = actualOwner
+                                    1
+                                } else {
+                                    0
+                                }
                             }
                             else -> error("Unexpected executeUpdateDelete SQL: $sql")
                         }
@@ -1247,6 +1399,149 @@ class ConversationIncrementalPersistTest {
                     else -> null
                 }
             } as SupportSQLiteStatement
+        }
+
+        private fun buildExistsCursor(exists: Boolean): Cursor {
+            var pos = -1
+            return Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java),
+            ) { _, method, _ ->
+                when (method.name) {
+                    "moveToFirst" -> {
+                        pos = 0
+                        exists
+                    }
+                    "moveToNext" -> {
+                        pos++
+                        exists && pos == 0
+                    }
+                    "getInt" -> 1
+                    "close" -> Unit
+                    else -> null
+                }
+            } as Cursor
+        }
+
+        private fun buildJoinedBaselineCursor(rows: List<Pair<Long, FtsRow?>>): Cursor {
+            var pos = -1
+            return Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "moveToNext" -> {
+                        pos++
+                        pos < rows.size
+                    }
+                    "moveToFirst" -> {
+                        pos = 0
+                        rows.isNotEmpty()
+                    }
+                    "isNull" -> {
+                        val row = rows[pos].second
+                        when (args!![0] as Int) {
+                            1, 6 -> row == null
+                            5 -> row?.updateAt == null
+                            else -> false
+                        }
+                    }
+                    "getLong" -> when (args!![0] as Int) {
+                        0 -> rows[pos].first
+                        1 -> rows[pos].second!!.rowid
+                        else -> error("Unexpected column index")
+                    }
+                    "getString" -> {
+                        val row = rows[pos].second!!
+                        when (args!![0] as Int) {
+                            2 -> row.nodeId
+                            3 -> row.messageId
+                            4 -> row.text
+                            5 -> row.updateAt
+                            6 -> row.conversationId
+                            else -> error("Unexpected column index")
+                        }
+                    }
+                    "close" -> Unit
+                    else -> null
+                }
+            } as Cursor
+        }
+
+        private fun buildJoinedOwnerCursor(rows: List<Pair<Long, FtsRow?>>): Cursor {
+            var pos = -1
+            return Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "moveToNext" -> {
+                        pos++
+                        pos < rows.size
+                    }
+                    "moveToFirst" -> {
+                        pos = 0
+                        rows.isNotEmpty()
+                    }
+                    "isNull" -> {
+                        val row = rows[pos].second
+                        when (args!![0] as Int) {
+                            1, 2 -> row == null
+                            else -> false
+                        }
+                    }
+                    "getLong" -> when (args!![0] as Int) {
+                        0 -> rows[pos].first
+                        1 -> rows[pos].second!!.rowid
+                        else -> error("Unexpected column index")
+                    }
+                    "getString" -> {
+                        check(args!![0] as Int == 2)
+                        rows[pos].second!!.conversationId
+                    }
+                    "close" -> Unit
+                    else -> null
+                }
+            } as Cursor
+        }
+
+        private fun isTaggedChunkMeta(raw: String?): Boolean {
+            if (raw == null || !raw.startsWith("fts_chunk:v1:") || raw.length > 22) return false
+            val suffix = raw.substring("fts_chunk:v1:".length)
+            return suffix.isNotEmpty() && suffix.all { it in '0'..'9' }
+        }
+
+        private fun buildLegacyBoundaryCursor(rows: List<FtsRow>): Cursor {
+            var pos = -1
+            return Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "moveToNext" -> {
+                        pos++
+                        pos < rows.size
+                    }
+                    "moveToFirst" -> {
+                        pos = 0
+                        rows.isNotEmpty()
+                    }
+                    "isNull" -> when (args!![0] as Int) {
+                        2 -> rows[pos].updateAt == null
+                        3 -> isTaggedChunkMeta(rows[pos].updateAt)
+                        else -> false
+                    }
+                    "getString" -> when (args!![0] as Int) {
+                        0 -> rows[pos].nodeId
+                        1 -> rows[pos].messageId
+                        2 -> rows[pos].updateAt
+                        3 -> if (isTaggedChunkMeta(rows[pos].updateAt)) null else rows[pos].text
+                        else -> error("Unexpected column index")
+                    }
+                    "close" -> Unit
+                    else -> null
+                }
+            } as Cursor
         }
 
         private fun buildCursor(rows: List<FtsRow>): Cursor {

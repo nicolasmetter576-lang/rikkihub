@@ -4,6 +4,7 @@ import { toast } from "sonner";
 
 import { skillsApi, skillsQueryKey, toggleSkillName } from "@overlay/lib/skills";
 import { extractErrorMessage } from "~/lib/error";
+import { hasLoadedCapability } from "~/lib/runtime-capabilities";
 import { safeStringArray } from "~/lib/type-guards";
 import { useSettingsStore } from "~/stores";
 import type { AssistantProfile } from "~/types";
@@ -17,11 +18,12 @@ interface Toggle {
 export function useAssistantSkills(assistant: AssistantProfile | null | undefined) {
   const { t } = useTranslation("input");
   const client = useQueryClient();
+  const skillsEnabled = useSettingsStore((state) => hasLoadedCapability(state.settings, "skills"));
   const id = assistant?.id;
   const list = useQuery({
     queryKey: skillsQueryKey,
     queryFn: skillsApi.list,
-    enabled: !!id,
+    enabled: skillsEnabled && !!id,
     retry: false,
   });
   const skills = list.data;

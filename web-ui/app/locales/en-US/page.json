@@ -956,7 +956,43 @@
   "conversations": {
     "meta": {
       "title": "RikkiHub Web",
-      "description": "RikkiHub web client"
+      "desktop_title": "RikkiHub",
+      "description": "RikkiHub web client",
+      "desktop_description": "RikkiHub desktop client"
+    },
+    "desktop": {
+      "disconnected_retrying": "Local service disconnected, reconnecting…",
+      "reply_pending_save": "Reply is buffered locally and will finish saving once space is available. Your question won’t be sent again.",
+      "title_auto_hint": "Uses the fast model or current chat model when not set.",
+      "onboarding": {
+        "title": "Connect your first model",
+        "description": "Enter an OpenAI-compatible, Claude, or Google endpoint to start chatting. Localhost and LAN addresses are supported.",
+        "provider_type": "Protocol",
+        "type_openai": "OpenAI Compatible",
+        "type_claude": "Claude",
+        "type_google": "Google Gemini",
+        "name": "Provider name",
+        "name_placeholder": "e.g. Local Ollama / OpenAI",
+        "base_url": "Base URL",
+        "base_url_placeholder": "https://api.openai.com/v1 or http://127.0.0.1:11434/v1",
+        "api_key": "API Key",
+        "api_key_placeholder": "sk-... (optional for local servers without auth)",
+        "show_key": "Show API key",
+        "hide_key": "Hide API key",
+        "model_id": "Model ID",
+        "model_id_placeholder": "e.g. gpt-4o-mini / deepseek-chat",
+        "probe_models": "Fetch models",
+        "probing": "Fetching…",
+        "probed_count": "Fetched {{count}} models — click to select:",
+        "probe_empty": "Connected, but no models were returned. Enter a model ID manually.",
+        "probe_failed": "Failed to fetch models",
+        "submit": "Connect and start chatting",
+        "submitting": "Configuring…",
+        "setup_failed": "Failed to configure model",
+        "base_url_required": "Please enter a Base URL",
+        "model_id_required": "Please enter or select a model ID",
+        "advanced_settings": "Open full provider settings"
+      }
     },
     "preview": {
       "empty_message": "Empty message",

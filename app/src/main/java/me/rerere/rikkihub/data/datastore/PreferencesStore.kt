@@ -58,6 +58,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.ccdisguise.ClaudeCodeDisguiseConfig
 import me.rerere.ai.claudelife.CacheKeepAliveConfig
+import me.rerere.ai.util.ImageSendSetting
 import me.rerere.ai.provider.Model
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.ai.provider.ProviderSetting
@@ -365,6 +366,7 @@ class SettingsStore private constructor(
         val TAVERN_SETTINGS = stringPreferencesKey("tavern_settings")
         val LOREBOOKS = stringPreferencesKey("lorebooks")
         val QUICK_MESSAGES = stringPreferencesKey("quick_messages")
+        val NOTE_PRESETS = stringPreferencesKey("note_presets")
         val DICE = stringPreferencesKey("dice")
 
         // 备份提醒
@@ -575,6 +577,9 @@ class SettingsStore private constructor(
                     preferences[LOREBOOKS] = JsonInstant.encodeBuffered(ListSerializer(Lorebook.serializer()), settings.lorebooks)
                 if (old == null || old.quickMessages != settings.quickMessages)
                     preferences[QUICK_MESSAGES] = JsonInstant.encodeToString(settings.quickMessages)
+                if (old == null || old.notePresets != settings.notePresets)
+                    settings.notePresets?.let { preferences[NOTE_PRESETS] = JsonInstant.encodeToString(it) }
+                        ?: preferences.remove(NOTE_PRESETS)
                 if (old == null || old.dice != settings.dice)
                     preferences[DICE] = JsonInstant.encodeToString(settings.dice)
                 if (old == null || old.webServerEnabled != settings.webServerEnabled)
@@ -1412,6 +1417,7 @@ class SettingsStore private constructor(
                 quickMessages = preferences[QUICK_MESSAGES]?.let {
                     JsonInstant.decodeFromString(it)
                 } ?: emptyList(),
+                notePresets = preferences[NOTE_PRESETS]?.let { JsonInstant.decodeFromString(it) },
                 dice = preferences[DICE]?.let { JsonInstant.decodeFromString(it) } ?: emptyList(),
                 webServerEnabled = preferences[WEB_SERVER_ENABLED] == true,
                 webServerPort = preferences[WEB_SERVER_PORT] ?: 8080,
@@ -1881,6 +1887,8 @@ data class Settings(
     val tavern: TavernSettings = TavernSettings(),
     val lorebooks: List<Lorebook> = emptyList(),
     val quickMessages: List<QuickMessage> = emptyList(),
+    /** 批注时点一下就记下的常用意见，手机和网页共用。没改过时为 null，由界面按当前语言给出例子。 */
+    val notePresets: List<QuickMessage>? = null,
     // 骰子库：列表顺序即优先级，助手/会话按 id 选用（规则同提示词库）
     val dice: List<Dice> = emptyList(),
     val webServerEnabled: Boolean = false,
@@ -2349,16 +2357,11 @@ private val DEFAULT_PROVIDERS_BY_ID: Map<Uuid, ProviderSetting> = DEFAULT_PROVID
 
 internal fun backfillBuiltInProviderMeta(provider: ProviderSetting): ProviderSetting {
     val defaultProvider = DEFAULT_PROVIDERS_BY_ID[provider.id] ?: return provider
-    if (provider.builtIn == defaultProvider.builtIn &&
-        provider.description === defaultProvider.description &&
-        provider.shortDescription === defaultProvider.shortDescription
-    ) {
+    if (provider.builtIn == defaultProvider.builtIn) {
         return provider
     }
     return provider.copyProvider(
         builtIn = defaultProvider.builtIn,
-        description = defaultProvider.description,
-        shortDescription = defaultProvider.shortDescription,
     )
 }
 

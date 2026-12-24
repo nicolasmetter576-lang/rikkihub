@@ -2,7 +2,7 @@ import {
   ArrowDown, ArrowUp, BarChart3, Bot, Brain, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight,
   CodeXml, Copy, Earth, Ellipsis, Eraser, Feather, File, Flame, Folder, FolderOpen, Highlighter, Image, Languages, Layers, MessageSquareText, Network,
   NotebookPen, NotebookText, Package, PenLine, Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, Server,
-  Shrink, SquareTerminal, Tags, UserRound, UsersRound, WandSparkles, Wrench, Zap, type LucideIcon,
+  Shrink, Smartphone, SquareTerminal, Tags, UserRound, UsersRound, WandSparkles, Wrench, Zap, type LucideIcon,
 } from "lucide-react";
 import { useTheme } from "~/components/theme-provider";
 import { cn } from "~/lib/utils";
@@ -56,6 +56,7 @@ export const actionIcons = {
   "tool/qubagu": ["object_highlighter", Eraser],
   "tool/prompt": ["object_message_circle_more", MessageSquareText],
   "tool/compress": compressionIcon,
+  "tool/draft_to_phone": [null, Smartphone],
   "tool/usage": ["object_layout_dashboard", BarChart3],
   "tool/plus": ["object_plus", Plus],
   "tool/wand_sparkles": ["object_wand_sparkles", WandSparkles],

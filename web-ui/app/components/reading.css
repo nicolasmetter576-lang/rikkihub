@@ -425,3 +425,11 @@
   .rw-status { max-height: 54px; overflow-y: auto; }
   .rw-status .rw-row { flex-wrap: nowrap; }
 }
+
+[data-message-bubble]::highlight(reply-notes), [data-message-bubble] *::highlight(reply-notes) {
+  background-color: color-mix(in srgb, var(--primary) 15%, transparent);
+  text-decoration: underline 1.5px var(--primary);
+}
+[data-message-bubble]::highlight(reply-note-active), [data-message-bubble] *::highlight(reply-note-active) {
+  background-color: color-mix(in srgb, var(--primary) 30%, transparent);
+}

@@ -34,6 +34,7 @@ import androidx.core.content.edit
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -47,9 +48,11 @@ import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.vault.VaultState
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.pages.chat.ReplyResult
+import me.rerere.rikkihub.ui.pages.search.resolveSearchMatchText
 import me.rerere.rikkihub.data.vault.WorkVault
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.TabletSession
 import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.utils.toLocalDateTime
@@ -57,6 +60,9 @@ import org.koin.compose.koinInject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicLong
+
+private const val CATALOG_PAGE_SIZE = 60
 
 private enum class Kind(val label: Int) {
     PROJECT(R.string.hub_projects), TASK(R.string.hub_tasks), CHAT(R.string.hub_chats),
@@ -78,6 +84,8 @@ private data class Hit(
     val created: Long = time,
     val folder: Boolean = false,
     val status: Int = 0,
+    val matchText: String = "",
+    val matchOffset: Int = 0,
 ) {
     val glyph get() = when (kind) {
         Kind.PROJECT -> Glyphs.AssistantBoard
@@ -88,6 +96,14 @@ private data class Hit(
         Kind.CONTEXT -> Glyphs.Context
     }
 }
+
+private data class CatalogBaseResult(
+    val otherHits: List<Hit>,
+    val titleHits: List<Hit>,
+    val hasMoreTitles: Boolean,
+    val requestHits: List<Hit>,
+    val hasMoreRequests: Boolean,
+)
 
 private val palette = listOf(0xff29846e, 0xff466eb3, 0xffa36318, 0xff98569b, 0xffb64e5a, 0xff627484)
 private val scopes = listOf(R.string.hub_all) + Kind.entries.map { it.label }
@@ -104,7 +120,34 @@ internal fun recordWorkVisit(context: Context, route: Screen.Work) {
     prefs.edit { putString("recent", (listOf(id) + prefs.recent().filter { it != id }).take(60).joinToString(",")) }
 }
 
-private suspend fun collectHits(
+private fun Hit.localizeOrigin(context: Context): Hit {
+    if (origin.isBlank()) return this
+    return copy(
+        origin = when (kind) {
+            Kind.CONTEXT -> when (origin) {
+                "main" -> context.getString(R.string.journal_main)
+                "companion" -> context.getString(R.string.journal_companion)
+                "compression" -> context.getString(R.string.hub_compressed)
+                else -> if (origin.startsWith("expert:")) context.getString(R.string.tool_ui_subagent_default) else ""
+            }
+            Kind.FILE -> when (origin) {
+                "device" -> context.getString(R.string.hub_device)
+                "restore", "backup" -> context.getString(R.string.hub_restored)
+                "document", "conversation" -> context.getString(R.string.hub_chats)
+                "workspace" -> context.getString(R.string.vault_workspace)
+                "user" -> context.getString(R.string.wp_user)
+                else -> ""
+            }
+            else -> origin
+        }
+    )
+}
+
+private fun messageHitKey(route: Screen.Work): String =
+    "${route.conversationId.orEmpty()}:${route.id.orEmpty()}:${route.extra.orEmpty()}"
+
+private suspend fun collectBaseHits(
+    context: Context,
     text: String,
     kind: Kind?,
     projectScope: Boolean,
@@ -114,72 +157,89 @@ private suspend fun collectHits(
     repo: ConversationRepository,
     conversations: ConversationDAO,
     history: String,
-    limit: Int,
-): List<Hit> = buildList {
+    titleLimit: Int,
+    requestLimit: Int,
+): CatalogBaseResult {
     fun accepts(type: Kind) = if (projectScope) type == Kind.PROJECT || type == Kind.TASK || type == Kind.POST
         else kind == null || kind == type
     fun matches(vararg fields: String) = fields.any { it.contains(text, ignoreCase = true) }
     fun project(target: String, id: String, extra: String? = null) =
         Screen.Work("projects", target = target, id = id, extra = extra, query = text)
-    if (accepts(Kind.PROJECT)) {
-        for (p in projects.projects) if (matches(p.name, p.description, *p.tags.toTypedArray())) {
-            add(Hit(Kind.PROJECT, project("project", p.id), p.name, p.description, p.updatedAt,
-                tags = p.tags, pinned = p.pinned, starred = p.starred, archived = p.archived))
+
+    val otherHits = buildList {
+        if (accepts(Kind.PROJECT)) {
+            for (p in projects.projects) if (matches(p.name, p.description, *p.tags.toTypedArray())) {
+                add(Hit(Kind.PROJECT, project("project", p.id), p.name, p.description, p.updatedAt,
+                    tags = p.tags, pinned = p.pinned, starred = p.starred, archived = p.archived))
+            }
+        }
+        if (accepts(Kind.TASK)) {
+            val parents = projects.projects.associate { it.id to it.name }
+            for (t in projects.tasks) if (matches(t.name, t.progress, t.description, *t.tags.toTypedArray())) {
+                add(Hit(Kind.TASK, project("task", t.id), t.name, t.progress.ifBlank { t.description },
+                    t.updatedAt, parents[t.projectId].orEmpty(), t.tags, t.pinned, t.starred, t.archived,
+                    status = if (t.status == ProjectStatus.BLOCKED || t.status == ProjectStatus.REVIEW) -1 else t.status.ordinal))
+            }
+        }
+        if (accepts(Kind.FILE)) {
+            val entries = if (text.isBlank()) files.entries else vault.search(text)
+            val found = entries.mapTo(hashSetOf()) { it.id }
+            for (e in files.entries) {
+                if (!files.visible(e) || (e.id !in found && !e.tags.any { matches(it) })) continue
+                add(Hit(Kind.FILE, Screen.Work("vault", target = "entry", id = e.id, query = text),
+                    e.name, e.parentId?.let(files::path).orEmpty(), e.modifiedAt,
+                    e.versions.lastOrNull()?.source?.substringBefore('/').orEmpty(), e.tags, e.pinned,
+                    e.starred, e.archived, e.versions.lastOrNull()?.size ?: 0, e.createdAt, e.folder,
+                    status = if (e.attentionLinks.isNotEmpty()) -1 else 0).localizeOrigin(context))
+            }
+        }
+        if (accepts(Kind.POST)) {
+            val names = projects.tasks.associate { it.id to it.name }
+            for (post in projects.posts) {
+                if (!post.active || !matches(post.title, post.body, post.author)) continue
+                add(Hit(Kind.POST, project("post", post.id), post.title, names[post.taskId].orEmpty(),
+                    post.updatedAt, post.author))
+            }
+            if (text.isNotBlank()) for (revision in projects.history) {
+                val post = revision.post
+                if (!matches(post.title, post.body, post.author)) continue
+                add(Hit(Kind.POST, project("history", post.taskId, revision.id), post.title,
+                    history + " · v" + post.revision + " · " + names[post.taskId].orEmpty(), revision.time, post.author))
+            }
         }
     }
-    if (accepts(Kind.TASK)) {
-        val parents = projects.projects.associate { it.id to it.name }
-        for (t in projects.tasks) if (matches(t.name, t.progress, t.description, *t.tags.toTypedArray())) {
-            add(Hit(Kind.TASK, project("task", t.id), t.name, t.progress.ifBlank { t.description },
-                t.updatedAt, parents[t.projectId].orEmpty(), t.tags, t.pinned, t.starred, t.archived,
-                status = if (t.status == ProjectStatus.BLOCKED || t.status == ProjectStatus.REVIEW) -1 else t.status.ordinal))
-        }
-    }
-    if (accepts(Kind.FILE)) {
-        val entries = if (text.isBlank()) files.entries else vault.search(text)
-        val found = entries.mapTo(hashSetOf()) { it.id }
-        for (e in files.entries) {
-            if (!files.visible(e) || (e.id !in found && !e.tags.any { matches(it) })) continue
-            add(Hit(Kind.FILE, Screen.Work("vault", target = "entry", id = e.id, query = text),
-                e.name, e.parentId?.let(files::path).orEmpty(), e.modifiedAt,
-                e.versions.lastOrNull()?.source?.substringBefore('/').orEmpty(), e.tags, e.pinned,
-                e.starred, e.archived, e.versions.lastOrNull()?.size ?: 0, e.createdAt, e.folder,
-                status = if (e.attentionLinks.isNotEmpty()) -1 else 0))
-        }
-    }
-    if (accepts(Kind.POST)) {
-        val names = projects.tasks.associate { it.id to it.name }
-        for (post in projects.posts) {
-            if (!post.active || !matches(post.title, post.body, post.author)) continue
-            add(Hit(Kind.POST, project("post", post.id), post.title, names[post.taskId].orEmpty(),
-                post.updatedAt, post.author))
-        }
-        if (text.isNotBlank()) for (revision in projects.history) {
-            val post = revision.post
-            if (!matches(post.title, post.body, post.author)) continue
-            add(Hit(Kind.POST, project("history", post.taskId, revision.id), post.title,
-                history + " · v" + post.revision + " · " + names[post.taskId].orEmpty(), revision.time, post.author))
-        }
-    }
-    if (accepts(Kind.CHAT)) {
+
+    var hasMoreTitles = false
+    val titleHits = if (accepts(Kind.CHAT)) {
         val members = projects.members.associateBy { it.conversationId }
-        for (row in conversations.workTitles(text, limit)) {
-            add(Hit(Kind.CHAT, Screen.Work("chat", row.id), row.title, members[row.id]?.signature.orEmpty(), row.updateAt))
+        val rows = conversations.workTitles(text, titleLimit + 1)
+        hasMoreTitles = rows.size > titleLimit
+        rows.take(titleLimit).map { row ->
+            Hit(Kind.CHAT, Screen.Work("chat", row.id), row.title, members[row.id]?.signature.orEmpty(), row.updateAt)
         }
-        for (item in repo.searchMessages(text).take(limit)) {
-            add(Hit(Kind.CHAT, Screen.Work("chat", item.conversationId, id = item.nodeId, extra = item.messageId), item.title, item.snippet, item.updateAt.toEpochMilli()))
-        }
-    }
-    if (accepts(Kind.CONTEXT)) {
-        val requests = ContextJournal.searchRequests(text, limit)
-        val names = repo.getActiveConversationSummaries(requests.map { it.conversationId.toString() })
-        for (hit in requests) {
+    } else emptyList()
+
+    var hasMoreRequests = false
+    val requestHits = if (accepts(Kind.CONTEXT)) {
+        val rawRequests = ContextJournal.searchRequests(text, requestLimit + 1)
+        hasMoreRequests = rawRequests.size > requestLimit
+        val shownRequests = rawRequests.take(requestLimit)
+        val names = repo.getActiveConversationSummaries(shownRequests.map { it.conversationId.toString() })
+        shownRequests.mapNotNull { hit ->
             val id = hit.conversationId.toString()
-            val chat = names[id] ?: continue
-            add(Hit(Kind.CONTEXT, Screen.Work("context", id, "request", hit.anchor, hit.runId, text),
-                hit.title.ifBlank { chat.title }, chat.title, hit.createdAt, hit.role))
+            val chat = names[id] ?: return@mapNotNull null
+            Hit(Kind.CONTEXT, Screen.Work("context", id, "request", hit.anchor, hit.runId, text),
+                hit.title.ifBlank { chat.title }, chat.title, hit.createdAt, hit.role).localizeOrigin(context)
         }
-    }
+    } else emptyList()
+
+    return CatalogBaseResult(
+        otherHits = otherHits,
+        titleHits = titleHits,
+        hasMoreTitles = hasMoreTitles,
+        requestHits = requestHits,
+        hasMoreRequests = hasMoreRequests,
+    )
 }
 
 @Composable
@@ -198,6 +258,7 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
     var group by rememberSaveable { mutableIntStateOf(if (route.tab == "organize") 1 else 0) }
     val nav = LocalNavController.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("work_organizer", Context.MODE_PRIVATE) }
     val projects = koinInject<ProjectStore>()
     val vault = koinInject<WorkVault>()
@@ -214,65 +275,213 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
     var origin by rememberSaveable { mutableStateOf("") }
     var type by rememberSaveable { mutableStateOf("") }
     var tag by rememberSaveable { mutableStateOf("") }
-    var loading by remember { mutableStateOf(true) }
     var editing by remember { mutableStateOf<Hit?>(null) }
-    var limit by rememberSaveable { mutableIntStateOf(60) }
-    var error by remember { mutableStateOf(false) }
     val history = stringResource(R.string.hub_history)
     val query = input.trim()
     val kind = if (local && !projectScope) Kind.FILE else Kind.entries.getOrNull(selected - 1)
+    val acceptsChat = !projectScope && (kind == null || kind == Kind.CHAT)
     val list = rememberSaveable(query, kind, projectScope, group, period, order, type, origin, tag,
         saver = LazyListState.Saver) { LazyListState() }
-    var hits by remember(query, kind, projectScope) { mutableStateOf(emptyList<Hit>()) }
-    var more by remember(query, kind, projectScope) { mutableStateOf(false) }
+
+    val baseSerial = remember { AtomicLong(0L) }
+    val messageSerial = remember { AtomicLong(0L) }
+    var messageLoadMoreJob by remember { mutableStateOf<Job?>(null) }
+
+    var titleLimit by remember(query, kind, projectScope) { mutableIntStateOf(CATALOG_PAGE_SIZE) }
+    var requestLimit by remember(query, kind, projectScope) { mutableIntStateOf(CATALOG_PAGE_SIZE) }
+    var baseRetryNonce by remember(query, kind, projectScope) { mutableIntStateOf(0) }
+    var otherHits by remember(query, kind, projectScope) { mutableStateOf<List<Hit>>(emptyList()) }
+    var titleHits by remember(query, kind, projectScope) { mutableStateOf<List<Hit>>(emptyList()) }
+    var requestHits by remember(query, kind, projectScope) { mutableStateOf<List<Hit>>(emptyList()) }
+    var hasMoreTitles by remember(query, kind, projectScope) { mutableStateOf(false) }
+    var hasMoreRequests by remember(query, kind, projectScope) { mutableStateOf(false) }
+    var baseLoading by remember(query, kind, projectScope) { mutableStateOf(true) }
+    var baseError by remember(query, kind, projectScope) { mutableStateOf(false) }
+
+    var messageHits by remember(query, kind, projectScope) { mutableStateOf<List<Hit>>(emptyList()) }
+    var messageOffset by remember(query, kind, projectScope) { mutableIntStateOf(0) }
+    var hasMoreMessages by remember(query, kind, projectScope) { mutableStateOf(false) }
+    var messageLoading by remember(query, kind, projectScope) { mutableStateOf(false) }
+    var messageLoadingMore by remember(query, kind, projectScope) { mutableStateOf(false) }
+    var messageError by remember(query, kind, projectScope) { mutableStateOf(false) }
+    var messageInitialDone by remember(query, kind, projectScope) { mutableStateOf(false) }
+    var messageRetryNonce by remember(query, kind, projectScope) { mutableIntStateOf(0) }
+
+    DisposableEffect(query, kind, projectScope) {
+        onDispose {
+            messageSerial.incrementAndGet()
+            messageLoadMoreJob?.cancel()
+            messageLoadMoreJob = null
+        }
+    }
+
     val journal = !local && (kind == null || kind == Kind.CONTEXT)
-    LaunchedEffect(query, kind, projectScope, state, files, if (journal) changes else 0L, limit) {
-        loading = true
-        error = false
-        if (query.isNotEmpty()) delay(200)
+    LaunchedEffect(query, kind, projectScope, state, files, if (journal) changes else 0L, titleLimit, requestLimit, baseRetryNonce) {
+        val serial = baseSerial.incrementAndGet()
+        baseLoading = true
+        baseError = false
+        if (query.isNotEmpty() && titleLimit == CATALOG_PAGE_SIZE && requestLimit == CATALOG_PAGE_SIZE && baseRetryNonce == 0) {
+            delay(200)
+        }
+        if (serial != baseSerial.get()) return@LaunchedEffect
         try {
-            val (matches, hasMore) = withContext(Dispatchers.Default) {
-                val result = collectHits(query, kind, projectScope, state, files, vault, repo, conversations, history, limit + 1)
-                var titles = 0
-                var messages = 0
-                var requests = 0
-                val shown = result.filter { hit ->
-                    when (hit.kind) {
-                        Kind.CHAT -> if (hit.route.id == null) ++titles <= limit else ++messages <= limit
-                        Kind.CONTEXT -> ++requests <= limit
-                        else -> true
-                    }
-                }
-                shown.map { hit ->
-                    if (hit.origin.isBlank()) hit else hit.copy(origin = when (hit.kind) {
-                        Kind.CONTEXT -> when (hit.origin) {
-                            "main" -> context.getString(R.string.journal_main)
-                            "companion" -> context.getString(R.string.journal_companion)
-                            "compression" -> context.getString(R.string.hub_compressed)
-                            else -> if (hit.origin.startsWith("expert:")) context.getString(R.string.tool_ui_subagent_default) else ""
-                        }
-                        Kind.FILE -> when (hit.origin) {
-                            "device" -> context.getString(R.string.hub_device)
-                            "restore", "backup" -> context.getString(R.string.hub_restored)
-                            "document", "conversation" -> context.getString(R.string.hub_chats)
-                            "workspace" -> context.getString(R.string.vault_workspace)
-                            "user" -> context.getString(R.string.wp_user)
-                            else -> ""
-                        }
-                        else -> hit.origin
-                    })
-                } to (shown.size < result.size)
+            val result = withContext(Dispatchers.Default) {
+                collectBaseHits(
+                    context = context,
+                    text = query,
+                    kind = kind,
+                    projectScope = projectScope,
+                    projects = state,
+                    files = files,
+                    vault = vault,
+                    repo = repo,
+                    conversations = conversations,
+                    history = history,
+                    titleLimit = titleLimit,
+                    requestLimit = requestLimit,
+                )
             }
-            hits = matches
-            more = hasMore
+            if (serial != baseSerial.get()) return@LaunchedEffect
+            otherHits = result.otherHits
+            titleHits = result.titleHits
+            hasMoreTitles = result.hasMoreTitles
+            requestHits = result.requestHits
+            hasMoreRequests = result.hasMoreRequests
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            hits = emptyList()
-            error = true
-            more = false
+            if (serial == baseSerial.get()) {
+                baseError = true
+            }
+        } finally {
+            if (serial == baseSerial.get()) {
+                baseLoading = false
+            }
         }
-        loading = false
+    }
+
+    LaunchedEffect(query, kind, projectScope, messageRetryNonce) {
+        val serial = messageSerial.incrementAndGet()
+        messageLoadMoreJob?.cancel()
+        messageLoadMoreJob = null
+        messageLoadingMore = false
+        if (!acceptsChat || query.isBlank()) {
+            messageHits = emptyList()
+            messageOffset = 0
+            hasMoreMessages = false
+            messageError = false
+            messageLoading = false
+            messageInitialDone = true
+            return@LaunchedEffect
+        }
+        messageLoading = true
+        messageError = false
+        if (messageRetryNonce == 0) delay(200)
+        if (serial != messageSerial.get()) return@LaunchedEffect
+        try {
+            val fetched = withContext(Dispatchers.Default) {
+                repo.searchMessages(keyword = query, offset = 0, limit = CATALOG_PAGE_SIZE + 1)
+            }
+            if (serial != messageSerial.get()) return@LaunchedEffect
+            val page = fetched.take(CATALOG_PAGE_SIZE)
+            val seen = HashSet<String>(page.size)
+            messageHits = page.mapNotNull { item ->
+                val hitRoute = Screen.Work("chat", item.conversationId, id = item.nodeId, extra = item.messageId)
+                if (!seen.add(messageHitKey(hitRoute))) return@mapNotNull null
+                Hit(
+                    kind = Kind.CHAT,
+                    route = hitRoute,
+                    title = item.title,
+                    detail = item.snippet,
+                    time = item.updateAt.toEpochMilli(),
+                    matchText = resolveSearchMatchText(item, query),
+                    matchOffset = item.matchOffset,
+                )
+            }
+            messageOffset = page.size
+            hasMoreMessages = fetched.size > CATALOG_PAGE_SIZE
+            messageInitialDone = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            if (serial == messageSerial.get()) {
+                messageError = true
+            }
+        } finally {
+            if (serial == messageSerial.get()) {
+                messageLoading = false
+            }
+        }
+    }
+
+    fun loadMoreMessages() {
+        if (!acceptsChat || query.isBlank() || !hasMoreMessages || messageLoading || messageLoadingMore) return
+        val serial = messageSerial.get()
+        val currentOffset = messageOffset
+        val currentQuery = query
+        messageLoadingMore = true
+        messageError = false
+        messageLoadMoreJob = scope.launch {
+            try {
+                val fetched = withContext(Dispatchers.Default) {
+                    repo.searchMessages(keyword = currentQuery, offset = currentOffset, limit = CATALOG_PAGE_SIZE + 1)
+                }
+                if (serial != messageSerial.get()) return@launch
+                val page = fetched.take(CATALOG_PAGE_SIZE)
+                val seen = messageHits.mapTo(HashSet(messageHits.size + page.size)) { messageHitKey(it.route) }
+                val appended = page.mapNotNull { item ->
+                    val hitRoute = Screen.Work("chat", item.conversationId, id = item.nodeId, extra = item.messageId)
+                    if (!seen.add(messageHitKey(hitRoute))) return@mapNotNull null
+                    Hit(
+                        kind = Kind.CHAT,
+                        route = hitRoute,
+                        title = item.title,
+                        detail = item.snippet,
+                        time = item.updateAt.toEpochMilli(),
+                        matchText = resolveSearchMatchText(item, currentQuery),
+                        matchOffset = item.matchOffset,
+                    )
+                }
+                messageHits = messageHits + appended
+                messageOffset = currentOffset + page.size
+                hasMoreMessages = fetched.size > CATALOG_PAGE_SIZE
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (serial == messageSerial.get()) {
+                    messageError = true
+                }
+            } finally {
+                if (serial == messageSerial.get()) {
+                    messageLoadingMore = false
+                }
+            }
+        }
+    }
+
+    val hits = remember(otherHits, titleHits, messageHits, requestHits) {
+        otherHits + titleHits + messageHits + requestHits
+    }
+    val more = hasMoreTitles || hasMoreMessages || hasMoreRequests
+    val loading = baseLoading || messageLoading || messageLoadingMore
+    val error = baseError || messageError
+
+    fun loadMore() {
+        if (baseError) {
+            baseRetryNonce++
+        } else {
+            if (hasMoreTitles && !baseLoading) titleLimit += CATALOG_PAGE_SIZE
+            if (hasMoreRequests && !baseLoading) requestLimit += CATALOG_PAGE_SIZE
+        }
+        if (hasMoreMessages && !messageLoading && !messageLoadingMore) loadMoreMessages()
+    }
+
+    fun retry() {
+        if (baseError) baseRetryNonce++
+        if (messageError) {
+            if (messageInitialDone && hasMoreMessages) loadMoreMessages()
+            else messageRetryNonce++
+        }
     }
     val extensions = remember(hits) {
         hits.filter { it.kind == Kind.FILE && !it.folder }.mapNotNull {
@@ -325,7 +534,7 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
-                input, { input = it; limit = 60 }, Modifier.weight(1f).testTag("work_query"),
+                input, { input = it }, Modifier.weight(1f).testTag("work_query"),
                 singleLine = true, placeholder = { Text(hint) },
             )
             IconButton(onClick = { filter = !filter }) {
@@ -373,7 +582,12 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
             }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (error) Text(stringResource(R.string.work_error), color = MaterialTheme.colorScheme.error)
+        if (error) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.work_error), color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = ::retry) { Text(stringResource(R.string.chat_page_voice_retry)) }
+            }
+        }
         if (visible.isEmpty() && !loading && !error) Text(stringResource(R.string.work_empty))
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
             items(visible) { hit ->
@@ -392,8 +606,25 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
                 }
                 val route = hit.route
                 if (route.tab == "chat" && route.id != null && route.conversationId != null) {
-                    ReplyResult(Uuid.parse(route.conversationId), Uuid.parse(route.id), route.extra?.let(Uuid::parseOrNull),
-                        open = { nav.navigate(Screen.Chat(route.conversationId, nodeId = route.id)) },
+                    val chatId = Uuid.parse(route.conversationId)
+                    val nodeId = Uuid.parse(route.id)
+                    ReplyResult(
+                        chatId,
+                        nodeId,
+                        route.extra?.let(Uuid::parseOrNull),
+                        open = { selectedMessage ->
+                            nav.openChatJump(
+                                screen = Screen.Chat(route.conversationId, nodeId = route.id),
+                                jump = TabletSession.Jump(
+                                    chat = chatId,
+                                    node = nodeId,
+                                    message = selectedMessage?.toString(),
+                                    matchText = hit.matchText,
+                                    matchOffset = hit.matchOffset,
+                                ),
+                                clearBackStack = false,
+                            )
+                        },
                     ) { select -> resultRow(select) }
                 } else resultRow {
                     if (route.tab == "chat") nav.navigate(Screen.Chat(checkNotNull(route.conversationId)))
@@ -406,7 +637,9 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
                     )
                 }
             }
-            if (more) item { TextButton(onClick = { limit += 60 }) { Text(stringResource(R.string.hub_load)) } }
+            if (more) item {
+                TextButton(enabled = !loading, onClick = ::loadMore) { Text(stringResource(R.string.hub_load)) }
+            }
         }
     }
     editing?.let { hit -> OrganizeDialog(hit, prefs, projects, vault) { editing = null } }

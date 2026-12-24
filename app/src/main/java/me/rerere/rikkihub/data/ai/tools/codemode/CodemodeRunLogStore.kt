@@ -10,8 +10,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
-import me.rerere.rikkihub.data.db.entity.INLINE_NODE_BYTES
-import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
+import me.rerere.ai.ui.INLINE_NODE_BYTES
+import me.rerere.ai.ui.encodeStoredMessages
 import me.rerere.rikkihub.data.files.FileFolders
 import okio.utf8Size
 import java.io.File

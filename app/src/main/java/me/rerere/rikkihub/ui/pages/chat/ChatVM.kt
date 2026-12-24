@@ -653,7 +653,8 @@ class ChatVM internal constructor(
         }
         val attachments = content.filterNot { it is UIMessagePart.Text }
         val original = if (fromBoard) null else current.main.draftValue()
-        val input = original?.takeIf { it.text == text && it.attachments == attachments }
+        val input = original?.let { current.main.submittedDraft(content) }
+            ?.takeIf { (it.text == text || it.notes.isNotEmpty()) && it.attachments == attachments }
             ?: ChatInputState.Draft(text, text.length, text.length, original?.quoted == true, attachments, emptyMap())
         val send = ChatDraft.PendingSend(
             Uuid.random(), input, answer, target, binding?.operation,

@@ -37,7 +37,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
-import me.rerere.common.android.appTempFolder
+import me.rerere.ai.util.PlatformImageCodecs
+import me.rerere.rikkihub.utils.AndroidImageCodec
+import me.rerere.rikkihub.utils.appTempFolder
 import me.rerere.rikkihub.di.appModule
 import me.rerere.rikkihub.di.dataSourceModule
 import me.rerere.rikkihub.di.repositoryModule
@@ -103,6 +105,7 @@ const val LAN_SYNC_NOTIFICATION_CHANNEL_ID = "lan_sync"
 class RikkihubApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
+        PlatformImageCodecs.install(AndroidImageCodec)
         // 关闭 Compose 智能选择：ColorOS 的 TextClassifier 会把长按的词异步扩成整句，
         // 之后系统浮动工具栏只剩「全选」、没有「复制」。必须在任何 Compose 内容组合前设置。
         ComposeFoundationFlags.isSmartSelectionEnabled = false
@@ -212,6 +215,8 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             }.onFailure {
                 Log.e(TAG, "cleanupWorkspaceTempDirs failed", it)
             }
+            // 等着被接收的草稿要从启动起就占住附件
+            get<me.rerere.rikkihub.data.repository.DraftHandoffStore>()
             runCatching {
                 get<WorkspaceRepository>().checkIntegrity()
             }.onFailure {

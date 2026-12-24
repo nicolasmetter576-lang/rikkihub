@@ -21,10 +21,10 @@ import me.rerere.ai.util.ImageSend
 import me.rerere.ai.util.ImageSendFormat
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.shrinksCrowdedImages
-import me.rerere.rikkihub.data.datastore.ImageOverLimit
-import me.rerere.rikkihub.data.datastore.ImagePlan
-import me.rerere.rikkihub.data.datastore.ImageSendSetting
-import me.rerere.rikkihub.data.datastore.withImageSend
+import me.rerere.ai.util.ImageOverLimit
+import me.rerere.ai.util.ImagePlan
+import me.rerere.ai.util.ImageSendSetting
+import me.rerere.ai.util.withImageSend
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals

@@ -109,6 +109,7 @@
     "description": "Switch the chat model used by this assistant",
     "search_placeholder": "Search models",
     "empty": "No models available",
+    "configure_providers": "Configure providers",
     "favorites": "Favorites"
   },
   "search": {
@@ -169,6 +170,7 @@
     "legacy_word_hint": "If text extraction fails for {{files}}, save as DOCX or TXT, or use a workspace that can access the original.",
     "legacy_excel_hint": "If table extraction fails for {{files}}, save as XLSX or CSV, or use a workspace that can access the original.",
     "placeholder_ready": "Type a message...",
+    "placeholder_notes": "Anything to add? Write it here",
     "placeholder_not_ready": "Please select a conversation first",
     "send_hint_enter": "Press Enter to send, Shift + Enter for newline",
     "send_hint_newline": "Press Shift + Enter to send, Enter for newline",
@@ -230,6 +232,25 @@
     "stopping": "Stopping generation…",
     "stop_turn": "Stop generating",
     "stop_failed": "Could not confirm the stop. Check the current task."
+  },
+  "handoff": {
+    "send": "Send draft to phone",
+    "sent": "Sent. Open this chat on your phone to continue writing.",
+    "failed": "Not sent. Your draft is still here.",
+    "received": "Draft from your phone added",
+    "receive_failed": "Couldn't receive the draft. Try again.",
+    "waiting": "Draft received from your phone",
+    "choose": "The input already has unsent text. Merge adds this draft after it. If you replace it, you can get the old one back from “Recover previous draft”.",
+    "is_edit": "This draft edits an earlier message.",
+    "finish_edit": "Save or cancel your current edit before continuing this one.",
+    "edit_gone": "The message it edits can't be opened here. You can add it as a new draft instead.",
+    "merge": "Merge",
+    "replace": "Replace",
+    "edit": "Continue editing",
+    "as_new": "Use as new draft",
+    "discard": "Discard",
+    "attachment": "Attachment",
+    "replaced": "What was in the input before you switched to the phone draft"
   },
   "workspace_completion": {
     "title": "Reference workspace file",

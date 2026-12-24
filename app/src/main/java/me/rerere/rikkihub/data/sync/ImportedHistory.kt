@@ -24,8 +24,8 @@ import me.rerere.rikkihub.data.db.dao.ReplyTailDAO
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.ReplyTailEntity
 import me.rerere.rikkihub.data.db.entity.ReplyTailNodeEntity
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
-import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
+import me.rerere.ai.ui.decodeStoredMessages
+import me.rerere.ai.ui.encodeStoredMessages
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.extractFtsText
 import me.rerere.rikkihub.data.files.FilesManager

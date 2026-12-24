@@ -407,11 +407,15 @@ private fun PlainBody(content: String, modifier: Modifier, style: TextStyle, bod
         AnnotatedString(content).withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
             .withLongLineParagraphs()
     }
+    val block = rememberTextBlock(text, -1)
     Text(
-        text = text,
+        text = block.text,
         style = style,
-        modifier = modifier.padding(horizontal = 4.dp).trackPosition(paragraph),
-        onTextLayout = { paragraph?.measured(it) },
+        modifier = modifier.padding(horizontal = 4.dp).trackPosition(paragraph).then(block.modifier),
+        onTextLayout = {
+            paragraph?.measured(it)
+            block.onTextLayout(it)
+        },
     )
 }
 
@@ -922,23 +926,27 @@ private fun MarkdownNode(
                 node.findChildOfTypeRecursive(MarkdownTokenTypes.FENCE_LANG)?.getTextInNode(content) ?: "plaintext"
             val hasEnd = node.findChildOfTypeRecursive(MarkdownTokenTypes.CODE_FENCE_END) != null
 
-            OriginalBlockTheme {
-                HighlightCodeBlock(
-                    code = code,
-                    language = language,
-                    modifier = Modifier
-                        .padding(bottom = 4.dp)
-                        .fillMaxWidth(),
-                    completeCodeBlock = hasEnd
-                )
+            TextPath(node.startOffset) {
+                OriginalBlockTheme {
+                    HighlightCodeBlock(
+                        code = code,
+                        language = language,
+                        modifier = Modifier
+                            .padding(bottom = 4.dp)
+                            .fillMaxWidth(),
+                        completeCodeBlock = hasEnd
+                    )
+                }
             }
         }
 
         MarkdownTokenTypes.TEXT -> {
             val text = node.getTextInNode(content)
+            val block = rememberTextBlock(remember(text) { AnnotatedString(text) }, node.startOffset)
             Text(
-                text = text,
-                modifier = modifier,
+                text = block.text,
+                modifier = modifier.then(block.modifier),
+                onTextLayout = block.onTextLayout,
             )
         }
 
@@ -1097,7 +1105,7 @@ private fun PlainParagraph(text: String, hasNext: Boolean, body: ReadingBody?, s
             hasInlineMath = false,
         )
     }
-    ParagraphText(rendered, hasNext, Modifier, rememberParagraphLayout(body, start))
+    ParagraphText(rendered, hasNext, Modifier, rememberParagraphLayout(body, start), start)
 }
 
 @Composable
@@ -1167,7 +1175,7 @@ private fun Paragraph(
         )
     }
     val hasNext = node.parent?.let { it.children.lastOrNull() !== node } == true
-    ParagraphText(rendered, hasNext, modifier, rememberParagraphLayout(body, node.startOffset))
+    ParagraphText(rendered, hasNext, modifier, rememberParagraphLayout(body, node.startOffset), node.startOffset)
 }
 
 private fun Modifier.trackPosition(paragraph: MessageTextLayout.Paragraph?): Modifier =
@@ -1179,7 +1187,9 @@ private fun ParagraphText(
     hasNext: Boolean,
     modifier: Modifier,
     paragraph: MessageTextLayout.Paragraph?,
+    start: Int,
 ) {
+    val block = rememberTextBlock(rendered.text, start)
     FlowRow(
         modifier = modifier.then(
             if (hasNext) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
@@ -1187,9 +1197,12 @@ private fun ParagraphText(
         )
     ) {
         Text(
-            text = rendered.text,
-            modifier = Modifier.trackPosition(paragraph),
-            onTextLayout = { paragraph?.measured(it) },
+            text = block.text,
+            modifier = Modifier.trackPosition(paragraph).then(block.modifier),
+            onTextLayout = {
+                paragraph?.measured(it)
+                block.onTextLayout(it)
+            },
             inlineContent = rendered.inlineContents,
             softWrap = true,
             overflow = TextOverflow.Visible,
@@ -1225,19 +1238,23 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
     // 创建表头composable列表
     val headers = List(columnCount) { columnIndex ->
         @Composable {
-            MarkdownBlock(
-                content = if (columnIndex < headerCells.size) headerCells[columnIndex] else "",
-            )
+            TextPath(node.startOffset, 0, columnIndex) {
+                MarkdownBlock(
+                    content = if (columnIndex < headerCells.size) headerCells[columnIndex] else "",
+                )
+            }
         }
     }
 
     // 创建行数据composable列表
-    val rowComposables = rows.map { rowData ->
+    val rowComposables = rows.mapIndexed { rowIndex, rowData ->
         List(columnCount) { columnIndex ->
             @Composable {
-                MarkdownBlock(
-                    content = if (columnIndex < rowData.size) rowData[columnIndex] else "",
-                )
+                TextPath(node.startOffset, rowIndex + 1, columnIndex) {
+                    MarkdownBlock(
+                        content = if (columnIndex < rowData.size) rowData[columnIndex] else "",
+                    )
+                }
             }
         }
     }
@@ -1534,7 +1551,7 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
 
         node.type == GFMElementTypes.INLINE_MATH -> {
             val formula = node.getTextInNode(content)
-            if (enableLatexRendering) {
+            if (enableLatexRendering) withSource(formula) {
                 val fontSizePx = with(density) { style.fontSize.toPx() }
                 // 将过长的行内公式按顶层运算符水平拆分为多段，每段最大宽度限制为字号的两倍，
                 // 使其能在文本流中换行，避免单体公式超出可用宽度被挤出屏幕

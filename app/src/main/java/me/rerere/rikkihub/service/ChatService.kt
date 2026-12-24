@@ -325,7 +325,7 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.datastore.getCurrentChatModel
-import me.rerere.rikkihub.data.datastore.withImageSend
+import me.rerere.ai.util.withImageSend
 import me.rerere.rikkihub.data.ai.tools.finishInterruptedSubagentTool
 import me.rerere.rikkihub.data.ai.tools.TOOL_REVIEW
 import me.rerere.rikkihub.data.ai.tools.decisionId

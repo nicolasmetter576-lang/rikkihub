@@ -2,18 +2,22 @@ import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
+import { isDesktopHost } from "~/lib/runtime-capabilities";
 import { retrySettings } from "~/services/events";
 import { useSettingsStore } from "~/stores";
 
 export function SettingsSyncNotice() {
   const { t } = useTranslation();
   const status = useSettingsStore((state) => state.settingsStatus);
+  const isDesktop = useSettingsStore((state) => isDesktopHost(state.settings));
   if (status !== "interrupted" && status !== "retrying") return null;
 
   return (
     <div className="flex flex-wrap items-center gap-2 text-sm">
       <span role="status">
-        {t(status === "retrying" ? "web_navigation.settings_retrying" : "web_navigation.settings_interrupted")}
+        {isDesktop
+          ? t("page:conversations.desktop.disconnected_retrying")
+          : t(status === "retrying" ? "web_navigation.settings_retrying" : "web_navigation.settings_interrupted")}
       </span>
       <Button type="button" size="sm" variant="outline" disabled={status === "retrying"} onClick={retrySettings}>
         {t("web_navigation.retry")}

@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
+import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.decodeNodeOrSkip
 import me.rerere.rikkihub.service.ChatService
@@ -24,6 +25,40 @@ import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
 private data class ReplyLocation(val message: Uuid, val epoch: Long, val version: Int, val following: Boolean)
+
+private fun isSelectedInLoaded(loaded: Conversation?, node: Uuid, message: Uuid?): Boolean {
+    val row = loaded?.messageNodes?.firstOrNull { it.id == node }
+    return row != null && (message == null || row.currentMessage.id == message)
+}
+
+private suspend fun resolveReplyLocation(
+    dao: MessageNodeDAO,
+    repo: ConversationRepository,
+    service: ChatService,
+    chat: Uuid,
+    node: Uuid,
+    message: Uuid?,
+): ReplyLocation? = withContext(Dispatchers.IO) {
+    val loaded = service.getConversationIfLoaded(chat)
+    if (isSelectedInLoaded(loaded, node, message)) return@withContext null
+    if (loaded == null) {
+        val active = dao.getNodeById(chat.toString(), node.toString())
+        if (active != null && (message == null || decodeNodeOrSkip(active, emptySet()) {}?.currentMessage?.id == message)) {
+            return@withContext null
+        }
+    }
+    val target = repo.replyPath(chat, node, message) ?: error("Missing reply")
+    val current = repo.getConversationById(chat, seedBaseline = false) ?: error("Missing conversation")
+    if (target.generation != current.generation || target.replyEpoch != current.replyEpoch) error("Selection changed")
+    val visible = current.messageNodes.associateBy { it.id }
+    val changed = target.messageNodes.filter { item ->
+        visible[item.id]?.let { it.currentMessage.id != item.currentMessage.id } == true
+    }
+    val hit = target.messageNodes.first { it.id == node }.currentMessage
+    val anchor = changed.firstOrNull { it.id in target.replyAnchorIds } ?: changed.firstOrNull()
+        ?: return@withContext null
+    ReplyLocation(hit.id, target.replyEpoch, anchor.selectIndex + 1, anchor.id != node)
+}
 
 @Composable
 internal fun ReplyResult(
@@ -47,28 +82,7 @@ internal fun ReplyResult(
         loading = true
         failure = null
         try {
-            location = withContext(Dispatchers.IO) {
-                val loaded = service.getConversationIfLoaded(chat)
-                val row = loaded?.messageNodes?.firstOrNull { it.id == node }
-                if (row != null && (message == null || row.currentMessage.id == message)) return@withContext null
-                if (loaded == null) {
-                    val active = dao.getNodeById(chat.toString(), node.toString())
-                    if (active != null && (message == null || decodeNodeOrSkip(active, emptySet()) {}?.currentMessage?.id == message)) {
-                        return@withContext null
-                    }
-                }
-                val target = repo.replyPath(chat, node, message) ?: error("Missing reply")
-                val current = repo.getConversationById(chat, seedBaseline = false) ?: error("Missing conversation")
-                if (target.generation != current.generation || target.replyEpoch != current.replyEpoch) error("Selection changed")
-                val visible = current.messageNodes.associateBy { it.id }
-                val changed = target.messageNodes.filter { item ->
-                    visible[item.id]?.let { it.currentMessage.id != item.currentMessage.id } == true
-                }
-                val hit = target.messageNodes.first { it.id == node }.currentMessage
-                val anchor = changed.firstOrNull { it.id in target.replyAnchorIds } ?: changed.firstOrNull()
-                    ?: return@withContext null
-                ReplyLocation(hit.id, target.replyEpoch, anchor.selectIndex + 1, anchor.id != node)
-            }
+            location = resolveReplyLocation(dao, repo, service, chat, node, message)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
@@ -85,13 +99,19 @@ internal fun ReplyResult(
             loading -> requested = true
             switching -> Unit
             failure != null -> refresh++
-            target == null -> open(message)
+            target == null && isSelectedInLoaded(service.getConversationIfLoaded(chat), node, message) -> open(message)
             else -> {
                 switching = true
                 scope.launch {
                     try {
-                        service.selectReplyPath(chat, node, target.message, expectedReplyEpoch = target.epoch)
-                        open(target.message)
+                        val resolved = target ?: resolveReplyLocation(dao, repo, service, chat, node, message)
+                        if (resolved == null) {
+                            open(message)
+                        } else {
+                            service.selectReplyPath(chat, node, resolved.message, expectedReplyEpoch = resolved.epoch)
+                            location = null
+                            open(resolved.message)
+                        }
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (_: Exception) {

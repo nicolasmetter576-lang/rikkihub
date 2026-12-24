@@ -163,6 +163,7 @@
     "searching": "搜索中...",
     "type_to_start": "输入关键词开始搜索",
     "no_results": "没有找到匹配的消息",
+    "no_results_scope": "仅搜索已索引的内容。旧长文可在手机端搜索页重建索引补全。",
     "unnamed_conversation": "未命名对话",
     "scope_current_assistant": "当前助手",
     "scope_all_assistants": "全部助手",

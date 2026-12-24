@@ -20,8 +20,8 @@ import kotlinx.coroutines.withContext
 import me.rerere.ai.util.ImageFacts
 import me.rerere.ai.util.imageFacts
 import me.rerere.document.LegacyOfficeFormat
-import me.rerere.rikkihub.data.datastore.ImageOverLimit
-import me.rerere.rikkihub.data.datastore.ImageSendSetting
+import me.rerere.ai.util.ImageOverLimit
+import me.rerere.ai.util.ImageSendSetting
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.files.FilesManager

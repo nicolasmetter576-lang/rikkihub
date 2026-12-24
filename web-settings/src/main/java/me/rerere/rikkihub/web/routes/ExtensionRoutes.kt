@@ -72,6 +72,16 @@ fun Route.extensionRoutes(settingsStore: SettingsStore) {
         }
     }
 
+    // 批注选项连同顺序整份保存
+    put("/note-presets") {
+        val presets = call.receive<List<QuickMessage>>()
+        if (presets.any { it.content.isBlank() } || presets.distinctBy { it.id }.size != presets.size) {
+            throw BadRequestException("Each preset needs its own id and content")
+        }
+        settingsStore.update { it.copy(notePresets = presets) }
+        call.respond(HttpStatusCode.OK, presets)
+    }
+
     put("/assistants/{assistantId}/quick-messages/{id}") {
         val assistantId = call.parameters["assistantId"].toAssistantUuid()
         val messageId = call.parameters["id"].toUuid("quickMessageId")

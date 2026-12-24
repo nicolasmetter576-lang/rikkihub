@@ -392,7 +392,7 @@ class CompressionSummaryTest {
         scope: CoroutineScope? = null,
     ): GenerationLoop {
         val fakeCtx = FakeContext(tempFolder.newFolder())
-        val pm = ProviderManager(OkHttpClient(), fakeCtx).apply { registerProvider("openai", provider) }
+        val pm = ProviderManager(OkHttpClient(), fakeCtx.cacheDir, fakeCtx.filesDir).apply { registerProvider("openai", provider) }
         val recorder = if (dao != null && scope != null) UsageRecorder(dao, scope) else null
         return GenerationLoop(context = fakeCtx, providerManager = pm, json = JsonInstant, usageRecorder = recorder)
     }

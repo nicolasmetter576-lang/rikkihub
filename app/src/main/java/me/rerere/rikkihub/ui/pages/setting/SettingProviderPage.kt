@@ -84,6 +84,8 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.datastore.BuiltInDescription
+import me.rerere.rikkihub.data.datastore.BuiltInShortDescription
 import me.rerere.rikkihub.data.datastore.RECOMMENDED_PROVIDERS
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
@@ -372,7 +374,7 @@ private fun RecommendProviderItem(
             )
             ProvideTextStyle(MaterialTheme.typography.labelSmall) {
                 CompositionLocalProvider(LocalContentColor provides LocalContentColor.current.copy(alpha = 0.7f)) {
-                    provider.description()
+                    provider.BuiltInDescription()
                 }
             }
         }
@@ -691,7 +693,7 @@ private fun ProviderItem(
                         when (provider) {
                             is ProviderSetting.AntigravityCli -> Text(stringResource(R.string.agy_local))
                             is ProviderSetting.Antigravity -> Text(stringResource(R.string.agy_cloud))
-                            else -> provider.shortDescription()
+                            else -> provider.BuiltInShortDescription()
                         }
                     }
                 }

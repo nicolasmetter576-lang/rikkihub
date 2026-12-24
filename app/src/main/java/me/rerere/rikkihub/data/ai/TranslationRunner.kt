@@ -7,6 +7,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.data.ai.prompts.translationContextRule
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.repository.TranslationHistoryRepository
@@ -107,10 +108,14 @@ class TranslationRunner internal constructor(
         beforeCommit: (finalText: String) -> Boolean = { true },
         sensitiveContent: Boolean = false,
         task: LongTextTask? = null,
+        /** 选中的字所在的句子，只用来判断词义。 */
+        sentence: String? = null,
     ): TranslationResult? {
         if (sourceText.isBlank()) return null
 
-        val settings = readSettings()
+        val settings = readSettings().let {
+            if (sentence == null) it else it.copy(translatePrompt = translationContextRule(sentence) + it.translatePrompt)
+        }
         val resolvedLanguage = targetLanguage ?: Locale.forLanguageTag(settings.translateTargetLanguage)
         val modelId = settings.translateModeId
         var finalText = ""

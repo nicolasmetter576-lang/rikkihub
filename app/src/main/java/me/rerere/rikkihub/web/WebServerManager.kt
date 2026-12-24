@@ -313,6 +313,7 @@ class WebServerManager(
     private val boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
     private val boardMediaGenCoordinator: me.rerere.rikkihub.data.board.BoardMediaGenCoordinator? = null,
     private val boardChanges: Flow<Unit>? = null,
+    private val draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     private val creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
     companion object {
@@ -390,6 +391,7 @@ class WebServerManager(
                                 boardServices = boardServices,
                                 boardMediaGenCoordinator = boardMediaGenCoordinator,
                                 boardChanges = boardChanges,
+                                draftHandoffs = draftHandoffs,
                                 creatorSkill = creatorSkill,
                             )
                         }.start(wait = false)

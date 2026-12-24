@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -48,9 +50,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.db.fts.MessageSearchResult
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
@@ -66,6 +70,19 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.ui.theme.AppSpacing
+
+internal fun resolveSearchMatchText(result: MessageSearchResult, fallbackQuery: String): String {
+    if (result.matchText.isNotBlank()) return result.matchText
+    val start = result.snippet.indexOf('[')
+    if (start >= 0) {
+        val end = result.snippet.indexOf(']', start + 1)
+        if (end > start + 1) {
+            val highlighted = result.snippet.substring(start + 1, end)
+            if (highlighted.isNotBlank()) return highlighted
+        }
+    }
+    return fallbackQuery.trim()
+}
 
 @Composable
 fun SearchPage(vm: SearchVM = koinViewModel()) {
@@ -87,6 +104,7 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
 
 @Composable
 private fun SearchActions(vm: SearchVM) {
+    val rebuild by vm.indexRebuild.collectAsStateWithLifecycle()
     var showRebuildDialog by remember { mutableStateOf(false) }
 
     if (showRebuildDialog) {
@@ -118,7 +136,7 @@ private fun SearchActions(vm: SearchVM) {
     )
     IconButton(
         onClick = { showRebuildDialog = true },
-        enabled = !vm.isRebuilding,
+        enabled = !rebuild.running,
     ) {
         Icon(
             HugeIcons.Refresh01,
@@ -134,6 +152,7 @@ internal fun MessageSearchContent(
     onClose: (() -> Unit)? = null,
 ) {
     val navController = LocalNavController.current
+    val rebuild by vm.indexRebuild.collectAsStateWithLifecycle()
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
         if (vm.searchQuery.isBlank()) focusRequester.requestFocus()
@@ -193,37 +212,65 @@ internal fun MessageSearchContent(
             }
         }
 
-        if (vm.rebuildFailed) {
-            Text(
-                text = stringResource(R.string.search_page_rebuild_failed),
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 4.dp),
-            )
+        if (rebuild.running) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.sm, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = if (rebuild.total > 0) stringResource(
+                        R.string.search_page_rebuilding,
+                        rebuild.current,
+                        rebuild.total,
+                    ) else stringResource(R.string.search_page_rebuilding_simple),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (rebuild.total > 0) {
+                    LinearProgressIndicator(
+                        progress = { (rebuild.current.toFloat() / rebuild.total.toFloat()).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                if (rebuild.skipped > 0) {
+                    Text(
+                        text = stringResource(R.string.search_page_rebuild_skipped, rebuild.skipped),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        } else {
+            val incomplete = rebuild.incomplete || vm.rebuildFailed
+            val statusText = when {
+                incomplete && rebuild.skipped > 0 ->
+                    stringResource(R.string.search_page_rebuild_incomplete_skipped, rebuild.skipped)
+                rebuild.skipped > 0 ->
+                    stringResource(R.string.search_page_rebuild_skipped, rebuild.skipped)
+                incomplete ->
+                    stringResource(R.string.search_page_rebuild_failed)
+                else -> null
+            }
+            if (statusText != null) {
+                Text(
+                    text = statusText,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 4.dp),
+                )
+            }
         }
+
         Box(modifier = Modifier.weight(1f)) {
-            if (vm.isLoading || vm.isRebuilding) {
+            if (vm.isLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
             when {
-                vm.isRebuilding -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val (current, total) = vm.rebuildProgress
-                        Text(
-                            text = if (total > 0) stringResource(
-                                R.string.search_page_rebuilding,
-                                current,
-                                total
-                            ) else stringResource(R.string.search_page_rebuilding_simple),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
                 vm.searchQuery.isBlank() -> {
                     Box(
                         modifier = Modifier.fillMaxSize(),
@@ -249,22 +296,32 @@ internal fun MessageSearchContent(
                     }
                 }
 
-                vm.results.isEmpty() && !vm.isLoading -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
+                vm.results.isEmpty() && !vm.isLoading && vm.hasSearched -> {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.search_page_no_results),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.search_page_no_results_scope),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
 
                 else -> {
                     LazyColumn(
-                        contentPadding = PaddingValues(horizontal = AppSpacing.sm),
+                        contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
@@ -275,14 +332,71 @@ internal fun MessageSearchContent(
                         ) { result ->
                             val chat = Uuid.parse(result.conversationId)
                             val node = Uuid.parse(result.nodeId)
+                            val matchText = resolveSearchMatchText(result, vm.searchQuery)
                             ReplyResult(chat, node, Uuid.parseOrNull(result.messageId), open = { selected ->
                                 if (navController.tablet?.enabled == true) {
-                                    navController.result(chat, node, selected?.toString())
+                                    navController.result(
+                                        id = chat,
+                                        node = node,
+                                        message = selected?.toString(),
+                                        matchText = matchText,
+                                        matchOffset = result.matchOffset,
+                                    )
                                 } else {
                                     onClose?.invoke()
-                                    navigateToChatPage(navController, chatId = chat, nodeId = node)
+                                    navigateToChatPage(
+                                        navController,
+                                        chatId = chat,
+                                        nodeId = node,
+                                        messageId = selected,
+                                        matchText = matchText,
+                                        matchOffset = result.matchOffset,
+                                    )
                                 }
                             }) { select -> SearchResultItem(result, select) }
+                        }
+                        if (vm.hasMore) {
+                            item(key = "load_more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    when {
+                                        vm.loadMoreFailed -> {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                Text(
+                                                    text = stringResource(R.string.search_page_query_failed),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                )
+                                                TextButton(onClick = vm::loadMore) {
+                                                    Text(stringResource(R.string.chat_page_voice_retry))
+                                                }
+                                            }
+                                        }
+
+                                        vm.isLoadingMore -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier
+                                                    .padding(vertical = 8.dp)
+                                                    .size(20.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                        }
+
+                                        else -> {
+                                            TextButton(
+                                                onClick = vm::loadMore,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Text(stringResource(R.string.search_page_load_more, vm.results.size))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

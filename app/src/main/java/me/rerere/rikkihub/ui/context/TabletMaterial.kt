@@ -37,7 +37,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.*
 import me.rerere.rikkihub.ui.pages.notes.TabletNotes
 import me.rerere.rikkihub.ui.theme.*
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
+import me.rerere.ai.ui.decodeStoredMessages
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf

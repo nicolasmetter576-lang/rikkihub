@@ -78,6 +78,7 @@ import me.rerere.rikkihub.data.db.entity.QuotaSnapshotEntity
 import me.rerere.rikkihub.data.db.entity.UsageRecordEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity
+import me.rerere.rikkihub.data.db.fts.FtsRebuildRuntime
 import me.rerere.rikkihub.data.db.migrations.Migration_16_17
 import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
@@ -246,6 +247,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun boardStewardDao(): BoardStewardDAO
 
     abstract fun workDao(): WorkDAO
+
+    internal val ftsRebuildRuntime: FtsRebuildRuntime = FtsRebuildRuntime()
 
     companion object {
         const val VERSION = APP_DATABASE_VERSION

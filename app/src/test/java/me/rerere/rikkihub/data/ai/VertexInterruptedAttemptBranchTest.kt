@@ -74,7 +74,7 @@ class VertexInterruptedAttemptBranchTest {
         val context = FakeContext(tempFolder.newFolder())
         return GenerationLoop(
             context = context,
-            providerManager = ProviderManager(OkHttpClient(), context).apply {
+            providerManager = ProviderManager(OkHttpClient(), context.cacheDir, context.filesDir).apply {
                 registerProvider("google", GoogleProvider(client))
             },
             json = JsonInstant,

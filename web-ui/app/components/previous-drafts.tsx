@@ -16,7 +16,7 @@ export function PreviousDrafts({ draftKey, retryPaste }: {
   const previous = Object.entries(drafts).filter(([, item]) => item.recovery?.owner === draftKey);
   if (!previous.length) return null;
   const current = drafts[draftKey];
-  const hasDraft = current && (current.text || current.parts.length > 0);
+  const hasDraft = current && (current.text || current.parts.length > 0 || current.notes?.length);
 
   function settle(id: string, restore: boolean) {
     useChatInputStore.setState((state) => {
@@ -55,6 +55,7 @@ export function PreviousDrafts({ draftKey, retryPaste }: {
           ...target,
           text,
           parts,
+          ...(source.notes && { notes: [...(target.notes ?? []), ...source.notes] }),
           ...(source.history && !target.history && { history: { ...source.history, review: true, operation: undefined } }),
           ...(source.workspaceNotice && { workspaceNotice: source.workspaceNotice }),
           webAttempt: attempt,
@@ -97,6 +98,7 @@ export function PreviousDrafts({ draftKey, retryPaste }: {
                 {t(
                   draft.recovery?.kind === "paste" ? "input:chat.paste_retained"
                     : draft.recovery?.kind === "queueEdit" ? "page:queue_panel.retained"
+                    : draft.recovery?.kind === "handoff" ? "input:handoff.replaced"
                     : draft.recovery?.kind === "withdrawn"
                     ? "scripts.withdrawnDraft"
                     : draft.recovery?.kind === "missing"

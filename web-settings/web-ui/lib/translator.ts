@@ -25,6 +25,8 @@ export interface TranslatorTranslateRequest extends LongTask {
   language: string;
   /** 选区翻译不进入共享历史，Markdown 还会检查行内标记。 */
   editorFormat?: "MARKDOWN" | "PLAIN";
+  /** 划词翻译时选中的字所在的句子，只用来判断词义。 */
+  sentence?: string;
 }
 
 export type TranslatorStreamErrorCode = "incomplete_stream" | "unreadable_stream";
@@ -421,7 +423,7 @@ async function readTask<E extends { type: string }>(
     try {
       const generation = webLoginGeneration;
       const response = await fetchImpl(url, {
-        method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" }, body,
+        method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream, application/json;q=0.8" }, body,
         signal: connection.signal,
       });
       if (!response.ok) {

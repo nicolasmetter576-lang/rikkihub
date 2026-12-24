@@ -124,7 +124,7 @@ class GenerationLoopSnapshotBindingTest {
         val settings: Settings = testSettings(model)
         val loop = GenerationLoop(
             context = FakeContext(filesDir),
-            providerManager = ProviderManager(okhttp3.OkHttpClient(), FakeContext(filesDir)).apply {
+            providerManager = ProviderManager(okhttp3.OkHttpClient(), filesDir, filesDir).apply {
                 registerProvider("openai", provider)
             },
             json = JsonInstant,

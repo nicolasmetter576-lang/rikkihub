@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -47,11 +48,15 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.richtext.LocalSelectionActions
+import me.rerere.rikkihub.ui.components.richtext.SelectedText
 import me.rerere.rikkihub.ui.components.ui.LongLineOutput
 import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.utils.copyMessageToClipboard
 
 private object QuoteSelectionKey
+private object TranslateSelectionKey
+private object AnnotateSelectionKey
 
 @Composable
 fun ChatMessageCopySheet(
@@ -139,6 +144,9 @@ fun ChatMessageCopySheet(
                 val text = remember(textParts) { textParts.joinToString("\n\n") { it.text } }
                 val field = remember(text) { TextFieldState(text) }
                 val label = stringResource(R.string.message_quote)
+                val actions = LocalSelectionActions.current
+                val translate = stringResource(R.string.translate)
+                val annotate = stringResource(R.string.reply_note)
                 BasicTextField(
                     state = field,
                     readOnly = true,
@@ -150,6 +158,22 @@ fun ChatMessageCopySheet(
                             item(key = QuoteSelectionKey, label = label) {
                                 if (field.selection == range && onQuote(selected)) onDismissRequest()
                                 close()
+                            }
+                            if (actions == null) return@let
+                            fun choose(action: (SelectedText) -> Unit) {
+                                action(SelectedText(message.id, emptyList(), selected.trim(), sentence = null, context = null))
+                                onDismissRequest()
+                            }
+                            item(key = TranslateSelectionKey, label = translate) {
+                                choose(actions.translate)
+                                close()
+                            }
+                            val add = actions.annotate
+                            if (add != null && message.role == MessageRole.ASSISTANT) {
+                                item(key = AnnotateSelectionKey, label = annotate) {
+                                    choose(add)
+                                    close()
+                                }
                             }
                         }
                     },

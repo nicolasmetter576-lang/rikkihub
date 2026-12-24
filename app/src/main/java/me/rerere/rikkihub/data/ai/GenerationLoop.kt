@@ -24,11 +24,8 @@ import me.rerere.rikkihub.data.cli.cliRequestModel
 import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.withAgyFacts
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
@@ -82,7 +79,19 @@ import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
 import me.rerere.ai.provider.providers.openai.CodexExplicitFailureException
 import me.rerere.ai.provider.providers.openai.CodexExplicitFailureKind
 import me.rerere.ai.provider.providers.openai.IMAGE_GENERATION_FAILED_FINISH_REASON as AI_IMAGE_GENERATION_FAILED_FINISH_REASON
+import me.rerere.ai.provider.stream.CancelledRetentionPolicy
+import me.rerere.ai.provider.stream.DEFAULT_STREAM_PREVIEW_COALESCE_MS
+import me.rerere.ai.provider.stream.DEFAULT_STREAM_PREVIEW_SETTLE_MS
+import me.rerere.ai.provider.stream.NetworkRetryPolicy
+import me.rerere.ai.provider.stream.RateLimitRetryPolicy as AiRateLimitRetryPolicy
+import me.rerere.ai.provider.stream.RateLimitedStatus as AiRateLimitedStatus
+import me.rerere.ai.provider.stream.StreamAttemptCollector
+import me.rerere.ai.provider.stream.StreamAttemptFailure
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
+import me.rerere.ai.provider.stream.computeNetworkRetryDelayMs
+import me.rerere.ai.provider.stream.computeRateLimitDelayMs
+import me.rerere.ai.provider.stream.rateLimitedStatus as aiRateLimitedStatus
+import me.rerere.ai.provider.stream.shouldRetryNetwork
 import me.rerere.ai.util.CredentialSwitchObserver
 import me.rerere.ai.util.isContextLengthError
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
@@ -91,7 +100,6 @@ import me.rerere.rikkihub.service.ContextRun
 import me.rerere.rikkihub.service.ReplyAttempt
 import me.rerere.rikkihub.service.inspectionText
 import me.rerere.rikkihub.service.prepareChunkingInputs
-import me.rerere.ai.ui.IMAGE_STAGE_PENDING
 import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.classifyProviderFinishReason
@@ -100,12 +108,11 @@ import me.rerere.ai.util.shrinksCrowdedImages
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.StreamChunk
-import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.ai.ui.handleTextGenerationResult
-import me.rerere.ai.ui.imageStageMetadata
 import me.rerere.ai.ui.isTemporaryImagePreview
 import me.rerere.ai.ui.limitContext
+import me.rerere.ai.ui.transformThinkTags
 import me.rerere.ai.ui.withoutImageStageMetadata
 import me.rerere.ai.ui.withoutTemporaryImagePreviews
 import me.rerere.rikkihub.R
@@ -117,7 +124,6 @@ import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkihub.data.ai.transformers.transforms
 import me.rerere.rikkihub.data.ai.transformers.visualTransforms
-import me.rerere.rikkihub.data.ai.transformers.transformThinkTags
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.TOOL_REVIEW
 import me.rerere.rikkihub.data.ai.tools.ToolReview
@@ -190,7 +196,6 @@ import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
@@ -199,17 +204,16 @@ private const val CLI_SOURCE = "rikkihub_cli_source"
 private const val MAX_TOOL_OUTPUT_CHARS = 32 * 1024
 private const val TOOL_OUTPUT_PREVIEW_CHARS = 4 * 1024
 private const val TOOL_OUTPUTS_DIRECTORY_UNAVAILABLE = "tool outputs directory is unavailable"
-private const val MAX_PROVIDER_NETWORK_RETRIES = 3
-private const val INITIAL_PROVIDER_RETRY_DELAY_MS = 1_000L
+private val DEFAULT_NETWORK_RETRY_POLICY = NetworkRetryPolicy()
 private const val MAX_TOOL_ERROR_CHARS = 1_536
 /** 工具返回空列表时写入的占位输出：输出为空会被当成没执行过，之后每一步都会再执行一次。 */
 internal const val EMPTY_TOOL_OUTPUT = "(no output)"
 /** 多个工具调用同时在跑时，进度更新合并后的最短发送间隔。 */
 internal const val TOOL_PROGRESS_COALESCE_MS = 200L
 /** 流式增量预览合并后的最短发送间隔（首帧与结构性事件零延迟直通）。 */
-internal const val STREAM_PREVIEW_COALESCE_MS = 20L
+internal const val STREAM_PREVIEW_COALESCE_MS = DEFAULT_STREAM_PREVIEW_COALESCE_MS
 /** 上游这么久没有新分片，就把最后一帧按定稿重新转换一次（节流的转换器可能还显示着旧结果）。 */
-internal const val STREAM_PREVIEW_SETTLE_MS = 200L
+internal const val STREAM_PREVIEW_SETTLE_MS = DEFAULT_STREAM_PREVIEW_SETTLE_MS
 
 /**
  * 同 [channelFlow]，但生产侧失败时以该异常关闭通道而不是直接抛出：抛出会立刻取消收集方，
@@ -226,26 +230,13 @@ private fun <T> channelFlowDeliveringFailure(block: suspend ProducerScope<T>.() 
 }
 
 /** 限流（429/503）退避重试策略；开关是「限流自动重试」（`NetworkSetting.enableRateLimitRetry`）。 */
-internal data class RateLimitRetryPolicy(
-    val maxRetries: Int = 5,
-    val baseDelayMillis: Long = 2_000,
-    val maxDelayMillis: Long = 30_000,
-)
+internal typealias RateLimitRetryPolicy = AiRateLimitRetryPolicy
 
-internal data class RateLimitedStatus(val statusCode: Int, val retryAfterMillis: Long?)
+internal typealias RateLimitedStatus = AiRateLimitedStatus
 
 /** 沿 cause 链找 HTTP 429/503（[HttpException] 或 Devin 的 [DevinApiException]）；命中不可重试标记直接返回 null。 */
-internal fun rateLimitedStatus(error: Throwable): RateLimitedStatus? {
-    val chain = generateSequence(error) { it.cause }.take(8).toList()
-    if (chain.any { it is CodexProvider.NonRetryableException }) return null
-    return chain.firstNotNullOfOrNull { cause ->
-        when (cause) {
-            is me.rerere.ai.util.HttpException -> cause.statusCode?.let { RateLimitedStatus(it, cause.retryAfterMillis) }
-            is me.rerere.ai.provider.providers.devin.DevinApiException -> RateLimitedStatus(cause.statusCode, null)
-            else -> null
-        }
-    }?.takeIf { it.statusCode == 429 || it.statusCode == 503 }
-}
+internal fun rateLimitedStatus(error: Throwable): RateLimitedStatus? =
+    aiRateLimitedStatus(error) { it is CodexProvider.NonRetryableException }
 
 internal fun requestPromptSection(
     assistant: Assistant,
@@ -277,8 +268,6 @@ private const val TOOL_OUTPUT_TTL_MILLIS = 7L * 24 * 60 * 60 * 1000
  * 本地错误终止本 step，不落入网络重试、也不发半更新请求。
  */
 private const val MAX_STALE_SNAPSHOT_REBUILDS = 3
-
-private class StreamChunkHandlingException(cause: Throwable) : RuntimeException(cause)
 
 internal class ImageGenerationFailedException(
     message: String = "Image generation failed",
@@ -2443,7 +2432,7 @@ class GenerationLoop(
                     )
                 }
                 fun List<UIMessage>.withStepStats(
-                    firstChunk: TimeMark?,
+                    firstChunkElapsedMs: Long,
                     hasCompleteUsage: Boolean,
                     requestMillis: Long? = null,
                 ): List<UIMessage> = StepMessages(
@@ -2451,9 +2440,9 @@ class GenerationLoop(
                     last().withStepStats(
                         stepBase = stepBase,
                         stepTimeMillis = if (publishPreview) {
-                            firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L
+                            firstChunkElapsedMs
                         } else {
-                            requestMillis ?: firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L
+                            requestMillis ?: firstChunkElapsedMs
                         },
                         hasCompleteUsage = hasCompleteUsage,
                         stepFinished = requestMillis != null,
@@ -2466,6 +2455,7 @@ class GenerationLoop(
                 var statusShown = false
                 var disableStreamedToolArgumentsForStep = false
                 val diagnostics = GenerationDiagnostics(provider, settings.networkSetting, statusStrings)
+                val streamCollector = StreamAttemptCollector(generationTimeSource)
 
                 while (true) {
                     // 每个 attempt（含重试）重新取完整快照 + 重建 prompt/params；
@@ -2483,55 +2473,12 @@ class GenerationLoop(
                     } ?: attempt.internalMessages
                     val params = attempt.params
                     val trace = diagnostics.begin()
-                    val streamChunkHandler = StreamChunkHandler(model)
-                    var attemptMessages = listOf(responseBase)
-                    var attemptFinishReason: String? = null
-                    var attemptConversationTitle: String? = null
-                    // The legacy clock starts at the first decoded chunk, possibly after all hidden reasoning.
-                    var firstChunk: TimeMark? = null
-                    val flushMutex = Mutex()
-                    val previewScopeJob = SupervisorJob(currentCoroutineContext()[Job])
-                    val previewScope = CoroutineScope(currentCoroutineContext() + previewScopeJob)
-                    var hasIngested = false
-                    var dirty = false
-                    var hasFlushedVisibleDelta = false
-                    var lastFlushMark: TimeMark? = null
-                    var trailingFlushJob: Job? = null
-                    var settleJob: Job? = null
-                    var handlingError: Throwable? = null
-                    var stepImageFailureCount = 0
-                    var lastImageFailure: Throwable? = null
-                    val seenImageSlots = mutableSetOf<String>()
-
-                    suspend fun flushPreviewLocked() {
-                        if (!publishPreview || !dirty) return
-                        attemptMessages = streamChunkHandler.snapshot()
-                        lastFlushMark = generationTimeSource.markNow()
-                        val published = attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
-                        onUpdateMessages(published, attemptSnapshot, VisualPass.PREVIEW)
-                        // 交付成功才算刷过：挂在 send 上被取消时，尾帧留给出错收尾补发
-                        dirty = false
-                        settleJob?.cancel()
-                        settleJob = previewScope.launch {
-                            delay(STREAM_PREVIEW_SETTLE_MS)
-                            flushMutex.withLock {
-                                if (dirty || handlingError != null) return@withLock
-                                try {
-                                    // 同一份输入（含统计）再转换一次，不重算耗时
-                                    onUpdateMessages(published, attemptSnapshot, VisualPass.SETTLED_PREVIEW)
-                                } catch (cancel: CancellationException) {
-                                    throw cancel
-                                } catch (err: Throwable) {
-                                    handlingError = err
-                                }
-                            }
-                        }
-                    }
+                    var failureState: StreamAttemptFailure? = null
 
                     try {
                         attempt.projectDelivery?.record(currentCoroutineContext()[ContextRun])
                         notifyRequestObserver(requestObserver, provider, internalMessages, params, messages)
-                        val requestMillis = withProviderObservers(
+                        val (outcome, requestMillis) = withProviderObservers(
                             agy = agy,
                             trace = trace,
                             processingStatus = processingStatus,
@@ -2542,210 +2489,85 @@ class GenerationLoop(
                             codexTask?.receipt = null
                             if (internalMessages.showsImageShrink(provider, processingStatus)) statusShown = true
                             val started = generationTimeSource.markNow()
-                            providerImpl.streamText(
+                            val stream = providerImpl.streamText(
                                 providerSetting = provider,
                                 messages = internalMessages,
-                                params = params
-                            ).collect { chunk ->
-                                if (chunk is StreamChunk.ImageSnapshot && !chunk.isTemporaryPreview && persistGeneratedImage != null) {
-                                    val candidate = try {
-                                        flushMutex.withLock {
-                                            handlingError?.let { throw it }
-                                            if (firstChunk == null) firstChunk = generationTimeSource.markNow()
-                                            if (retryCount > 0 || rateLimitRetries > 0 || statusShown) {
-                                                processingStatus.value = null
-                                                statusShown = false
-                                            }
-                                            if (chunk.id !in seenImageSlots) {
-                                                streamChunkHandler.ingest(
-                                                    attemptMessages,
-                                                    StreamChunk.ImageStart(
-                                                        id = chunk.id,
-                                                        mimeType = chunk.mimeType?.takeIf { it.isNotBlank() } ?: "image/png",
-                                                        metadata = imageStageMetadata(IMAGE_STAGE_PENDING),
-                                                    ),
-                                                )
-                                                seenImageSlots += chunk.id
-                                                hasIngested = true
-                                            }
-                                            val url = if (chunk.data.startsWith("data:")) {
-                                                chunk.data
-                                            } else {
-                                                val mime = chunk.mimeType?.takeIf { it.isNotBlank() } ?: "image/png"
-                                                "data:$mime;base64,${chunk.data}"
-                                            }
+                                params = params,
+                            )
+                            val collected = streamCollector.collectAttempt(
+                                stream = stream,
+                                model = model,
+                                responseBase = responseBase,
+                                publishPreview = publishPreview,
+                                previewCoalesceMs = STREAM_PREVIEW_COALESCE_MS,
+                                previewSettleMs = STREAM_PREVIEW_SETTLE_MS,
+                                cancelRetention = CancelledRetentionPolicy.WHEN_NO_LIVE_PREVIEW,
+                                hasRetainableContent = { cleaned ->
+                                    cleaned.hasRetainableStepContent(
+                                        newPartsFrom = stepBase?.parts?.size ?: 0,
+                                        requirePersistedImages = persistGeneratedImage != null,
+                                    )
+                                },
+                                onImageSnapshot = persistGeneratedImage?.let { persist ->
+                                    { chunk ->
+                                        val url = if (chunk.data.startsWith("data:")) {
+                                            chunk.data
+                                        } else {
+                                            val mime = chunk.mimeType?.takeIf { it.isNotBlank() } ?: "image/png"
+                                            "data:$mime;base64,${chunk.data}"
+                                        }
+                                        persist(
                                             UIMessagePart.Image(
                                                 url = url,
                                                 metadata = chunk.metadata.withoutImageStageMetadata(),
                                             )
-                                        }
-                                    } catch (error: CancellationException) {
-                                        throw error
-                                    } catch (error: Throwable) {
-                                        throw StreamChunkHandlingException(error)
+                                        )
                                     }
-
-                                    // 单图解码校验与写盘在 flushMutex 之外的 Dispatchers.IO 执行；
-                                    // 失败绝不抛 StreamChunkHandlingException 杀流吞尾。
-                                    val persistedResult = try {
-                                        withContext(Dispatchers.IO) {
-                                            persistGeneratedImage.invoke(candidate)
-                                        }
-                                    } catch (error: CancellationException) {
-                                        throw error
-                                    } catch (error: Throwable) {
-                                        Result.failure(error)
+                                },
+                                onPreview = { published, settled ->
+                                    onUpdateMessages(
+                                        published,
+                                        attemptSnapshot,
+                                        if (settled) VisualPass.SETTLED_PREVIEW else VisualPass.PREVIEW,
+                                    )
+                                },
+                                onCancelledRetained = { retained ->
+                                    onCancelledRetainedAttempt(retained, attemptSnapshot)
+                                },
+                                onChunkReceived = {
+                                    if (retryCount > 0 || rateLimitRetries > 0 || statusShown) {
+                                        processingStatus.value = null
+                                        statusShown = false
                                     }
-
-                                    try {
-                                        flushMutex.withLock {
-                                            handlingError?.let { throw it }
-                                            val persistedPart = persistedResult.getOrNull()
-                                                ?.takeIf { it.url.isNotBlank() && !it.url.startsWith("data:") }
-                                            if (persistedPart != null && streamChunkHandler.replaceImagePart(chunk.id, persistedPart)) {
-                                                hasIngested = true
-                                                dirty = true
-                                            } else {
-                                                stepImageFailureCount++
-                                                lastImageFailure = persistedResult.exceptionOrNull()
-                                                    ?: IllegalStateException("Failed to persist generated image")
-                                                Log.w(
-                                                    TAG,
-                                                    "generateInternal: image persistence failed for slot=${chunk.id} " +
-                                                        "(${lastImageFailure?.javaClass?.simpleName})",
-                                                )
-                                                streamChunkHandler.removeImagePart(chunk.id)
-                                                seenImageSlots.remove(chunk.id)
-                                                hasIngested = true
-                                                dirty = true
-                                            }
-                                            if (publishPreview) {
-                                                trailingFlushJob?.cancel()
-                                                trailingFlushJob = null
-                                                flushPreviewLocked()
-                                            }
-                                        }
-                                    } catch (error: CancellationException) {
-                                        throw error
-                                    } catch (error: Throwable) {
-                                        throw StreamChunkHandlingException(error)
-                                    }
-                                    return@collect
-                                }
-                                try {
-                                    flushMutex.withLock {
-                                        handlingError?.let { throw it }
-                                        if (firstChunk == null) firstChunk = generationTimeSource.markNow()
-                                        if (retryCount > 0 || rateLimitRetries > 0 || statusShown) {
-                                            processingStatus.value = null
-                                            statusShown = false
-                                        }
-                                        when (chunk) {
-                                            is StreamChunk.Reset -> {
-                                                seenImageSlots.clear()
-                                                stepImageFailureCount = 0
-                                                lastImageFailure = null
-                                            }
-                                            is StreamChunk.ImageStart -> seenImageSlots += chunk.id
-                                            is StreamChunk.ImageDelta -> seenImageSlots += chunk.id
-                                            is StreamChunk.ImageSnapshot -> seenImageSlots += chunk.id
-                                            is StreamChunk.Finish -> {
-                                                attemptFinishReason = chunk.finishReason
-                                                attemptConversationTitle = chunk.conversationTitle
-                                            }
-                                            else -> Unit
-                                        }
-                                        // 单图保存失败或上游生图失败且本步无任何有效交付内容时，
-                                        // 禁止在终帧写入 finishedAt 或发布空消息快照，直接交由流结束后的失败收口抛 ImageGenerationFailedException。
-                                        val suppressEmptyFailedFinish = chunk is StreamChunk.Finish &&
-                                            (stepImageFailureCount > 0 || chunk.finishReason == AI_IMAGE_GENERATION_FAILED_FINISH_REASON) &&
-                                            if (!hasIngested) {
-                                                true
-                                            } else {
-                                                val snap = streamChunkHandler.snapshot()
-                                                attemptMessages = snap
-                                                !snap.last()
-                                                    .withoutTemporaryImagePreviews()
-                                                    .hasDeliveredStepOutput(
-                                                        newPartsFrom = stepBase?.parts?.size ?: 0,
-                                                        requirePersistedImages = persistGeneratedImage != null,
-                                                    )
-                                            }
-                                        if (suppressEmptyFailedFinish) {
-                                            trailingFlushJob?.cancel()
-                                            trailingFlushJob = null
-                                            settleJob?.cancel()
-                                            settleJob = null
-                                            dirty = false
-                                            return@withLock
-                                        }
-                                        streamChunkHandler.ingest(attemptMessages, chunk)
-                                        val isVisibleDelta = chunk.hasNonEmptyDelta()
-                                        // A usage-only CLI failure belongs to the question, not an empty reply.
-                                        if (agy != null && !hasIngested && !isVisibleDelta) return@withLock
-                                        hasIngested = true
-                                        dirty = true
-
-                                        if (publishPreview) {
-                                            val shouldFlushNow = lastFlushMark == null ||
-                                                (!hasFlushedVisibleDelta && isVisibleDelta) ||
-                                                chunk.isImmediatePreviewBarrier() ||
-                                                lastFlushMark!!.elapsedNow().inWholeMilliseconds >= STREAM_PREVIEW_COALESCE_MS
-
-                                            if (shouldFlushNow) {
-                                                trailingFlushJob?.cancel()
-                                                trailingFlushJob = null
-                                                if (isVisibleDelta) hasFlushedVisibleDelta = true
-                                                flushPreviewLocked()
-                                            } else if (trailingFlushJob?.isActive != true) {
-                                                val elapsedMs = lastFlushMark!!.elapsedNow().inWholeMilliseconds
-                                                val waitMs = (STREAM_PREVIEW_COALESCE_MS - elapsedMs).coerceAtLeast(1L)
-                                                trailingFlushJob = previewScope.launch {
-                                                    delay(waitMs)
-                                                    flushMutex.withLock {
-                                                        if (!dirty || handlingError != null) return@withLock
-                                                        try {
-                                                            flushPreviewLocked()
-                                                        } catch (cancel: CancellationException) {
-                                                            throw cancel
-                                                        } catch (err: Throwable) {
-                                                            handlingError = err
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } catch (error: CancellationException) {
-                                    throw error
-                                } catch (error: Throwable) {
-                                    // 下游消息转换或 UI 更新失败不属于网络故障，不能重放模型请求。
-                                    throw StreamChunkHandlingException(error)
-                                }
-                            }
-                            started.elapsedNow().inWholeMilliseconds
+                                },
+                                formatSnapshot = { snap, elapsedMs, hasCompleteUsage, _ ->
+                                    snap.withStepStats(elapsedMs, hasCompleteUsage)
+                                },
+                                shouldSuppressFinish = { finish, currentMessage, imageFailureCount ->
+                                    (imageFailureCount > 0 || finish.finishReason == AI_IMAGE_GENERATION_FAILED_FINISH_REASON) &&
+                                        (currentMessage == null ||
+                                            !currentMessage
+                                                .withoutTemporaryImagePreviews()
+                                                .hasDeliveredStepOutput(
+                                                    newPartsFrom = stepBase?.parts?.size ?: 0,
+                                                    requirePersistedImages = persistGeneratedImage != null,
+                                                ))
+                                },
+                                ignoreLeadingNonVisibleChunks = agy != null,
+                                onFailure = { failureState = it },
+                            )
+                            collected to started.elapsedNow().inWholeMilliseconds
                         }
-                        previewScopeJob.cancel()
-                        previewScopeJob.join()
-                        flushMutex.withLock {
-                            handlingError?.let { throw StreamChunkHandlingException(it) }
-                            if (hasIngested) {
-                                attemptMessages = streamChunkHandler.snapshot()
-                            }
-                            dirty = false
-                        }
-                        attemptMessages = attemptMessages.replaceLast(
-                            attemptMessages.last().withoutTemporaryImagePreviews()
-                        )
-                        val imageFailed = stepImageFailureCount > 0 ||
+                        var attemptFinishReason = outcome.finishReason
+                        val imageFailed = outcome.imageFailureCount > 0 ||
                             attemptFinishReason == AI_IMAGE_GENERATION_FAILED_FINISH_REASON
                         if (imageFailed) {
-                            val hasDeliveredOutput = hasIngested && attemptMessages.last().hasDeliveredStepOutput(
+                            val hasDeliveredOutput = outcome.hasIngested && outcome.messages.last().hasDeliveredStepOutput(
                                 newPartsFrom = stepBase?.parts?.size ?: 0,
                                 requirePersistedImages = persistGeneratedImage != null,
                             )
                             if (!hasDeliveredOutput) {
-                                val storageFailure = lastImageFailure is IOException
+                                val storageFailure = outcome.lastImageFailure is IOException
                                 throw ImageGenerationFailedException(
                                     message = if (storageFailure) {
                                         "Failed to save generated image"
@@ -2757,7 +2579,7 @@ class GenerationLoop(
                                     } else {
                                         CodexExplicitFailureKind.IMAGE_GENERATION_FAILED
                                     },
-                                    cause = lastImageFailure,
+                                    cause = outcome.lastImageFailure,
                                 )
                             }
                             attemptFinishReason = AI_IMAGE_GENERATION_FAILED_FINISH_REASON
@@ -2769,61 +2591,27 @@ class GenerationLoop(
                             continue
                         }
                         attempt.projectDelivery?.received()
-                        messages = attemptMessages.withStepStats(
-                            firstChunk, streamChunkHandler.hasCompleteUsage, requestMillis,
+                        messages = outcome.messages.withStepStats(
+                            outcome.firstChunkElapsedMs ?: 0L, outcome.hasCompleteUsage, requestMillis,
                         )
-                        stepUsage = streamChunkHandler.usage
+                        stepUsage = outcome.usage
                         stepFinishReason = attemptFinishReason
-                        stepConversationTitle = attemptConversationTitle
+                        stepConversationTitle = outcome.conversationTitle
                         stepSnapshot = attemptSnapshot
                         break
                     } catch (error: Throwable) {
-                        if (error is CancellationException) {
-                            withContext(NonCancellable) {
-                                previewScopeJob.cancel()
-                                previewScopeJob.join()
-                                if (!publishPreview && hasIngested) {
-                                    val retained = flushMutex.withLock {
-                                        val snap = streamChunkHandler.snapshot()
-                                        val cleaned = snap.last().withoutTemporaryImagePreviews()
-                                        if (cleaned.hasRetainableStepContent(
-                                                newPartsFrom = stepBase?.parts?.size ?: 0,
-                                                requirePersistedImages = persistGeneratedImage != null,
-                                            )
-                                        ) {
-                                            snap.replaceLast(cleaned.finishReasoning())
-                                                .withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
-                                        } else null
-                                    }
-                                    if (retained != null) {
-                                        try {
-                                            onCancelledRetainedAttempt(retained, attemptSnapshot)
-                                        } catch (publishError: Throwable) {
-                                            Log.w(TAG, "generateInternal: publishing cancelled retained snapshot failed", publishError)
-                                        }
-                                    }
-                                }
-                            }
+                        if (error is CancellationException || error is ImageGenerationFailedException) {
                             throw error
                         }
-                        previewScopeJob.cancel()
-                        previewScopeJob.join()
-                        if (error is ImageGenerationFailedException) {
-                            throw error
-                        }
-                        val effectiveError = if (error !is StreamChunkHandlingException && handlingError != null) {
-                            StreamChunkHandlingException(handlingError!!)
-                        } else {
-                            error
-                        }
+                        val failure = failureState
+                        val hasIngested = failure?.hasIngested == true
+                        val effectiveError = failure?.error ?: error
+                        val isCallbackError = failure?.isCallbackError == true
                         // 协议错误 (decoder 直接上抛, 或 handler/onUpdateMessages
-                        // 抛出的 ToolStreamProtocolException 被 collect 回调包装成
-                        // StreamChunkHandlingException): 先 unwrap 再分类。
+                        // 抛出的 ToolStreamProtocolException): 先 unwrap 再分类。
                         // 整 attempt 标记失败 —— 不重试、不发 StepFinished/GenerationEnd,
                         // 由权威消费侧按 descriptor 回滚该消息到本 attempt 开始前的
                         // baseMessage (flowOn 的在途事件可能已丢, 不能靠 emit 恢复)。
-                        // 有界 cause 链遍历: StreamChunkHandlingException 只包装一层,
-                        // 但不排除未来回调再套壳, 按链分类避免漏识别。
                         if (agy?.attempted != true && !hasIngested && freehand?.store?.rollback(effectiveError) == true) continue
                         val protocolError = generateSequence<Throwable>(effectiveError) { it.cause }
                             .take(8)
@@ -2858,17 +2646,13 @@ class GenerationLoop(
                                 baseMessage = baseMessage,
                             )
                         }
-                        if (effectiveError is StreamChunkHandlingException) {
-                            throw effectiveError.cause ?: effectiveError
+                        if (isCallbackError) {
+                            throw effectiveError
                         }
                         if (effectiveError is StreamedArgumentsFallbackException) {
                             disableStreamedToolArgumentsForStep = true
                         }
-                        val interrupted = if (hasIngested) {
-                            streamChunkHandler.snapshot()
-                                .let { snap -> snap.replaceLast(snap.last().withoutTemporaryImagePreviews()) }
-                                .withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
-                        } else null
+                        val interrupted = failure?.partialMessages
                         val shouldPublishInterrupted = interrupted != null && if (publishPreview) {
                             interrupted.last().parts.isNotEmpty() || stepBase != null
                         } else {
@@ -2892,7 +2676,6 @@ class GenerationLoop(
                                 Log.w(TAG, "generateInternal: publishing the failed attempt's tail failed", publishError)
                             }
                         }
-                        dirty = false
                         if (agy?.attempted == true) throw effectiveError
                         if (
                             awaitRateLimitRetry(
@@ -3297,8 +3080,7 @@ class GenerationLoop(
         if (!enabled || retries >= policy.maxRetries) return false
         val limited = rateLimitedStatus(error) ?: return false
         currentCoroutineContext().ensureActive()
-        val wait = (limited.retryAfterMillis ?: (policy.baseDelayMillis shl retries))
-            .coerceIn(0, policy.maxDelayMillis)
+        val wait = computeRateLimitDelayMs(policy, limited, retries)
         processingStatus.value = statusStrings.resolve(
             R.string.chat_generation_rate_limit_retrying,
             limited.statusCode,
@@ -3322,30 +3104,30 @@ class GenerationLoop(
         processingStatus: MutableStateFlow<String?>,
         enabled: Boolean,
     ): Int {
+        val policy = DEFAULT_NETWORK_RETRY_POLICY
         // 用户主动停止生成时，底层连接也可能以 IOException("canceled") 收尾；
-        // 先检查协程状态，确保取消不会被当作网络波动重新拉起。
-        currentCoroutineContext().ensureActive()
-        val retrying = enabled && error is IOException && retryCount < MAX_PROVIDER_NETWORK_RETRIES
+        // shouldRetryNetwork 先检查协程状态，确保取消不会被当作网络波动重新拉起。
+        val retrying = shouldRetryNetwork(error, retryCount, policy, enabled)
         val report = diagnostics.report(error, retrying)
         if (error is CodexProvider.FinalAnswerInterruptedException) {
             val warning = statusStrings.resolve(R.string.chat_generation_codex_interrupted)
             if (report != null) throw IllegalStateException("$warning\n${report.detail}")
             throw IllegalStateException(warning, error)
         }
-        if (!retrying) throw report?.terminalError(error) ?: error
+        if (!retrying || error !is IOException) throw report?.terminalError(error) ?: error
 
         val nextRetryCount = retryCount + 1
-        val retryDelay = INITIAL_PROVIDER_RETRY_DELAY_MS shl retryCount
+        val retryDelay = computeNetworkRetryDelayMs(policy, retryCount)
         processingStatus.value = statusStrings.resolve(
             R.string.chat_generation_network_retrying,
             report?.reason ?: getNetworkErrorMessage(error),
             nextRetryCount,
-            MAX_PROVIDER_NETWORK_RETRIES,
+            policy.maxRetries,
         )
         Log.w(
             TAG,
             "Provider connection failed, retrying in ${retryDelay}ms " +
-                    "($nextRetryCount/$MAX_PROVIDER_NETWORK_RETRIES)",
+                    "($nextRetryCount/${policy.maxRetries})",
         )
         delay(retryDelay)
         return nextRetryCount
@@ -3563,29 +3345,6 @@ private fun List<UIMessage>.replaceLast(newLast: UIMessage): List<UIMessage> {
     for (i in 0 until lastIndex) out.add(this[i])
     out.add(newLast)
     return out
-}
-
-private fun StreamChunk.hasNonEmptyDelta(): Boolean = when (this) {
-    is StreamChunk.TextDelta -> text.isNotEmpty()
-    is StreamChunk.ReasoningDelta -> text.isNotEmpty()
-    is StreamChunk.ToolCallDelta -> toolNameDelta.isNotEmpty() || inputDelta.isNotEmpty()
-    is StreamChunk.ImageDelta -> data.isNotEmpty()
-    else -> false
-}
-
-private fun StreamChunk.isImmediatePreviewBarrier(): Boolean = when (this) {
-    is StreamChunk.Reset,
-    is StreamChunk.ReasoningEnd,
-    is StreamChunk.ToolCallIdAssigned,
-    is StreamChunk.ToolCallEnd,
-    is StreamChunk.ToolCallOutput,
-    is StreamChunk.ServerToolStart,
-    is StreamChunk.ServerToolInputEnd,
-    is StreamChunk.ServerToolEnd,
-    is StreamChunk.ImageSnapshot,
-    is StreamChunk.ImageEnd -> true
-
-    else -> false
 }
 
 /** 不支持工具的模型收不到这两个工具，按普通对话处理。 */

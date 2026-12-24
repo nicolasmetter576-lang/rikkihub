@@ -11,7 +11,7 @@ import android.graphics.RectF
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import me.rerere.common.android.appTempFolder
+import me.rerere.rikkihub.utils.appTempFolder
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.local.ChartSpec
 import me.rerere.rikkihub.data.ai.tools.local.ChartStyle

@@ -102,7 +102,6 @@ class SettingsLorebooksMemoTest {
             val siliconFlowDefault = DEFAULT_PROVIDERS.first { it.name == "硅基流动" }
             val siliconFlowBefore = before.providers.first { it.id == siliconFlowDefault.id }
             assertTrue(siliconFlowBefore.builtIn)
-            assertSame(siliconFlowDefault.description, siliconFlowBefore.description)
 
             store.update { it.copy(titlePrompt = "scalar-only-change") }
             val after = store.settingsSnapshot()

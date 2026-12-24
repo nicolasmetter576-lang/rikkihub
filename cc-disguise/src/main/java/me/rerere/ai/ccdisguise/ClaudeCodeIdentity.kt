@@ -1,10 +1,9 @@
 package me.rerere.ai.ccdisguise
 
-import android.content.Context
 import java.io.File
 import kotlin.uuid.Uuid
 
-class ClaudeCodeIdentity(private val context: Context? = null) {
+class ClaudeCodeIdentity(private val identityDir: File? = null) {
     @Volatile
     private var cached: String? = null
 
@@ -19,7 +18,7 @@ class ClaudeCodeIdentity(private val context: Context? = null) {
     }
 
     private fun identityFile(): File? {
-        val dir = context?.filesDir ?: return null
+        val dir = identityDir ?: return null
         return File(File(dir, DIR_NAME), FILE_NAME)
     }
 

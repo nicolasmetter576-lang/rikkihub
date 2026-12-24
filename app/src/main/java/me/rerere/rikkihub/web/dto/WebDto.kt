@@ -227,11 +227,6 @@ data class UpdateFavoriteModelsRequest(
     val modelIds: List<String>,
 )
 
-@Serializable
-data class WebAuthTokenRequest(
-    val password: String,
-)
-
 /**
  * Validated merge-patch body for PUT /api/conversations/{id}.
  *
@@ -525,22 +520,8 @@ data class MessageSearchResultDto(
     val title: String,
     val updateAt: Long,
     val snippet: String,
-)
-
-@Serializable
-data class WebAuthTokenResponse(
-    val token: String,
-    val expiresAt: Long,
-)
-
-// ========== Error Response ==========
-
-@Serializable
-data class ErrorResponse(
-    val error: String,
-    val code: Int,
-    val errorCode: String? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER) val messageId: String? = null,
+    val matchText: String = "",
+    val matchOffset: Int = 0,
 )
 
 // ========== SSE Event DTOs ==========

@@ -283,6 +283,7 @@ internal fun ChatInput(
     mainStopVisible: Boolean = false,
     stopTarget: Any? = null,
     commandRunning: Boolean = false,
+    notesRow: @Composable () -> Unit = {},
 ) {
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -489,6 +490,7 @@ internal fun ChatInput(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                 )
             }
+            notesRow()
             if (state.messageContent.isNotEmpty()) {
                 Box(Modifier.padding(horizontal = 7.dp)) {
                     MediaFileInputRow(

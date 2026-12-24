@@ -6,6 +6,7 @@ import android.util.Log
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.context.Navigator
+import me.rerere.rikkihub.ui.context.TabletSession
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatUtil"
@@ -17,9 +18,27 @@ fun navigateToChatPage(
     initFiles: List<Uri> = emptyList(),
     nodeId: Uuid? = null,
     characterId: Uuid? = null,
+    messageId: Uuid? = null,
+    matchText: String = "",
+    matchOffset: Int = 0,
 ) {
     Log.i(TAG, "navigateToChatPage: navigate to $chatId")
-    navigator.clearAndNavigate(chatScreen(chatId, initText, initFiles, nodeId, characterId))
+    val screen = chatScreen(chatId, initText, initFiles, nodeId, characterId)
+    if (nodeId != null) {
+        navigator.openChatJump(
+            screen = screen,
+            jump = TabletSession.Jump(
+                chat = chatId,
+                node = nodeId,
+                message = messageId?.toString(),
+                matchText = matchText,
+                matchOffset = matchOffset,
+            ),
+            clearBackStack = true,
+        )
+    } else {
+        navigator.clearAndNavigate(screen)
+    }
 }
 
 /** 聊天页的路由；[characterId] 只在会话还不存在时生效（新建一个和这个角色的会话）。 */

@@ -1,6 +1,6 @@
 package me.rerere.ai.provider.providers.antigravity
 
-import android.util.Log
+import org.slf4j.LoggerFactory
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -52,7 +52,7 @@ import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import kotlin.uuid.Uuid
 
-private const val TAG = "AntigravityChatApi"
+private val logger = LoggerFactory.getLogger("AntigravityChatApi")
 
 /** OAuth token 响应（交换与刷新共用；刷新时 refresh_token 可能缺省）。 */
 data class AntigravityTokens(
@@ -311,9 +311,9 @@ class AntigravityChatApi(
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure {
                     if (request.sensitiveContent) {
-                        Log.w(TAG, "chunk dropped (${it?.javaClass?.simpleName})")
+                        logger.warn("chunk dropped (${it?.javaClass?.simpleName})")
                     } else {
-                        Log.w(TAG, "chunk dropped (${it?.message})")
+                        logger.warn("chunk dropped (${it?.message})")
                     }
                 }
             }
@@ -336,7 +336,7 @@ class AntigravityChatApi(
                         )
                         else -> e
                     }
-                    Log.e(TAG, "Failed to handle stream event (${failure.javaClass.simpleName})")
+                    logger.error("Failed to handle stream event (${failure.javaClass.simpleName})")
                     close(failure)
                     eventSource.cancel()
                 }

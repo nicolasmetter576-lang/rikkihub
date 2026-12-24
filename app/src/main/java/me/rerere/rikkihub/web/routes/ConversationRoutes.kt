@@ -317,6 +317,8 @@ fun Route.conversationRoutes(
                     title = result.title,
                     updateAt = result.updateAt.toEpochMilli(),
                     snippet = result.snippet,
+                    matchText = result.matchText,
+                    matchOffset = result.matchOffset,
                 )
             })
         }

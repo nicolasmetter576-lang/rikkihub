@@ -117,7 +117,7 @@ class CliLongTextTest {
             textStepScript("<translation-1>第一段</translation-1><terms>Ada=艾达</terms>", finishReason = "end_turn"),
             textStepScript("<translation-2>第二段</translation-2>", finishReason = "end_turn"),
         )))
-        val manager = ProviderManager(OkHttpClient(), FakeContext(temp.newFolder())).apply {
+        val manager = ProviderManager(OkHttpClient(), temp.newFolder()).apply {
             registerProvider("antigravity_cli", provider)
         }
         val settings = Settings(providers = listOf(ProviderSetting.AntigravityCli(models = listOf(model))),
@@ -157,7 +157,7 @@ class CliLongTextTest {
             textStepScript("<translation-1>前半</translation-1>", finishReason = "end_turn"),
             textStepScript("<translation-2>后半</translation-2>", finishReason = "end_turn"),
         )))
-        val manager = ProviderManager(OkHttpClient(), FakeContext(temp.newFolder())).apply {
+        val manager = ProviderManager(OkHttpClient(), temp.newFolder()).apply {
             registerProvider("antigravity_cli", provider)
         }
         val settings = Settings(providers = listOf(ProviderSetting.AntigravityCli(models = listOf(model))),
@@ -176,7 +176,7 @@ class CliLongTextTest {
                 errorAfter = me.rerere.rikkihub.data.cli.CliOutputTruncatedException(),
             ),
         )))
-        val failManager = ProviderManager(OkHttpClient(), FakeContext(temp.newFolder())).apply {
+        val failManager = ProviderManager(OkHttpClient(), temp.newFolder()).apply {
             registerProvider("antigravity_cli", alwaysTruncated)
         }
         val err = runCatching {
@@ -197,7 +197,7 @@ class CliLongTextTest {
             textStepScript("""{"text":"第二稿。"}""", finishReason = "end_turn"),
         )))
         val api = ScriptedProvider(ArrayDeque(listOf(textStepScript("""{"text":"旁白稿。"}""", finishReason = "stop"))))
-        val handler = TuiqiaoHandler(ProviderManager(OkHttpClient(), FakeContext(temp.newFolder())).apply {
+        val handler = TuiqiaoHandler(ProviderManager(OkHttpClient(), temp.newFolder()).apply {
             registerProvider("antigravity_cli", provider)
             registerProvider("openai", api)
         })

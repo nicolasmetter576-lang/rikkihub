@@ -11,8 +11,11 @@ import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,7 +41,14 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.db.fts.DEFAULT_SEARCH_LIMIT
+import me.rerere.rikkihub.data.db.fts.FTS_REBUILD_OBJECT_KEY
+import me.rerere.rikkihub.data.db.fts.FTS_REBUILD_PHASE_INCOMPLETE
+import me.rerere.rikkihub.data.db.fts.FTS_REBUILD_RECEIPT_DOMAIN
+import me.rerere.rikkihub.data.db.fts.FTS_REBUILD_RECEIPT_ID
+import me.rerere.rikkihub.data.db.fts.IndexRebuildState
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
+import me.rerere.rikkihub.data.db.fts.exceedsLegacyFtsLimit
 import me.rerere.rikkihub.data.db.fts.extractFtsText
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.db.fts.MessageSearchResult
@@ -56,7 +66,7 @@ import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
+import me.rerere.ai.ui.decodeStoredMessages
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.db.entity.ReplyTurnEntity
 import me.rerere.rikkihub.data.files.FileFolders
@@ -101,7 +111,7 @@ class ConversationRepository(
 
     private fun forgetLocalChatData(id: String) {
         val root = localChatRoot ?: return
-        for (category in listOf("configuration-results", "chat-drafts")) {
+        for (category in listOf("configuration-results", "chat-drafts", DraftHandoffStore.DIRECTORY)) {
             val folder = root.resolve(category).resolve(id)
             if (folder.exists()) me.rerere.workspace.WorkspaceSafeDelete.deleteTreeNoFollow(folder)
         }
@@ -142,9 +152,38 @@ class ConversationRepository(
         val generation: Long,
         val revision: Long,
         val replyEpoch: Long,
+        val ftsEpoch: Long,
         val nodes: Map<String, PersistedNodeSig>,
         val ftsByNode: Map<String, Map<String, PersistedFtsEntry>>?,
     )
+
+    private data class BaselineReadProbe(
+        val seq: Long,
+        val hadInFlight: Boolean,
+        val cached: PersistedConversationBaseline?,
+        val ftsEpoch: Long,
+    )
+
+    private sealed interface FtsWritePlan {
+        data class NewConversation(
+            val conversation: Conversation,
+            val expectedFtsEpoch: Long,
+        ) : FtsWritePlan
+
+        data class FullReconcile(
+            val conversation: Conversation,
+        ) : FtsWritePlan
+
+        data class Delta(
+            val conversationId: String,
+            val changedNodes: List<MessageNode>,
+            val removedNodeIds: Collection<String>,
+            val cachedFtsByNode: Map<String, Map<String, PersistedFtsEntry>>?,
+            val cachedFtsEpoch: Long,
+            val validNodeIds: Set<String>?,
+            val dirty: Boolean,
+        ) : FtsWritePlan
+    }
 
     internal val chatSends by lazy { ChatSendStore(database) }
     private val workLedger by lazy { WorkLedger(database) }
@@ -160,6 +199,7 @@ class ConversationRepository(
     }
 
     fun clearBaselines() {
+        database.ftsRebuildRuntime.bumpBaselineEpoch()
         synchronized(baselineLock) {
             val seq = ++mutationSeq
             lastGlobalClearSeq = seq
@@ -188,6 +228,9 @@ class ConversationRepository(
         nextBaseline: PersistedConversationBaseline?,
     ) {
         val inOuterTx = database.inTransaction()
+        val runtime = database.ftsRebuildRuntime
+        val currentFtsEpoch = runtime.baselineEpoch()
+        val rebuildRunning = runtime.isRunning()
         synchronized(baselineLock) {
             val remaining = (inFlightWrites[conversationId] ?: 1) - 1
             if (remaining <= 0) {
@@ -202,7 +245,15 @@ class ConversationRepository(
                 mySeq > lastGlobalClearSeq &&
                 lastWriteSeq[conversationId] == mySeq
             ) {
-                persistedBaselines[conversationId] = nextBaseline
+                val safeBaseline = if (
+                    nextBaseline.ftsByNode != null &&
+                    (rebuildRunning || nextBaseline.ftsEpoch != currentFtsEpoch)
+                ) {
+                    nextBaseline.copy(ftsByNode = null, ftsEpoch = currentFtsEpoch)
+                } else {
+                    nextBaseline
+                }
+                persistedBaselines[conversationId] = safeBaseline
             }
         }
     }
@@ -1357,11 +1408,11 @@ class ConversationRepository(
         var committed = false
         var nextBaseline: PersistedConversationBaseline? = null
         var dirtyChanges: Pair<Map<String, String>, Map<String, String>>? = null
-        var deferredIndex: (suspend () -> Map<String, Map<String, PersistedFtsEntry>>?)? = null
-        suspend fun index(write: suspend () -> Map<String, Map<String, PersistedFtsEntry>>?): Map<String, Map<String, PersistedFtsEntry>>? {
-            if (!deferSearch) return write()
-            deferredIndex = write
-            return null
+        var deferredPlan: FtsWritePlan? = null
+        suspend fun index(plan: FtsWritePlan): Pair<Map<String, Map<String, PersistedFtsEntry>>?, Long> {
+            if (!deferSearch) return executeFtsWritePlan(plan, deferred = false)
+            deferredPlan = plan
+            return null to database.ftsRebuildRuntime.baselineEpoch()
         }
         val detachedCodemodeLogs = LinkedHashSet<String>()
         try {
@@ -1483,7 +1534,12 @@ class ConversationRepository(
                             }
                         }
                         if (!dirty) previous = PersistedConversationBaseline(
-                            existing.generation, existing.revision, existing.replyEpoch, raw, previous?.ftsByNode,
+                            generation = existing.generation,
+                            revision = existing.revision,
+                            replyEpoch = existing.replyEpoch,
+                            ftsEpoch = previous?.ftsEpoch ?: database.ftsRebuildRuntime.baselineEpoch(),
+                            nodes = raw,
+                            ftsByNode = previous?.ftsByNode,
                         )
                     }
                     val entity = conversationToConversationEntity(conversation)
@@ -1550,43 +1606,56 @@ class ConversationRepository(
                     if (changed.isNotEmpty()) {
                         batch.flush()
                         dirtyChanges = signatures to changed
-                        index {
-                            messageFtsManager.indexConversationDeltaSync(
-                                conversationId, conversation.messageNodes.filter { it.id.toString() in changed },
-                                emptyList(), null,
+                        index(
+                            FtsWritePlan.Delta(
+                                conversationId = conversationId,
+                                changedNodes = conversation.messageNodes.filter { it.id.toString() in changed },
+                                removedNodeIds = emptyList(),
+                                cachedFtsByNode = null,
+                                cachedFtsEpoch = 0L,
+                                validNodeIds = null,
+                                dirty = true,
                             )
-                        }
+                        )
                     } else {
                         Log.d(TAG, "dirty conversation $conversationId: no node changes to persist")
                     }
                 } else if (existing == null) {
                     val nodes = saveMessageNodes(conversationId, conversation.messageNodes)
-                    val nextFts = index { messageFtsManager.insertNewConversationSync(conversation) }
+                    val txFtsEpoch = database.ftsRebuildRuntime.baselineEpoch()
+                    val (nextFts, usedEpoch) = index(
+                        FtsWritePlan.NewConversation(conversation, expectedFtsEpoch = txFtsEpoch)
+                    )
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
                         revision = newRevision,
                         replyEpoch = conversation.replyEpoch,
+                        ftsEpoch = usedEpoch,
                         nodes = nodes,
                         ftsByNode = nextFts,
                     )
                 } else {
                     val prevBaseline = checkNotNull(previous)
                     val delta = writeActiveNodes(conversation, prevBaseline, parked, detachedCodemodeLogs)
-                    val nextFts = index {
-                        if (undo != null || deletion != null || history is HistoryWrite.Archive) {
-                            messageFtsManager.indexConversationSync(conversation)
-                        } else messageFtsManager.indexConversationDeltaSync(
+                    val plan = if (undo != null || deletion != null || history is HistoryWrite.Archive) {
+                        FtsWritePlan.FullReconcile(conversation)
+                    } else {
+                        FtsWritePlan.Delta(
                             conversationId = conversationId,
                             changedNodes = delta.changed,
                             removedNodeIds = delta.removed,
-                            currentFtsByNode = prevBaseline.ftsByNode,
+                            cachedFtsByNode = prevBaseline.ftsByNode,
+                            cachedFtsEpoch = prevBaseline.ftsEpoch,
                             validNodeIds = if (existing.hasReplyTails || parked.isNotEmpty()) null else delta.nodes.keys,
+                            dirty = false,
                         )
                     }
+                    val (nextFts, usedEpoch) = index(plan)
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
                         revision = newRevision,
                         replyEpoch = conversation.replyEpoch,
+                        ftsEpoch = usedEpoch,
                         nodes = delta.nodes,
                         ftsByNode = nextFts,
                     )
@@ -1612,9 +1681,10 @@ class ConversationRepository(
                     }
                     forgetDeletedMessages(conversationId, deleted, retain = deletion != null)
                 }
-                if (deferredIndex != null) {
-                    if (!dirty && database.operationReceiptDao().get("agy-search:$conversationId") != null) {
-                        deferredIndex = { messageFtsManager.indexConversationSync(conversation) }
+                if (deferredPlan != null) {
+                    val priorPending = database.operationReceiptDao().get("agy-search:$conversationId")
+                    if (!dirty && priorPending != null && priorPending.domain == "AGY_SEARCH" && priorPending.phase == "PENDING") {
+                        deferredPlan = FtsWritePlan.FullReconcile(conversation)
                     }
                     markPendingIndex(conversationId, durableGeneration, newRevision)
                 }
@@ -1699,9 +1769,17 @@ class ConversationRepository(
                 val updated = if (database.inTransaction()) before - changed.keys else before + changed
                 dirtyNodeSignatures.replace(conversationId, before, updated)
             }
-            deferredIndex?.let { write ->
-                val indexed = finishPendingIndex(conversationId, "${saved.generation}:${saved.revision}", write)
-                nextBaseline = nextBaseline?.copy(ftsByNode = indexed)
+            deferredPlan?.let { plan ->
+                val indexed = finishPendingIndex(
+                    id = conversationId,
+                    expectedGeneration = saved.generation,
+                    expectedRevision = saved.revision,
+                    expectedReplyEpoch = saved.replyEpoch,
+                    plan = plan,
+                )
+                if (indexed != null) {
+                    nextBaseline = nextBaseline?.copy(ftsByNode = indexed.first, ftsEpoch = indexed.second)
+                }
             }
         } finally {
             finishBaselineWrite(conversationId, mySeq, committed, nextBaseline)
@@ -1859,6 +1937,55 @@ class ConversationRepository(
         }
     }
 
+    private suspend fun executeFtsWritePlan(
+        plan: FtsWritePlan,
+        deferred: Boolean,
+    ): Pair<Map<String, Map<String, PersistedFtsEntry>>?, Long> {
+        val runtime = database.ftsRebuildRuntime
+        val txFtsEpoch = runtime.baselineEpoch()
+        val rebuildRunning = runtime.isRunning()
+        val indexed = when (plan) {
+            is FtsWritePlan.NewConversation -> {
+                val conversationId = plan.conversation.id.toString()
+                val directInsertSafe = !rebuildRunning &&
+                    (!deferred ||
+                        (plan.expectedFtsEpoch == txFtsEpoch &&
+                            !messageFtsManager.hasAnyRowsForConversationSync(conversationId)))
+                if (directInsertSafe) {
+                    messageFtsManager.insertNewConversationSync(plan.conversation)
+                } else {
+                    messageFtsManager.indexConversationSync(plan.conversation)
+                }
+            }
+            is FtsWritePlan.FullReconcile -> {
+                messageFtsManager.indexConversationSync(plan.conversation)
+            }
+            is FtsWritePlan.Delta -> {
+                val canUseCached = !plan.dirty &&
+                    !rebuildRunning &&
+                    plan.cachedFtsByNode != null &&
+                    plan.cachedFtsEpoch == txFtsEpoch
+                messageFtsManager.indexConversationDeltaSync(
+                    conversationId = plan.conversationId,
+                    changedNodes = plan.changedNodes,
+                    removedNodeIds = plan.removedNodeIds,
+                    currentFtsByNode = if (canUseCached) plan.cachedFtsByNode else null,
+                    validNodeIds = plan.validNodeIds,
+                )
+            }
+        }
+        return (if (rebuildRunning) null else indexed) to txFtsEpoch
+    }
+
+    private fun isAgySearchReceiptCovered(afterToken: String, generation: Long, revision: Long): Boolean {
+        if (afterToken.isBlank()) return true
+        val sep = afterToken.indexOf(':')
+        if (sep <= 0 || sep == afterToken.lastIndex) return false
+        val pendingGen = afterToken.substring(0, sep).toLongOrNull() ?: return false
+        val pendingRev = afterToken.substring(sep + 1).toLongOrNull() ?: return false
+        return pendingGen < generation || (pendingGen == generation && pendingRev <= revision)
+    }
+
     private suspend fun markPendingIndex(id: String, generation: Long, revision: Long) {
         val now = System.currentTimeMillis()
         database.operationReceiptDao().upsert(OperationReceiptEntity(
@@ -1869,24 +1996,49 @@ class ConversationRepository(
 
     private suspend fun finishPendingIndex(
         id: String,
-        version: String? = null,
-        write: (suspend () -> Map<String, Map<String, PersistedFtsEntry>>?)? = null,
-    ): Map<String, Map<String, PersistedFtsEntry>>? = try {
+        expectedGeneration: Long? = null,
+        expectedRevision: Long? = null,
+        expectedReplyEpoch: Long? = null,
+        plan: FtsWritePlan? = null,
+    ): Pair<Map<String, Map<String, PersistedFtsEntry>>?, Long>? = try {
         database.withTransaction {
             val dao = database.operationReceiptDao()
             val pending = dao.get("agy-search:$id") ?: return@withTransaction null
-            if (version != null && version != pending.afterToken) return@withTransaction null
+            if (pending.domain != "AGY_SEARCH" || pending.phase != "PENDING") return@withTransaction null
+            val expectedVersion = if (expectedGeneration != null && expectedRevision != null) {
+                "$expectedGeneration:$expectedRevision"
+            } else null
+            if (expectedVersion != null && expectedVersion != pending.afterToken) return@withTransaction null
             val current = conversationDAO.getConversationById(id)
-            val result = when {
-                current == null -> null
-                write != null && version == "${current.generation}:${current.revision}" -> write()
+            if (current == null) {
+                messageFtsManager.deleteConversationSync(id)
+                dao.deleteByIds(listOf(pending.operationId))
+                return@withTransaction null
+            }
+            val result: Pair<Map<String, Map<String, PersistedFtsEntry>>?, Long> = when {
+                plan != null &&
+                    current.generation == expectedGeneration &&
+                    current.revision == expectedRevision &&
+                    (expectedReplyEpoch == null || current.replyEpoch == expectedReplyEpoch) -> {
+                    executeFtsWritePlan(plan, deferred = true)
+                }
                 else -> {
-                    val snapshot = checkNotNull(readConversation(id))
+                    val snapshot = readConversation(id, seedBaseline = false)
+                    if (snapshot == null) {
+                        messageFtsManager.deleteConversationSync(id)
+                        dao.deleteByIds(listOf(pending.operationId))
+                        return@withTransaction null
+                    }
                     if (isDirtyConversation(snapshot.id)) return@withTransaction null
-                    messageFtsManager.indexConversationSync(snapshot)
+                    val runtime = database.ftsRebuildRuntime
+                    val txFtsEpoch = runtime.baselineEpoch()
+                    val indexed = messageFtsManager.indexConversationSync(snapshot)
+                    (if (runtime.isRunning()) null else indexed) to txFtsEpoch
                 }
             }
-            dao.deleteByIds(listOf(pending.operationId))
+            if (isAgySearchReceiptCovered(pending.afterToken, current.generation, current.revision)) {
+                dao.deleteByIds(listOf(pending.operationId))
+            }
             result
         }
     } catch (cancel: CancellationException) {
@@ -2532,22 +2684,50 @@ class ConversationRepository(
 
     internal suspend fun queuedAgyRequests(before: Long) = database.operationReceiptDao().queuedAgyRequests(before)
 
+    val indexRebuild: StateFlow<IndexRebuildState>
+        get() = database.ftsRebuildRuntime.state
+
+    suspend fun loadIndexRebuildState() {
+        val runtime = database.ftsRebuildRuntime
+        val seenEpoch = synchronized(runtime.lock) {
+            if (runtime.activeRun != null) return
+            runtime.stateEpoch
+        }
+        val receipt = withContext(Dispatchers.IO) {
+            database.operationReceiptDao().get(FTS_REBUILD_RECEIPT_ID)
+        }
+        val incomplete = receipt != null &&
+            receipt.domain == FTS_REBUILD_RECEIPT_DOMAIN &&
+            receipt.phase == FTS_REBUILD_PHASE_INCOMPLETE
+        synchronized(runtime.lock) {
+            if (runtime.activeRun != null || runtime.stateEpoch != seenEpoch) return
+            val current = runtime.state.value
+            if (current.incomplete != incomplete) {
+                runtime.state.value = current.copy(incomplete = incomplete)
+            }
+        }
+    }
+
     suspend fun searchMessages(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: Uuid? = null,
         offset: Int = 0,
+        limit: Int = DEFAULT_SEARCH_LIMIT,
     ): List<MessageSearchResult> {
         for (id in database.operationReceiptDao().pendingSearchIndexes()) finishPendingIndex(id)
-        return messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) }, offset)
+        return messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) }, offset, limit)
     }
 
     /** 只在 [assistantIds] 这些助手的对话里搜索 */
     suspend fun searchMessagesOfAssistants(
-        keyword: String, assistantIds: Set<Uuid>, offset: Int = 0,
+        keyword: String,
+        assistantIds: Set<Uuid>,
+        offset: Int = 0,
+        limit: Int = DEFAULT_SEARCH_LIMIT,
     ): List<MessageSearchResult> {
         for (id in database.operationReceiptDao().pendingSearchIndexes()) finishPendingIndex(id)
-        return messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() }, offset)
+        return messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() }, offset, limit)
     }
 
     // The index covers every readable version. Model results must be rebuilt from the live selection.
@@ -2581,18 +2761,147 @@ class ConversationRepository(
     }
 
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
-        clearBaselines()
-        messageFtsManager.deleteAll()
-        val allIds = conversationDAO.getAllIds()
-        val total = allIds.size
-        allIds.forEachIndexed { index, id ->
-            database.withTransaction {
-                val conversation = readConversation(id) ?: return@withTransaction
-                if (!isDirtyConversation(conversation.id)) messageFtsManager.indexConversationSync(conversation)
+        val runtime = database.ftsRebuildRuntime
+        var myRun: CompletableDeferred<Unit>? = null
+        val existingRun = synchronized(runtime.lock) {
+            val active = runtime.activeRun
+            if (active != null) {
+                active
+            } else {
+                val created = CompletableDeferred<Unit>()
+                runtime.activeRun = created
+                runtime.stateEpoch++
+                runtime.state.value = IndexRebuildState(
+                    running = true,
+                    current = 0,
+                    total = 0,
+                    skipped = 0,
+                    incomplete = true,
+                )
+                myRun = created
+                null
             }
-            onProgress(index + 1, total)
         }
-        clearBaselines()
+        if (existingRun != null) {
+            existingRun.await()
+            return
+        }
+
+        var completed = 0
+        var total = 0
+        var skipped = 0
+        var cleanlyFinished = false
+        try {
+            clearBaselines()
+            // 先于任何索引变更写入持久化未完成标记，仅在全部完成且零跳过时清除。
+            database.withTransaction {
+                val now = System.currentTimeMillis()
+                database.operationReceiptDao().upsert(
+                    OperationReceiptEntity(
+                        operationId = FTS_REBUILD_RECEIPT_ID,
+                        domain = FTS_REBUILD_RECEIPT_DOMAIN,
+                        objectKey = FTS_REBUILD_OBJECT_KEY,
+                        phase = FTS_REBUILD_PHASE_INCOMPLETE,
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                )
+                currentCoroutineContext().ensureActive()
+            }
+            database.withTransaction {
+                messageFtsManager.repairRowIdMappingsSync()
+                runtime.bumpBaselineEpoch()
+                currentCoroutineContext().ensureActive()
+            }
+
+            val planIds = conversationDAO.getAllIds()
+            total = planIds.size
+            synchronized(runtime.lock) {
+                runtime.stateEpoch++
+                runtime.state.value = IndexRebuildState(
+                    running = true,
+                    current = 0,
+                    total = total,
+                    skipped = 0,
+                    incomplete = true,
+                )
+            }
+
+            for (id in planIds) {
+                currentCoroutineContext().ensureActive()
+                var conversationSkipped = false
+                try {
+                    database.withTransaction {
+                        val conversation = readConversation(id, seedBaseline = false)
+                        if (conversation == null) {
+                            messageFtsManager.deleteConversationSync(id)
+                            runtime.bumpBaselineEpoch()
+                        } else if (isDirtyConversation(conversation.id)) {
+                            conversationSkipped = true
+                        } else {
+                            messageFtsManager.rebuildConversationSync(conversation)
+                            runtime.bumpBaselineEpoch()
+                            val receipts = database.operationReceiptDao()
+                            val pending = receipts.get("agy-search:$id")
+                            if (pending != null &&
+                                pending.domain == "AGY_SEARCH" &&
+                                pending.phase == "PENDING" &&
+                                isAgySearchReceiptCovered(pending.afterToken, conversation.generation, conversation.revision)
+                            ) {
+                                receipts.delete(pending.operationId)
+                            }
+                        }
+                        currentCoroutineContext().ensureActive()
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    Log.w(TAG, "rebuildAllIndexes: skipped conversation $id", error)
+                    conversationSkipped = true
+                }
+                completed++
+                if (conversationSkipped) skipped++
+                synchronized(runtime.lock) {
+                    runtime.stateEpoch++
+                    runtime.state.value = IndexRebuildState(
+                        running = true,
+                        current = completed,
+                        total = total,
+                        skipped = skipped,
+                        incomplete = true,
+                    )
+                }
+                onProgress(completed, total)
+                currentCoroutineContext().ensureActive()
+            }
+
+            database.withTransaction {
+                messageFtsManager.cleanupOrphanRowsSync()
+                runtime.bumpBaselineEpoch()
+                currentCoroutineContext().ensureActive()
+                if (skipped == 0) {
+                    database.operationReceiptDao().delete(FTS_REBUILD_RECEIPT_ID)
+                }
+                currentCoroutineContext().ensureActive()
+            }
+            cleanlyFinished = (skipped == 0)
+        } finally {
+            clearBaselines()
+            synchronized(runtime.lock) {
+                runtime.stateEpoch++
+                runtime.state.value = IndexRebuildState(
+                    running = false,
+                    current = completed,
+                    total = total,
+                    skipped = skipped,
+                    incomplete = !cleanlyFinished,
+                )
+                if (runtime.activeRun === myRun) {
+                    runtime.activeRun = null
+                }
+            }
+            myRun?.complete(Unit)
+        }
     }
 
     suspend fun deleteConversationOfAssistant(assistantId: Uuid) {
@@ -2815,6 +3124,7 @@ class ConversationRepository(
                         generation = prevBaseline.generation,
                         revision = prevBaseline.revision,
                         replyEpoch = prevBaseline.replyEpoch,
+                        ftsEpoch = prevBaseline.ftsEpoch,
                         nodes = updatedNodes,
                         ftsByNode = prevBaseline.ftsByNode,
                     )
@@ -3050,30 +3360,52 @@ class ConversationRepository(
         includeDeleted: Boolean = false,
     ): Conversation? {
         val outside = !database.inTransaction()
-        val (seqBefore, hadInFlight, cached) = if (seedBaseline && outside) {
+        val runtime = database.ftsRebuildRuntime
+        val probe = if (seedBaseline && outside) {
+            val epoch = runtime.baselineEpoch()
             synchronized(baselineLock) {
-                Triple(mutationSeq, (inFlightWrites[conversationId] ?: 0) > 0, persistedBaselines[conversationId])
+                BaselineReadProbe(
+                    seq = mutationSeq,
+                    hadInFlight = (inFlightWrites[conversationId] ?: 0) > 0,
+                    cached = persistedBaselines[conversationId],
+                    ftsEpoch = epoch,
+                )
             }
         } else {
-            Triple(0L, true, null)
+            BaselineReadProbe(0L, true, null, 0L)
         }
         var next: PersistedConversationBaseline? = null
         var policies = emptyList<String>()
+        var canBackfillLegacyLong = false
+        var cachedFtsForBackfill: Map<String, Map<String, PersistedFtsEntry>>? = null
         val result = database.withTransaction {
             val entity = (if (includeDeleted) conversationDAO.getConversationByIdIncludingDeleted(conversationId)
                 else conversationDAO.getConversationById(conversationId)) ?: return@withTransaction null
-            val baseline = cached?.takeIf {
+            val baseline = probe.cached?.takeIf {
                 it.generation == entity.generation && it.revision == entity.revision && it.replyEpoch == entity.replyEpoch
             }
-            val raw = if (!hadInFlight && (baseline == null || baseline.nodes.values.any { it.messages.get() == null })) {
+            val reusableFts = baseline?.ftsByNode?.takeIf {
+                baseline.ftsEpoch == probe.ftsEpoch &&
+                    runtime.baselineEpoch() == probe.ftsEpoch &&
+                    !runtime.isRunning()
+            }
+            cachedFtsForBackfill = reusableFts
+            val raw = if (!probe.hadInFlight && (baseline == null || baseline.nodes.values.any { it.messages.get() == null })) {
                 LinkedHashMap<String, PersistedNodeSig>()
             } else null
             val nodes = loadMessageNodes(conversationId, raw)
             if (raw != null && conversationId !in dirtyConversationIds) {
                 next = PersistedConversationBaseline(
-                    entity.generation, entity.revision, entity.replyEpoch, raw, baseline?.ftsByNode,
+                    generation = entity.generation,
+                    revision = entity.revision,
+                    replyEpoch = entity.replyEpoch,
+                    ftsEpoch = probe.ftsEpoch,
+                    nodes = raw,
+                    ftsByNode = reusableFts,
                 )
             }
+            canBackfillLegacyLong = seedBaseline && outside && !includeDeleted &&
+                entity.deletedAt == null && !entity.hasReplyTails && conversationId !in dirtyConversationIds
             val chat = conversationEntityToConversation(entity, nodes)
             if (!entity.hasReplyTails) return@withTransaction chat
             val tails = messageNodeDAO.tails(conversationId)
@@ -3086,16 +3418,141 @@ class ConversationRepository(
         } ?: return null
 
         if (!database.inTransaction()) {
+            val currentFtsEpoch = runtime.baselineEpoch()
+            val rebuildRunning = runtime.isRunning()
+            val ftsBaselineStillValid = !rebuildRunning && probe.ftsEpoch == currentFtsEpoch
             next?.let { candidate ->
+                val safeCandidate = if (candidate.ftsByNode != null && !ftsBaselineStillValid) {
+                    candidate.copy(ftsByNode = null, ftsEpoch = currentFtsEpoch)
+                } else {
+                    candidate
+                }
                 synchronized(baselineLock) {
-                    if ((inFlightWrites[conversationId] ?: 0) == 0 && seqBefore >= lastGlobalClearSeq &&
-                        persistedBaselines[conversationId] === cached && (lastWriteSeq[conversationId] ?: 0L) <= seqBefore
-                    ) persistedBaselines[conversationId] = candidate
+                    if ((inFlightWrites[conversationId] ?: 0) == 0 && probe.seq >= lastGlobalClearSeq &&
+                        persistedBaselines[conversationId] === probe.cached && (lastWriteSeq[conversationId] ?: 0L) <= probe.seq
+                    ) persistedBaselines[conversationId] = safeCandidate
+                }
+            }
+            if (canBackfillLegacyLong && !rebuildRunning) {
+                val verifiedFts = if (ftsBaselineStillValid) cachedFtsForBackfill else null
+                var candidateNodes: MutableList<MessageNode>? = null
+                var candidateLongMessages: HashMap<String, Set<String>>? = null
+                for (node in result.messageNodes) {
+                    val nodeId = node.id.toString()
+                    val baselineNodeFts = verifiedFts?.get(nodeId)
+                    var longIds: HashSet<String>? = null
+                    for (message in node.messages) {
+                        if (!message.exceedsLegacyFtsLimit()) continue
+                        val messageId = message.id.toString()
+                        val alreadyTagged = baselineNodeFts?.get(messageId)?.chunks?.values?.any { it.hasChunkTag } == true
+                        if (alreadyTagged) continue
+                        if (longIds == null) longIds = HashSet()
+                        longIds.add(messageId)
+                    }
+                    if (longIds != null) {
+                        val nodesList = candidateNodes ?: mutableListOf<MessageNode>().also { candidateNodes = it }
+                        val messagesMap = candidateLongMessages ?: HashMap<String, Set<String>>().also { candidateLongMessages = it }
+                        nodesList.add(node)
+                        messagesMap[nodeId] = longIds
+                    }
+                }
+                if (candidateNodes != null && candidateLongMessages != null) {
+                    backfillLegacyLongMessageIndex(result, candidateNodes, candidateLongMessages)
                 }
             }
             for (policy in policies) ContextJournal.restoreReplyPolicy(result, policy)
         }
         return result
+    }
+
+    /**
+     * 冷读顺带补齐：仅当本次已完整加载的长消息在旧索引中停留在 10,000 UTF-16 截断边界、
+     * 且避开脏页、保留尾段、待补写与版本变更时，按节点补写分段索引。
+     */
+    private suspend fun backfillLegacyLongMessageIndex(
+        chat: Conversation,
+        candidateNodes: List<MessageNode>,
+        candidateLongMessages: Map<String, Set<String>>,
+    ) {
+        val conversationId = chat.id.toString()
+        val runtime = database.ftsRebuildRuntime
+        try {
+            val preTxFtsEpoch = runtime.baselineEpoch()
+            val targetNodeIds = withContext(Dispatchers.IO) {
+                messageFtsManager.findLegacyBoundaryNodeIds(conversationId, candidateLongMessages)
+            }
+            if (targetNodeIds.isEmpty()) return
+
+            val nodesToUpdate = candidateNodes.filter { it.id.toString() in targetNodeIds }
+            if (nodesToUpdate.isEmpty()) return
+
+            val (prevCached, mySeq) = beginBaselineWrite(conversationId)
+            var committed = false
+            var nextBaseline: PersistedConversationBaseline? = null
+            try {
+                database.withTransaction {
+                    if (runtime.isRunning() ||
+                        runtime.baselineEpoch() != preTxFtsEpoch ||
+                        conversationId in dirtyConversationIds
+                    ) return@withTransaction
+                    val current = conversationDAO.getConversationById(conversationId) ?: return@withTransaction
+                    if (current.deletedAt != null ||
+                        current.generation != chat.generation ||
+                        current.revision != chat.revision ||
+                        current.replyEpoch != chat.replyEpoch ||
+                        current.hasReplyTails
+                    ) return@withTransaction
+                    val pending = database.operationReceiptDao().get("agy-search:$conversationId")
+                    if (pending != null && pending.domain == "AGY_SEARCH" && pending.phase == "PENDING") {
+                        return@withTransaction
+                    }
+                    val txFtsEpoch = runtime.baselineEpoch()
+                    val reusableFts = prevCached?.takeIf {
+                        it.generation == chat.generation &&
+                            it.revision == chat.revision &&
+                            it.replyEpoch == chat.replyEpoch &&
+                            it.ftsEpoch == txFtsEpoch
+                    }?.ftsByNode
+                    if (reusableFts != null &&
+                        nodesToUpdate.all { node ->
+                            val nodeId = node.id.toString()
+                            val nodeFts = reusableFts[nodeId]
+                            candidateLongMessages[nodeId].orEmpty().all { msgId ->
+                                nodeFts?.get(msgId)?.chunks?.values?.any { it.hasChunkTag } == true
+                            }
+                        }
+                    ) {
+                        nextBaseline = prevCached
+                        committed = true
+                        return@withTransaction
+                    }
+                    val nextFts = messageFtsManager.indexConversationDeltaSync(
+                        conversationId = conversationId,
+                        changedNodes = nodesToUpdate,
+                        removedNodeIds = emptyList(),
+                        currentFtsByNode = reusableFts,
+                        validNodeIds = null,
+                    )
+                    if (prevCached != null &&
+                        prevCached.generation == chat.generation &&
+                        prevCached.revision == chat.revision &&
+                        prevCached.replyEpoch == chat.replyEpoch
+                    ) {
+                        nextBaseline = prevCached.copy(
+                            ftsByNode = if (runtime.isRunning()) null else nextFts,
+                            ftsEpoch = txFtsEpoch,
+                        )
+                        committed = true
+                    }
+                }
+            } finally {
+                finishBaselineWrite(conversationId, mySeq, committed, nextBaseline)
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            Log.w(TAG, "backfillLegacyLongMessageIndex skipped for $conversationId", error)
+        }
     }
 
     // The caller owns the transaction covering the parent, favourites and every page and chunk.

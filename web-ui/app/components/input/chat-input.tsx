@@ -78,6 +78,7 @@ import {
 } from "@overlay/lib/prompt-polish";
 import { formatBytes } from "@overlay/lib/storage-utils";
 import { getModelDisplayName } from "~/lib/display";
+import { hasCapability } from "~/lib/runtime-capabilities";
 import {
   cliCompactInput,
   cliPanelSection,
@@ -94,11 +95,33 @@ import type { ConversationDto, ImagePart, ImageSend, UIMessagePart, UploadedFile
 
 export { isUnsupportedWebCliInput, parseCliInput };
 
+export function shouldSubmitChatInputOnKeyDown(
+  event: {
+    key: string;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+  },
+  sendOnEnter: boolean | null,
+): boolean {
+  if (event.isComposing || event.keyCode === 229) return false;
+  if (event.key !== "Enter") return false;
+  const modSend = (event.ctrlKey || event.metaKey) && !event.altKey;
+  if (modSend) return true;
+  if (sendOnEnter == null) return false;
+  return sendOnEnter ? !event.shiftKey : event.shiftKey;
+}
+
 export interface ChatInputProps {
   quoteRef?: React.Ref<(text: string) => void>;
   insertDraftRef?: React.Ref<InsertDraft>;
   value: string;
   attachments: UIMessagePart[];
+  notes?: React.ReactNode;
+  hasNotes?: boolean;
   suggestions?: string[];
   conversation?: ConversationDto | null;
   homeCliAgentId?: string | null;
@@ -134,6 +157,7 @@ export interface ChatInputProps {
   onCompressConversation?: () => void;
   /** Opens the context-usage breakdown dialog; absent when not applicable. */
   onOpenContextBreakdown?: () => void;
+  onSendDraftToPhone?: () => void;
   /**
    * Desktop chat pane: size the toolbar by the pane's own width (container queries) instead of
    * the viewport, so a narrow resizable pane wraps the send cluster to a second row rather than
@@ -528,6 +552,8 @@ function ChatInputInner({
   insertDraftRef,
   value,
   attachments,
+  notes,
+  hasNotes = false,
   suggestions = [],
   conversation = null,
   homeCliAgentId,
@@ -560,6 +586,7 @@ function ChatInputInner({
   exportingConversation = false,
   onCompressConversation,
   onOpenContextBreakdown,
+  onSendDraftToPhone,
   adaptiveToolbar = false,
   className,
 }: ChatInputProps) {
@@ -572,6 +599,16 @@ function ChatInputInner({
     (state) => state.settings?.displaySetting.pasteLongTextThreshold ?? 1000,
   );
   const { currentAssistant, settings } = useCurrentAssistant();
+  const canSearch = hasCapability(settings, "webSearch");
+  const canMcp = hasCapability(settings, "mcp");
+  const canExtensions = hasCapability(settings, "extensions");
+  const canTavern = hasCapability(settings, "tavern");
+  const canWorkspaces = hasCapability(settings, "workspaces");
+  const canQuickMessages = hasCapability(settings, "quickMessages");
+  const canFileManager = hasCapability(settings, "fileManager");
+  const canCacheKeepAlive = hasCapability(settings, "cacheKeepAlive");
+  const canQubagu = hasCapability(settings, "qubagu");
+  const canPromptPolish = hasCapability(settings, "promptPolish");
   const sendOnEnter = sendOnEnterSetting(settings);
   const scriptOwner = conversation?.assistantId
     ? settings?.assistants.find(item => item.id === conversation.assistantId)
@@ -810,12 +847,12 @@ function ChatInputInner({
   }, [insertAtSelection]);
   React.useImperativeHandle(insertDraftRef, () => insertAtSelection, [insertAtSelection]);
 
-  const isEmpty = value.trim().length === 0 && attachments.length === 0 && !hasOtherEditText;
+  const isEmpty = value.trim().length === 0 && attachments.length === 0 && !hasNotes && !hasOtherEditText;
 
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
   const canSend = ready && !disabled && !resolvingCli && !removingPart && !isEmpty && (!planUnavailable || isEditing);
-  const hasScriptMenu = !!scriptOwner?.tavernMode;
+  const hasScriptMenu = canTavern && !!scriptOwner?.tavernMode;
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting && !(isCliSession && isEditing);
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
@@ -1153,13 +1190,22 @@ function ChatInputInner({
         else setDismissedCommand(value);
         return;
       }
-      if (event.key !== "Enter" || sendOnEnter == null) return;
-
-      // 镜像逻辑：
-      // sendOnEnter = true: Enter 发送，Shift+Enter 换行
-      // sendOnEnter = false: Shift+Enter 发送，Enter 换行
-      const shouldSend = sendOnEnter ? !event.shiftKey : event.shiftKey;
-      if (!shouldSend) return;
+      if (
+        !shouldSubmitChatInputOnKeyDown(
+          {
+            key: event.key,
+            ctrlKey: event.ctrlKey,
+            metaKey: event.metaKey,
+            altKey: event.altKey,
+            shiftKey: event.shiftKey,
+            isComposing: event.nativeEvent.isComposing,
+            keyCode: event.nativeEvent.keyCode,
+          },
+          sendOnEnter,
+        )
+      ) {
+        return;
+      }
 
       event.preventDefault();
       if (!event.repeat && canSend) void handlePrimaryAction();
@@ -1274,7 +1320,9 @@ function ChatInputInner({
   let placeholder: string;
   if (!ready) {
     placeholder = t("chat.placeholder_not_ready");
-  } else if (isCliSession) {
+  } else if (hasNotes) {
+    placeholder = t("chat.placeholder_notes");
+  } else if (isCliSession || !canCacheKeepAlive) {
     placeholder = t("chat.placeholder_ready");
   } else if (cacheWarm?.state === "scheduled" && cacheWarm.nextWarmAt != null) {
     placeholder = formatCacheWarmCountdown(cacheWarm.nextWarmAt - clockNow);
@@ -1430,6 +1478,7 @@ function ChatInputInner({
 
           {planUnavailable && <p className="text-sm text-muted-foreground">{settingsText("siwcPersonalChat")}</p>}
           {codex && <CodexNotice key={conversation?.id} controls={codex} />}
+          {notes}
           {attachments.length > 0 ? (
             <div className="flex flex-wrap gap-2 px-2 pt-1">
               {attachments.map((part, index) => {
@@ -1511,7 +1560,7 @@ function ChatInputInner({
             </div>
           ) : null}
 
-          {scriptOwner && (scriptOwner.tavernMode || conversation?.id) && (
+          {canTavern && scriptOwner && (scriptOwner.tavernMode || conversation?.id) && (
             <TavernButtons
               tavernMode={scriptOwner.tavernMode === true}
               key={scriptOwner.id+":"+(conversation?.id??draftKey??"new")+":"+(conversation?.generation??0)}
@@ -1550,21 +1599,24 @@ function ChatInputInner({
             </div>
           )}
           <div className="flex items-start gap-0.5">
-          <QuickMessageButton
-            key={`${draftKey ?? conversation?.id}:${conversation?.assistantId ?? currentAssistant?.id}`}
-            assistantId={conversation?.assistantId ?? currentAssistant?.id}
-            disabled={!canUseQuickMessage}
-            value={value}
-            inputRef={textareaRef}
-            onChange={next => {
-              onValueChange(next);
-              if (error) setError(null);
-            }}
-          />
+          {canQuickMessages ? (
+            <QuickMessageButton
+              key={`${draftKey ?? conversation?.id}:${conversation?.assistantId ?? currentAssistant?.id}`}
+              assistantId={conversation?.assistantId ?? currentAssistant?.id}
+              disabled={!canUseQuickMessage}
+              value={value}
+              inputRef={textareaRef}
+              onChange={next => {
+                onValueChange(next);
+                if (error) setError(null);
+              }}
+            />
+          ) : null}
           {/* A cancelled edit must not leave its native selection in the main draft. */}
           <Textarea
             key={isEditing ? "edit" : "draft"}
             ref={textareaRef}
+            data-desktop-composer={!isEditing ? "true" : undefined}
             value={value}
             readOnly={polishing || (isEditing && submitting)}
             onChange={event => {
@@ -1703,21 +1755,23 @@ function ChatInputInner({
                       <AppearanceIcon slot="tool/file_text" fallback={File} className="size-6" />
                       <span className="max-w-full truncate">{t("chat.upload_document")}</span>
                     </Button>
-                    <Button
-                      variant="ghost"
-                      className={MORE_TILE_CLASS}
-                      data-testid="chat-more-file-manager"
-                      disabled={!canUpload}
-                      onClick={() => {
-                        setUploadMenuOpen(false);
-                        setFileManagerOpen(true);
-                      }}
-                    >
-                      <AppearanceIcon slot="tool/file_manager" className="size-6" />
-                      <span className="max-w-full truncate">{t("chat.file_manager")}</span>
-                    </Button>
+                    {canFileManager ? (
+                      <Button
+                        variant="ghost"
+                        className={MORE_TILE_CLASS}
+                        data-testid="chat-more-file-manager"
+                        disabled={!canUpload}
+                        onClick={() => {
+                          setUploadMenuOpen(false);
+                          setFileManagerOpen(true);
+                        }}
+                      >
+                        <AppearanceIcon slot="tool/file_manager" className="size-6" />
+                        <span className="max-w-full truncate">{t("chat.file_manager")}</span>
+                      </Button>
+                    ) : null}
                     {!isCliSession ? <ReasoningPickerButton disabled={!canSwitchModel} /> : null}
-                    {!isCliSession ? (
+                    {!isCliSession && canCacheKeepAlive ? (
                       <CacheKeepAliveTile
                         disabled={!canUpload}
                         onOpenSettings={() => {
@@ -1726,27 +1780,31 @@ function ChatInputInner({
                         }}
                       />
                     ) : null}
-                    <QubaguTile
-                      disabled={!canUpload}
-                      onOpenSettings={() => {
-                        setUploadMenuOpen(false);
-                        navigate("/settings/qubagu");
-                      }}
-                    />
-                    <MoreTile
-                      icon="tool/prompt"
-                      label={t("chat.prompt_menu")}
-                      testId="chat-more-prompt"
-                      disabled={!canUpload || !currentAssistant}
-                      onClick={() => {
-                        setUploadMenuOpen(false);
-                        setPromptSwitchesOpen(true);
-                      }}
-                      onOpenSettings={() => {
-                        setUploadMenuOpen(false);
-                        navigate(`/settings/assistants/${currentAssistant?.id}`);
-                      }}
-                    />
+                    {canQubagu ? (
+                      <QubaguTile
+                        disabled={!canUpload}
+                        onOpenSettings={() => {
+                          setUploadMenuOpen(false);
+                          navigate("/settings/qubagu");
+                        }}
+                      />
+                    ) : null}
+                    {canTavern ? (
+                      <MoreTile
+                        icon="tool/prompt"
+                        label={t("chat.prompt_menu")}
+                        testId="chat-more-prompt"
+                        disabled={!canUpload || !currentAssistant}
+                        onClick={() => {
+                          setUploadMenuOpen(false);
+                          setPromptSwitchesOpen(true);
+                        }}
+                        onOpenSettings={() => {
+                          setUploadMenuOpen(false);
+                          navigate(`/settings/assistants/${currentAssistant?.id}`);
+                        }}
+                      />
+                    ) : null}
                     {hasScriptMenu && scriptOwner && (
                       <MoreTile icon="tool/prompt" label={tTavern("scripts.title")} testId="chat-more-scripts"
                         disabled={!ready || disabled} onClick={()=>{
@@ -1778,6 +1836,18 @@ function ChatInputInner({
                         }}
                       />
                     )}
+                    {onSendDraftToPhone && (
+                      <MoreTile
+                        icon="tool/draft_to_phone"
+                        label={t("handoff.send")}
+                        testId="chat-more-draft-to-phone"
+                        disabled={!ready || disabled}
+                        onClick={() => {
+                          setUploadMenuOpen(false);
+                          onSendDraftToPhone();
+                        }}
+                      />
+                    )}
                   </div>
                   {onExportConversation && (
                     <Button variant="ghost" disabled={exportingConversation} className="h-auto w-full justify-start whitespace-normal text-left"
@@ -1803,41 +1873,51 @@ function ChatInputInner({
                   )}
                 </PopoverContent>
               </Popover>
-              <FileManagerPickDialog
-                open={fileManagerOpen}
-                onOpenChange={setFileManagerOpen}
-                onPicked={(files) => void toMessageParts(files, askCompress).then(onAddParts)}
-              />
+              {canFileManager ? (
+                <FileManagerPickDialog
+                  open={fileManagerOpen}
+                  onOpenChange={setFileManagerOpen}
+                  onPicked={(files) => void toMessageParts(files, askCompress).then(onAddParts)}
+                />
+              ) : null}
               {imageSendDialog}
-              <AssistantQuickConfigDialog
-                open={promptSwitchesOpen}
-                onClose={() => setPromptSwitchesOpen(false)}
-                onOpenSettings={(assistantId) => {
-                  setPromptSwitchesOpen(false);
-                  navigate(`/settings/assistants/${assistantId}`);
-                }}
-              />
-              <SearchPickerButton codex={codex} disabled={!canSwitchModel} />
-              <McpPickerButton disabled={!canSwitchModel} />
-              <ExtensionPickerButton
-                conversationId={conversation?.id ?? null}
-                assistantId={conversation?.assistantId}
-                conversationModeInjectionIds={conversation?.modeInjectionIds}
-                conversationLorebookIds={conversation?.lorebookIds}
-                conversationDiceIds={conversation?.diceIds}
-                draftKey={draftKey}
-                isCliSession={isCliSession}
-                disabled={!ready || disabled || uploading || submitting}
-                isGenerating={isGenerating}
-              />
-              <TavernPickerButton conversationId={conversation?.id ?? null} disabled={!canSwitchModel} />
-              <WorkspacePickerButton
-                conversation={conversation}
-                disabled={conversation?.workspaceTarget
-                  ? !ready || disabled || uploading || submitting
-                  : !canSwitchModel}
-                labelClassName={adaptiveToolbar ? "@2xl/composer:inline" : undefined}
-              />
+              {canTavern ? (
+                <AssistantQuickConfigDialog
+                  open={promptSwitchesOpen}
+                  onClose={() => setPromptSwitchesOpen(false)}
+                  onOpenSettings={(assistantId) => {
+                    setPromptSwitchesOpen(false);
+                    navigate(`/settings/assistants/${assistantId}`);
+                  }}
+                />
+              ) : null}
+              {canSearch ? <SearchPickerButton codex={codex} disabled={!canSwitchModel} /> : null}
+              {canMcp ? <McpPickerButton disabled={!canSwitchModel} /> : null}
+              {canExtensions ? (
+                <ExtensionPickerButton
+                  conversationId={conversation?.id ?? null}
+                  assistantId={conversation?.assistantId}
+                  conversationModeInjectionIds={conversation?.modeInjectionIds}
+                  conversationLorebookIds={conversation?.lorebookIds}
+                  conversationDiceIds={conversation?.diceIds}
+                  draftKey={draftKey}
+                  isCliSession={isCliSession}
+                  disabled={!ready || disabled || uploading || submitting}
+                  isGenerating={isGenerating}
+                />
+              ) : null}
+              {canTavern ? (
+                <TavernPickerButton conversationId={conversation?.id ?? null} disabled={!canSwitchModel} />
+              ) : null}
+              {canWorkspaces ? (
+                <WorkspacePickerButton
+                  conversation={conversation}
+                  disabled={conversation?.workspaceTarget
+                    ? !ready || disabled || uploading || submitting
+                    : !canSwitchModel}
+                  labelClassName={adaptiveToolbar ? "@2xl/composer:inline" : undefined}
+                />
+              ) : null}
             </div>
             <div
               ref={sendClusterRef}
@@ -1860,8 +1940,8 @@ function ChatInputInner({
                 />
               ) : null}
               {pureText && <span className="text-xs text-muted-foreground">{t("cli:pureTag")}</span>}
-              <WorkspaceTerminalButton disabled={!ready || disabled} />
-              {((settings?.promptPolish?.enabled ?? true) || polishState.phase === "running") ? (
+              {canWorkspaces ? <WorkspaceTerminalButton disabled={!ready || disabled} /> : null}
+              {canPromptPolish && ((settings?.promptPolish?.enabled ?? true) || polishState.phase === "running") ? (
                 <Button
                   type="button"
                   data-testid="chat-polish-button"

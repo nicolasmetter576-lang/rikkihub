@@ -163,6 +163,7 @@
     "searching": "Searching...",
     "type_to_start": "Type keywords to start searching",
     "no_results": "No matching messages found",
+    "no_results_scope": "Searches indexed content only. Rebuild the index in the phone app to include older long messages.",
     "unnamed_conversation": "Untitled conversation",
     "scope_current_assistant": "Current assistant",
     "scope_all_assistants": "All assistants",

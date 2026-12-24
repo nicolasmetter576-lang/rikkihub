@@ -102,10 +102,21 @@ class Navigator(private val backStack: MutableList<NavKey>) {
         }
     }
 
-    internal fun result(id: Uuid, node: Uuid? = null, message: String? = null) {
+    internal fun result(
+        id: Uuid,
+        node: Uuid? = null,
+        message: String? = null,
+        matchText: String = "",
+        matchOffset: Int = 0,
+    ) {
         val host = tablet
+        val jump = node?.let { TabletSession.Jump(id, it, message, matchText, matchOffset) }
         if (host?.enabled != true) {
-            clearAndNavigate(chatScreen(id, nodeId = node))
+            if (jump != null) {
+                openChatJump(chatScreen(id, nodeId = node), jump, clearBackStack = true)
+            } else {
+                clearAndNavigate(chatScreen(id, nodeId = node))
+            }
             return
         }
         val target = chatScreen(id)
@@ -121,17 +132,44 @@ class Navigator(private val backStack: MutableList<NavKey>) {
                 if (previous >= 0) host.session.movedChat = entry
                 backStack.add(entry)
             }
-            host.session.jump = node?.let { TabletSession.Jump(id, it, message) }
+            host.session.jump = jump
             host.showChat()
+        }
+    }
+
+    internal fun openChatJump(
+        screen: Screen.Chat,
+        jump: TabletSession.Jump,
+        clearBackStack: Boolean,
+    ) {
+        val host = tablet
+        if (clearBackStack && (backStack.lastOrNull() as? Screen.Chat)?.id == screen.id) {
+            change(screen) {
+                settingSearch = null
+                while (backStack.size > 1) backStack.removeAt(0)
+                host?.closeDrawer?.invoke()
+                host?.session?.jump = jump
+                host?.showChat()
+            }
+            return
+        }
+        change(screen) {
+            if (clearBackStack) {
+                replace(screen, jump)
+            } else {
+                push(screen, NavigateOptionsBuilder())
+                host?.session?.jump = jump
+            }
+            host?.showChat()
         }
     }
 
     fun clearAndNavigate(screen: Screen) = change(screen) { replace(screen) }
 
-    internal fun replace(screen: Screen) {
+    internal fun replace(screen: Screen, jump: TabletSession.Jump? = null) {
         settingSearch = null
         tablet?.session?.movedChat = null
-        tablet?.session?.jump = null
+        tablet?.session?.jump = jump
         backStack.clear()
         backStack.add(screen)
     }

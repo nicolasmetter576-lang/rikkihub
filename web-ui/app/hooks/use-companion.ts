@@ -4,8 +4,9 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { v4 as uuidv4, v5 as uuidv5 } from "uuid";
 import { useCollaboration, type CollaborationMode } from "~/hooks/use-collaboration";
+import { hasLoadedCapability } from "~/lib/runtime-capabilities";
 import api, { ApiError } from "~/services/api";
-import { useChatInputStore } from "~/stores";
+import { useChatInputStore, useSettingsStore } from "~/stores";
 import type { CompressStateDto, UploadFilesResponseDto } from "~/types";
 
 
@@ -200,16 +201,17 @@ interface CompanionCommand {
 export function useCompanion(id: string | undefined, anchor?: string, generating = false, mainKey = id) {
   const { t } = useTranslation("page");
   const cache = useQueryClient();
-  const collaboration = useCollaboration("conversations", id);
+  const companionEnabled = useSettingsStore((state) => hasLoadedCapability(state.settings, "companion"));
+  const collaboration = useCollaboration("conversations", companionEnabled ? id : undefined);
   const [opened, setOpened] = React.useState<string>();
   const [materialTarget, setMaterialTarget] = React.useState<string>();
-  const open = !!id && opened === id;
+  const open = companionEnabled && !!id && opened === id;
   const path = `conversations/${id}/companion`;
   const query = useQuery({
     queryKey: ["companion", id, collaboration.data?.effective, collaboration.data?.boardId, open],
     queryFn: ({ signal }) => api.get<CompanionSnapshot>(open ? `${path}?previews=true` : `${path}?summary=true`, { signal }),
     gcTime: open ? 0 : undefined,
-    enabled: !!id && !!collaboration.data,
+    enabled: companionEnabled && !!id && !!collaboration.data,
     refetchInterval: ({ state }) => {
       if (state.data?.running || state.data?.compressing || state.data?.approvals?.length || generating) return 1200;
       if (open || state.data?.inbox.length) return 3000;
@@ -223,10 +225,10 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
   React.useEffect(() => {
     const previous = previousTurn.current;
     previousTurn.current = { id, anchor, generating };
-    if (id && collaboration.data && previous.id === id && (anchor !== previous.anchor || generating !== previous.generating)) {
+    if (companionEnabled && id && collaboration.data && previous.id === id && (anchor !== previous.anchor || generating !== previous.generating)) {
       void refresh();
     }
-  }, [id, anchor, generating, refresh, collaboration.data]);
+  }, [companionEnabled, id, anchor, generating, refresh, collaboration.data]);
   const data = query.data;
   const reportsByAnchor = React.useMemo(() => {
     const groups = new Map<string, CompanionReport[]>();

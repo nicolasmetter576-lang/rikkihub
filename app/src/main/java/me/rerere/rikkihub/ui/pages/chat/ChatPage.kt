@@ -245,6 +245,10 @@ import me.rerere.rikkihub.ui.pages.chat.board.rememberChatBoard
 import me.rerere.rikkihub.ui.context.Navigator
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.ui.hooks.LocalInsertionDraft
+import me.rerere.rikkihub.ui.hooks.ReplyNote
+import me.rerere.rikkihub.ui.components.richtext.LocalSelectionActions
+import me.rerere.rikkihub.ui.components.richtext.SelectedText
+import me.rerere.rikkihub.ui.components.richtext.SelectionActions
 import me.rerere.rikkihub.ui.hooks.EditStateContent
 import me.rerere.rikkihub.ui.hooks.useEditState
 import me.rerere.rikkihub.utils.base64Decode
@@ -470,14 +474,27 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val reading = remember(chatListState, draft, mainAnchor) { ChatReadingPosition(chatListState) }
     val pathNodes by key(mainAnchor) { rememberUpdatedState(conversation.messageNodes) }
     val jump = draftHost?.session?.jump?.takeIf { it.chat == id }
+    var skipSavedRestoreAnchor by remember(chatListState, draft) { mutableStateOf<String?>(null) }
     LaunchedEffect(jump, nodeId, conversation.messageNodes.size, mainAnchor) {
         val nodes = conversation.messageNodes
         if (jump != null) {
             reading.cancel()
+            skipSavedRestoreAnchor = mainAnchor
             val index = nodes.indexOfFirst {
                 it.id == jump.node && (jump.message == null || it.currentMessage.id.toString() == jump.message)
             }
-            if (index >= 0) chatListState.scrollToItem(index) else draftHost.message(R.string.tablet_missing_message)
+            if (index >= 0) {
+                chatListState.scrollToItem(index)
+                reading.requestSearchLocate(
+                    nodeId = jump.node,
+                    messageId = nodes[index].currentMessage.id,
+                    matchText = jump.matchText,
+                    matchOffset = jump.matchOffset,
+                )
+            } else {
+                reading.clearSearchLocate()
+                draftHost.message(R.string.tablet_missing_message)
+            }
             if (draftHost.session.jump === jump) draftHost.session.jump = null
             vm.chatListInitialized = true
         } else if (!vm.chatListInitialized && nodes.isNotEmpty()) {
@@ -493,7 +510,11 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         val anchor = draft.anchors[mainAnchor]
         val position = draft.positions[mainAnchor]
         val nodes = conversation.messageNodes
-        if (jump == null && (nodeId == null || vm.chatListInitialized) && nodes.isNotEmpty()) {
+        val suppressSavedRestore = jump != null || reading.pendingSearchLocate != null || skipSavedRestoreAnchor == mainAnchor
+        if (skipSavedRestoreAnchor == mainAnchor && jump == null && reading.pendingSearchLocate == null) {
+            skipSavedRestoreAnchor = null
+        }
+        if (!suppressSavedRestore && (nodeId == null || vm.chatListInitialized) && nodes.isNotEmpty()) {
             val index = position?.let { saved ->
                 nodes.indexOfFirst { it.id == saved.node && it.currentMessage.id == saved.message }
                     .takeIf { it >= 0 } ?: nodes.indexOfFirst { it.id == saved.node }
@@ -524,6 +545,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                 draft.savePosition(mainAnchor, index, reading.saved(current))
                 drafts.save(vm.conversation.value, draft)
             }
+            skipSavedRestoreAnchor = null
             reading.cancel()
         }
     }
@@ -807,6 +829,14 @@ private fun ChatPageContent(
     var focusInboxItem by remember(conversation.id) { mutableStateOf<String?>(null) }
     val recipient = if (showCompanion && library != null) route.identity else null
     val draft = vm.draft
+    val replies = remember(draft.main, chatListState) {
+        ReplySelection(draft.main, chatListState) { index, offset ->
+            readingPosition?.cancel()
+            chatListState.requestScrollToItem(index, offset)
+        }
+    }
+    replies.Effects()
+    SideEffect { draft.main.acceptsCommands = conversation.cliSession != null }
     val materialDraft = draft.material
     var stewardViewActive by rememberSaveable(conversation.id.toString(), inputState) { mutableStateOf(vm.showingCompanion) }
     SideEffect { vm.showingCompanion = stewardViewActive }
@@ -816,6 +846,7 @@ private fun ChatPageContent(
         }
     }
     BackHandler(enabled = stewardViewActive && LocalTablet.current?.chatVisible != false) { stewardViewActive = false }
+    BackHandler(enabled = replies.card != null && LocalTablet.current?.chatVisible != false) { replies.close() }
     val stewardHistory = if (stewardViewActive) androidx.compose.runtime.key(conversation.id) {
         remember(boardSteward, conversation.id) {
             boardSteward.observeMessages(conversation.id).map { StewardHistory(it) }
@@ -991,7 +1022,7 @@ private fun ChatPageContent(
                 if (host?.activeChatId == chat) {
                     host.session.jump = me.rerere.rikkihub.ui.context.TabletSession.Jump(chat, node, message.toString())
                     host.showChat()
-                } else navigateToChatPage(navController, chat, nodeId = node)
+                } else navigateToChatPage(navController, chat, nodeId = node, messageId = message)
             },
             onInsertMainDraft = { targetId, text ->
                 Uuid.parseOrNull(targetId)?.let { vm.drafts.insertIntoMainDraft(it, text) } == true
@@ -1244,6 +1275,14 @@ private fun ChatPageContent(
     }
     var previewMode by rememberSaveable { mutableStateOf(false) }
     if (previewMode || stewardViewActive) SideEffect { readingPosition?.cancel() }
+    val pendingLocate = readingPosition?.pendingSearchLocate
+    LaunchedEffect(pendingLocate) {
+        if (pendingLocate != null) {
+            if (stewardViewActive) stewardViewActive = false
+            if (previewMode) previewMode = false
+            if (previewRequest != null) onPreviewFile(null)
+        }
+    }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
     var readingSample by remember(conversation.id, conversation.assistantId, stewardViewActive) { mutableStateOf<String?>(null) }
@@ -1521,6 +1560,7 @@ private fun ChatPageContent(
         val target = conversation.id
         val originalText = inputState.textContent.text.toString()
         val originalParts = inputState.messageContent
+        val originalNotes = inputState.notes
         routing = true
         scope.launch {
             try {
@@ -1577,6 +1617,7 @@ private fun ChatPageContent(
                     if (!vm.handleMessageSend(main, answer, expectedWorkspace = workspaceTarget, binding = binding)) return@launch
                     val sent = originalParts.filterNot { part -> direct.any { it === part } }
                     inputState.messageContent = inputState.messageContent.filterNot { part -> sent.any { it === part } }
+                    inputState.notes = inputState.notes - originalNotes.toSet()
                     if (inputState.textContent.text.toString() == originalText && inputState.messageContent.isEmpty()) {
                         inputState.clearInput()
                     } else if (originalText.isNotEmpty() && inputState.textContent.text.startsWith(originalText)) {
@@ -1876,7 +1917,7 @@ private fun ChatPageContent(
 
     val inputHost = LocalTablet.current
     var composerFocused by remember(inputState, stewardViewActive) { mutableStateOf(false) }
-    if (!previewMode && !stewardViewActive &&
+    if (!previewMode && !stewardViewActive && !replies.ownsKeyboard &&
         (inputHost?.enabled != true || inputHost.chatVisible && inputHost.activeChatId == conversation.id && composerFocused)
     ) {
         ImeLazyListAutoScroller(chatListState)
@@ -1997,6 +2038,26 @@ private fun ChatPageContent(
                 activeInput.insertQuote(text, cliQuote, source)
             if (!inserted) toaster.show(context.getString(R.string.tablet_wait), type = ToastType.Info)
             inserted
+        }
+    }
+    val annotateReply: ((SelectedText) -> Unit)? = remember(replies, inputState) {
+        if (inputState !== replies.input) null else { selected ->
+            replies.annotate(selected, latestConversation.messageNodes.indexOfFirst { it.currentMessage.id == selected.message })
+        }
+    }
+    val selectionActions = remember(replies, annotateReply) {
+        SelectionActions(marks = { replies.marks(it) }, translate = replies::translate, annotate = annotateReply)
+    }
+    val locateReply: (ReplyNote) -> Unit = { note ->
+        val index = conversation.messageNodes.indexOfFirst { it.currentMessage.id == note.message }
+        if (index < 0) toaster.show(context.getString(R.string.reply_note_source_gone), type = ToastType.Info)
+        else {
+            requestMainItem(index)
+            scope.launch {
+                replies.located = note
+                delay(1500.milliseconds)
+                if (replies.located === note) replies.located = null
+            }
         }
     }
     val destination = draft.main
@@ -2368,11 +2429,12 @@ private fun ChatPageContent(
                             WorkspaceDraftStatus(vm, draft, workspaceTarget, allWorkspaces)
                             WithdrawnDrafts(draft) { vm.drafts.save(conversation, draft) }
                         }
+                        IncomingDrafts(vm, draft, conversation)
                         if (inputState === draft.activeInput) EditRecovery(
                             draft, conversation, onCopy = boardCopy, onDelete = handleDelete, saveVersion = { submitEdit(it) },
                         )
                         TavernScriptControls(assistant, conversation, inputState)
-                        ChatInput(
+                        if (replies.card != null && inputState === replies.input) ReplyCardDock(replies, annotateReply) else ChatInput(
                             currentCliEffort = effort,
                             pureText = pureText,
                             onInputFocusChanged = { composerFocused = it },
@@ -2383,7 +2445,8 @@ private fun ChatPageContent(
                             materialTarget = materialRecipient?.key,
                             materialRecipient = materialRecipient?.title,
                             materialBusy = routing,
-                            placeholderText = cacheWarmPlaceholder,
+                            placeholderText = if (inputState.notes.isEmpty()) cacheWarmPlaceholder else stringResource(R.string.reply_notes_continue),
+                            notesRow = { if (inputState === replies.input) ReplyNotesRow(replies, locateReply) },
                             onStartVoiceMode = onStartVoiceMode,
                             voiceState = voiceState,
                             onStopVoiceMode = vm.voiceSession::stop,
@@ -2564,6 +2627,7 @@ private fun ChatPageContent(
                             onChatAreaChange(Rect(origin.x, origin.y + top, origin.x + coords.size.width, origin.y + bottom))
                         }
                     }
+                    .then(replies.dismissOnTap())
                     .boardDoubleTap(enabled = !previewMode && previewRequest == null) {
                         when {
                             !board.viewLoaded -> toaster.show(context.getString(R.string.board_reading))
@@ -2612,6 +2676,7 @@ private fun ChatPageContent(
                 )
                 CompositionLocalProvider(
                     LocalInsertionDraft provides activeInput,
+                    LocalSelectionActions provides selectionActions.takeUnless { stewardViewActive },
                     LocalWorkspaceImages provides chatWorkspaceImages,
                     LocalUriHandler provides chatUriHandler,
                 ) {
@@ -2879,6 +2944,7 @@ private fun ChatPageContent(
                     if (!materialDraft.hasContent()) materialDraft.destination = materialRecipient
                     materialDraft.visible = true
                 }) else null,
+                onSendDraftToWeb = if (stewardViewActive) null else rememberSendDraftToWeb(vm, draft, conversation),
                 setting = setting,
                 conversation = conversation,
                 assistant = assistant,
@@ -3453,6 +3519,7 @@ private fun ChatFilesPickerSheet(
     isStewardView: Boolean = false,
     onOpenBoard: (() -> Unit)? = null,
     onSendMaterial: (() -> Unit)? = null,
+    onSendDraftToWeb: (() -> Unit)? = null,
     boardLoaded: Boolean = true,
     hasBoard: Boolean = false,
 ) {
@@ -3516,6 +3583,7 @@ private fun ChatFilesPickerSheet(
             meter = meter,
             isStewardView = isStewardView,
             onSendMaterial = onSendMaterial?.let { callback -> { onDismiss(); callback() } },
+            onSendDraftToWeb = onSendDraftToWeb?.let { callback -> { onDismiss(); callback() } },
             onOpenBoard = onOpenBoard?.let { callback ->
                 {
                     onDismiss()

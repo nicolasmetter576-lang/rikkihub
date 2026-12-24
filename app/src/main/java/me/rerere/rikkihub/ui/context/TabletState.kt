@@ -82,7 +82,13 @@ internal class TabletSession(app: Application) : AndroidViewModel(app) {
         private set
     fun position(file: MaterialPage.File) =
         positions.getOrPut(materialOwner to file) { WorkspaceEditorPosition() }
-    class Jump(val chat: Uuid, val node: Uuid, val message: String?)
+    class Jump(
+        val chat: Uuid,
+        val node: Uuid,
+        val message: String? = null,
+        val matchText: String = "",
+        val matchOffset: Int = 0,
+    )
     var jump by mutableStateOf<Jump?>(null)
     var movedChat: Screen.Chat? = null
     val locations = mutableMapOf<Uuid, Pair<String, Int>>()

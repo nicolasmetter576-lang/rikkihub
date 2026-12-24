@@ -24,7 +24,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.WorkspaceToolIdentity
 import me.rerere.ai.ui.toMetadata
 import me.rerere.rikkihub.data.datastore.SettingsStore
-import me.rerere.rikkihub.data.datastore.withImageSend
+import me.rerere.ai.util.withImageSend
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FilesManager

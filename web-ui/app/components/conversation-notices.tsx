@@ -7,7 +7,9 @@ import { compressErrorKey } from "~/components/compress-dialog";
 import { Button } from "~/components/ui/button";
 import type { ConversationSizeInfo } from "~/lib/conversation-size";
 import { workspaceErrorText } from "~/lib/error";
+import { isDesktopHost } from "~/lib/runtime-capabilities";
 import { cn } from "~/lib/utils";
+import { useSettingsStore } from "~/stores";
 import type { CompressStateDto, ConversationErrorDto } from "~/types";
 
 interface ConversationNoticesProps {
@@ -22,7 +24,7 @@ interface ConversationNoticesProps {
   isCliSession?: boolean;
   cancelling: boolean;
   onCancelCompression: () => void;
-  onOpenCompress: () => void;
+  onOpenCompress?: () => void;
   onDismissFailure: () => void;
   onDismissGenerationError?: (errorId: string) => void;
   onCompressAndRetry?: () => void;
@@ -88,6 +90,7 @@ export function ConversationNotices({
   onOpenReview,
 }: ConversationNoticesProps) {
   const { t } = useTranslation("page");
+  const isDesktop = useSettingsStore((state) => isDesktopHost(state.settings));
   const running = compressState?.status === "running";
   const awaitingReview = compressState?.status === "awaiting_review";
 
@@ -129,7 +132,9 @@ export function ConversationNotices({
           >
             {title ? <div className="font-medium">{title}</div> : null}
             <div className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words text-xs text-muted-foreground">
-              {workspaceErrorText(err.message, err.errorCode)}
+              {isDesktop && err.errorCode === "HISTORY_REPLY_PENDING_SAVE"
+                ? t("conversations.desktop.reply_pending_save")
+                : workspaceErrorText(err.message, err.errorCode)}
             </div>
           </Notice>
         );
@@ -248,9 +253,11 @@ export function ConversationNotices({
           icon={<AlertTriangle className="size-4" />}
           actions={
             <>
-              <Button type="button" size="sm" variant="ghost" onClick={onOpenCompress}>
-                {t("conversations.compress.menu")}
-              </Button>
+              {onOpenCompress ? (
+                <Button type="button" size="sm" variant="ghost" onClick={onOpenCompress}>
+                  {t("conversations.compress.menu")}
+                </Button>
+              ) : null}
               <Button type="button" size="sm" variant="ghost" onClick={onNewConversation}>
                 {t("conversations.size_warning.new_conversation")}
               </Button>

@@ -107,7 +107,7 @@ class VertexStreamedArgumentsFallbackLoopTest {
             val settings = Settings(
                 providers = listOf(ProviderSetting.Google(vertexAI = true, apiKey = "test", models = listOf(model))),
             )
-            val manager = ProviderManager(client, context).apply { registerProvider("google", GoogleProvider(client)) }
+            val manager = ProviderManager(client, context.cacheDir, context.filesDir).apply { registerProvider("google", GoogleProvider(client)) }
             val loop = GenerationLoop(context, manager, JsonInstant).apply {
                 statusStrings = StatusStringResolver { resId, _ ->
                     if (resId == R.string.chat_generation_network_retrying) aWaitingToRetry.complete(Unit)

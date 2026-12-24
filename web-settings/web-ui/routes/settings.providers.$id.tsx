@@ -42,6 +42,7 @@ import {
 } from "@overlay/lib/provider-credentials";
 import { parseProviderHeaders, providerHeadersDraft, providerHeadersPayload } from "@overlay/lib/provider-headers";
 import { getDisplayName, getModelDisplayName } from "~/lib/display";
+import { hasCapability, hasLoadedCapability } from "~/lib/runtime-capabilities";
 import {
   applyModelCapabilities,
   BUILTIN_TOOL_TYPES,
@@ -298,9 +299,11 @@ function ProviderDetail({ id }: { id?: string }) {
   const modelOption = (value: string) => t(`providers.model_options.${value}`, { defaultValue: value });
   const location = useLocation();
   const navigate = useNavigate();
-  const storeProvider = useSettingsStore((state) =>
-    state.settings?.providers.find((item) => item.id === id),
-  );
+  const settings = useSettingsStore((state) => state.settings);
+  const hasSpendLimit = hasCapability(settings, "spendLimit");
+  const hasModelsDev = hasCapability(settings, "modelsDev");
+  const modelsDevEnabled = hasLoadedCapability(settings, "modelsDev");
+  const storeProvider = settings?.providers.find((item) => item.id === id);
   const locationProvider = (location.state as { provider?: ProviderProfile } | null)?.provider;
   const provider = storeProvider ?? (locationProvider?.id === id ? locationProvider : undefined);
   const [savedConfig, setDraft] = React.useState<ProviderDraft | null>(null);
@@ -331,7 +334,7 @@ function ProviderDetail({ id }: { id?: string }) {
   const modelsDev = useQuery({
     queryKey: modelsDevKey,
     queryFn: ({ signal }) => api.get<ModelsDevStatus>(modelsDevPath, { signal, retry: 0 }),
-    enabled: !!provider && provider.type !== "antigravity_cli" && !updateModelsDev.isPending,
+    enabled: modelsDevEnabled && !!provider && provider.type !== "antigravity_cli" && !updateModelsDev.isPending,
     retry: false,
     staleTime: 5_000,
     refetchOnWindowFocus: "always",
@@ -399,7 +402,7 @@ function ProviderDetail({ id }: { id?: string }) {
       }
     : null;
   const builtinLocked = isBuiltInProvider(provider.id);
-  const modelsDevPanel = (
+  const modelsDevPanel = hasModelsDev ? (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2">
       <div className="space-y-1 text-xs text-muted-foreground" role="status">
         <p className="font-medium text-foreground">{t("providers.models_dev.title")}</p>
@@ -430,7 +433,7 @@ function ProviderDetail({ id }: { id?: string }) {
         {t(refreshing ? "providers.models_dev.updating" : "providers.models_dev.check")}
       </Button>
     </div>
-  );
+  ) : null;
 
   const updateDraft = (patch: ConnectionChanges) => {
     setConnectionEdit(current => {
@@ -817,7 +820,7 @@ function ProviderDetail({ id }: { id?: string }) {
           />
         </details>}
       </div>
-      <ProviderSpendLimit key={provider.id} providerId={provider.id} />
+      {hasSpendLimit ? <ProviderSpendLimit key={provider.id} providerId={provider.id} /> : null}
 
       <ProviderModelCatalog
         provider={provider} models={draft.models} dirty={dirty} revision={revision}

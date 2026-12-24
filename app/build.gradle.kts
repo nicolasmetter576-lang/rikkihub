@@ -86,8 +86,8 @@ android {
         applicationId = if (coexist) "me.rerere.rikkihub.subagent" else "me.rerere.rikkihub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 387
-        versionName = "2.153.0"
+        versionCode = 388
+        versionName = "2.154.0"
 
         // 各变体应用名：共存包 RikkiTomo / 发布包 RikkiRana / debug RikkiUmi
         manifestPlaceholders["appName"] = "Rikkihub"
@@ -467,6 +467,9 @@ dependencies {
 
     // sqlite-android (requery SQLite for Android)
     implementation(libs.sqlite.android)
+
+    // quickjs (explicit Android AAR dependency for libquickjs.so packaging)
+    implementation(libs.quickjs)
 
     // modules
     implementation(project(":ai"))

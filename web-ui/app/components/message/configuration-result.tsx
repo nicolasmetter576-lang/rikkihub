@@ -5,7 +5,9 @@ import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
 import { extractErrorMessage } from "~/lib/error";
+import { hasLoadedCapability } from "~/lib/runtime-capabilities";
 import api from "~/services/api";
+import { useSettingsStore } from "~/stores";
 import type { UIMessagePart } from "~/types";
 import { EVENT_CONFIGURATION_RESULTS, subscribeToEvent } from "~/services/events";
 
@@ -30,19 +32,22 @@ const resultsKey = (id: string | null) => ["configuration-results", id] as const
 
 export function useConfigurationResults(id: string | null) {
   const client = useQueryClient();
+  const enabled = useSettingsStore((state) =>
+    hasLoadedCapability(state.settings, "configurationResults"),
+  );
   const { data } = useQuery({
     queryKey: resultsKey(id),
     queryFn: ({ signal }) => api.get<ConfigurationResult[]>(`conversations/${id}/configuration-results`, { signal }),
-    enabled: !!id,
+    enabled: enabled && !!id,
     gcTime: 0,
   });
   React.useEffect(() => {
-    if (!id) return;
+    if (!id || !enabled) return;
     return subscribeToEvent(EVENT_CONFIGURATION_RESULTS, () => {
       const queryKey = resultsKey(id);
       void client.cancelQueries({ queryKey }).then(() => client.invalidateQueries({ queryKey }));
     });
-  }, [client, id]);
+  }, [client, enabled, id]);
   return React.useMemo(() => data && new Map(data.map((result) => [result.messageId, result])), [data]);
 }
 

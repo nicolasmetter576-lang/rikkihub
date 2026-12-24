@@ -41,7 +41,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     private var insertUndos by mutableStateOf<List<DraftInsertUndo>>(emptyList())
     private var lastTrackedText by mutableStateOf("")
     internal val canUndoDraftInsert: Boolean get() = !isEditing() && insertUndos.isNotEmpty()
-    internal val containsQuote get() = quoteInserted && DRAFT_QUOTE_PREFIX in textContent.text
+    internal val containsQuote get() = notes.isNotEmpty() && !holdsNotes || quoteInserted && DRAFT_QUOTE_PREFIX in textContent.text
     private var attachments by mutableStateOf(listOf<UIMessagePart>())
     private var materialTargets by mutableStateOf(emptyMap<String, String>())
     var messageContent: List<UIMessagePart>
@@ -65,6 +65,12 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     val directAttachments: List<UIMessagePart> get() = messageContent.filter { materialTarget(it) != null }
     var editingMessage by mutableStateOf<Uuid?>(null)
 
+    /** 读回复时写下的批注，和输入框里的文字一起发送。 */
+    internal var notes by mutableStateOf<List<ReplyNote>>(emptyList())
+    /** 命令行对话里 `/` 和 `!` 开头的是命令，要单独发送，批注留到下一条。 */
+    internal var acceptsCommands by mutableStateOf(false)
+    private val holdsNotes get() = isEditing() || acceptsCommands && CliInput.hasCommandHead(textContent.text.toString())
+
     @OptIn(ExperimentalSerializationApi::class)
     @Serializable
     internal data class Draft(
@@ -77,6 +83,8 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         val pendingMaterial: Pair<String, String>? = null,
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         val insertUndos: List<DraftInsertUndo> = emptyList(),
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val notes: List<ReplyNote> = emptyList(),
     )
 
     private var pendingMaterial by mutableStateOf<Pair<String, String>?>(null)
@@ -92,11 +100,18 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     }
 
     internal fun draftValue(): Draft? {
-        if (isEditing() || textContent.text.isEmpty() && attachments.isEmpty() && pendingMaterial == null) return null
+        if (isEditing() || textContent.text.isEmpty() && attachments.isEmpty() && pendingMaterial == null && notes.isEmpty()) return null
         val currentText = textContent.text.toString()
         val selection = textContent.selection
         return Draft(currentText, selection.start, selection.end, containsQuote, attachments, materialTargets, pendingMaterial,
-            insertUndosFor(currentText))
+            insertUndosFor(currentText), notes)
+    }
+
+    /** 随 [contents] 一起交出去的草稿，撤回时用来还原。不一致时为 null。 */
+    internal fun submittedDraft(contents: List<UIMessagePart>): Draft? {
+        val draft = draftValue() ?: return null
+        return if (notes.isEmpty() || holdsNotes) draft.copy(notes = emptyList())
+        else draft.takeIf { getContents() == contents }
     }
 
     internal fun restoreDraft(draft: Draft) {
@@ -107,6 +122,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         attachments = draft.attachments
         materialTargets = draft.targets
         pendingMaterial = draft.pendingMaterial
+        notes = draft.notes
     }
 
     internal fun recoverWithdrawn(draft: Draft) {
@@ -119,6 +135,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         }
         quoteInserted = quoteInserted || draft.quoted
         attachments = attachments + draft.attachments.filterNot { it in attachments }
+        notes = notes + draft.notes.filter { recovered -> notes.none { it.id == recovered.id } }
     }
 
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
@@ -129,6 +146,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     private var editingAttachmentUrls: Set<String> = emptySet()
 
     fun clearInput() {
+        if (!holdsNotes) notes = emptyList()
         pendingMaterial = null
         quoteInserted = false
         insertUndos = emptyList()
@@ -345,9 +363,13 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
                 return texts + main
             }
         }
-        val text = textContent.text.toString()
-        if (text.isBlank()) return main
-        val quotes = insertUndosFor(text).flatMap { it.stoppedQuotes }
+        val typed = textContent.text.toString()
+        val noted = if (holdsNotes) "" else notes.asMessageText()
+        if (typed.isBlank() && noted.isEmpty()) return main
+        val lead = if (typed.isBlank() || noted.isEmpty()) noted else noted + "\n\n"
+        val text = if (typed.isBlank()) noted else lead + typed
+        val quotes = insertUndosFor(typed).flatMap { it.stoppedQuotes }
+            .map { it.copy(start = it.start + lead.length, end = it.end + lead.length) }
         val metadata = if (quotes.isEmpty()) null else JsonObject(
             mapOf(UIMessage.StoppedQuote.KEY to JsonInstant.encodeToJsonElement(quotes)),
         )
@@ -355,7 +377,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     }
 
     fun isEmpty(): Boolean {
-        return !historyHasAttachments && historyFields.all { it.text.isBlank() } && messageContent.isEmpty()
+        return !historyHasAttachments && historyFields.all { it.text.isBlank() } && messageContent.isEmpty() && notes.isEmpty()
     }
 
     fun addImages(uris: List<Uri>) {

@@ -107,12 +107,23 @@ import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.displayTextOf
+import me.rerere.rikkihub.ui.components.richtext.MarkdownParseResult
+import me.rerere.rikkihub.ui.components.richtext.SettledMarkdownAstCache
+import me.rerere.rikkihub.ui.components.richtext.normalizeLatexDelimiters
+import me.rerere.rikkihub.ui.components.richtext.normalizeMarkdownLineEndings
+import me.rerere.rikkihub.ui.components.richtext.parseMarkdown
+import org.intellij.markdown.MarkdownElementTypes
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.displayModelOrNull
 import me.rerere.rikkihub.data.datastore.Settings
@@ -146,8 +157,28 @@ private const val ScrollBottomKey = "ScrollBottomKey"
 
 internal val LocalChatReadingPosition = compositionLocalOf<ChatReadingPosition?> { null }
 
+internal class SearchLocateRequest(
+    val nodeId: Uuid,
+    val messageId: Uuid,
+    val matchText: String,
+    val matchOffset: Int,
+)
+
 internal class ChatReadingPosition(private val state: LazyListState) {
     val rows = mutableStateMapOf<Uuid, MessageTextLayout>()
+
+    var pendingSearchLocate by mutableStateOf<SearchLocateRequest?>(null)
+        private set
+
+    fun requestSearchLocate(nodeId: Uuid, messageId: Uuid, matchText: String, matchOffset: Int) {
+        pendingSearchLocate = SearchLocateRequest(nodeId, messageId, matchText, matchOffset)
+    }
+
+    fun clearSearchLocate(request: SearchLocateRequest? = null) {
+        if (request == null || pendingSearchLocate === request) {
+            pendingSearchLocate = null
+        }
+    }
 
     private data class Target(val index: Int, val position: ChatDraft.Position, val offset: Int = position.offset)
 
@@ -284,7 +315,7 @@ internal class ChatReadingPosition(private val state: LazyListState) {
         return true
     }
 
-    private fun MessageTextLayout.topOf(paragraph: MessageTextLayout.Paragraph): Float? {
+    internal fun MessageTextLayout.topOf(paragraph: MessageTextLayout.Paragraph): Float? {
         val parent = item?.takeIf { it.isAttached } ?: return null
         val text = paragraph.coordinates?.takeIf { it.isAttached } ?: return null
         return parent.localPositionOf(text, Offset.Zero).y
@@ -395,8 +426,11 @@ fun ChatList(
         workspaceImageContext(workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped)
     }
     // 会话内查找：从预览列表点开一个命中后进入，正文里标出命中，顶部一条查找栏可以上一个 / 下一个
+    val reading = LocalChatReadingPosition.current
     var findQuery by remember(conversation.id) { mutableStateOf<String?>(null) }
     var findIndex by remember(conversation.id) { mutableIntStateOf(0) }
+    var findScrollToken by remember(conversation.id) { mutableIntStateOf(0) }
+    var findFromSearch by remember(conversation.id) { mutableStateOf(false) }
     val findHits = if (findQuery == null) {
         emptyList()
     } else {
@@ -411,10 +445,52 @@ fun ChatList(
             if (currentHits.isNotEmpty()) {
                 val clamped = findIndex.coerceIn(0, currentHits.lastIndex)
                 findIndex = Math.floorMod(clamped + delta, currentHits.size)
+                findFromSearch = false
+                findScrollToken++
             }
         }
     }
-    val handleFindClose = remember(conversation.id) { { findQuery = null } }
+    val handleFindClose = remember(conversation.id) {
+        {
+            findQuery = null
+            findFromSearch = false
+        }
+    }
+    val pendingLocate = reading?.pendingSearchLocate
+    LaunchedEffect(conversation.id, previewMode, pendingLocate) {
+        val req = pendingLocate ?: return@LaunchedEffect
+        if (previewMode) return@LaunchedEffect
+        reading.clearSearchLocate(req)
+        val nodes = conversation.messageNodes
+        val nodeIndex = nodes.indexOfFirst { it.id == req.nodeId && it.currentMessage.id == req.messageId }
+        if (nodeIndex < 0) return@LaunchedEffect
+        val message = nodes[nodeIndex].currentMessage
+        if (req.matchText.isBlank()) {
+            findQuery = null
+            findFromSearch = false
+            return@LaunchedEffect
+        }
+        val textAreaEnd = messageFtsTextAreaLength(message)
+        if (req.matchOffset >= textAreaEnd) {
+            findQuery = null
+            findFromSearch = false
+            return@LaunchedEffect
+        }
+        val hits = conversationFindHits(nodes, req.matchText)
+        val targetHitIndex = hits.withIndex()
+            .filter { it.value.nodeIndex == nodeIndex }
+            .minByOrNull { kotlin.math.abs(it.value.ftsOffset - req.matchOffset) }
+            ?.index
+        if (targetHitIndex == null) {
+            findQuery = null
+            findFromSearch = false
+            return@LaunchedEffect
+        }
+        findQuery = req.matchText
+        findIndex = targetHitIndex
+        findFromSearch = true
+        findScrollToken++
+    }
     CompositionLocalProvider(LocalWorkspaceImages provides workspaceImages) {
         AnimatedContent(
             targetState = previewMode,
@@ -432,10 +508,13 @@ fun ChatList(
                     onJumpToMessage = { index, query ->
                         if (query.isBlank()) {
                             findQuery = null
+                            findFromSearch = false
                         } else {
                             findQuery = query
+                            findFromSearch = false
                             findIndex = conversationFindHits(conversation.messageNodes, query)
                                 .indexOfFirst { it.nodeIndex == index }.coerceAtLeast(0)
+                            findScrollToken++
                         }
                         onJumpToMessage(index)
                     },
@@ -485,6 +564,8 @@ fun ChatList(
                     findQuery = findQuery,
                     findHits = findHits,
                     findIndex = findIndex.coerceIn(0, (findHits.size - 1).coerceAtLeast(0)),
+                    findScrollToken = findScrollToken,
+                    findFromSearch = findFromSearch,
                     onFindStep = handleFindStep,
                     onFindClose = handleFindClose,
                 )
@@ -498,16 +579,265 @@ internal fun isMessageNodeLoading(loading: Boolean, replyMessageId: Uuid?, node:
     loading && replyMessageId != null && node.currentMessage.id == replyMessageId
 
 /** 一处命中：所在消息的下标，和命中在这条消息文字里的相对位置（0..1，滚动时据此定位；标题里的算 0）。 */
-internal data class FindHit(val nodeIndex: Int, val fraction: Float)
+internal data class FindHit(
+    val nodeIndex: Int,
+    val fraction: Float,
+    val inTitle: Boolean = false,
+    val partIndex: Int = -1,
+    val localOffset: Int = 0,
+    val ftsOffset: Int = 0,
+)
+
+private data class TextPartSpan(
+    val partIndex: Int,
+    val toTextStart: Int,
+    val toTextEnd: Int,
+    val ftsStart: Int,
+)
+
+private fun textPartSpans(message: UIMessage): List<TextPartSpan> = buildList {
+    var toTextCursor = 0
+    var ftsCursor = message.title?.let { it.length + 1 } ?: 0
+    message.parts.forEachIndexed { partIndex, part ->
+        if (part is UIMessagePart.Text) {
+            val len = message.displayTextOf(part).length
+            add(TextPartSpan(partIndex, toTextCursor, toTextCursor + len, ftsCursor))
+            toTextCursor += len + 1
+            ftsCursor += len + 1
+        } else {
+            toTextCursor += 1
+        }
+    }
+}
+
+private fun messageFtsTextAreaLength(message: UIMessage): Int {
+    var total = 0
+    var count = 0
+    message.title?.let {
+        total += it.length
+        count++
+    }
+    for (part in message.parts) {
+        if (part is UIMessagePart.Text) {
+            if (count > 0) total += 1
+            total += message.displayTextOf(part).length
+            count++
+        }
+    }
+    return total
+}
 
 /** 当前分支每条消息的正文（文字部分）和每轮标题里的全部命中，按顺序。 */
 internal fun conversationFindHits(nodes: List<MessageNode>, query: String): List<FindHit> = buildList {
     nodes.forEachIndexed { index, node ->
         val message = node.currentMessage
-        message.title?.let { title -> repeat(findMatches(title, query).size) { add(FindHit(index, 0f)) } }
+        val title = message.title
+        title?.let { t ->
+            findMatches(t, query).forEach { match ->
+                add(
+                    FindHit(
+                        nodeIndex = index,
+                        fraction = 0f,
+                        inTitle = true,
+                        partIndex = -1,
+                        localOffset = match.first,
+                        ftsOffset = match.first,
+                    )
+                )
+            }
+        }
         val text = message.toText()
-        findMatches(text, query).forEach { add(FindHit(index, it.first.toFloat() / text.length.coerceAtLeast(1))) }
+        val matches = findMatches(text, query)
+        if (matches.isNotEmpty()) {
+            val partSpans = textPartSpans(message)
+            val totalLen = text.length.coerceAtLeast(1)
+            matches.forEach { match ->
+                val span = partSpans.firstOrNull { match.first in it.toTextStart until it.toTextEnd }
+                val localOffset = if (span != null) (match.first - span.toTextStart).coerceAtLeast(0) else match.first
+                val ftsOffset = if (span != null) {
+                    span.ftsStart + localOffset
+                } else {
+                    (title?.let { it.length + 1 } ?: 0) + match.first
+                }
+                add(
+                    FindHit(
+                        nodeIndex = index,
+                        fraction = match.first.toFloat() / totalLen,
+                        inTitle = false,
+                        partIndex = span?.partIndex ?: -1,
+                        localOffset = localOffset,
+                        ftsOffset = ftsOffset,
+                    )
+                )
+            }
+        }
     }
+}
+
+private data class TargetParagraphSpan(
+    val startOffset: Int,
+    val endOffset: Int,
+    val targetOffset: Int,
+)
+
+private fun findTargetParagraphSpan(
+    partText: String,
+    localOffset: Int,
+    parsed: MarkdownParseResult,
+): TargetParagraphSpan? {
+    val targetOffset = if (parsed.preprocessed == partText) {
+        localOffset
+    } else {
+        normalizeLatexDelimiters(
+            normalizeMarkdownLineEndings(partText.substring(0, localOffset.coerceIn(0, partText.length))),
+            collapseBlockLineBreaks = true,
+        ).length
+    }
+    val node = parsed.astTree.children.firstOrNull { child ->
+        child.type == MarkdownElementTypes.PARAGRAPH &&
+            targetOffset in child.startOffset until child.endOffset
+    } ?: return null
+    return TargetParagraphSpan(node.startOffset, node.endOffset, targetOffset)
+}
+
+private sealed interface LocateResult {
+    data object Aborted : LocateResult
+    data object NotMeasured : LocateResult
+    data class Found(val offset: Int) : LocateResult
+}
+
+private sealed interface LocateProbe {
+    data object Pending : LocateProbe
+    data object NeedAst : LocateProbe
+    data object Aborted : LocateProbe
+    data object NotMeasured : LocateProbe
+    data class Found(val offset: Int) : LocateProbe
+}
+
+private fun isUserScrollInterrupted(
+    state: LazyListState,
+    anchorIndex: Int,
+    anchorOffset: Int,
+): Boolean {
+    if (state.isScrollInProgress) return true
+    val currentIndex = state.firstVisibleItemIndex
+    val currentOffset = state.firstVisibleItemScrollOffset
+    return currentIndex != anchorIndex ||
+        (currentOffset != anchorOffset && (currentOffset > anchorOffset || state.canScrollForward))
+}
+
+private fun probeMeasuredHitScrollOffset(
+    state: LazyListState,
+    reading: ChatReadingPosition,
+    nodeId: Uuid,
+    messageId: Uuid,
+    nodeIndex: Int,
+    partIndex: Int,
+    partTextHash: Int,
+    localOffset: Int,
+    query: String,
+    anchorIndex: Int,
+    anchorOffset: Int,
+    astResolved: Boolean,
+    targetSpan: TargetParagraphSpan?,
+): LocateProbe {
+    if (isUserScrollInterrupted(state, anchorIndex, anchorOffset)) return LocateProbe.Aborted
+    val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == nodeIndex }
+        ?: return LocateProbe.Pending
+    val row = reading.rows[nodeId]?.takeIf { it.message == messageId }
+        ?: return LocateProbe.Pending
+    if (row.item?.isAttached != true) return LocateProbe.Pending
+    if (partIndex in row.parsing) return LocateProbe.Pending
+
+    val partParagraphs = row.paragraphs.filter { it.part == partIndex && it.sourceHash == partTextHash }
+    if (partParagraphs.isEmpty()) return LocateProbe.NotMeasured
+
+    val plain = partParagraphs.firstOrNull { it.start < 0 }
+    val paragraph = if (plain != null) {
+        plain
+    } else {
+        if (!astResolved) return LocateProbe.NeedAst
+        val span = targetSpan ?: return LocateProbe.NotMeasured
+        partParagraphs.firstOrNull { it.start == span.startOffset } ?: return LocateProbe.NotMeasured
+    }
+
+    val layout = paragraph.result
+    val top = with(reading) { row.topOf(paragraph) }
+    if (layout == null || top == null) return LocateProbe.Pending
+
+    val text = layout.layoutInput.text.text
+    val matches = findMatches(text, query)
+    if (matches.isEmpty()) return LocateProbe.NotMeasured
+    val chosen = if (plain != null) {
+        matches.firstOrNull { localOffset in it } ?: return LocateProbe.NotMeasured
+    } else {
+        val span = targetSpan ?: return LocateProbe.NotMeasured
+        val sourceLen = (span.endOffset - span.startOffset).coerceAtLeast(1)
+        val approxInRendered = (((span.targetOffset - span.startOffset).toFloat() / sourceLen) * text.length).roundToInt()
+        matches.minBy { kotlin.math.abs(it.first - approxInRendered) }
+    }
+
+    val line = layout.getLineForOffset(chosen.first.coerceIn(0, text.length))
+    val y = top + layout.getLineTop(line)
+    val viewport = (state.layoutInfo.viewportEndOffset - state.layoutInfo.viewportStartOffset).coerceAtLeast(0)
+    val target = (y - viewport / 3f).roundToInt().coerceAtLeast(0)
+    if (info.size <= 0 || target >= info.size) return LocateProbe.Pending
+    return LocateProbe.Found(target)
+}
+
+private suspend fun resolveMeasuredHitScrollOffset(
+    state: LazyListState,
+    reading: ChatReadingPosition?,
+    nodeId: Uuid,
+    messageId: Uuid,
+    nodeIndex: Int,
+    partIndex: Int,
+    partText: String?,
+    localOffset: Int,
+    query: String,
+    anchorIndex: Int,
+    anchorOffset: Int,
+): LocateResult {
+    if (reading == null || partIndex < 0 || partText == null) return LocateResult.NotMeasured
+    val partTextHash = partText.hashCode()
+    var astResolved = false
+    var targetSpan: TargetParagraphSpan? = null
+    return withTimeoutOrNull(600L) {
+        while (true) {
+            when (
+                val probe = probeMeasuredHitScrollOffset(
+                    state = state,
+                    reading = reading,
+                    nodeId = nodeId,
+                    messageId = messageId,
+                    nodeIndex = nodeIndex,
+                    partIndex = partIndex,
+                    partTextHash = partTextHash,
+                    localOffset = localOffset,
+                    query = query,
+                    anchorIndex = anchorIndex,
+                    anchorOffset = anchorOffset,
+                    astResolved = astResolved,
+                    targetSpan = targetSpan,
+                )
+            ) {
+                LocateProbe.Aborted -> return@withTimeoutOrNull LocateResult.Aborted
+                LocateProbe.NotMeasured -> return@withTimeoutOrNull LocateResult.NotMeasured
+                is LocateProbe.Found -> return@withTimeoutOrNull LocateResult.Found(probe.offset)
+                LocateProbe.NeedAst -> {
+                    val parsed = SettledMarkdownAstCache.get(partText)
+                        ?: withContext(Dispatchers.Default) {
+                            runCatching { parseMarkdown(partText) }.getOrNull()
+                        }
+                    targetSpan = parsed?.let { findTargetParagraphSpan(partText, localOffset, it) }
+                    astResolved = true
+                }
+                LocateProbe.Pending -> withFrameNanos { }
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        LocateResult.NotMeasured
+    } ?: if (isUserScrollInterrupted(state, anchorIndex, anchorOffset)) LocateResult.Aborted else LocateResult.NotMeasured
 }
 
 @Composable
@@ -554,6 +884,8 @@ private fun ChatListNormal(
     findQuery: String? = null,
     findHits: List<FindHit> = emptyList(),
     findIndex: Int = 0,
+    findScrollToken: Int = 0,
+    findFromSearch: Boolean = false,
     onFindStep: (Int) -> Unit = {},
     onFindClose: () -> Unit = {},
 ) {
@@ -579,12 +911,48 @@ private fun ChatListNormal(
     val findQueryState by rememberUpdatedState(findQuery)
     val findNodes = remember(findHits) { findHits.mapTo(HashSet()) { it.nodeIndex } }
     val activeFindHit = findHits.getOrNull(findIndex)
-    // 跳到当前命中：先滚到那条消息，再按命中在消息里的相对位置往下挪，让它落在视口上部
-    LaunchedEffect(conversation.id, state, findQuery, activeFindHit) {
+    // 跳到当前命中：先滚到那条消息，优先用 MessageTextLayout 实测段落坐标定位；一次消费完不再抢后续滚动
+    LaunchedEffect(conversation.id, state, findScrollToken) {
+        if (findScrollToken == 0) return@LaunchedEffect
+        val query = findQuery ?: return@LaunchedEffect
         val hit = activeFindHit ?: return@LaunchedEffect
+        val node = conversation.messageNodes.getOrNull(hit.nodeIndex) ?: return@LaunchedEffect
         reading?.cancel()
         state.scrollToItem(hit.nodeIndex)
+        val anchorIndex = state.firstVisibleItemIndex
+        val anchorOffset = state.firstVisibleItemScrollOffset
         withFrameNanos { }
+        if (hit.inTitle) return@LaunchedEffect
+
+        val partText = (node.currentMessage.parts.getOrNull(hit.partIndex) as? UIMessagePart.Text)
+            ?.let { node.currentMessage.displayTextOf(it) }
+        when (
+            val result = resolveMeasuredHitScrollOffset(
+                state = state,
+                reading = reading,
+                nodeId = node.id,
+                messageId = node.currentMessage.id,
+                nodeIndex = hit.nodeIndex,
+                partIndex = hit.partIndex,
+                partText = partText,
+                localOffset = hit.localOffset,
+                query = query,
+                anchorIndex = anchorIndex,
+                anchorOffset = anchorOffset,
+            )
+        ) {
+            LocateResult.Aborted -> return@LaunchedEffect
+            is LocateResult.Found -> {
+                if (!state.isScrollInProgress && result.offset > 0) {
+                    state.scrollToItem(hit.nodeIndex, result.offset)
+                }
+                return@LaunchedEffect
+            }
+            LocateResult.NotMeasured -> {
+                if (findFromSearch || isUserScrollInterrupted(state, anchorIndex, anchorOffset)) return@LaunchedEffect
+            }
+        }
+
         val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == hit.nodeIndex } ?: return@LaunchedEffect
         val viewport = state.layoutInfo.viewportEndOffset - state.layoutInfo.viewportStartOffset
         val offset = (hit.fraction * info.size - viewport / 3f).toInt()

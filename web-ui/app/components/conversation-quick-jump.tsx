@@ -11,19 +11,274 @@ export function getConversationMessageAnchorId(messageId: string): string {
   return `message-anchor-${messageId}`;
 }
 
-export function scrollToMatch(root: HTMLElement, query: string): boolean {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const term = query.toLocaleLowerCase();
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!node.textContent?.toLocaleLowerCase().includes(term)) continue;
-    const element = node.parentElement;
-    if (!element?.getClientRects().length) continue;
-    element.scrollIntoView({ block: "center" });
-    element.animate([{ backgroundColor: "var(--accent)" }, { backgroundColor: "transparent" }], 1600);
-    return true;
+interface MatchCandidate {
+  startNode: Text;
+  startOffset: number;
+  endNode: Text;
+  endOffset: number;
+  approxOffset: number;
+  element: HTMLElement;
+}
+
+interface TextSegment {
+  node: Text;
+  element: HTMLElement;
+  text: string;
+  docOffset: number;
+}
+
+const INLINE_TAGS = new Set([
+  "A", "ABBR", "B", "BDI", "BDO", "CITE", "CODE", "DATA", "DEL", "DFN",
+  "EM", "I", "INS", "KBD", "MARK", "Q", "RP", "RT", "RUBY", "S", "SAMP",
+  "SMALL", "SPAN", "STRONG", "SUB", "SUP", "TIME", "U", "VAR", "WBR",
+]);
+
+const SKIPPED_TAGS = new Set([
+  "BUTTON", "INPUT", "NOSCRIPT", "SCRIPT", "SELECT", "STYLE", "SVG", "TEMPLATE", "TEXTAREA",
+]);
+
+function tagNameOf(node: Node | null | undefined): string {
+  if (!node) return "";
+  const element = node as Partial<HTMLElement>;
+  return (element.tagName ?? element.nodeName ?? "").toUpperCase();
+}
+
+function findScrollContainer(element: HTMLElement): HTMLElement | null {
+  let current: HTMLElement | null = element;
+  while (current) {
+    const overflowY = window.getComputedStyle(current).overflowY;
+    if (
+      (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+      current.scrollHeight > current.clientHeight
+    ) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
+function directTextParts(container: HTMLElement): HTMLElement[] {
+  if (container.children) {
+    return Array.from(container.children).filter(
+      (child): child is HTMLElement => child.getAttribute?.("data-part") === "text",
+    );
+  }
+  if (typeof container.querySelectorAll === "function") {
+    return Array.from(container.querySelectorAll<HTMLElement>('[data-part="text"]'));
+  }
+  return [];
+}
+
+function collectMatchScopes(root: HTMLElement): HTMLElement[] {
+  if (typeof root.querySelector === "function") {
+    const bubble = root.querySelector<HTMLElement>("[data-message-bubble]");
+    if (bubble) {
+      return directTextParts(bubble);
+    }
+  }
+  const textParts = directTextParts(root);
+  if (textParts.length > 0) {
+    const first = root.firstElementChild as HTMLElement | null;
+    if (root.id === "search-version-preview" && first && tagNameOf(first) === "P") {
+      return [first, ...textParts];
+    }
+    return textParts;
+  }
+  return [root];
+}
+
+function isSkippedElement(element: HTMLElement, scope: HTMLElement): boolean {
+  let current: HTMLElement | null = element;
+  while (current && current !== scope) {
+    if (
+      SKIPPED_TAGS.has(tagNameOf(current)) ||
+      current.getAttribute?.("aria-hidden") === "true" ||
+      current.getAttribute?.("role") === "status"
+    ) {
+      return true;
+    }
+    current = current.parentElement;
   }
   return false;
 }
+
+function findBlockContainer(element: HTMLElement, scope: HTMLElement): HTMLElement {
+  let current: HTMLElement | null = element;
+  while (current && current !== scope) {
+    const tag = tagNameOf(current);
+    if (!tag || !INLINE_TAGS.has(tag)) return current;
+    const display = typeof window !== "undefined" ? window.getComputedStyle?.(current)?.display : undefined;
+    if (display && !display.startsWith("inline") && display !== "contents") return current;
+    current = current.parentElement;
+  }
+  return scope;
+}
+
+function topChildInBlock(node: Node, block: HTMLElement): Node | null {
+  let current: Node | null = node;
+  while (current && current.parentElement && current.parentElement !== block) {
+    current = current.parentElement;
+  }
+  return current?.parentElement === block ? current : null;
+}
+
+function hasBlockBreakBetween(prevNode: Text, nextNode: Text, block: HTMLElement): boolean {
+  let prevTop: Node | null = prevNode;
+  let nextTop: Node | null = nextNode;
+  if (prevNode.parentElement !== nextNode.parentElement) {
+    prevTop = topChildInBlock(prevNode, block);
+    nextTop = topChildInBlock(nextNode, block);
+  }
+  if (!prevTop || !nextTop || prevTop === nextTop) return false;
+  let sibling: Node | null = prevTop.nextSibling ?? null;
+  while (sibling && sibling !== nextTop) {
+    const tag = tagNameOf(sibling);
+    if (tag && tag !== "#TEXT" && tag !== "#COMMENT" && !INLINE_TAGS.has(tag)) return true;
+    sibling = sibling.nextSibling ?? null;
+  }
+  return false;
+}
+
+function collectTextRuns(root: HTMLElement): TextSegment[][] {
+  const runs: TextSegment[][] = [];
+  let docOffset = 0;
+  for (const scope of collectMatchScopes(root)) {
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    let currentRun: TextSegment[] | null = null;
+    let currentBlock: HTMLElement | null = null;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent;
+      if (!text) continue;
+      const element = node.parentElement;
+      if (!element?.getClientRects().length || isSkippedElement(element, scope)) continue;
+      const block = findBlockContainer(element, scope);
+      const continuesRun =
+        currentRun !== null &&
+        currentBlock === block &&
+        !hasBlockBreakBetween(currentRun[currentRun.length - 1].node, node as Text, block);
+      if (!continuesRun || currentRun === null) {
+        if (docOffset > 0) docOffset += 1;
+        currentRun = [];
+        currentBlock = block;
+        runs.push(currentRun);
+      }
+      currentRun.push({ node: node as Text, element, text, docOffset });
+      docOffset += text.length;
+    }
+  }
+  return runs;
+}
+
+function findMatchCandidates(runs: TextSegment[][], term: string): MatchCandidate[] {
+  const candidates: MatchCandidate[] = [];
+  for (const run of runs) {
+    const lowerParts = run.map((seg) => seg.text.toLocaleLowerCase());
+    const combined = lowerParts.join("");
+    const starts: number[] = [];
+    let offset = 0;
+    for (const part of lowerParts) {
+      starts.push(offset);
+      offset += part.length;
+    }
+    const locatePos = (pos: number, isEnd: boolean): { seg: TextSegment; local: number } => {
+      let lo = 0;
+      let hi = run.length - 1;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (isEnd ? starts[mid] < pos : starts[mid] <= pos) lo = mid;
+        else hi = mid - 1;
+      }
+      const seg = run[lo];
+      const partLen = lowerParts[lo].length;
+      const rawLocal = pos - starts[lo];
+      const scale = partLen === seg.text.length ? 1 : seg.text.length / Math.max(1, partLen);
+      return {
+        seg,
+        local: Math.min(seg.text.length, Math.max(0, Math.round(rawLocal * scale))),
+      };
+    };
+
+    let from = 0;
+    while (from < combined.length) {
+      const idx = combined.indexOf(term, from);
+      if (idx < 0) break;
+      const start = locatePos(idx, false);
+      const end = locatePos(idx + term.length, true);
+      candidates.push({
+        startNode: start.seg.node,
+        startOffset: start.local,
+        endNode: end.seg.node,
+        endOffset: end.local,
+        approxOffset: start.seg.docOffset + start.local,
+        element: start.seg.element,
+      });
+      from = idx + Math.max(1, term.length);
+    }
+  }
+  return candidates;
+}
+
+export function scrollToMatch(
+  root: HTMLElement,
+  query: string,
+  options?: { matchOffset?: number; behavior?: ScrollBehavior },
+): boolean {
+  const term = query.toLocaleLowerCase();
+  if (!term) return false;
+  const runs = collectTextRuns(root);
+  const candidates = findMatchCandidates(runs, term);
+  if (candidates.length === 0) return false;
+
+  let chosen = candidates[0];
+  if (options?.matchOffset !== undefined && candidates.length > 1) {
+    let bestDistance = Math.abs(chosen.approxOffset - options.matchOffset);
+    for (let i = 1; i < candidates.length; i++) {
+      const distance = Math.abs(candidates[i].approxOffset - options.matchOffset);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        chosen = candidates[i];
+      }
+    }
+  }
+
+  let scrolled = false;
+  if (typeof document.createRange === "function") {
+    try {
+      const range = document.createRange();
+      range.setStart(chosen.startNode, chosen.startOffset);
+      range.setEnd(chosen.endNode, chosen.endOffset);
+      const rects = typeof range.getClientRects === "function" ? range.getClientRects() : null;
+      const rect = rects && rects.length > 0 ? rects[0] : range.getBoundingClientRect?.();
+      if (rect && (rect.width > 0 || rect.height > 0)) {
+        const container = findScrollContainer(root);
+        if (container) {
+          const containerRect = container.getBoundingClientRect();
+          const targetTop =
+            container.scrollTop + (rect.top - containerRect.top) - (container.clientHeight - rect.height) / 2;
+          container.scrollTo({
+            top: Math.max(0, targetTop),
+            behavior: options?.behavior ?? "auto",
+          });
+          scrolled = true;
+        }
+      }
+    } catch {
+      // Fall back to element-level scrolling below.
+    }
+  }
+  if (!scrolled) {
+    chosen.element.scrollIntoView({ behavior: options?.behavior ?? "auto", block: "center" });
+  }
+  chosen.element.animate?.(
+    [{ backgroundColor: "var(--accent)" }, { backgroundColor: "transparent" }],
+    1600,
+  );
+  return true;
+}
+
+let pendingScrollTimer: number | null = null;
+let pendingScrollToken = 0;
 
 /**
  * Scroll to a rendered message by message id. Retries briefly while the
@@ -31,21 +286,33 @@ export function scrollToMatch(root: HTMLElement, query: string): boolean {
  */
 export function scrollToConversationMessage(
   messageId: string,
-  options?: { attempts?: number; behavior?: ScrollBehavior; query?: string },
+  options?: { attempts?: number; behavior?: ScrollBehavior; query?: string; matchOffset?: number },
 ): void {
   if (typeof document === "undefined") return;
+  if (pendingScrollTimer !== null) {
+    window.clearTimeout(pendingScrollTimer);
+    pendingScrollTimer = null;
+  }
+  const token = ++pendingScrollToken;
   const attempts = options?.attempts ?? 20;
   const behavior = options?.behavior ?? "smooth";
 
   const tryScroll = (remaining: number) => {
+    if (token !== pendingScrollToken) return;
     const anchor = document.getElementById(getConversationMessageAnchorId(messageId));
     if (anchor) {
+      pendingScrollTimer = null;
       stopConversationStickToBottom(anchor);
-      if (!options?.query || !scrollToMatch(anchor, options.query)) anchor.scrollIntoView({ behavior, block: "start" });
+      if (!options?.query || !scrollToMatch(anchor, options.query, { matchOffset: options.matchOffset, behavior })) {
+        anchor.scrollIntoView({ behavior, block: "start" });
+      }
       return;
     }
-    if (remaining <= 0) return;
-    window.setTimeout(() => tryScroll(remaining - 1), 100);
+    if (remaining <= 0) {
+      pendingScrollTimer = null;
+      return;
+    }
+    pendingScrollTimer = window.setTimeout(() => tryScroll(remaining - 1), 100);
   };
 
   tryScroll(attempts);

@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import me.rerere.common.android.appTempFolder
 import me.rerere.tts.model.AudioChunk
 import me.rerere.tts.model.TTSRequest
 import me.rerere.tts.provider.TTSProvider
@@ -75,7 +74,7 @@ class SystemTTSProvider : TTSProvider<TTSProviderSetting.SystemTTS> {
                 ttsInstance.setPitch(providerSetting.pitch)
 
                 // Create temporary file for audio output using temp directory like RikkihubApp
-                val tempDir = context.appTempFolder
+                val tempDir = File(context.cacheDir, "temp").apply { mkdirs() }
                 val audioFile = File(tempDir, "tts_${System.currentTimeMillis()}.wav")
 
                 val utteranceId = UUID.randomUUID().toString()

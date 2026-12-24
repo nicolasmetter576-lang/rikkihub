@@ -8,7 +8,7 @@ import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
-import android.util.Log
+import org.slf4j.LoggerFactory
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -104,7 +104,7 @@ import org.apache.commons.text.StringEscapeUtils
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
-private const val TAG = "GoogleProvider"
+private val logger = LoggerFactory.getLogger("GoogleProvider")
 private val GEMINI_PRO_REGEX = Regex("2\\.5.*pro", RegexOption.IGNORE_CASE)
 private val SWITCHABLE_LIST_MODEL_CODES = setOf(401, 403, 429, 503)
 
@@ -483,9 +483,9 @@ class GoogleProvider(
             chunks.forEach { chunk ->
                 trySendBlocking(chunk).onFailure { e ->
                     if (params.sensitiveContent) {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.javaClass?.simpleName})")
+                        logger.warn("onEvent: chunk dropped (${e?.javaClass?.simpleName})")
                     } else {
-                        Log.w(TAG, "onEvent: chunk dropped (${e?.message})")
+                        logger.warn("onEvent: chunk dropped (${e?.message})")
                     }
                 }
             }
@@ -504,8 +504,7 @@ class GoogleProvider(
                     sendChunks(result.chunks)
                     if (result.completed) close()
                 } catch (e: Throwable) {
-                    Log.e(
-                        TAG,
+                    logger.error(
                         "Stream event failed: " + ((e as? ToolStreamProtocolException)?.code ?: "decode_error"),
                     )
                     val code = (e as? ToolStreamProtocolException)?.code
@@ -540,7 +539,7 @@ class GoogleProvider(
             }
 
             override fun onClosed(eventSource: EventSource) {
-                Log.d(TAG, "[onClosed] 连接已关闭")
+                logger.debug("[onClosed] 连接已关闭")
                 try {
                     sendChunks(decoder.onClosed())
                     close()
@@ -559,7 +558,7 @@ class GoogleProvider(
                 .newEventSource(request, listener)
 
         awaitClose {
-            Log.d(TAG, "[awaitClose] 关闭eventSource")
+            logger.debug("[awaitClose] 关闭eventSource")
             eventSource.cancel()
         }
         // trySendBlocking + 无界 buffer, 保证 SSE 回调线程不会被背压丢弃 delta (#1295)

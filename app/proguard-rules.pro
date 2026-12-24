@@ -121,3 +121,7 @@
 -keep class org.bouncycastle.jcajce.provider.drbg.DRBG$** { *; }
 -dontwarn org.bouncycastle.jsse.provider.ProvSSLParameters
 -dontwarn javax.naming.**
+
+# :ai is a shared JVM library; JvmImageCodec uses JDK image APIs on desktop only while Android installs AndroidImageCodec
+-dontwarn java.awt.**
+-dontwarn javax.imageio.**

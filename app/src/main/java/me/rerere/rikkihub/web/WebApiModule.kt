@@ -39,6 +39,7 @@ import me.rerere.rikkihub.web.routes.assetsRoutes
 import me.rerere.rikkihub.web.routes.boardRoutes
 import me.rerere.rikkihub.web.routes.boardRuntimePublicRoutes
 import me.rerere.rikkihub.web.routes.conversationRoutes
+import me.rerere.rikkihub.web.routes.draftHandoffRoutes
 import me.rerere.rikkihub.web.routes.eventsRoutes
 import me.rerere.rikkihub.web.routes.filesRoutes
 import me.rerere.rikkihub.web.routes.folderRoutes
@@ -100,6 +101,7 @@ fun Application.configureWebApi(
     boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
     boardMediaGenCoordinator: me.rerere.rikkihub.data.board.BoardMediaGenCoordinator? = null,
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
+    draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     creatorSkill: CreatorSkillService? = null,
 ) {
     install(ContentNegotiation) {
@@ -208,6 +210,7 @@ fun Application.configureWebApi(
                     boardServices = boardServices,
                     boardMediaGenCoordinator = boardMediaGenCoordinator,
                     boardChanges = boardChanges,
+                    draftHandoffs = draftHandoffs,
                     creatorSkill = creatorSkill,
                 )
             }
@@ -262,6 +265,7 @@ private fun Route.installApiRoutes(
     boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
     boardMediaGenCoordinator: me.rerere.rikkihub.data.board.BoardMediaGenCoordinator? = null,
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
+    draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     creatorSkill: CreatorSkillService? = null,
 ) {
     if (modelsDevUpdater != null) {
@@ -277,6 +281,7 @@ private fun Route.installApiRoutes(
         workspaceRepository = workspaceRepository,
         creatorSkill = creatorSkill,
     )
+    draftHandoffs?.let { draftHandoffRoutes(it, conversationRepo) }
     collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository)
     companionRoutes(chatService, conversationRepo, filesManager, workspaceRepository)
     boardRoutes(chatService, conversationRepo, settingsStore, boardServices?.registry, boardMediaGenCoordinator, boardServices)
@@ -289,7 +294,8 @@ private fun Route.installApiRoutes(
     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, workspaceRepository, subagentPresetRepository = subagentPresetRepository,
         creatorSkill = creatorSkill,
         acpSessionManager = acpSessionManager,
-        boardChanges = boardChanges)
+        boardChanges = boardChanges,
+        draftHandoffChanges = draftHandoffs?.webChanges)
     settingsRoutes(settingsStore, workspaceRepository = workspaceRepository)
     installWebSettingsRoutes(
         settingsStore,

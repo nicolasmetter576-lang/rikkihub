@@ -455,5 +455,48 @@
       "reference": "仅传了引用",
       "unknown": "送达情况未知"
     }
+  },
+  "notes": {
+    "annotate": "批注",
+    "translate": "翻译",
+    "quote": "引用",
+    "copy": "复制",
+    "copied": "已复制",
+    "close": "关闭",
+    "placeholder": "写下你的意见",
+    "keys": "Enter 记下，Esc 取消",
+    "save": "记下",
+    "undo": "撤销",
+    "count": "{{count}} 条批注",
+    "removed": "已移除 {{count}} 条批注",
+    "remove": "删除批注",
+    "remove_all": "移除全部批注",
+    "source_gone": "原回复已不在当前对话里。",
+    "presets": "批注选项",
+    "manage": "管理批注选项",
+    "add_preset": "添加选项",
+    "edit_preset": "编辑选项",
+    "delete_preset": "删除 {{name}}",
+    "move_up": "上移 {{name}}",
+    "move_down": "下移 {{name}}",
+    "title_hint": "不填就显示内容的开头",
+    "preset_content": "点一下记下的内容",
+    "presets_empty": "还没有选项。把常说的话存在这里，批注时点一下就能记下。",
+    "language": "译成哪种语言",
+    "translating": "正在翻译…",
+    "copy_translation": "复制译文",
+    "translate_failed": "翻译没完成，请重试。",
+    "no_model": "还没有可用的翻译模型，请先在设置里选择。",
+    "retry": "重试",
+    "preset": {
+      "ok": "可以",
+      "ok_content": "可以，就按这个来。",
+      "no": "不要",
+      "no_content": "这条不要，去掉。",
+      "more": "展开讲讲",
+      "more_content": "这里展开讲讲：具体怎么做，还有没有别的做法，各有什么代价。",
+      "plain": "说人话",
+      "plain_content": "这里太绕了，用大白话重说一遍。"
+    }
   }
 }

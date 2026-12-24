@@ -86,6 +86,7 @@ import { ConversationRail } from "~/components/conversation-rail";
 import { AppearanceDialog } from "~/components/appearance-dialog";
 import { CustomThemeDialog } from "~/components/custom-theme-dialog";
 import { getAssistantDisplayName } from "~/lib/display";
+import { hasCapability, hasLoadedCapability } from "~/lib/runtime-capabilities";
 import { cn } from "~/lib/utils";
 import { logoutWebAuth } from "~/services/api";
 import type {
@@ -200,7 +201,7 @@ export interface ConversationSidebarProps {
   assistants: AssistantProfile[];
   assistantTags: AssistantTag[];
   currentAssistantId: string | null;
-  onSelect: (id: string, nodeId?: string, messageId?: string, query?: string) => void;
+  onSelect: (id: string, nodeId?: string, messageId?: string, query?: string, matchOffset?: number) => void;
   onAssistantChange: (assistantId: string) => Promise<void>;
   onPin?: (id: string) => Promise<void>;
   onRegenerateTitle?: (id: string) => Promise<void>;
@@ -574,12 +575,13 @@ const FOOTER_LINKS: Array<{
   to: string;
   labelKey: string;
   icon: React.ComponentType<{ className?: string }>;
+  capability?: string;
 }> = [
   { to: "/settings", labelKey: "conversation_sidebar.open_settings", icon: Settings },
-  { to: "/workspaces", labelKey: "conversation_sidebar.open_workspaces", icon: FolderKanban },
-  { to: "/translator", labelKey: "settings:nav.translator", icon: Globe },
-  { to: "/storage", labelKey: "settings:nav.storage", icon: HardDrive },
-  { to: "/files", labelKey: "fileManager:title", icon: FolderOpen },
+  { to: "/workspaces", labelKey: "conversation_sidebar.open_workspaces", icon: FolderKanban, capability: "workspaces" },
+  { to: "/translator", labelKey: "settings:nav.translator", icon: Globe, capability: "translator" },
+  { to: "/storage", labelKey: "settings:nav.storage", icon: HardDrive, capability: "storage" },
+  { to: "/files", labelKey: "fileManager:title", icon: FolderOpen, capability: "fileManager" },
 ];
 
 // 宽度按底部那一行算：7 个 32px 按钮 + 6 个 4px 间距 + 两组之间多留 4px + 左右内边距 1rem + 右边框 1px，
@@ -912,6 +914,13 @@ export const ConversationSidebar = React.memo(
     const { setColorTheme, customThemeCss, setCustomThemeCss } = useTheme();
     const { state: sidebarState, isMobile, openMobile, setOpenMobile, toggleSidebar } = useSidebar();
     const settings = useSettingsStore(state => state.settings);
+    const canFavorites = hasCapability(settings, "favorites");
+    const canTavern = hasCapability(settings, "tavern");
+    const canCharacterStrip = hasLoadedCapability(settings, "tavern");
+    const visibleFooterLinks = React.useMemo(
+      () => FOOTER_LINKS.filter((item) => !item.capability || hasCapability(settings, item.capability)),
+      [settings],
+    );
     const titleModel = choiceDetails(settings, { modelId: settings?.titleModelId, cliEffort: settings?.titleCliEffort },
       key => t("cli:" + key, { defaultValue: key }));
     const runtimeTitleFailures = useCliTitleFailures();
@@ -1102,9 +1111,13 @@ export const ConversationSidebar = React.memo(
                 </Button>
               </SidebarIconTooltip>
 
-              <ConversationSearchButton key={`search-${currentAssistantId}`} onSelect={onSelect} assistantId={currentAssistantId} />
-              <ConversationFavoritesButton key={`favorites-${currentAssistantId}`} assistantId={currentAssistantId} onSelect={onSelect} />
-              {onStartCharacterChat ? (
+              <div className="contents" data-desktop-search-trigger>
+                <ConversationSearchButton key={`search-${currentAssistantId}`} onSelect={onSelect} assistantId={currentAssistantId} />
+              </div>
+              {canFavorites ? (
+                <ConversationFavoritesButton key={`favorites-${currentAssistantId}`} assistantId={currentAssistantId} onSelect={onSelect} />
+              ) : null}
+              {onStartCharacterChat && canTavern ? (
                 <CharacterPickerButton
                   key={`characters-${currentAssistantId}`}
                   onStarted={onStartCharacterChat}
@@ -1112,7 +1125,7 @@ export const ConversationSidebar = React.memo(
                 />
               ) : null}
             </div>
-            {onStartCharacterChat && <FavoriteCharacterStrip onStarted={onStartCharacterChat} />}
+            {onStartCharacterChat && canCharacterStrip && <FavoriteCharacterStrip onStarted={onStartCharacterChat} />}
           </SidebarGroup>
 
           {/* 收成图标栏时：会话只显示标题首字，停留一秒浮出完整标题 */}
@@ -1387,7 +1400,7 @@ export const ConversationSidebar = React.memo(
             data-testid="sidebar-footer-actions"
             className="flex items-center gap-1 group-data-[collapsible=icon]:flex-col"
           >
-            {FOOTER_LINKS.map(({ to, labelKey, icon: Icon }) => (
+            {visibleFooterLinks.map(({ to, labelKey, icon: Icon }) => (
               <SidebarIconTooltip key={to} label={t(labelKey)}>
                 <Button
                   variant="outline"

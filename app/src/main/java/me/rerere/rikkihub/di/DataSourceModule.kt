@@ -18,6 +18,7 @@ import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.common.http.AcceptLanguageBuilder
+import me.rerere.rikkihub.utils.fromAndroid
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.cli.AntigravityCliProvider
 import me.rerere.rikkihub.data.cli.AntigravityCliRuntime
@@ -529,10 +530,12 @@ val dataSourceModule = module {
         val settingsStore: me.rerere.rikkihub.data.datastore.SettingsStore = get()
         val client = get<OkHttpClient>()
         val generationPool = get<ConnectionPool>(named("generation"))
+        val context: Context = get()
         ProviderManager(
             client = client,
+            cacheDir = context.cacheDir,
+            identityDir = context.filesDir,
             generationCalls = client.generationCalls(generationPool),
-            context = get(),
             ccDisguiseConfigProvider = { settingsStore.settingsFlow.value.ccDisguiseConfig },
         ).also { pm ->
             pm.registerProvider("antigravity_cli", AntigravityCliProvider(get()))

@@ -30,6 +30,7 @@ export interface SubagentPresetsUpdateEvent { timestamp: number; }
 export const EVENT_CONFIGURATION_RESULTS = "configuration_results";
 export const EVENT_BOARD_CHANGED = "board_changed";
 export interface BoardChangedEvent { revision: number; }
+export const EVENT_DRAFT_HANDOFFS = "draft_handoffs";
 
 type EventListener = (data: unknown) => void;
 

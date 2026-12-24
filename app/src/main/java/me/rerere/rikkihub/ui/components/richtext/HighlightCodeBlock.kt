@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -312,9 +311,11 @@ private fun AsyncCodeHighlightText(
         completeCodeBlock = completeCodeBlock,
     )
 
+    val block = rememberTextBlock(remember(annotatedString) { annotatedString.withLongLineParagraphs() }, 0)
     Text(
-        modifier = modifier,
-        text = remember(annotatedString) { annotatedString.withLongLineParagraphs() },
+        modifier = modifier.then(block.modifier),
+        text = block.text,
+        onTextLayout = block.onTextLayout,
         style = LocalTextStyle.current.copy(fontFeatureSettings = "'calt' 0, 'liga' 0, 'clig' 0"),
         fontSize = fontSize,
         fontFamily = fontFamily,
@@ -530,7 +531,7 @@ private fun CodeBlockWithLineNumbersWrapped(
         splitHighlightedLines(fullHighlighted)
     }
     val codeLineStyle = LocalTextStyle.current.copy(fontFeatureSettings = "'calt' 0, 'liga' 0, 'clig' 0")
-    SelectionContainer {
+    MessageSelectionContainer {
         Column {
             displayLines.forEachIndexed { index, line ->
                 Row(
@@ -547,17 +548,22 @@ private fun CodeBlockWithLineNumbersWrapped(
                             modifier = Modifier.padding(end = 8.dp)
                         )
                     }
-                    Text(
-                        text = remember(highlightedLines, index, line) {
+                    val block = rememberTextBlock(
+                        remember(highlightedLines, index, line) {
                             highlightedLines.getOrElse(index) { AnnotatedString(line) }.withLongLineParagraphs()
                         },
+                        index + 1,
+                    )
+                    Text(
+                        text = block.text,
+                        onTextLayout = block.onTextLayout,
                         style = codeLineStyle,
                         fontSize = textStyle.fontSize,
                         lineHeight = textStyle.lineHeight,
                         fontFamily = JetbrainsMono,
                         overflow = TextOverflow.Visible,
                         softWrap = true,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).then(block.modifier),
                     )
                 }
             }
@@ -611,7 +617,7 @@ private fun CodeBlockDefault(
         }
 
         // 代码列
-        SelectionContainer {
+        MessageSelectionContainer {
             AsyncCodeHighlightText(
                 code = displayCode,
                 language = language,
