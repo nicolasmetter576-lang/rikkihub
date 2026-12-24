@@ -1,7 +1,6 @@
 package me.rerere.rikkihub.web.routes
 
 import kotlinx.coroutines.withContext
-import androidx.core.net.toUri
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
 import io.ktor.server.request.receiveMultipart
@@ -19,6 +18,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FileManagerRoot
 import me.rerere.rikkihub.data.files.FileManagerService
 import me.rerere.rikkihub.data.files.FilesManager
@@ -69,6 +69,7 @@ private const val MAX_ATTACH_FILES = 32
 fun Route.fileManagerRoutes(
     service: FileManagerService,
     filesManager: FilesManager,
+    settingsStore: SettingsStore,
 ) {
     route("/file-manager") {
         get("/roots") {
@@ -222,16 +223,9 @@ fun Route.fileManagerRoutes(
             if (paths.size > MAX_ATTACH_FILES) throw BadRequestException("Too many files (max $MAX_ATTACH_FILES)")
             val files = fileOperation { paths.map { requireFile(service.file(root, it), it) } }
             val result = filesManager.createChatPartsFromLocalFiles(files)
+            val imageSend = settingsStore.settingsFlow.value.displaySetting.imageSend
             call.respond(FileManagerAttachDto(
-                files = result.attachments.map { attachment ->
-                    UploadedFileDto(
-                        id = attachment.file.id,
-                        url = filesManager.getFile(attachment.file).toUri().toString(),
-                        fileName = attachment.file.displayName,
-                        mime = attachment.file.mimeType,
-                        size = attachment.file.sizeBytes,
-                    )
-                },
+                files = result.attachments.map { it.file.toUploadedFileDto(filesManager, imageSend) },
                 unsupported = result.unsupported,
                 failed = result.failed,
             ))

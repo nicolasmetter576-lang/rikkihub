@@ -46,6 +46,7 @@ import { TavernButtons } from "@overlay/components/tavern/tavern-scripts";
 import { TavernPickerButton } from "~/components/input/tavern-picker";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { Button } from "~/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -75,6 +76,7 @@ import {
   streamPromptPolish,
   type PromptPolishState,
 } from "@overlay/lib/prompt-polish";
+import { formatBytes } from "@overlay/lib/storage-utils";
 import { getModelDisplayName } from "~/lib/display";
 import {
   cliCompactInput,
@@ -88,7 +90,7 @@ import {
   runConversationCliShell,
 } from "~/lib/cli";
 import api from "~/services/api";
-import type { ConversationDto, UIMessagePart, UploadFilesResponseDto } from "~/types";
+import type { ConversationDto, ImagePart, ImageSend, UIMessagePart, UploadedFileDto, UploadFilesResponseDto } from "~/types";
 
 export { isUnsupportedWebCliInput, parseCliInput };
 
@@ -306,7 +308,31 @@ function isAttachmentMime(mime: string) {
     mime.startsWith("audio/") || ALLOWED_DOCUMENT_MIMES.has(mime);
 }
 
-function toMessagePart(file: UploadFilesResponseDto["files"][number]): UIMessagePart {
+// Compression to return to after switching an image to its original, by url.
+const compressedSends = new Map<string, ImageSend>();
+
+/** Turns uploads into message parts, asking once for all images that need a choice. */
+export async function toMessageParts(
+  files: UploadedFileDto[],
+  askCompress: (images: UploadedFileDto[]) => Promise<boolean>,
+): Promise<UIMessagePart[]> {
+  const asking = files.filter((file) => file.image && !file.image.send);
+  const compress = asking.length > 0 && await askCompress(asking);
+  return files.map((file) => {
+    const part = toMessagePart(file);
+    if (part.type !== "image" || !file.image) return part;
+    const { send, original, compressed, before } = file.image;
+    if (before) compressedSends.set(file.url, compressed);
+    return { ...part, send: send ?? (compress ? compressed : original) };
+  });
+}
+
+/** The other way to send this image; undefined when there is nothing to switch. */
+export function otherImageSend({ url, send }: ImagePart): ImageSend | undefined {
+  return send?.compression ? { ...send, compression: null } : compressedSends.get(url);
+}
+
+function toMessagePart(file: UploadedFileDto): UIMessagePart {
   if (file.mime.startsWith("image/")) {
     return {
       type: "image",
@@ -338,6 +364,73 @@ function toMessagePart(file: UploadFilesResponseDto["files"][number]): UIMessage
     mime: file.mime,
     metadata: { fileId: file.id },
   };
+}
+
+interface ImageSendRequest {
+  images: UploadedFileDto[];
+  choose: (compress: boolean) => void;
+}
+
+/** Asks how to send oversized images. Closing the dialog, or leaving the chat page, compresses. */
+function useImageSendChoice() {
+  const { t } = useTranslation("input");
+  const [requests, setRequests] = React.useState<ImageSendRequest[]>([]);
+  const pending = React.useRef<Set<ImageSendRequest> | null>(null);
+  React.useEffect(() => {
+    const open = new Set<ImageSendRequest>();
+    pending.current = open;
+    return () => {
+      pending.current = null;
+      for (const request of open) request.choose(true);
+    };
+  }, []);
+  const askCompress = React.useCallback((images: UploadedFileDto[]) => new Promise<boolean>((resolve) => {
+    const open = pending.current;
+    if (!open) return resolve(true);
+    const request: ImageSendRequest = {
+      images,
+      choose: (compress) => {
+        open.delete(request);
+        setRequests([...open]);
+        resolve(compress);
+      },
+    };
+    open.add(request);
+    setRequests([...open]);
+  }), []);
+  const choose = (compress: boolean) => {
+    for (const request of requests) request.choose(compress);
+  };
+
+  const dialog = (
+    <Dialog open={requests.length > 0} onOpenChange={(open) => { if (!open) choose(true); }}>
+      <DialogContent className="sm:max-w-sm" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>{t("chat.image_send_ask_title")}</DialogTitle>
+        </DialogHeader>
+        <ul className="max-h-80 space-y-2.5 overflow-y-auto">
+          {requests.flatMap((request) => request.images).map(({ id, url, image }) => (
+            <li key={id} className="flex items-center gap-2.5">
+              <img alt="" className="size-11 shrink-0 rounded-lg object-cover" src={resolveFileUrl(url)} />
+              <div className="min-w-0">
+                {image?.before && <p className="text-sm">{t("chat.image_send_ask_before", {
+                  width: image.before.width, height: image.before.height, size: formatBytes(image.before.bytes),
+                })}</p>}
+                {image?.after && <p className="text-xs text-muted-foreground">{t("chat.image_send_ask_after", {
+                  width: image.after.width, height: image.after.height, size: formatBytes(image.after.bytes),
+                })}</p>}
+              </div>
+            </li>
+          ))}
+        </ul>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => choose(false)}>{t("chat.image_send_original")}</Button>
+          <Button type="button" autoFocus onClick={() => choose(true)}>{t("chat.image_send_compress")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+  return { askCompress, dialog };
 }
 
 function partLabel(part: UIMessagePart, t: (key: string) => string): string {
@@ -751,6 +844,7 @@ function ChatInputInner({
     setUploadMenuOpen(false);
   }, [menuOwnerId, conversation?.id]);
 
+  const { askCompress, dialog: imageSendDialog } = useImageSendChoice();
   const uploadFiles = React.useCallback(
     async (fileList: FileList | globalThis.File[] | null) => {
       if (!ready || !fileList || fileList.length === 0) {
@@ -792,18 +886,19 @@ function ChatInputInner({
 
         const response = await api.postMultipart<UploadFilesResponseDto>("files/upload", formData);
         const rejected = [...(response.rejected ?? [])];
-        const parts: UIMessagePart[] = [];
+        const accepted: UploadedFileDto[] = [];
         for (const file of response.files) {
           if (formData.has("legacyOffice") && !isAttachmentMime(file.mime)) {
             rejected.push({ fileName: file.fileName, reason: "unsupported" });
           } else {
-            parts.push(toMessagePart(file));
+            accepted.push(file);
           }
         }
         for (const reason of ["unsupported", "invalid", "encrypted"] as const) {
           const names = rejected.filter((item) => item.reason === reason).map((item) => item.fileName);
           if (names.length) toast.warning(t(`chat.legacy_office_${reason}`, { files: names.join(", ") }));
         }
+        const parts = await toMessageParts(accepted, askCompress);
         return parts.length > 0 && onAddParts(parts) !== false;
       } catch (uploadError) {
         const message =
@@ -817,8 +912,16 @@ function ChatInputInner({
         });
       }
     },
-    [draftKey, onAddParts, ready, t],
+    [askCompress, draftKey, onAddParts, ready, t],
   );
+  const replaceAttachment = (index: number, part: UIMessagePart, next: UIMessagePart) =>
+    useChatInputStore.setState(({ drafts }) => {
+      const draft = draftKey ? drafts[draftKey] : undefined;
+      if (!draftKey || !draft || draft.parts[index] !== part) return {};
+      const parts = draft.parts.slice();
+      parts[index] = next;
+      return { drafts: { ...drafts, [draftKey]: { ...draft, parts } } };
+    });
 
   const candidates = !isEditing && !composing && conversation?.cliSession && dismissedCommand !== value
     ? cliSuggestions(value, conversation.cliSession, cliSnapshot) : [];
@@ -1331,6 +1434,9 @@ function ChatInputInner({
             <div className="flex flex-wrap gap-2 px-2 pt-1">
               {attachments.map((part, index) => {
                 const key = `${part.type}-${index}`;
+                // Attachments of a saved CLI message can only be removed.
+                const otherSend = part.type === "image" && !part.originalDetail && !(isCliSession && isEditing)
+                  ? otherImageSend(part) : undefined;
                 return (
                   <div
                     key={key}
@@ -1350,13 +1456,17 @@ function ChatInputInner({
                       <button type="button" aria-pressed={!!part.originalDetail}
                         className="shrink-0 text-xs aria-pressed:font-semibold aria-pressed:text-primary"
                         disabled={disabled || submitting || removingPart !== null}
-                        onClick={() => useChatInputStore.setState(({ drafts }) => {
-                          const draft = drafts[draftKey];
-                          if (!draft || draft.parts[index] !== part) return {};
-                          const parts = draft.parts.slice();
-                          parts[index] = { ...part, originalDetail: !part.originalDetail };
-                          return { drafts: { ...drafts, [draftKey]: { ...draft, parts } } };
-                        })}>{part.originalDetail ? "✓ " : ""}{codex.t("codex.original")}</button>
+                        onClick={() => replaceAttachment(index, part, { ...part, originalDetail: !part.originalDetail })}
+                      >{part.originalDetail ? "✓ " : ""}{codex.t("codex.original")}</button>
+                    )}
+                    {otherSend && part.type === "image" && (
+                      <button type="button" aria-pressed={!!part.send?.compression}
+                        className="shrink-0 text-xs text-muted-foreground aria-pressed:font-semibold aria-pressed:text-primary"
+                        disabled={disabled || submitting || removingPart !== null}
+                        onClick={() => {
+                          if (part.send?.compression) compressedSends.set(part.url, part.send);
+                          replaceAttachment(index, part, { ...part, send: otherSend });
+                        }}>{part.send?.compression ? "✓ " : ""}{t("chat.image_send_chip_compressed")}</button>
                     )}
                     <button
                       aria-label={t("chat.remove_attachment", { name: partLabel(part, t) })}
@@ -1696,8 +1806,9 @@ function ChatInputInner({
               <FileManagerPickDialog
                 open={fileManagerOpen}
                 onOpenChange={setFileManagerOpen}
-                onPicked={(files) => onAddParts(files.map(toMessagePart))}
+                onPicked={(files) => void toMessageParts(files, askCompress).then(onAddParts)}
               />
+              {imageSendDialog}
               <AssistantQuickConfigDialog
                 open={promptSwitchesOpen}
                 onClose={() => setPromptSwitchesOpen(false)}

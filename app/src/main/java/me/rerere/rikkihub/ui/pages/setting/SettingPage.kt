@@ -282,6 +282,7 @@ internal val settingBlocks = listOf(
             SettingEntry(Glyph("settings/global_memory_title", R.string.global_memory_title, R.drawable.rk_object_brain, R.drawable.rk_line_brain), Screen.GlobalMemory),
             SettingEntry(Glyph("settings/setting_memory_dream_title", R.string.setting_memory_dream_title, R.drawable.rk_object_moon, R.drawable.rk_line_moon), Screen.SettingMemoryDream),
             SettingEntry(Glyph("settings/setting_compression_title", R.string.setting_compression_title, R.drawable.rk_object_layers, R.drawable.rk_line_layers), Screen.SettingCompression),
+            SettingEntry(Glyph("settings/image_send_title", R.string.image_send_title, R.drawable.rk_object_image, R.drawable.rk_line_image), Screen.SettingImageSend),
         )
     ),
     SettingBlock(

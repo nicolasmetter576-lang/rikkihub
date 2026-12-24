@@ -96,6 +96,7 @@ import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.classifyProviderFinishReason
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.util.shrinksCrowdedImages
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.StreamChunk
@@ -2462,7 +2463,7 @@ class GenerationLoop(
                 var rateLimitRetries = 0
                 var malformedToolCallRetries = 0
                 var transientMalformedHint: String? = null
-                var credentialSwitched = false
+                var statusShown = false
                 var disableStreamedToolArgumentsForStep = false
                 val diagnostics = GenerationDiagnostics(provider, settings.networkSetting, statusStrings)
 
@@ -2534,11 +2535,12 @@ class GenerationLoop(
                             agy = agy,
                             trace = trace,
                             processingStatus = processingStatus,
-                            onSwitched = { credentialSwitched = true },
+                            onSwitched = { statusShown = true },
                         ) {
                             attempt.checkProjectScope()
                             agy?.origins = attempt.origins
                             codexTask?.receipt = null
+                            if (internalMessages.showsImageShrink(provider, processingStatus)) statusShown = true
                             val started = generationTimeSource.markNow()
                             providerImpl.streamText(
                                 providerSetting = provider,
@@ -2550,9 +2552,9 @@ class GenerationLoop(
                                         flushMutex.withLock {
                                             handlingError?.let { throw it }
                                             if (firstChunk == null) firstChunk = generationTimeSource.markNow()
-                                            if (retryCount > 0 || rateLimitRetries > 0 || credentialSwitched) {
+                                            if (retryCount > 0 || rateLimitRetries > 0 || statusShown) {
                                                 processingStatus.value = null
-                                                credentialSwitched = false
+                                                statusShown = false
                                             }
                                             if (chunk.id !in seenImageSlots) {
                                                 streamChunkHandler.ingest(
@@ -2634,9 +2636,9 @@ class GenerationLoop(
                                     flushMutex.withLock {
                                         handlingError?.let { throw it }
                                         if (firstChunk == null) firstChunk = generationTimeSource.markNow()
-                                        if (retryCount > 0 || rateLimitRetries > 0 || credentialSwitched) {
+                                        if (retryCount > 0 || rateLimitRetries > 0 || statusShown) {
                                             processingStatus.value = null
-                                            credentialSwitched = false
+                                            statusShown = false
                                         }
                                         when (chunk) {
                                             is StreamChunk.Reset -> {
@@ -2969,6 +2971,7 @@ class GenerationLoop(
                             attempt.checkProjectScope()
                             agy?.origins = attempt.origins
                             codexTask?.receipt = null
+                            if (reqMessages.showsImageShrink(provider, processingStatus)) switched = true
                             val started = generationTimeSource.markNow()
                             providerImpl.generateText(
                                 providerSetting = provider,
@@ -3269,6 +3272,14 @@ class GenerationLoop(
         return withContext(observer + trace + (agy ?: EmptyCoroutineContext)) {
             block()
         }
+    }
+
+    /** 图片太多、部分图要再缩小才发得出去时，在等待首字的状态行说明。 */
+    private suspend fun List<UIMessage>.showsImageShrink(
+        provider: ProviderSetting,
+        processingStatus: MutableStateFlow<String?>,
+    ): Boolean = withContext(Dispatchers.IO) { shrinksCrowdedImages(provider) }.also {
+        if (it) processingStatus.value = statusStrings.resolve(R.string.chat_generation_images_shrunk)
     }
 
     /**

@@ -12,6 +12,9 @@ import me.rerere.ai.ui.DevinReasoningMetadata
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.util.ImageLimits
+import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.fitImages
 import me.rerere.ai.util.json
 import java.util.Base64
 import kotlin.uuid.Uuid
@@ -32,7 +35,7 @@ data class DevinMessageBundle(
  *
  * 映射规则 (对照 CPA parseInteractionsPayload + rikkihub 各 provider 惯例):
  * - SYSTEM: 开头连续的合并为 systemPrompt, 其余原位改为 USER (splitSystemPrompt)
- * - USER: source=1; Text 按 "\n" 拼接; Image(data: URI) → f10
+ * - USER: source=1; Text 按 "\n" 拼接; Image(本地文件或 data: URI) → f10
  * - ASSISTANT: 按 tool boundary 分组; 内容组 → source=2 (Text 拼接为 content,
  *   Reasoning 拼接为 thinking + DevinReasoningMetadata 签名); Tool part → f6 toolCall
  *   (未执行) 或 f6 + 紧随的 source=4 prompt (已执行, content=输出文本, toolCallId=f7)
@@ -53,7 +56,7 @@ fun buildDevinMessages(
     val systemPrompt = buildDevinSystemPrompt(split.system)
     val prompts = mutableListOf<DevinPrompt>()
 
-    for (message in split.conversation) {
+    for (message in split.conversation.fitImages(ImageLimits.OTHER)) {
         when (message.role) {
             // 开头以外的系统消息已改成用户消息（splitSystemPrompt），这里不会再有
             MessageRole.SYSTEM, MessageRole.USER -> prompts.add(message.toUserPrompt())
@@ -82,7 +85,7 @@ private fun UIMessage.toUserPrompt(): DevinPrompt {
     for (part in parts) {
         when (part) {
             is UIMessagePart.Text -> if (part.text.isNotEmpty()) textParts.add(part.text)
-            is UIMessagePart.Image -> parseDevinImageDataUrl(part.url)?.let { images.add(it) }
+            is UIMessagePart.Image -> part.toDevinImage()?.let { images.add(it) }
             else -> Unit // 其余 part 类型 Devin 协议无对应表达, 跳过
         }
     }
@@ -196,7 +199,7 @@ private class DevinPromptBuilder(
                     }
                 }
 
-                is UIMessagePart.Image -> parseDevinImageDataUrl(part.url)?.let { images.add(it) }
+                is UIMessagePart.Image -> part.toDevinImage()?.let { images.add(it) }
                 is UIMessagePart.Tool -> {
                     // 未执行的 Tool part 按 spec 记进 f6
                     toolCalls.add(
@@ -241,6 +244,14 @@ internal fun Tool.toDevinTool(): DevinTool {
         parameters = json.encodeToString(InputSchema.serializer(), schema).toByteArray(Charsets.UTF_8),
     )
 }
+
+/** 本地图片先编码；读不出的图片跳过。 */
+private fun UIMessagePart.Image.toDevinImage(): DevinImage? =
+    if (url.startsWith("file://")) {
+        encodeBase64(withPrefix = false).getOrNull()?.let { DevinImage(base64Data = it.base64, mimeType = it.mimeType) }
+    } else {
+        parseDevinImageDataUrl(url)
+    }
 
 /**
  * data: URI → DevinImage; 其它 URL (http/file) 返回 null 并跳过.

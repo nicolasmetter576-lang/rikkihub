@@ -15,6 +15,7 @@ import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.ImageSend
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.ConversationCliSession
@@ -298,8 +299,26 @@ data class UploadedFileDto(
     val url: String,
     val fileName: String,
     val mime: String,
-    val size: Long
+    val size: Long,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val image: UploadedImageDto? = null,
 )
+
+@Serializable
+data class UploadedImageDto(
+    /** 按设置定下的处理方式，为空时要问用户。 */
+    val send: ImageSend?,
+    val original: ImageSend,
+    val compressed: ImageSend,
+    /** 超过提示线时才有。 */
+    val before: Facts?,
+    /** 要问用户时才有。 */
+    val after: Facts?,
+) {
+    @Serializable
+    data class Facts(val width: Int, val height: Int, val bytes: Long)
+}
 
 @Serializable
 data class UploadFilesResponseDto(

@@ -109,6 +109,7 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.datastore.withImageSend
 import me.rerere.rikkihub.data.db.dao.BoardStewardDAO
 import me.rerere.rikkihub.data.db.entity.BoardEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardEntity
@@ -687,7 +688,10 @@ class CompanionEngine(
             )
             var stored = false
             try {
-                val names = if (images.isEmpty()) null else materials.copyImages(route.key, item.id, images)
+                val names = if (images.isEmpty()) null else materials.copyImages(
+                    route.key, item.id,
+                    images.map { it.withImageSend(settingsStore.settingsFlow.value.displaySetting.imageSend) },
+                )
                 if (names != null) {
                     val latest = currentRoute(conversationId) ?: return@withLock false
                     if (!latest.isContinuationOf(route)) return@withLock false

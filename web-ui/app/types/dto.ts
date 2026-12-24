@@ -2,7 +2,7 @@ import type { TokenUsage } from "./core";
 import type { UIMessageAnnotation } from "./annotations";
 import type { ConversationCliSession } from "./conversation";
 import type { CliHistoryStatus, CliInputDto, CliNotice, ContextCheckpointMetadata, MessageStopReason, ModelSnapshot } from "./message";
-import type { UIMessagePart } from "./parts";
+import type { ImageSend, UIMessagePart } from "./parts";
 
 export interface ConversationListDto {
   id: string;
@@ -50,6 +50,26 @@ export interface UploadedFileDto {
   fileName: string;
   mime: string;
   size: number;
+  /** Absent for other files and for images the server could not read. */
+  image?: UploadedImageDto;
+}
+
+/** @see app/src/main/java/me/rerere/rikkihub/web/dto/WebDto.kt - UploadedImageDto */
+export interface UploadedImageDto {
+  /** Decided by the settings; null when the user has to choose. */
+  send: ImageSend | null;
+  original: ImageSend;
+  compressed: ImageSend;
+  /** Present when the image is above the user's limits. */
+  before: ImageFacts | null;
+  /** Present when the user has to choose. */
+  after: ImageFacts | null;
+}
+
+export interface ImageFacts {
+  width: number;
+  height: number;
+  bytes: number;
 }
 
 export interface UploadFilesResponseDto {

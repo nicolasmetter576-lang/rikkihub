@@ -7,7 +7,7 @@ import java.security.MessageDigest
 private const val TAG = "ImageEncodeCache"
 
 /**
- * 发送给模型前压缩好的图片（JPEG 字节）的磁盘缓存。
+ * 发送给模型前处理好的图片（JPEG、PNG 或 WebP 字节）的磁盘缓存，文件名统一用 .jpg。
  *
  * 历史图片在每轮请求、每次工具调用后都会重新构建请求体，没有缓存时每次都要全尺寸解码再 JPEG 编码。
  * key 包含原图路径、修改时间、大小和压缩参数，原图变化后自然换 key；旧条目按最近使用时间淘汰。
@@ -15,8 +15,8 @@ private const val TAG = "ImageEncodeCache"
  */
 object ImageEncodeCache {
     // 压缩逻辑变化时递增，让旧缓存失效
-    private const val VERSION = 1
-    internal const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
+    private const val VERSION = 2
+    internal const val MAX_TOTAL_BYTES = 128L * 1024 * 1024
 
     @Volatile
     private var dir: File? = null

@@ -14,7 +14,6 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.MessageDigest
-import java.util.Base64
 
 class ImageEncodeCacheTest {
 
@@ -59,7 +58,7 @@ class ImageEncodeCacheTest {
 
         val expectedFile = cacheRoot
             .resolve("encoded_images")
-            .resolve("${sha256Hex("1|$key")}.jpg")
+            .resolve("${sha256Hex("2|$key")}.jpg")
         assertTrue(expectedFile.isFile)
         assertArrayEquals(payload, expectedFile.readBytes())
 
@@ -83,7 +82,7 @@ class ImageEncodeCacheTest {
 
         val key = "/tmp/photo.jpg|1234|5678|10000|16000000|85"
         val cacheDir = cacheRoot.resolve("encoded_images").apply { mkdirs() }
-        val target = cacheDir.resolve("${sha256Hex("1|$key")}.jpg")
+        val target = cacheDir.resolve("${sha256Hex("2|$key")}.jpg")
         target.writeBytes(ByteArray(0))
         assertTrue(target.isFile)
         assertEquals(0L, target.length())
@@ -103,7 +102,7 @@ class ImageEncodeCacheTest {
     }
 
     @Test
-    fun `get refreshes mtime and put trims least recently used jpg entries above 64MB`() {
+    fun `get refreshes mtime and put trims least recently used jpg entries above 128MB`() {
         val cacheRoot = tempFolder.newFolder("cache-lru")
         val cacheDir = cacheRoot.resolve("encoded_images").apply { mkdirs() }
 
@@ -112,17 +111,17 @@ class ImageEncodeCacheTest {
         val k3 = "key-3"
         val k4 = "key-4"
 
-        val f1 = cacheDir.resolve("${sha256Hex("1|$k1")}.jpg")
-        val f2 = cacheDir.resolve("${sha256Hex("1|$k2")}.jpg")
-        val f3 = cacheDir.resolve("${sha256Hex("1|$k3")}.jpg")
+        val f1 = cacheDir.resolve("${sha256Hex("2|$k1")}.jpg")
+        val f2 = cacheDir.resolve("${sha256Hex("2|$k2")}.jpg")
+        val f3 = cacheDir.resolve("${sha256Hex("2|$k3")}.jpg")
         val sentinel = cacheDir.resolve("keep.png").apply {
             writeBytes(byteArrayOf(7, 8, 9))
             setLastModified(500_000L)
         }
 
-        val twentyFiveMb = 25L * 1024 * 1024
+        val fiftyMb = 50L * 1024 * 1024
         listOf(f1 to 1_000_000L, f2 to 2_000_000L, f3 to 3_000_000L).forEach { (file, mtime) ->
-            RandomAccessFile(file, "rw").use { it.setLength(twentyFiveMb) }
+            RandomAccessFile(file, "rw").use { it.setLength(fiftyMb) }
             assertTrue(file.setLastModified(mtime))
         }
 
@@ -134,14 +133,14 @@ class ImageEncodeCacheTest {
         assertTrue(f1.lastModified() > f3.lastModified())
 
         ImageEncodeCache.put(k4, byteArrayOf(4, 5, 6))
-        val f4 = cacheDir.resolve("${sha256Hex("1|$k4")}.jpg")
+        val f4 = cacheDir.resolve("${sha256Hex("2|$k4")}.jpg")
 
-        assertFalse("LRU oldest entry f2 should be evicted above 64MB", f2.exists())
+        assertFalse("LRU oldest entry f2 should be evicted above 128MB", f2.exists())
         assertTrue("Refreshed entry f1 should be preserved", f1.exists())
         assertTrue("Newer entry f3 should be preserved", f3.exists())
         assertTrue("Newly written entry f4 should exist", f4.exists())
         assertTrue("Non-jpg file should not be touched by trim", sentinel.exists())
-        assertEquals(3 to (twentyFiveMb * 2 + 3L), ImageEncodeCache.ledgerSnapshotForTesting())
+        assertEquals(3 to (fiftyMb * 2 + 3L), ImageEncodeCache.ledgerSnapshotForTesting())
     }
 
     @Test
@@ -161,7 +160,7 @@ class ImageEncodeCacheTest {
         assertEquals(2 to 100L, ImageEncodeCache.ledgerSnapshotForTesting())
 
         // External eviction of k1 self-heals ledger on get() miss
-        val f1 = rootA.resolve("encoded_images").resolve("${sha256Hex("1|k1")}.jpg")
+        val f1 = rootA.resolve("encoded_images").resolve("${sha256Hex("2|k1")}.jpg")
         assertTrue(f1.delete())
         assertNull(ImageEncodeCache.get("k1"))
         assertEquals(1 to 60L, ImageEncodeCache.ledgerSnapshotForTesting())
@@ -181,7 +180,7 @@ class ImageEncodeCacheTest {
         // 320 个 256KiB 稀疏文件 = 80MiB，超过 64MiB 上限；读线程不停 get() 刷新修改时间
         val keys = (0 until 320).map { "entry-$it" }
         keys.forEachIndexed { i, key ->
-            val file = cacheDir.resolve("${sha256Hex("1|$key")}.jpg")
+            val file = cacheDir.resolve("${sha256Hex("2|$key")}.jpg")
             RandomAccessFile(file, "rw").use { it.setLength(256L * 1024) }
             file.setLastModified(1_000_000L + i)
         }
@@ -224,110 +223,86 @@ class ImageEncodeCacheTest {
         assertNull(ImageEncodeCache.get("any-key"))
     }
 
-    @Test
-    fun `file encoder compressAndEncode caches hit and invalidates on metadata or quality change`() {
-        val cacheRoot = tempFolder.newFolder("cache-encoder")
-        ImageEncodeCache.init(cacheRoot)
+    private fun File.send(quality: Int, mimeType: String = "image/webp", render: File.(ImageCompression, Long) -> ByteArray): SendableImage =
+        sendableImage(ImageSend(ImageCompression(quality = quality, format = ImageSendFormat.JPEG)), mimeType, render)
 
-        val sourceImage = tempFolder.newFile("sample.png").apply {
-            writeBytes(byteArrayOf(1, 2, 3, 4))
-            setLastModified(1_700_000_000_000L)
-        }
-
-        var compressCalls = 0
-        val compressor: File.(Int, Long, Int) -> ByteArray = { _, _, q ->
-            compressCalls++
-            "jpeg-q$q-len${length()}-mtime${lastModified()}".toByteArray()
-        }
-
-        val (firstEncoded, firstMime) = sourceImage.compressAndEncode(
-            mimeType = "image/png",
-            quality = 85,
-            compressJpeg = compressor,
-        )
-        assertEquals("image/jpeg", firstMime)
-        assertEquals(1, compressCalls)
-
-        val (secondEncoded, secondMime) = sourceImage.compressAndEncode(
-            mimeType = "image/png",
-            quality = 85,
-            compressJpeg = compressor,
-        )
-        assertEquals("image/jpeg", secondMime)
-        assertEquals(firstEncoded, secondEncoded)
-        assertEquals(1, compressCalls)
-
-        // 修改文件 mtime 后 cache key 变化，重新触发压缩
-        assertTrue(sourceImage.setLastModified(1_700_000_100_000L))
-        val (thirdEncoded, _) = sourceImage.compressAndEncode(
-            mimeType = "image/png",
-            quality = 85,
-            compressJpeg = compressor,
-        )
-        assertEquals(2, compressCalls)
-        assertFalse(firstEncoded == thirdEncoded)
-
-        // 修改 quality 后 cache key 变化
-        val (fourthEncoded, _) = sourceImage.compressAndEncode(
-            mimeType = "image/png",
-            quality = 70,
-            compressJpeg = compressor,
-        )
-        assertEquals(3, compressCalls)
-        assertFalse(thirdEncoded == fourthEncoded)
-
-        // 修改文件长度后 cache key 变化
-        val prevMtime = sourceImage.lastModified()
-        sourceImage.writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
-        sourceImage.setLastModified(prevMtime)
-        val (fifthEncoded, _) = sourceImage.compressAndEncode(
-            mimeType = "image/png",
-            quality = 70,
-            compressJpeg = compressor,
-        )
-        assertEquals(4, compressCalls)
-        assertFalse(fourthEncoded == fifthEncoded)
+    private fun SendableImage.content(): ByteArray = when (this) {
+        is SendableImage.Stored -> file.readBytes()
+        is SendableImage.Encoded -> bytes
     }
 
     @Test
-    fun `file encoder compressAndEncode recovers after cache file deletion and skips cache for gif`() {
-        val cacheRoot = tempFolder.newFolder("cache-recovery")
-        ImageEncodeCache.init(cacheRoot)
-
-        val pngFile = tempFolder.newFile("photo.png").apply {
-            writeBytes(byteArrayOf(9, 8, 7, 6))
+    fun `rendered image is cached until the file or the compression changes`() {
+        ImageEncodeCache.init(tempFolder.newFolder("cache-encoder"))
+        val source = tempFolder.newFile("sample.webp").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
             setLastModified(1_700_000_000_000L)
         }
-
-        var compressCalls = 0
-        val expectedJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x42, 0x43)
-        val compressor: File.(Int, Long, Int) -> ByteArray = { _, _, _ ->
-            compressCalls++
-            expectedJpeg
+        var renders = 0
+        val render: File.(ImageCompression, Long) -> ByteArray = { compression, _ ->
+            renders++
+            "jpeg-q${compression.quality}-len${length()}-mtime${lastModified()}".toByteArray()
         }
 
-        val (encoded1, _) = pngFile.compressAndEncode("image/png", compressJpeg = compressor)
-        assertEquals(1, compressCalls)
-        assertEquals(Base64.getEncoder().encodeToString(expectedJpeg), encoded1)
+        val first = source.send(85, render = render)
+        assertEquals("image/jpeg", first.mimeType)
+        assertArrayEquals(first.content(), source.send(85, render = render).content())
+        assertEquals(1, renders)
+
+        assertTrue(source.setLastModified(1_700_000_100_000L))
+        source.send(85, render = render)
+        assertEquals(2, renders)
+
+        source.send(70, render = render)
+        assertEquals(3, renders)
+
+        val modified = source.lastModified()
+        source.writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
+        source.setLastModified(modified)
+        source.send(70, render = render)
+        assertEquals(4, renders)
+    }
+
+    @Test
+    fun `cached image keeps its own mime type and is rebuilt after deletion`() {
+        val cacheRoot = tempFolder.newFolder("cache-recovery")
+        ImageEncodeCache.init(cacheRoot)
+        val source = tempFolder.newFile("photo.webp").apply { writeBytes(byteArrayOf(9, 8, 7, 6)) }
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x42, 0x43)
+        var renders = 0
+        val render: File.(ImageCompression, Long) -> ByteArray = { _, _ -> renders++; png }
+
+        assertEquals("image/png", source.send(85, render = render).mimeType)
+        val cached = source.send(85, render = render)
+        assertTrue(cached is SendableImage.Stored)
+        assertEquals("image/png", cached.mimeType)
+        assertEquals(1, renders)
 
         val cacheDir = cacheRoot.resolve("encoded_images")
-        val cachedJpgs = cacheDir.listFiles { _, name -> name.endsWith(".jpg") }.orEmpty()
-        assertEquals(1, cachedJpgs.size)
-        assertTrue(cachedJpgs.single().delete())
+        assertTrue(cacheDir.listFiles().orEmpty().single().delete())
+        assertArrayEquals(png, source.send(85, render = render).content())
+        assertEquals(2, renders)
+        assertEquals(1, cacheDir.listFiles().orEmpty().size)
+    }
 
-        // 缓存文件被删后应重新压缩并写回缓存
-        val (encoded2, _) = pngFile.compressAndEncode("image/png", compressJpeg = compressor)
-        assertEquals(2, compressCalls)
-        assertEquals(encoded1, encoded2)
-        assertEquals(1, cacheDir.listFiles { _, name -> name.endsWith(".jpg") }.orEmpty().size)
+    @Test
+    fun `gif is sent as is whatever the choice`() {
+        val gif = tempFolder.newFile("anim.gif").apply { writeBytes("GIF89a_animated_payload".toByteArray()) }
+        for (send in listOf(null, ImageSend(), ImageSend(ImageCompression(maxEdge = 10)))) {
+            val sent = gif.sendableImage(send, "image/gif") { _, _ -> error("GIF must not be rendered") }
+            assertEquals("image/gif", sent.mimeType)
+            assertArrayEquals(gif.readBytes(), sent.content())
+        }
+    }
 
-        // GIF 直接流式编码原始字节，不走压缩和缓存
-        val gifBytes = "GIF89a_animated_payload".toByteArray()
-        val gifFile = tempFolder.newFile("anim.gif").apply { writeBytes(gifBytes) }
-        val (gifEncoded, gifMime) = gifFile.compressAndEncode("image/gif", compressJpeg = compressor)
-        assertEquals("image/gif", gifMime)
-        assertEquals(Base64.getEncoder().encodeToString(gifBytes), gifEncoded)
-        assertEquals(2, compressCalls)
-        assertEquals(1, cacheDir.listFiles { _, name -> name.endsWith(".jpg") }.orEmpty().size)
+    @Test
+    fun `unmarked image keeps the original limits`() {
+        val source = tempFolder.newFile("old.png").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        source.sendableImage(null, "image/png") { compression, maxPixels ->
+            assertEquals(10_000, compression.maxEdge)
+            assertEquals(85, compression.quality)
+            assertEquals(16_000_000L, maxPixels)
+            byteArrayOf(0xFF.toByte(), 0xD8.toByte())
+        }
     }
 }

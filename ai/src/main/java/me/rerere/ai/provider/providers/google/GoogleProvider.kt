@@ -78,7 +78,9 @@ import me.rerere.ai.util.PooledCredential
 import me.rerere.ai.util.apiKeyCandidates
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
+import me.rerere.ai.util.ImageLimits
 import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.fitImages
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.removeElements
@@ -973,7 +975,7 @@ class GoogleProvider(
 
     private fun buildContents(messages: List<UIMessage>): JsonArray {
         return buildJsonArray {
-            val sendable = messages.splitSystemPrompt().conversation.filter { it.isValidToUpload() }
+            val sendable = messages.splitSystemPrompt().conversation.filter { it.isValidToUpload() }.fitImages(ImageLimits.GOOGLE)
             if (sendable.firstOrNull()?.role == MessageRole.ASSISTANT) addUserMessage(UIMessage.user(LEADING_USER_PLACEHOLDER))
             sendable
                 .forEach { message ->

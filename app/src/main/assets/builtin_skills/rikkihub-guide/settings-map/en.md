@@ -181,6 +181,17 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Max requests
   - Per-request timeout
   - Summary templates
+- Sending images
+  - Ask above file size
+  - Ask above pixel count
+  - Ask above side length
+  - When an image is too large
+  - Remove photo info [switch]
+  - Balanced
+  - Sharp
+  - Text and charts
+  - Data saver
+  - Custom
 
 ## Workspace
 

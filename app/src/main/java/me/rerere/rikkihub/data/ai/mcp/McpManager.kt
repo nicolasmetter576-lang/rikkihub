@@ -33,6 +33,7 @@ import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.datastore.withImageSend
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromBytes
 import me.rerere.rikkihub.data.model.Assistant
@@ -359,6 +360,7 @@ class McpManager(
             mimeType = image.mimeType,
         )
         return UIMessagePart.Image(url = filesManager.getFile(entity).toUri().toString())
+            .withImageSend(settingsStore.settingsFlow.value.displaySetting.imageSend)
     }
 }
 

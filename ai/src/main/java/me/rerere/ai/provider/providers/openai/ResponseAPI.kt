@@ -69,7 +69,9 @@ import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.apiKeyCandidates
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
+import me.rerere.ai.util.ImageLimits
 import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.fitImages
 import me.rerere.ai.util.codexDataUrl
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
@@ -461,6 +463,7 @@ class ResponseAPI(
                         part.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent != null
                 }
             }
+            .fitImages(ImageLimits.OPENAI)
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
                     addAssistantItems(message, sensitiveContent)

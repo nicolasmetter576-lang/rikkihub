@@ -170,6 +170,7 @@ import me.rerere.rikkihub.ui.pages.search.SearchPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPromptPolishPage
 import me.rerere.rikkihub.ui.pages.setting.SettingMemoryDreamPage
 import me.rerere.rikkihub.ui.pages.setting.SettingCompressionPage
+import me.rerere.rikkihub.ui.pages.setting.SettingImageSendPage
 import me.rerere.rikkihub.ui.pages.memory.GlobalMemoryPage
 import me.rerere.rikkihub.ui.pages.memory.MemoryFilePage
 import me.rerere.rikkihub.ui.pages.setting.SettingPromptTemplateEditPage
@@ -913,6 +914,10 @@ class RouteActivity : ComponentActivity() {
                             SettingMemoryDreamPage()
                         }
 
+                        entry<Screen.SettingImageSend> {
+                            SettingImageSendPage()
+                        }
+
                         entry<Screen.SettingCompression> {
                             SettingCompressionPage()
                         }
@@ -1385,6 +1390,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingMemoryDream : Screen
+
+    @Serializable
+    data object SettingImageSend : Screen
 
     @Serializable
     data object SettingCompression : Screen

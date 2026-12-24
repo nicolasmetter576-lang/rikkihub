@@ -320,6 +320,6 @@ private fun Route.installApiRoutes(
         localConversion = localConversion,
         lanSync = lanSync,
     )
-    filesRoutes(filesManager, context)
+    filesRoutes(filesManager, context, settingsStore)
     assetsRoutes(context)
 }

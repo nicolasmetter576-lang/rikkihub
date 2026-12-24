@@ -2041,6 +2041,7 @@ data class DisplaySetting(
     val webWorkspaceEditorTypography: EditorTypography = EditorTypography.WEB_DEFAULT,
     val enableMessageGenerationHapticEffect: Boolean = false,
     val skipCropImage: Boolean = true,
+    val imageSend: ImageSendSetting = ImageSendSetting(),
     val enableNotificationOnMessageGeneration: Boolean = false,
     val enableLiveUpdateNotification: Boolean = false,
     val codeBlockAutoWrap: Boolean = false,

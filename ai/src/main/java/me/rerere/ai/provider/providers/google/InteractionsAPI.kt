@@ -57,7 +57,9 @@ import me.rerere.ai.util.PooledCredential
 import me.rerere.ai.util.apiKeyCandidates
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
+import me.rerere.ai.util.ImageLimits
 import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.fitImages
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
@@ -357,6 +359,7 @@ internal class InteractionsAPI(
                 (it.role == MessageRole.ASSISTANT && it.parts.any { part ->
                     part is UIMessagePart.Reasoning && !part.metadataAs<GoogleInteractionsMetadata>()?.signature.isNullOrEmpty()
                 }) }
+            .fitImages(ImageLimits.GOOGLE)
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
                     val indexed = indexedModelSteps(message)

@@ -25,6 +25,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -40,13 +41,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.imageFacts
+import me.rerere.ai.util.reducedFor
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.ui.components.ui.ImagePreviewDialog
@@ -66,7 +72,10 @@ internal fun MediaFileInputRow(
     materialTarget: String? = null,
     materialRecipient: String? = null,
     busy: Boolean = false,
+    provider: ProviderSetting? = null,
 ) {
+    if (!busy) ImageSendChoice(state)
+    val imageSend = LocalSettings.current.displaySetting.imageSend
     val filesManager: FilesManager = koinInject()
     val scope = rememberCoroutineScope()
 
@@ -167,6 +176,19 @@ internal fun MediaFileInputRow(
                         label = { Text(stringResource(R.string.codex_original)) },
                     )
                 }
+                val send = current?.send
+                if (send != null && !current.originalDetail && !current.url.endsWith(".gif", ignoreCase = true)) {
+                    val original = send.compression == null
+                    FilterChip(
+                        selected = original,
+                        onClick = {
+                            val replacement = current.copy(send = if (original) imageSend.compressed else imageSend.original)
+                            state.messageContent = state.messageContent.map { if (it === current) replacement else it }
+                            if (start === current) previewing = replacement
+                        },
+                        label = { Text(stringResource(R.string.image_send_original)) },
+                    )
+                }
                 IconButton(
                     onClick = {
                         previewing = null
@@ -219,6 +241,7 @@ internal fun MediaFileInputRow(
             when (part) {
                 is UIMessagePart.Image -> {
                     AttachmentChip(
+                        note = part.sendNote(provider),
                         title = attachmentNameFromUrl(
                             url = part.url,
                             fallback = "image",
@@ -292,12 +315,25 @@ internal fun MediaFileInputRow(
 }
 
 @Composable
+private fun UIMessagePart.Image.sendNote(provider: ProviderSetting?): String? {
+    val send = send ?: return null
+    if (send.compression != null && !originalDetail) return stringResource(R.string.image_send_chip_compressed)
+    val reduced by produceState<Pair<Int, Int>?>(null, url, provider) {
+        value = provider?.let {
+            withContext(Dispatchers.IO) { runCatching { url.localFile()?.imageFacts()?.reducedFor(it) }.getOrNull() }
+        }
+    }
+    return reduced?.let { (width, height) -> stringResource(R.string.image_send_chip_reduced, width, height) }
+}
+
+@Composable
 private fun AttachmentChip(
     title: String,
     leading: @Composable () -> Unit,
     onRemove: (() -> Unit)?,
     onClick: (() -> Unit)? = null,
     destination: (@Composable () -> Unit)? = null,
+    note: String? = null,
 ) {
     Surface(
         modifier = Modifier
@@ -317,13 +353,21 @@ private fun AttachmentChip(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             leading()
-            Text(
-                text = title,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.widthIn(min = 40.dp, max = 180.dp),
-            )
+            Column(Modifier.widthIn(min = 40.dp, max = 180.dp)) {
+                Text(
+                    text = title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (note != null) Text(
+                    text = note,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             destination?.invoke()
             if (onRemove != null) Box(
                 modifier = Modifier

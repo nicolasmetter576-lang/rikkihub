@@ -325,6 +325,7 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.datastore.getCurrentChatModel
+import me.rerere.rikkihub.data.datastore.withImageSend
 import me.rerere.rikkihub.data.ai.tools.finishInterruptedSubagentTool
 import me.rerere.rikkihub.data.ai.tools.TOOL_REVIEW
 import me.rerere.rikkihub.data.ai.tools.decisionId
@@ -4556,7 +4557,7 @@ class ChatService(
             pauseForModelError(session, e)
             throw e
         }
-        val parts = collectAttachments(content)
+        val parts = collectAttachments(content.withImageSend(settings.displaySetting.imageSend))
         if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
         val message = QueuedMessage(
             replyEpoch = session.state.value.replyEpoch,
@@ -18605,7 +18606,7 @@ internal suspend fun cliPromptBlocks(
             val guestPath = resolveCliGuestPath(part, filesScope, exposeUpload)?.takeIf { canReadFiles }
             val imageBlock = if (images) {
                 (workspaceFile ?: resolveSafeLocalFile(part.url, allowedImageDirs))
-                    ?.let { UIMessagePart.Image("file://${it.absolutePath}").encodeBase64(withPrefix = false, preserve = true) }
+                    ?.let { UIMessagePart.Image("file://${it.absolutePath}", send = part.send).encodeBase64(withPrefix = false, preserve = true) }
                     ?.getOrNull()
                     ?.let { encoded ->
                         buildJsonObject {

@@ -181,6 +181,17 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Max. Anfragen
   - Timeout pro Anfrage
   - Zusammenfassungsvorlagen
+- Bilder senden
+  - Nachfragen ab Dateigröße
+  - Nachfragen ab Pixelzahl
+  - Nachfragen ab Kantenlänge
+  - Wenn ein Bild zu groß ist
+  - Fotoinfos entfernen [switch]
+  - Ausgewogen
+  - Scharf
+  - Text und Diagramme
+  - Datensparend
+  - Eigene
 
 ## Arbeitsbereich
 

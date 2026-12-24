@@ -15,7 +15,14 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.utils.io.jvm.javaio.toInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import me.rerere.ai.util.ImageFacts
+import me.rerere.ai.util.imageFacts
 import me.rerere.document.LegacyOfficeFormat
+import me.rerere.rikkihub.data.datastore.ImageOverLimit
+import me.rerere.rikkihub.data.datastore.ImageSendSetting
+import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromBytes
@@ -25,11 +32,13 @@ import me.rerere.rikkihub.web.respondManagedWebFile
 import me.rerere.rikkihub.web.resolveManagedWebFile
 import me.rerere.rikkihub.web.dto.UploadFilesResponseDto
 import me.rerere.rikkihub.web.dto.UploadedFileDto
+import me.rerere.rikkihub.web.dto.UploadedImageDto
 import java.io.File
 
 fun Route.filesRoutes(
     filesManager: FilesManager,
-    context: Context
+    context: Context,
+    settingsStore: SettingsStore,
 ) {
     route("/files") {
         // POST /api/files/upload - Upload files
@@ -66,7 +75,9 @@ fun Route.filesRoutes(
                                     if (size == 0L) throw BadRequestException("Uploaded file is empty")
                                 }
                             }
-                            uploadedFiles.add(entity.toUploadedFileDto(filesManager))
+                            uploadedFiles.add(
+                                entity.toUploadedFileDto(filesManager, settingsStore.settingsFlow.value.displaySetting.imageSend)
+                            )
                         }
 
                         else -> {
@@ -183,10 +194,39 @@ private fun sanitizeDisplayName(fileName: String): String {
         .ifBlank { "file" }
 }
 
-private fun ManagedFileEntity.toUploadedFileDto(filesManager: FilesManager) = UploadedFileDto(
-    id = id,
-    url = filesManager.getFile(this).toUri().toString(),
-    fileName = displayName,
-    mime = mimeType,
-    size = sizeBytes,
-)
+internal suspend fun ManagedFileEntity.toUploadedFileDto(
+    filesManager: FilesManager,
+    imageSend: ImageSendSetting,
+): UploadedFileDto {
+    val file = filesManager.getFile(this)
+    return UploadedFileDto(
+        id = id,
+        url = file.toUri().toString(),
+        fileName = displayName,
+        mime = mimeType,
+        size = sizeBytes,
+        image = if (mimeType.startsWith("image/") && !mimeType.startsWith("image/svg")) file.uploadedImage(imageSend) else null,
+    )
+}
+
+/** 损坏或读不出的图片返回 null，不影响上传。 */
+private suspend fun File.uploadedImage(setting: ImageSendSetting): UploadedImageDto? = withContext(Dispatchers.IO) {
+    runCatching {
+        if (imageFacts() == null) return@runCatching null
+        val before = setting.overLimit(this@uploadedImage)
+        val asking = before != null && setting.overLimit == ImageOverLimit.ASK
+        UploadedImageDto(
+            send = when {
+                asking -> null
+                before != null && setting.overLimit == ImageOverLimit.COMPRESS -> setting.compressed
+                else -> setting.original
+            },
+            original = setting.original,
+            compressed = setting.compressed,
+            before = before?.toDto(),
+            after = if (asking) checkNotNull(imageFacts(setting.compressed)).toDto() else null,
+        )
+    }.getOrNull()
+}
+
+private fun ImageFacts.toDto() = UploadedImageDto.Facts(width, height, bytes)

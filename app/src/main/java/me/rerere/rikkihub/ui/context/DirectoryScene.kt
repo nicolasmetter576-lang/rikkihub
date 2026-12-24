@@ -54,7 +54,7 @@ internal val Screen.directory: Screen?
         is Screen.SettingSubagentPresets, Screen.SettingProvider, Screen.SettingModels, Screen.SettingTranslate,
         Screen.SettingAbout, Screen.SettingTuiqiao, Screen.SettingZaizao, Screen.SettingQubagu,
         Screen.SettingPromptTemplates, Screen.SettingPromptPolish, Screen.SettingMemoryDream,
-        Screen.SettingCompression, Screen.SettingSearch, Screen.SettingSpeech, Screen.SettingMedia, Screen.SettingMcp,
+        Screen.SettingCompression, Screen.SettingImageSend, Screen.SettingSearch, Screen.SettingSpeech, Screen.SettingMedia, Screen.SettingMcp,
         Screen.SettingCli, Screen.SettingFiles, Screen.SettingWeb, Screen.SettingWorldInfo, Screen.SettingRegex, Screen.GlobalTavernScripts,
         Screen.GlobalMemory, Screen.Debug, Screen.QuickMessages -> Screen.Setting
         else -> null

@@ -497,6 +497,7 @@ internal fun ChatInput(
                         materialTarget = materialTarget,
                         materialRecipient = materialRecipient,
                         busy = materialBusy,
+                        provider = modelProvider,
                     )
                 }
             }

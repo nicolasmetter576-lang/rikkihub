@@ -26,6 +26,7 @@ class SettingSearchTest {
         Screen.SettingPromptPolish to "SettingPromptPolishPage",
         Screen.SettingMemoryDream to "SettingMemoryDreamPage",
         Screen.SettingCompression to "SettingCompressionPage",
+        Screen.SettingImageSend to "SettingImageSendPage",
         Screen.SettingTools to "SettingToolsPage",
         Screen.SettingTuiqiao to "SettingTuiqiaoPage",
         Screen.SettingZaizao to "SettingZaizaoPage",
@@ -76,7 +77,8 @@ class SettingSearchTest {
             val tagged = "searchKey = R.string.$name" in source || "switchItem(R.string.$name," in source ||
                 ("formItem(searchKey = title)" in source &&
                     Regex("""displaySlider\(\s*title = R\.string\.$name,""").containsMatchIn(source)) ||
-                ("searchKey = collaborationLabel(spec.id)" in source && "-> R.string.$name" in source)
+                ("searchKey = collaborationLabel(spec.id)" in source && "-> R.string.$name" in source) ||
+                ("searchKey = plan.title()" in source && "-> R.string.$name" in source)
             if (!tagged) failures += "#$index: $file has no row tagged $name"
         }
         assertEquals(emptyList<String>(), failures)

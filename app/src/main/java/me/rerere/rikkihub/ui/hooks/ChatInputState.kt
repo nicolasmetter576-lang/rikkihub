@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.ImageSend
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.service.DRAFT_QUOTE_PREFIX
 import me.rerere.rikkihub.utils.JsonInstant
@@ -363,6 +364,11 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
             newMessage.add(UIMessagePart.Image(uri.toString()))
         }
         messageContent = newMessage
+    }
+
+    internal fun chooseImageSend(urls: Set<String>, send: ImageSend) {
+        if (urls.isEmpty()) return
+        messageContent = messageContent.map { if (it is UIMessagePart.Image && it.url in urls) it.copy(send = send) else it }
     }
 
     fun addVideos(uris: List<Uri>) {

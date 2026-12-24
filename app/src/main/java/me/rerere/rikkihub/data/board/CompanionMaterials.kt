@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.ImageSend
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
 import me.rerere.rikkihub.service.CompressRejectedException
 import me.rerere.rikkihub.service.estimatedTokens
@@ -42,6 +43,7 @@ internal class CompanionMaterials(
                 }
                 val name = "$index.${options.outMimeType.substringAfter('/')}"
                 original.copyTo(folder.resolve(name))
+                image.send?.let { folder.resolve("$name.send").writeText(JsonInstant.encodeToString(it)) }
                 name
             }
             JsonInstant.encodeToString(names)
@@ -163,7 +165,8 @@ internal class CompanionMaterials(
             val file = dir.resolve(name)
             val uri = Uri.fromFile(file).toString()
             check(resolveSafeLocalFile(uri, listOf(dir)) != null) { collaborationStatus.imageMissing }
-            UIMessagePart.Image(uri)
+            val send = dir.resolve("$name.send").takeIf(File::isFile)
+            UIMessagePart.Image(uri, send = send?.let { JsonInstant.decodeFromString<ImageSend>(it.readText()) })
         }
     }
 }

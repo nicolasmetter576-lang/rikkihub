@@ -48,7 +48,7 @@ fun Route.installWebSettingsRoutes(
         boardRepository = chatService?.boardRepository,
     )
     assistantQuickConfigRoutes(settingsStore)
-    if (fileManager != null) fileManagerRoutes(fileManager, filesManager)
+    if (fileManager != null) fileManagerRoutes(fileManager, filesManager, settingsStore)
     assistantPresetRoutes(settingsStore, conversationRepo)
     if (chatService != null) tavernScriptRoutes(settingsStore, chatService, conversationRepo, characterRepository)
     memoryRoutes(settingsStore, memoryRepo, memoryScheduler)

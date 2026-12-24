@@ -3,7 +3,10 @@ package me.rerere.ai.util
 import android.media.ExifInterface
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
+import android.os.Build
 import androidx.core.net.toUri
 import me.rerere.ai.ui.UIMessagePart
 import okio.Buffer
@@ -11,6 +14,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.util.Base64
+import kotlin.math.sqrt
 
 private val supportedTypes = setOf(
     "image/jpeg",
@@ -50,13 +54,6 @@ internal fun mapExifOrientationToTransform(orientation: Int): ExifTransformType 
     else -> ExifTransformType.NONE
 }
 
-fun File.encodeLocalImageBase64(): Result<EncodedImage> = runCatching {
-    require(isFile) { "Image file does not exist: $absolutePath" }
-    val mimeType = guessMimeType().getOrThrow()
-    val (encoded, outputMimeType) = compressAndEncode(mimeType)
-    EncodedImage(base64 = encoded, mimeType = outputMimeType)
-}
-
 fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true, preserve: Boolean = false): Result<EncodedImage> = runCatching {
     when {
         this.url.startsWith("file://") -> {
@@ -67,12 +64,10 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true, preserve: Boole
                 throw IllegalArgumentException("File does not exist: ${this.url}")
             }
             val mimeType = file.guessMimeType().getOrThrow()
-            if (preserve && mimeType in supportedTypes) {
+            if (preserve && send == null && mimeType in supportedTypes) {
                 return@runCatching EncodedImage(file.encodeToBase64Streaming(if (withPrefix) "data:$mimeType;base64," else ""), mimeType)
             }
-            // 统一进行压缩处理
-            val (encoded, outputMimeType) = file.compressAndEncode(mimeType, withPrefix = withPrefix)
-            EncodedImage(base64 = encoded, mimeType = outputMimeType)
+            file.sendableImage(if (originalDetail) send?.copy(compression = null) else send, mimeType).encode(withPrefix)
         }
 
         this.url.startsWith("data:") -> {
@@ -138,80 +133,182 @@ internal fun UIMessagePart.Audio.codexDataUrl(): String {
     return file.encodeToBase64Streaming("data:audio/$mime;base64,")
 }
 
-internal fun File.compressAndEncode(
-    mimeType: String,
-    maxDimension: Int = 10_000,
-    maxPixels: Long = 16_000_000L,
-    quality: Int = 85,
-    withPrefix: Boolean = false,
-    compressJpeg: File.(Int, Long, Int) -> ByteArray = { d, p, q -> compressToJpeg(d, p, q) },
-): Pair<String, String> {
-    val outputType = if (mimeType == "image/gif") mimeType else "image/jpeg"
-    val prefix = if (withPrefix) "data:$outputType;base64," else ""
-    // GIF 保持原样（可能是动图）
-    if (mimeType == "image/gif") {
-        return encodeToBase64Streaming(prefix) to outputType
+/** 处理好、可以直接发出的图片：要么是磁盘上的文件，要么是内存里的字节。 */
+internal sealed interface SendableImage {
+    val mimeType: String
+    val size: Long
+
+    class Stored(val file: File, override val mimeType: String) : SendableImage {
+        override val size get() = file.length()
     }
 
-    val cacheKey = "$absolutePath|${lastModified()}|${length()}|$maxDimension|$maxPixels|$quality"
-    ImageEncodeCache.get(cacheKey)
-        ?.let { cached -> runCatching { cached.encodeToBase64Streaming(prefix) }.getOrNull() }
-        ?.let { encoded -> return encoded to outputType }
-
-    val jpegBytes = compressJpeg(maxDimension, maxPixels, quality)
-    ImageEncodeCache.put(cacheKey, jpegBytes)
-    val encoded = if (withPrefix) {
-        encodeBase64Streaming(prefix, jpegBytes.size.toLong()) { it.write(jpegBytes) }
-    } else {
-        Base64.getEncoder().encodeToString(jpegBytes)
+    class Encoded(val bytes: ByteArray, override val mimeType: String) : SendableImage {
+        override val size get() = bytes.size.toLong()
     }
-    return encoded to outputType
 }
 
-private fun File.compressToJpeg(maxDimension: Int, maxPixels: Long, quality: Int): ByteArray {
-    // 读取图片尺寸
-    val options = BitmapFactory.Options().apply {
-        inJustDecodeBounds = true
+private fun SendableImage.encode(withPrefix: Boolean): EncodedImage {
+    val prefix = if (withPrefix) "data:$mimeType;base64," else ""
+    val encoded = when (this) {
+        is SendableImage.Stored -> file.encodeToBase64Streaming(prefix)
+        is SendableImage.Encoded -> encodeBase64Streaming(prefix, size) { it.write(bytes) }
     }
-    BitmapFactory.decodeFile(absolutePath, options)
+    return EncodedImage(encoded, mimeType)
+}
 
-    options.inSampleSize = calculateImageInSampleSize(
-        width = options.outWidth,
-        height = options.outHeight,
-        maxDimension = maxDimension,
-        maxPixels = maxPixels
-    )
-    options.inJustDecodeBounds = false
+// 没有记录处理方式的图片（旧消息）沿用原来的上限和质量
+private val LEGACY = ImageCompression(maxEdge = 10_000, quality = 85, keepLongImageWidth = false)
+private const val LEGACY_PIXELS = 16_000_000L
 
-    val bitmap = BitmapFactory.decodeFile(absolutePath, options)
+// 原图必须转码时只求看不出损失；像素上限防止超大照片解码占满内存
+private val TRANSCODE = ImageCompression(maxEdge = 0, quality = 95)
+private const val DECODE_PIXELS = 32_000_000L
+
+internal fun File.sendableImage(
+    send: ImageSend?,
+    mimeType: String = guessMimeType().getOrThrow(),
+    render: File.(ImageCompression, Long) -> ByteArray = { compression, maxPixels -> renderImage(compression, maxPixels) },
+): SendableImage {
+    // GIF 保持原样（可能是动图）
+    if (mimeType == "image/gif") return SendableImage.Stored(this, mimeType)
+
+    if (send != null && send.compression == null) {
+        originalImage(mimeType, send.stripMetadata)?.let { return it }
+    }
+
+    val compression = if (send == null) LEGACY else send.compression ?: TRANSCODE
+    val maxPixels = if (send == null) LEGACY_PIXELS else DECODE_PIXELS
+    val key = "$absolutePath|${lastModified()}|${length()}|$compression|$maxPixels"
+    val rendered = ImageEncodeCache.get(key)?.let { file ->
+        runCatching { SendableImage.Stored(file, file.inputStream().use { encodedMimeType(it.read()) }) }.getOrNull()
+    } ?: render(compression, maxPixels).let { bytes ->
+        ImageEncodeCache.put(key, bytes)
+        SendableImage.Encoded(bytes, encodedMimeType(bytes[0].toInt() and 0xFF))
+    }
+    // 已经够小的图重新编码可能反而变大，这时原图更清晰也更省
+    if (send != null && compression.format == ImageSendFormat.AUTO && length() <= rendered.size &&
+        imageFacts()?.let { compression.fit(it.width, it.height) == it.width to it.height } == true
+    ) originalImage(mimeType, send.stripMetadata)?.let { return it }
+    return rendered
+}
+
+private fun encodedMimeType(firstByte: Int): String = when (firstByte) {
+    0x89 -> "image/png"
+    'R'.code -> "image/webp"
+    else -> "image/jpeg"
+}
+
+/** 各家接口都认 JPEG 和 PNG；其他格式和方向没摆正的图要转码。不抹照片信息时，方向标记也一并保留。 */
+private fun File.canSendOriginal(mimeType: String, stripMetadata: Boolean): Boolean =
+    (mimeType == "image/jpeg" || mimeType == "image/png") &&
+        (!stripMetadata || exifTransform() == ExifTransformType.NONE)
+
+internal fun File.sendsOriginal(send: ImageSend): Boolean =
+    send.compression == null && canSendOriginal(guessMimeType().getOrThrow(), send.stripMetadata)
+
+private fun File.originalImage(mimeType: String, stripMetadata: Boolean): SendableImage? {
+    if (!canSendOriginal(mimeType, stripMetadata)) return null
+    if (!stripMetadata) return SendableImage.Stored(this, mimeType)
+    val bytes = readBytes()
+    return (if (mimeType == "image/jpeg") stripJpegMetadata(bytes) else stripPngMetadata(bytes))
+        ?.let { SendableImage.Encoded(it, mimeType) }
+}
+
+private fun File.renderImage(compression: ImageCompression, maxPixels: Long): ByteArray {
+    val source = checkNotNull(imageFacts()) { "Failed to decode image: $absolutePath" }
+    val (fitWidth, fitHeight) = compression.fit(source.width, source.height)
+    val (width, height) = fitImageSize(fitWidth, fitHeight, maxOf(fitWidth, fitHeight), maxPixels)
+    val options = BitmapFactory.Options().apply {
+        // 先按整数倍粗缩省内存，再精确缩到目标尺寸
+        while (source.width / (inSampleSize.coerceAtLeast(1) * 2) >= width &&
+            source.height / (inSampleSize.coerceAtLeast(1) * 2) >= height
+        ) inSampleSize = inSampleSize.coerceAtLeast(1) * 2
+    }
+    val decoded = BitmapFactory.decodeFile(absolutePath, options)
         ?: throw IllegalArgumentException("Failed to decode image: $absolutePath")
-    val normalizedBitmap = normalizeByExif(bitmap)
+    val scaled = if (decoded.width > width || decoded.height > height) {
+        Bitmap.createScaledBitmap(decoded, width, height, true).also { decoded.recycle() }
+    } else decoded
+    val upright = applyExifTransform(scaled, exifTransform())
+    if (upright !== scaled) scaled.recycle()
+    return upright.encode(compression)
+}
 
-    return try {
-        val outputStream = ByteArrayOutputStream()
-        // 强制使用 JPEG 格式，因为很多提供商不支持 webp
-        check(normalizedBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)) {
-            "Failed to compress image: $absolutePath"
+/** 编码后回收位图。超过体积上限时先降质量，再逐步缩小尺寸。 */
+private fun Bitmap.encode(compression: ImageCompression): ByteArray {
+    val transparent = hasTransparentPixels()
+    val format = when (compression.format) {
+        ImageSendFormat.AUTO -> if (transparent) ImageSendFormat.PNG else ImageSendFormat.JPEG
+        else -> compression.format
+    }
+    // JPEG 没有透明通道，不垫底色会变成黑底
+    var bitmap = if (transparent && format == ImageSendFormat.JPEG) {
+        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { flat ->
+            Canvas(flat).apply {
+                drawColor(Color.WHITE)
+                drawBitmap(this@encode, 0f, 0f, null)
+            }
+            recycle()
         }
-        outputStream.toByteArray()
+    } else this
+    val limit = compression.maxKilobytes * 1024L
+    var quality = compression.quality
+    try {
+        while (true) {
+            val output = ByteArrayOutputStream()
+            check(bitmap.compress(format.toCompressFormat(), quality, output)) { "Failed to compress image" }
+            if (limit <= 0 || output.size() <= limit || maxOf(bitmap.width, bitmap.height) <= MIN_SHRINK_EDGE) {
+                return output.toByteArray()
+            }
+            if (format != ImageSendFormat.PNG && quality > MIN_SHRINK_QUALITY) {
+                quality = (quality - 10).coerceAtLeast(MIN_SHRINK_QUALITY)
+                continue
+            }
+            val scale = sqrt(limit.toDouble() / output.size()).coerceIn(0.5, 0.9)
+            val smaller = Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * scale).toInt().coerceAtLeast(1),
+                (bitmap.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+            bitmap.recycle()
+            bitmap = smaller
+        }
     } finally {
-        if (normalizedBitmap !== bitmap) {
-            normalizedBitmap.recycle()
-        }
         bitmap.recycle()
     }
 }
 
-private fun File.normalizeByExif(bitmap: Bitmap): Bitmap {
-    val orientation = runCatching {
+private const val MIN_SHRINK_EDGE = 512
+private const val MIN_SHRINK_QUALITY = 60
+
+private fun ImageSendFormat.toCompressFormat(): Bitmap.CompressFormat = when (this) {
+    ImageSendFormat.AUTO, ImageSendFormat.JPEG -> Bitmap.CompressFormat.JPEG
+    ImageSendFormat.PNG -> Bitmap.CompressFormat.PNG
+    ImageSendFormat.WEBP ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Bitmap.CompressFormat.WEBP_LOSSY
+        else @Suppress("DEPRECATION") Bitmap.CompressFormat.WEBP
+}
+
+/** 截图常带透明通道却没有透明像素，只看通道会把它们全当成透明图。 */
+private fun Bitmap.hasTransparentPixels(): Boolean {
+    if (!hasAlpha()) return false
+    val row = IntArray(width)
+    for (y in 0 until height) {
+        getPixels(row, 0, width, 0, y, width, 1)
+        if (row.any { it ushr 24 != 0xFF }) return true
+    }
+    return false
+}
+
+private fun File.exifTransform(): ExifTransformType = mapExifOrientationToTransform(
+    runCatching {
         ExifInterface(absolutePath).getAttributeInt(
             ExifInterface.TAG_ORIENTATION,
             ExifInterface.ORIENTATION_NORMAL
         )
     }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-    val transform = mapExifOrientationToTransform(orientation)
-    return applyExifTransform(bitmap, transform)
-}
+)
 
 private fun applyExifTransform(bitmap: Bitmap, transform: ExifTransformType): Bitmap {
     if (transform == ExifTransformType.NONE) return bitmap
@@ -257,25 +354,6 @@ internal inline fun encodeBase64Streaming(prefix: String, sourceBytes: Long, wri
         write(stream)
     }
     return output.toString(Charsets.ISO_8859_1.name())
-}
-
-internal fun calculateImageInSampleSize(
-    width: Int,
-    height: Int,
-    maxDimension: Int,
-    maxPixels: Long
-): Int {
-    if (width <= 0 || height <= 0) return 1
-
-    var inSampleSize = 1
-    while (
-        (height / inSampleSize) > maxDimension ||
-        (width / inSampleSize) > maxDimension ||
-        (width.toLong() / inSampleSize) * (height.toLong() / inSampleSize) > maxPixels
-    ) {
-        inSampleSize *= 2
-    }
-    return inSampleSize
 }
 
 private fun File.guessMimeType(): Result<String> = runCatching {

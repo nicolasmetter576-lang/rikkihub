@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.ai.util.ImageSend
 import me.rerere.ai.util.json
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -95,7 +96,9 @@ sealed class UIMessagePart {
     data class Image(
         val url: String,
         override var metadata: JsonObject? = null,
-        val originalDetail: Boolean = false
+        val originalDetail: Boolean = false,
+        /** 发给模型时的处理方式。为空是未记录的旧图片，按原来的上限压缩。 */
+        val send: ImageSend? = null,
     ) : UIMessagePart()
 
     @Serializable

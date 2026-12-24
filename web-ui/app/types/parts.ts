@@ -32,9 +32,26 @@ export interface ImagePartMetadata {
   image_stage?: ImageStage | string;
 }
 
+/**
+ * How an image is sent to the model, decided when it is attached.
+ * @see ai/src/main/java/me/rerere/ai/util/ImageSend.kt - ImageSend
+ */
+export interface ImageSend {
+  /** null sends the original. */
+  compression?: {
+    maxEdge: number;
+    format: "auto" | "jpeg" | "png" | "webp";
+    quality: number;
+    maxKilobytes: number;
+    keepLongImageWidth: boolean;
+  } | null;
+  stripMetadata: boolean;
+}
+
 export interface ImagePart extends BaseMessagePart {
   metadata?: (Record<string, unknown> & ImagePartMetadata) | null;
   originalDetail?: boolean;
+  send?: ImageSend | null;
   type: "image";
   url: string;
 }

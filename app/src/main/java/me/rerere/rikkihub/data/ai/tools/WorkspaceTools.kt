@@ -23,6 +23,8 @@ import me.rerere.ai.ui.DiffMetadata
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.WorkspaceToolIdentity
 import me.rerere.ai.ui.toMetadata
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.withImageSend
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FilesManager
@@ -1012,8 +1014,10 @@ private suspend fun WorkspaceRepository.readImageInRootfs(
 
     val filesManager = getKoin().get<FilesManager>()
     val stored = filesManager.saveManagedUpload("image.png", "image/png", ::copyImage)
+    val imageSend = getKoin().get<SettingsStore>().settingsFlow.value.displaySetting.imageSend
     return listOf(
-        UIMessagePart.Image(url = checkNotNull(filesManager.resolveUploadFile(stored)).toUri().toString()),
+        UIMessagePart.Image(url = checkNotNull(filesManager.resolveUploadFile(stored)).toUri().toString())
+            .withImageSend(imageSend),
         UIMessagePart.Text(result),
     )
 }

@@ -386,7 +386,7 @@ class TabletRouteInstrumentedTest {
                 Screen.SettingTranslate, Screen.SettingAbout, Screen.SettingTuiqiao, Screen.SettingBook,
                 Screen.SettingZaizao, Screen.SettingQubagu, Screen.SettingPromptTemplates,
                 Screen.SettingPromptTemplateEdit(PromptRegistry.ORIGINAL_EN), Screen.SettingPromptPolish,
-                Screen.SettingMemoryDream, Screen.SettingCompression, Screen.SettingSearch,
+                Screen.SettingMemoryDream, Screen.SettingCompression, Screen.SettingImageSend, Screen.SettingSearch,
                 Screen.SettingSearchDetail(search), Screen.SettingSpeech, Screen.SettingMedia,
                 Screen.SettingMediaProviderDetail(provider.id.toString()), Screen.SettingMcp, Screen.SettingCli,
                 Screen.SettingFiles, Screen.FileManager(),

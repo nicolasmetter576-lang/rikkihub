@@ -190,6 +190,17 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_memory_dream_on_background, Screen.SettingMemoryDream, SettingToggle({ it.memoryDream.dreamOnBackground }) { s, v -> s.copy(memoryDream = s.memoryDream.copy(dreamOnBackground = v)) }),
     SettingSearchItem(R.string.setting_memory_dream_on_startup, Screen.SettingMemoryDream, SettingToggle({ it.memoryDream.catchUpOnStartup }) { s, v -> s.copy(memoryDream = s.memoryDream.copy(catchUpOnStartup = v)) }),
     SettingSearchItem(R.string.setting_memory_dream_steps, Screen.SettingMemoryDream),
+    // SettingImageSendPage
+    SettingSearchItem(R.string.image_send_limit_size, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_limit_pixels, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_limit_edge, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_over, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_strip, Screen.SettingImageSend, display({ it.imageSend.stripMetadata }) { d, v -> d.copy(imageSend = d.imageSend.copy(stripMetadata = v)) }),
+    SettingSearchItem(R.string.image_send_plan_balanced, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_plan_sharp, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_plan_text, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_plan_saver, Screen.SettingImageSend),
+    SettingSearchItem(R.string.image_send_plan_custom, Screen.SettingImageSend),
     // SettingCompressionPage
     SettingSearchItem(R.string.compress_mode_label, Screen.SettingCompression),
     SettingSearchItem(R.string.setting_compression_trigger, Screen.SettingCompression),

@@ -1,0 +1,161 @@
+name: Android tests
+on:
+  push:
+    branches: ["test/android-*"]
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: |
+          npm install -g pnpm@11.7.0
+          pnpm -C web-ui install --frozen-lockfile
+          cd web-ui
+          pnpm run typecheck
+          pnpm exec oxlint app
+          pnpm test
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: app
+            tasks: ":app:testDebugUnitTest"
+          - name: modules
+            tasks: "testDebugUnitTest :tavern:test :lansync:test -x :app:testDebugUnitTest"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      JAVA_TOOL_OPTIONS: -Xss8m
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Android and Web dependencies
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'build-tools;37.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358' > /dev/null
+          if [[ ! -d "$ANDROID_HOME/platforms/android-37" ]]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+          npm install -g pnpm@11.7.0
+          pnpm -C web-ui install --frozen-lockfile
+      - name: Write an offline Firebase placeholder
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          clients = [{
+              "client_info": {
+                  "mobilesdk_app_id": f"1:100000000000:android:{index:032x}",
+                  "android_client_info": {"package_name": "me.rerere.rikkihub" + suffix},
+              },
+              "api_key": [{"current_key": "offline-placeholder"}],
+          } for index, suffix in enumerate(["", ".debug"], 1)]
+          pathlib.Path("app/google-services.json").write_text(json.dumps({
+              "project_info": {"project_number": "100000000000", "project_id": "offline-example"},
+              "client": clients,
+              "configuration_version": "1",
+          }))
+          PY
+      - name: Run unit tests
+        run: |
+          ./gradlew --no-daemon --no-configuration-cache --max-workers=3 --continue \
+            -Dorg.gradle.jvmargs="-Xmx7g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process ${{ matrix.tasks }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: unit-${{ matrix.name }}
+          path: '**/build/test-results/**/*.xml'
+          if-no-files-found: warn
+          retention-days: 1
+  device:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      JAVA_TOOL_OPTIONS: -Xss8m
+      CLASSES: me.rerere.rikkihub.data.ai.ImageSendInstrumentedTest,me.rerere.rikkihub.e2e.LocalMockEndToEndTest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Android and Web dependencies
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'build-tools;37.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358' > /dev/null
+          if [[ ! -d "$ANDROID_HOME/platforms/android-37" ]]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+          npm install -g pnpm@11.7.0
+          pnpm -C web-ui install --frozen-lockfile
+      - name: Write an offline Firebase placeholder
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          clients = [{
+              "client_info": {
+                  "mobilesdk_app_id": f"1:100000000000:android:{index:032x}",
+                  "android_client_info": {"package_name": "me.rerere.rikkihub" + suffix},
+              },
+              "api_key": [{"current_key": "offline-placeholder"}],
+          } for index, suffix in enumerate(["", ".debug"], 1)]
+          pathlib.Path("app/google-services.json").write_text(json.dumps({
+              "project_info": {"project_number": "100000000000", "project_id": "offline-example"},
+              "client": clients,
+              "configuration_version": "1",
+          }))
+          PY
+      - name: Build the app and its instrumentation
+        run: |
+          ./gradlew --no-daemon --no-configuration-cache --max-workers=3 --continue \
+            -Dorg.gradle.jvmargs="-Xmx7g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Boot an emulator
+        run: |
+          # The hosted runner has little free disk; drop SDKs this job never uses.
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          sudo chmod 666 /dev/kvm
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator 'system-images;android-36;google_apis;x86_64' > /dev/null
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n ci -k 'system-images;android-36;google_apis;x86_64' -d pixel_5
+          nohup "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 > emulator.log 2>&1 &
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          timeout 600 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+      - name: Run instrumented tests
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          adb install -r -g app/build/outputs/apk/debug/app-debug.apk
+          adb install -r -g app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          scripts/mock-openai/mockctl.sh start
+          adb shell am instrument -w -r -e class "$CLASSES" \
+            me.rerere.rikkihub.debug.test/androidx.test.runner.AndroidJUnitRunner | tee instrument.txt
+          grep -q '^OK (' instrument.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: device
+          path: |
+            instrument.txt
+            emulator.log
+          if-no-files-found: warn
+          retention-days: 1
