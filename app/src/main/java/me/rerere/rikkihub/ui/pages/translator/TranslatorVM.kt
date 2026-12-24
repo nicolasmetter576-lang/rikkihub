@@ -54,6 +54,27 @@ class TranslatorVM(
     val emptyResult: StateFlow<Boolean> = _emptyResult
     private val _translatedText = MutableStateFlow("")
     val translatedText: StateFlow<String> = _translatedText
+    private class ResultOrigin(
+        val source: String,
+        val language: Locale,
+        val modelId: String,
+        val effort: String?,
+        val fromHistory: Boolean = false,
+    )
+    private var resultOrigin by mutableStateOf<ResultOrigin?>(null)
+
+    internal fun isPreviousResult(input: String, current: Settings): Boolean {
+        val origin = resultOrigin ?: return false
+        return origin.source != input ||
+            origin.language != Locale.forLanguageTag(current.translateTargetLanguage) ||
+            origin.modelId != current.translateModeId.toString() ||
+            (!origin.fromHistory && origin.effort != current.translateCliEffort)
+    }
+
+    internal fun wouldReplaceDraft(next: String, availableHistory: List<TranslationHistoryEntity>): Boolean {
+        val source = _inputText.value
+        return source.isNotBlank() && source != next && availableHistory.none { it.sourceText == source }
+    }
 
     // 翻译目标语言，保存在设置里
     val targetLanguage: StateFlow<Locale> = settings
@@ -90,6 +111,7 @@ class TranslatorVM(
         cancelTranslation()
         longText = null
         lastInputDelivery = null
+        resultOrigin = null
         _inputText.value = _translatedText.value
         _translatedText.value = ""
     }
@@ -103,6 +125,9 @@ class TranslatorVM(
         longText = null
         lastInputDelivery = null
         _emptyResult.value = false
+        resultOrigin = ResultOrigin(
+            entry.sourceText, Locale.forLanguageTag(entry.targetLanguage), entry.modelId, effort = null, fromHistory = true,
+        )
         _inputText.value = entry.sourceText
         _translatedText.value = entry.translatedText
         updateSettings { it.copy(translateTargetLanguage = entry.targetLanguage) }
@@ -126,6 +151,11 @@ class TranslatorVM(
         if (inputText.isBlank()) return
 
         val current = settings.value
+        val origin = ResultOrigin(
+            inputText, Locale.forLanguageTag(current.translateTargetLanguage), current.translateModeId.toString(),
+            current.translateCliEffort,
+        )
+        resultOrigin = origin
         val work = if (current.providers.cliFor(current.translateModeId) == null) null
             else LongTextRun(current.translationOwner("translator", inputText, current.translateTargetLanguage), resume)
         longText = work
@@ -159,6 +189,11 @@ class TranslatorVM(
                         }
                     },
                 )
+                if (result != null && resultOrigin === origin &&
+                    (result.targetLanguage != origin.language || result.modelId.toString() != origin.modelId)
+                ) {
+                    resultOrigin = ResultOrigin(result.sourceText, result.targetLanguage, result.modelId.toString(), origin.effort)
+                }
                 result?.historySaveError?.let { errorFlow.emit(it) }
             } catch (e: CancellationException) {
                 // 被新的翻译替换或用户取消，不是错误

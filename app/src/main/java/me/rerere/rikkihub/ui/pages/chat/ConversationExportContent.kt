@@ -11,6 +11,7 @@ import me.rerere.ai.ui.displayTextOf
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.isTemporaryImagePreview
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.util.encodeBase64
 import me.rerere.rikkihub.data.cli.AcpParts
@@ -27,12 +28,35 @@ data class ImageExportOptions(
 internal fun exportedMessageParts(parts: List<UIMessagePart>, options: ImageExportOptions): List<UIMessagePart> =
     if (options.includeReasoning) parts else parts.filterNot { it is UIMessagePart.Reasoning }
 
+private val EMPTY_DATA_IMAGE_URL_REGEX = Regex("^data:image/[^;]*;base64,\\s*$")
+
+internal fun UIMessagePart.Image.isExportableFinalImage(): Boolean =
+    !isTemporaryImagePreview() &&
+        url.isNotBlank() &&
+        !url.matches(EMPTY_DATA_IMAGE_URL_REGEX)
+
+private fun formatExportedMarkdownImage(
+    part: UIMessagePart.Image,
+    alt: String,
+    imageData: (UIMessagePart.Image) -> String?,
+    incompleteImagePlaceholder: String,
+    unavailableImagePlaceholder: String,
+): String {
+    if (!part.isExportableFinalImage()) return incompleteImagePlaceholder
+    val encoded = imageData(part)?.takeIf {
+        it.isNotBlank() && !it.startsWith("file:", ignoreCase = true)
+    }
+    return if (encoded != null) "![$alt]($encoded)" else unavailableImagePlaceholder
+}
+
 internal fun buildConversationMarkdown(
     title: String,
     exportedAt: String,
     messages: List<UIMessage>,
     options: ImageExportOptions = ImageExportOptions(),
     imageData: (UIMessagePart.Image) -> String? = { it.encodeBase64().getOrNull()?.base64 },
+    incompleteImagePlaceholder: String = "[Image not completed]",
+    unavailableImagePlaceholder: String = "[Failed to export image]",
 ): String = buildString {
     append("# $title\n\n")
     append("*Exported on $exportedAt*\n\n")
@@ -42,7 +66,15 @@ internal fun buildConversationMarkdown(
         exportedMessageParts(message.parts, options).forEach { part ->
             when (part) {
                 is UIMessagePart.Text -> appendLine(message.displayTextOf(part))
-                is UIMessagePart.Image -> appendLine("![Image](${imageData(part)})")
+                is UIMessagePart.Image -> appendLine(
+                    formatExportedMarkdownImage(
+                        part = part,
+                        alt = "Image",
+                        imageData = imageData,
+                        incompleteImagePlaceholder = incompleteImagePlaceholder,
+                        unavailableImagePlaceholder = unavailableImagePlaceholder,
+                    )
+                )
                 is UIMessagePart.Reasoning -> {
                     val cleaned = normalizeReasoningSegment(part.reasoning)
                     if (cleaned != null) {
@@ -103,7 +135,15 @@ internal fun buildConversationMarkdown(
                                         normalizeReasoningSegment(output.reasoning)?.let { appendMarkdownReasoning(it) }
                                     }
                                 }
-                                is UIMessagePart.Image -> appendLine("![Tool Image](${imageData(output)})")
+                                is UIMessagePart.Image -> appendLine(
+                                    formatExportedMarkdownImage(
+                                        part = output,
+                                        alt = "Tool Image",
+                                        imageData = imageData,
+                                        incompleteImagePlaceholder = incompleteImagePlaceholder,
+                                        unavailableImagePlaceholder = unavailableImagePlaceholder,
+                                    )
+                                )
                                 is UIMessagePart.Document -> appendLine("[Document: ${output.fileName}](${output.url})")
                                 is UIMessagePart.Video -> appendLine("[Video](${output.url})")
                                 is UIMessagePart.Audio -> appendLine("[Audio](${output.url})")

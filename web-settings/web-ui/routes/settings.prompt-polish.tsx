@@ -13,7 +13,7 @@ import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
 import { useSettingsStore } from "~/stores";
-import { SettingsField, SettingsPageHeader, SettingsSelectField } from "@overlay/components/settings/settings-ui";
+import { SettingsField, SettingsPageHeader, SettingsSelectField, TextLimit } from "@overlay/components/settings/settings-ui";
 import {
   fetchPromptPolishConfig,
   updatePromptPolishConfig,
@@ -123,15 +123,16 @@ export default function SettingsPromptPolishPage() {
         <h2 className="text-base font-semibold">{t("prompt_polish.prompt")}</h2>
         <p className="text-xs text-muted-foreground">{t("prompt_polish.prompt_hint")}</p>
         <SettingsField label={t("prompt_polish.prompt")}>
-          <Textarea value={promptValue} rows={12} maxLength={config.maxPromptChars} data-testid="prompt-polish-prompt"
+          <Textarea value={promptValue} rows={12} data-testid="prompt-polish-prompt"
             onChange={event => setPromptDraft(event.target.value)} />
+          <TextLimit length={promptValue.length} limit={config.maxPromptChars} />
           <div className="flex justify-end gap-2">
             {config.prompt ? (
               <Button variant="ghost" size="sm" onClick={() => void apply({ prompt: null }).then(ok => {
                 if (ok) setPromptDraft(current => current === promptDraft ? undefined : current);
               })}>{t("prompt_polish.reset_prompt")}</Button>
             ) : null}
-            <Button size="sm" disabled={!promptDirty} data-testid="prompt-polish-save"
+            <Button size="sm" disabled={!promptDirty || promptValue.length > config.maxPromptChars} data-testid="prompt-polish-save"
               onClick={() => void apply({ prompt: promptValue }).then(ok => { if (ok) setPromptDraft(current => current === promptDraft ? undefined : current); })}>
               {t("common.save")}
             </Button>

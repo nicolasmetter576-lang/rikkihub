@@ -125,6 +125,7 @@
     "description": "Configure web search and search services",
     "builtin_title": "Built-in model search",
     "builtin_desc": "Use the model's native search capability",
+    "builtin_unsupported_hint": "This API ignores this switch.",
     "web_title": "Third-party search",
     "status_enabled": "Enabled",
     "status_disabled": "Disabled",

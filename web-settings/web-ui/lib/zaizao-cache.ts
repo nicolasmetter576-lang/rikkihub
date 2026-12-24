@@ -176,7 +176,7 @@ export class ZaizaoEntry {
   }
 
   setDraftText(draftText: string) {
-    this.update({ draftText: draftText.slice(0, ZAIZAO_MAX_REQUIREMENT_CHARS) });
+    this.update({ draftText });
   }
 
   setType(type: ZaizaoType) {

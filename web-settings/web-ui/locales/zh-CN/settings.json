@@ -58,7 +58,40 @@
     "generating": "正在生成",
     "incomplete": "不完整",
     "detailError": "读取请求详情失败",
-    "stop": "停止"
+    "stop": "停止",
+    "freePlan": "Free",
+    "imageAutoEffort": "生图自动思考强度",
+    "switchAccount": "切换账号",
+    "refreshAccounts": "刷新账号",
+    "imageGen": {
+      "label": "图片生成",
+      "followOn": "跟随模型（开）",
+      "followOff": "跟随模型（关）",
+      "allow": "允许",
+      "off": "关闭",
+      "liteAuto": "允许生图期间，Lite 模型使用自动思考强度。",
+      "liteSoft": "若所选账号将该模型归为 Lite，允许生图期间将使用自动思考强度；具体以账号目录为准。",
+      "liteFollow": "Lite 模型生图建议使用「允许」或将思考强度设为「自动」。",
+      "ineligible": "无符合条件的账号，请切换账号或本对话关闭图片生成。",
+      "disableAndContinue": "本对话关闭图片生成并继续"
+    },
+    "imageTrial": {
+      "desc": "仅按当前配置为本次图片生成试发一次，不更改账号默认能力记录。",
+      "action": "仍按原配置试一次"
+    },
+    "conflict": {
+      "image_generation_plan": "此账号为 Free 套餐，未确认支持图片生成。",
+      "image_generation_model": "此模型未标明支持图片输入，可能无法生成图片。",
+      "image": "所选账号或模型不支持图片输入。",
+      "model": "当前账号不可用此模型。",
+      "fast": "当前账号或模型不支持 Fast 模式。",
+      "search": "当前账号或模型不支持原生联网搜索。",
+      "audio": "当前账号或模型不支持音频输入。",
+      "original": "当前账号或模型不支持原图细节。",
+      "account": "当前没有可用的 Codex 账号。",
+      "relink": "原绑定的 Codex 账号已不存在，请重新选择账号。",
+      "unknown": "账号或模型条件不满足（{{code}}）。"
+    }
   },
   "nav": {
     "models": "默认模型",
@@ -91,6 +124,7 @@
     "conversation": "对话与助手"
   },
   "common": {
+    "text_too_long": "当前 {{length}} 字，上限 {{limit}} 字，请先缩短。",
     "save": "保存",
     "saving": "保存中...",
     "create": "新建",
@@ -268,6 +302,8 @@
       "migrate_empty_source": "该助手暂无可复制的独立记忆。",
       "migrate_summary": "共 {{total}} 份文件：将新增 {{added}} 份，内容一致跳过 {{identical}} 份，同名冲突 {{conflicts}} 份。",
       "migrate_conflicts_label": "以下路径在全局记忆库已存在不同内容：",
+      "migrate_show_all": "查看全部 {{count}} 项冲突",
+      "migrate_show_less": "收起冲突列表",
       "migrate_strategy_merge": "合并同名文件（推荐）",
       "migrate_strategy_merge_desc": "保留双方内容与别名，自动跳过完全重复的条目",
       "migrate_strategy_skip": "跳过同名文件",
@@ -475,6 +511,15 @@
     "actions": {
       "fill_reference_price": "填入参考价",
       "fill_capabilities": "填入识别到的能力"
+    },
+    "builtin_tools": {
+      "desc": "工具由提供商执行，能否使用取决于接口、模型和账号。",
+      "search_desc": "允许模型联网搜索。",
+      "url_context_desc": "允许模型读取链接中的网页。",
+      "image_generation_desc": "允许模型在对话中生成图片。",
+      "ignored": "此接口不使用此开关。",
+      "google_image": "请在输出模态中选择图片。",
+      "antigravity": "已传给接口，支持情况取决于模型。"
     },
     "spend_limit": {
       "title": "消费上限",
@@ -783,6 +828,7 @@
     }
   },
   "tuiqiao": {
+    "role_changed": "角色「{{name}}」在别处改过，没有删除。请核对现在的内容。",
     "title": "推敲",
     "description": "工作区文本编辑器里的推敲：候选、推敲角色、可推敲的文件类型和默认提示词。与 App「设置 → 推敲」是同一份配置。",
     "candidates": "候选",
@@ -893,6 +939,7 @@
     "quota_max": "每条回复保留几次",
     "quota_words": "词语",
     "quota_words_hint": "用逗号、顿号或空格分隔。",
+    "terms_limit": "第 {{index}} 项超出限制。去重后最多 {{limit}} 项，每项不超过 {{chars}} 字。",
     "merge": "碎句合并",
     "merge_hint": "连续几行都只有一个极短的句子时，连成一句。",
     "merge_max_chars": "一行不超过几个字算短",
@@ -1073,6 +1120,7 @@
     "delete_failed": "删除用量记录失败"
   },
   "compression": {
+    "template_changed": "这个模板在别处改过或已删除，本次操作没有写入。你的内容仍在这里，保存会另存为新模板。",
     "title": "上下文压缩",
     "description": "上下文快满时，将较早的消息整理为摘要。以下百分比以输入预算为基准，即上下文长度减去输出预留和少量余量。与手机「设置 → 上下文压缩」共用配置。",
     "mode": "自动压缩",

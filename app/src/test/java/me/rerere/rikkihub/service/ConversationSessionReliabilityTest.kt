@@ -12,12 +12,34 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.provider.providers.openai.CodexExplicitFailureException
+import me.rerere.ai.provider.providers.openai.CodexExplicitFailureKind
+import me.rerere.ai.ui.IMAGE_STAGE_PENDING
+import me.rerere.ai.ui.IMAGE_STAGE_PREVIEW
+import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.imageStageMetadata
+import me.rerere.ai.ui.withoutTemporaryImagePreviews
+import me.rerere.ai.util.HttpException
+import me.rerere.rikkihub.data.ai.GenerationLoop
+import me.rerere.rikkihub.data.ai.ImageGenerationFailedException
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.ConversationCliSession
+import me.rerere.rikkihub.data.codex.CodexDialog
+import me.rerere.rikkihub.data.codex.CodexProvider
+import me.rerere.rikkihub.data.codex.CodexSelectionError
+import me.rerere.rikkihub.data.codex.CodexTurn
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.ReplyPoint
 import me.rerere.rikkihub.data.mutation.MutationConflictException
+import me.rerere.rikkihub.data.repository.ReplyPlan
+import java.io.FileNotFoundException
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -797,5 +819,898 @@ class ConversationSessionReliabilityTest {
             session.cleanup()
             scope.cancel()
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // 生图临时预览投影、停止冻结与工具下标保护、Codex 明确失败分类
+    // ---------------------------------------------------------------------
+
+    @Test
+    fun `projectForPersistence strips temporary previews without mutating memory and keeps unmarked data URIs guarded`() {
+        val convId = Uuid.random()
+        val userMsg = UIMessage.user("draw a cat")
+        val streamingWithPreview = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Text("working"),
+                UIMessagePart.Image("file:///upload/img1.png"),
+                UIMessagePart.Image("data:image/png;base64,TEMP_PREVIEW", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)),
+            ),
+        )
+        val convWithPreview = Conversation.ofId(convId)
+            .updateCurrentMessages(listOf(userMsg, streamingWithPreview))
+
+        val projected = convWithPreview.projectForPersistence()
+        // In-memory conversation is untouched so active UI preview remains visible
+        assertTrue(convWithPreview.currentMessages.last().hasBase64Part())
+        // Persisted projection has zero base64 parts and passes ConversationRepository invariant
+        assertTrue(projected.messageNodes.none { node -> node.messages.any { it.hasBase64Part() } })
+        assertEquals(
+            listOf(UIMessagePart.Text("working"), UIMessagePart.Image("file:///upload/img1.png")),
+            projected.currentMessages.last().parts,
+        )
+
+        // Preview-only assistant node is omitted from persistence instead of writing an empty ghost node
+        val previewOnlyAssistant = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Image("data:image/png;base64,", metadata = imageStageMetadata(IMAGE_STAGE_PENDING)),
+            ),
+        )
+        val previewOnlyConv = Conversation.ofId(convId)
+            .updateCurrentMessages(listOf(userMsg, previewOnlyAssistant))
+        val projectedPreviewOnly = previewOnlyConv.projectForPersistence()
+        assertEquals(1, projectedPreviewOnly.messageNodes.size)
+        assertEquals(userMsg.id, projectedPreviewOnly.currentMessages.single().id)
+
+        // Multi-branch node with preview-only draft keeps previous branch and valid selectIndex
+        val oldReply = UIMessage.assistant("old reply")
+        val regenConv = Conversation.ofId(
+            id = convId,
+            messages = listOf(
+                MessageNode.of(userMsg),
+                MessageNode(messages = listOf(oldReply, previewOnlyAssistant), selectIndex = 1),
+            ),
+        )
+        val projectedRegen = regenConv.projectForPersistence()
+        assertEquals(2, projectedRegen.messageNodes.size)
+        assertEquals(0, projectedRegen.messageNodes[1].selectIndex)
+        assertEquals(oldReply.id, projectedRegen.messageNodes[1].currentMessage.id)
+
+        // Unmarked raw data: URI MUST NOT be silently stripped — keeps ConversationRepository.kt:2609 guard intact!
+        val unmarkedDataConv = Conversation.ofId(convId).updateCurrentMessages(
+            listOf(
+                userMsg,
+                UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(UIMessagePart.Image("data:image/png;base64,RAW_UNMARKED")),
+                ),
+            )
+        )
+        val projectedUnmarked = unmarkedDataConv.projectForPersistence()
+        assertTrue(projectedUnmarked.currentMessages.last().hasBase64Part())
+        val repoGuardFailed = runCatching {
+            require(projectedUnmarked.messageNodes.none { node -> node.messages.any { it.hasBase64Part() } })
+        }.exceptionOrNull()
+        assertTrue(repoGuardFailed is IllegalArgumentException)
+    }
+
+    @Test
+    fun `markStopped stripping preceding temporary preview preserves CompletedTools merge results without index drift`() =
+        runBlocking {
+            val scope = newScope()
+            val id = Uuid.random()
+            val replyId = Uuid.random()
+            val tool1 = UIMessagePart.Tool(
+                toolCallId = "call_1",
+                toolName = "read_file",
+                input = """{"path":"a.txt"}""",
+            )
+            val tool2 = UIMessagePart.Tool(
+                toolCallId = "call_2",
+                toolName = "read_file",
+                input = """{"path":"b.txt"}""",
+            )
+            val streamingReply = UIMessage(
+                id = replyId,
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Image("data:image/png;base64,PREVIEW", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)),
+                    tool1,
+                    tool2,
+                ),
+            )
+            val initial = Conversation.ofId(id)
+                .updateCurrentMessages(listOf(UIMessage.user("inspect and draw"), streamingReply))
+            val session = ConversationSession(id, initial, scope, {})
+            try {
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job)
+                session.noteReply(job, streamingReply)
+
+                val completedTools = GenerationLoop.CompletedTools()
+                val executed1 = tool1.copy(
+                    output = listOf(UIMessagePart.Text("content-a")),
+                    finishedAt = kotlin.time.Instant.fromEpochMilliseconds(100),
+                )
+                val executed2 = tool2.copy(
+                    output = listOf(UIMessagePart.Text("content-b")),
+                    finishedAt = kotlin.time.Instant.fromEpochMilliseconds(200),
+                )
+                // Recorded at pre-strip indexes 1 and 2
+                completedTools.record(replyId, 1, executed1)
+                completedTools.record(replyId, 2, executed2)
+
+                assertTrue(session.markStopped(replyId))
+                val frozen = session.finishReply(job)
+                assertNotNull(frozen)
+                assertFalse("frozen reply must strip temporary preview", frozen!!.hasBase64Part())
+                assertEquals(2, frozen.parts.size)
+
+                // After stripping TempPreview, tools shifted to indexes 0 and 1; merge must recover both results!
+                val merged = completedTools.merge(frozen)
+                val mergedTools = merged.getTools()
+                assertEquals(2, mergedTools.size)
+                assertTrue(mergedTools[0].isExecuted)
+                assertEquals(listOf(UIMessagePart.Text("content-a")), mergedTools[0].output)
+                assertTrue(mergedTools[1].isExecuted)
+                assertEquals(listOf(UIMessagePart.Text("content-b")), mergedTools[1].output)
+
+                job.cancel()
+                job.join()
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `markStopped on preview-only assistant placeholder removes ghost bubble instead of freezing INCOMPLETE`() =
+        runBlocking {
+            val scope = newScope()
+            val id = Uuid.random()
+            val userMsg = UIMessage.user("draw a dragon")
+            val placeholderId = Uuid.random()
+            val placeholder = UIMessage(
+                id = placeholderId,
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Image("data:image/png;base64,PREVIEW", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)),
+                ),
+            )
+            val initial = Conversation.ofId(id).updateCurrentMessages(listOf(userMsg, placeholder))
+            val session = ConversationSession(id, initial, scope, {})
+            try {
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job)
+                session.noteReply(job, placeholder)
+
+                assertTrue(session.markStopped(placeholderId))
+                assertNull("preview-only stop must keep stoppedReply null", session.finishReply(job))
+                assertNull(session.replyMessageId.value)
+                assertEquals(1, session.state.value.messageNodes.size)
+                assertEquals(userMsg.id, session.state.value.currentMessages.single().id)
+                assertTrue(session.state.value.messageNodes.none { node -> node.messages.any { it.hasBase64Part() } })
+
+                job.cancel()
+                job.join()
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `shouldPauseCodexTurnOnFailure isolates explicit image or param rejections from paused interrupted state`() {
+        // Explicit image/param/content rejections with zero executed local tools MUST NOT set paused/interrupted
+        assertFalse(shouldPauseCodexTurnOnFailure(HttpException("Codex HTTP 400 invalid_value · complexity", 400), executedLocalTool = false))
+        assertFalse(shouldPauseCodexTurnOnFailure(IllegalStateException("Codex HTTP 400 image_generation_user_error · complexity"), executedLocalTool = false))
+        assertFalse(shouldPauseCodexTurnOnFailure(IllegalStateException("Image generation failed"), executedLocalTool = false))
+        assertFalse(shouldPauseCodexTurnOnFailure(IllegalStateException("Image generation ended without a final image"), executedLocalTool = false))
+        assertFalse(shouldPauseCodexTurnOnFailure(ImageGenerationFailedException("corrupted image"), executedLocalTool = false))
+        assertFalse(shouldPauseCodexTurnOnFailure(IllegalStateException("content_policy_violation: blocked"), executedLocalTool = false))
+
+        // Selection errors, uncertain delivery, interrupted stream, transport drops, and 5xx MUST still pause
+        assertTrue(shouldPauseCodexTurnOnFailure(CodexSelectionError(listOf("account")), executedLocalTool = false))
+        assertTrue(shouldPauseCodexTurnOnFailure(CodexProvider.DeliveryUncertain(), executedLocalTool = false))
+        assertTrue(shouldPauseCodexTurnOnFailure(CodexProvider.FinalAnswerInterruptedException(IOException("eof")), executedLocalTool = false))
+        assertTrue(shouldPauseCodexTurnOnFailure(IOException("socket reset"), executedLocalTool = false))
+        assertTrue(shouldPauseCodexTurnOnFailure(HttpException("Codex HTTP 502 bad gateway", 502), executedLocalTool = false))
+
+        // Once ANY local tool executed in this turn, even an image failure MUST pause to avoid re-running tools
+        assertTrue(shouldPauseCodexTurnOnFailure(HttpException("Codex HTTP 400 invalid_value · complexity", 400), executedLocalTool = true))
+        assertTrue(shouldPauseCodexTurnOnFailure(ImageGenerationFailedException("failed"), executedLocalTool = true))
+
+        // ImageGenerationFailedException wrapping disk IOException must NOT pause as interrupted
+        assertFalse(
+            shouldPauseCodexTurnOnFailure(
+                ImageGenerationFailedException("Failed to save generated image", cause = IOException("ENOSPC")),
+                executedLocalTool = false,
+            )
+        )
+        // incomplete:content_filter and missing Codex local replay image must NOT pause as interrupted
+        assertFalse(
+            shouldPauseCodexTurnOnFailure(
+                IllegalStateException("Codex: incomplete:content_filter"),
+                executedLocalTool = false,
+            )
+        )
+        assertFalse(
+            shouldPauseCodexTurnOnFailure(
+                IllegalStateException("Unable to encode Codex image", FileNotFoundException("missing.png")),
+                executedLocalTool = false,
+            )
+        )
+        assertFalse(
+            shouldPauseCodexTurnOnFailure(
+                CodexExplicitFailureException(
+                    kind = CodexExplicitFailureKind.LOCAL_IMAGE_UNAVAILABLE,
+                    message = "Unable to encode Codex image",
+                    cause = FileNotFoundException("missing.png"),
+                ),
+                executedLocalTool = false,
+            )
+        )
+        assertFalse(
+            shouldPauseCodexTurnOnFailure(
+                HttpException(
+                    message = "Request rejected",
+                    cause = CodexExplicitFailureException(
+                        kind = CodexExplicitFailureKind.CONTENT_REJECTED,
+                        message = "Request rejected",
+                        errorCode = "content_policy_violation",
+                    ),
+                ),
+                executedLocalTool = false,
+            )
+        )
+        assertFalse(
+            shouldPauseCodexTurnOnFailure(
+                HttpException(
+                    message = "Bad parameter",
+                    cause = CodexExplicitFailureException(
+                        kind = CodexExplicitFailureKind.PARAMETER_REJECTED,
+                        message = "Bad parameter",
+                        errorCode = "invalid_value",
+                        param = "complexity",
+                    ),
+                ),
+                executedLocalTool = false,
+            )
+        )
+        assertFalse(
+            shouldPauseCodexTurnOnFailure(
+                IllegalStateException(
+                    "Codex HTTP 400 content_policy_violation",
+                    HttpException(
+                        message = "Codex HTTP 400 content_policy_violation",
+                        statusCode = 400,
+                        cause = CodexExplicitFailureException(
+                            kind = CodexExplicitFailureKind.CONTENT_REJECTED,
+                            message = "Codex HTTP 400 content_policy_violation",
+                            errorCode = "content_policy_violation",
+                        ),
+                    ),
+                ),
+                executedLocalTool = false,
+            )
+        )
+    }
+
+    @Test
+    fun `markStopped on regenerate preview-only draft keeps ReplyPlan attempts non-empty and restores original branch`() =
+        runBlocking {
+            val scope = newScope()
+            val convId = Uuid.random()
+            val userMsg = UIMessage.user("draw a mountain")
+            val oldReply = UIMessage.assistant("old answer")
+            val otherReply = UIMessage.assistant("other answer")
+            val newAttemptId = Uuid.random()
+            val previewDraft = UIMessage(
+                id = newAttemptId,
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Image("data:image/png;base64,PREVIEW", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)),
+                ),
+            )
+            val anchorNode = MessageNode(
+                messages = listOf(oldReply, otherReply, previewDraft),
+                selectIndex = 2,
+            )
+            val baseConv = Conversation.ofId(
+                id = convId,
+                messages = listOf(
+                    MessageNode.of(userMsg),
+                    anchorNode.copy(messages = listOf(oldReply, otherReply), selectIndex = 0),
+                ),
+            )
+            val liveConv = baseConv.copy(
+                messageNodes = listOf(MessageNode.of(userMsg), anchorNode),
+            )
+            val session = ConversationSession(convId, liveConv, scope, {})
+            val point = ReplyPoint(
+                chatId = convId,
+                generation = baseConv.generation,
+                epoch = baseConv.replyEpoch,
+                assistantId = baseConv.assistantId,
+                questionNode = baseConv.messageNodes[0].id,
+                question = userMsg.id,
+                anchor = anchorNode.id,
+                from = oldReply.id,
+                to = newAttemptId,
+                stamp = "stamp",
+            )
+            session.replyPlan = ReplyPlan(
+                current = baseConv,
+                target = liveConv,
+                point = point,
+                operation = Uuid.random(),
+                sourceKey = null,
+                targetKey = null,
+                stamp = "stamp",
+                regenerate = true,
+                attempts = listOf(newAttemptId),
+            )
+            try {
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job)
+                session.noteReply(job, previewDraft)
+
+                assertTrue(session.markStopped(newAttemptId))
+                val planAfterStop = session.replyPlan
+                assertNotNull("ReplyPlan must stay attached for failure restoration", planAfterStop)
+                assertTrue(
+                    "ReplyPlan.attempts must never become empty (prevents NoSuchElementException on last())",
+                    planAfterStop!!.attempts.isNotEmpty(),
+                )
+                assertEquals(newAttemptId, planAfterStop.attempts.last())
+                assertNull(session.finishReply(job))
+                assertEquals(oldReply.id, session.state.value.messageNodes[1].currentMessage.id)
+                assertEquals(0, session.state.value.messageNodes[1].selectIndex)
+                assertFalse(session.state.value.messageNodes[1].messages.any { it.id == newAttemptId })
+
+                job.cancel()
+                job.join()
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `projectForPersistence and finishGeneration drop emptied single-image failure draft with usage while keeping historical records`() =
+        runBlocking {
+            val scope = newScope()
+            val convId = Uuid.random()
+            val userMsg = UIMessage.user("draw a cat")
+            // Historical saved empty assistant record (e.g. legacy DB entry) must NOT be deleted
+            val historicalEmpty = UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = emptyList(),
+                usageComplete = null,
+                finishedAt = kotlinx.datetime.LocalDateTime(2026, 1, 1, 12, 0),
+            )
+            // Current step draft whose sole image failed persistence (removeImagePart left empty parts, Usage chunk already arrived)
+            val emptiedDraftId = Uuid.random()
+            val emptiedDraftWithUsage = UIMessage(
+                id = emptiedDraftId,
+                role = MessageRole.ASSISTANT,
+                parts = emptyList(),
+                usage = TokenUsage(promptTokens = 10, completionTokens = 5, totalTokens = 15),
+                lastUsage = TokenUsage(promptTokens = 10, completionTokens = 5, totalTokens = 15),
+                stepCount = 1,
+                usageComplete = false,
+                finishedAt = null,
+            )
+            val conv = Conversation.ofId(
+                id = convId,
+                messages = listOf(
+                    MessageNode.of(userMsg),
+                    MessageNode.of(historicalEmpty),
+                    MessageNode.of(emptiedDraftWithUsage),
+                ),
+            )
+
+            // Standalone projectForPersistence drops the emptied in-flight draft even with usage, keeps historical record
+            val projected = conv.projectForPersistence()
+            assertEquals(2, projected.messageNodes.size)
+            assertEquals(historicalEmpty.id, projected.messageNodes[1].currentMessage.id)
+
+            // finishGeneration also removes the ghost bubble from session state and saved snapshot
+            val session = ConversationSession(convId, conv, scope, {})
+            try {
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job)
+                session.noteReply(job, emptiedDraftWithUsage)
+                var saved: Conversation? = null
+                session.finishGeneration { saved = it }
+                assertNotNull(saved)
+                assertEquals(2, saved!!.messageNodes.size)
+                assertEquals(historicalEmpty.id, saved.messageNodes[1].currentMessage.id)
+                assertEquals(2, session.state.value.messageNodes.size)
+
+                job.cancel()
+                job.join()
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `CompletedTools merge uses exact original part indexes without fuzzy cross-assignment on duplicate or blank toolCallIds`() =
+        runBlocking {
+            val scope = newScope()
+            val id = Uuid.random()
+            val replyId = Uuid.random()
+            // Two identical blank-ID tool calls with identical name and input:
+            // index 0 = temporary preview image (stripped on stop)
+            // index 1 = first blank-id tool (NOT executed)
+            // index 2 = second blank-id tool (executed -> "second-result")
+            val blankTool = UIMessagePart.Tool(
+                toolCallId = "",
+                toolName = "run_cmd",
+                input = """{"cmd":"ls"}""",
+            )
+            val streamingReply = UIMessage(
+                id = replyId,
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Image("data:image/png;base64,PREVIEW", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)),
+                    blankTool,
+                    blankTool,
+                ),
+            )
+            val initial = Conversation.ofId(id)
+                .updateCurrentMessages(listOf(UIMessage.user("run twice"), streamingReply))
+            val session = ConversationSession(id, initial, scope, {})
+            try {
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job)
+                session.noteReply(job, streamingReply)
+
+                val completedTools = GenerationLoop.CompletedTools()
+                // ONLY original index 2 completed; original index 1 did NOT complete
+                val executedSecond = blankTool.copy(
+                    output = listOf(UIMessagePart.Text("second-result")),
+                    finishedAt = kotlin.time.Instant.fromEpochMilliseconds(200),
+                )
+                completedTools.record(replyId, 2, executedSecond)
+
+                assertTrue(session.markStopped(replyId))
+                val frozen = session.finishReply(job)
+                assertNotNull(frozen)
+                assertEquals(2, frozen!!.parts.size)
+
+                val merged = completedTools.merge(frozen)
+                val mergedTools = merged.getTools()
+                assertEquals(2, mergedTools.size)
+                assertFalse(
+                    "Original index 1 must stay unexecuted and NEVER receive original index 2's result",
+                    mergedTools[0].isExecuted,
+                )
+                assertTrue("Original index 2 must receive its exact result", mergedTools[1].isExecuted)
+                assertEquals(listOf(UIMessagePart.Text("second-result")), mergedTools[1].output)
+
+                // Also verify already-executed identical blank-id tool at index 0 + preview at index 1 + pending identical blank-id tool at index 2
+                val reply2Id = Uuid.random()
+                val alreadyExecuted0 = blankTool.copy(
+                    output = listOf(UIMessagePart.Text("first-already-done")),
+                    finishedAt = kotlin.time.Instant.fromEpochMilliseconds(100),
+                )
+                val completed2 = GenerationLoop.CompletedTools()
+                completed2.record(reply2Id, 0, alreadyExecuted0)
+                completed2.record(reply2Id, 2, executedSecond)
+                val raw2 = UIMessage(
+                    id = reply2Id,
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(
+                        alreadyExecuted0,
+                        UIMessagePart.Image("data:image/png;base64,PREVIEW", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)),
+                        blankTool,
+                    ),
+                )
+                val stripped2 = raw2.withoutTemporaryImagePreviews(trackPartIndexes = true)
+                val merged2 = completed2.merge(stripped2)
+                assertEquals(listOf(UIMessagePart.Text("first-already-done")), merged2.getTools()[0].output)
+                assertEquals(listOf(UIMessagePart.Text("second-result")), merged2.getTools()[1].output)
+
+                job.cancel()
+                job.join()
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `resolveCodexTargetModelUuid prioritizes trial then turn then paused queue head then pending regenerate then fallback`() {
+        val modelA = Uuid.random()
+        val modelB = Uuid.random()
+        val modelC = Uuid.random()
+        val modelD = Uuid.random()
+        val modelDefault = Uuid.random()
+        val queue = MessageQueue()
+        queue.enqueue(QueuedMessage(parts = listOf(UIMessagePart.Text("hi")), modelOverrideId = modelB))
+        queue.pause()
+        // When paused, peekNext() is null, so paused queue head must still be read from state.value.messages.firstOrNull()
+        assertNull(queue.peekNext())
+        assertEquals(modelB, queue.state.value.messages.firstOrNull()?.modelOverrideId)
+
+        val lookup = CodexModelLookup(
+            queuedHeadModelOverrideId = queue.state.value.messages.firstOrNull()?.modelOverrideId,
+            pendingRegenerateModelUuid = modelC.toString(),
+            sessionModelOverrideId = modelD,
+            assistantDefaultModelId = modelDefault,
+            globalDefaultModelId = modelDefault,
+            findModelUuid = { it.toString() },
+        )
+
+        // 1. dialog.trial modelUuid wins over turn, paused queue head, and default
+        val trialDialog = CodexDialog(
+            trial = "acc-1/$modelA/image_generation_plan",
+            turn = CodexTurn("r1", "acc-1", "m", true, false, 4000, paused = true, modelUuid = modelD.toString()),
+        )
+        assertEquals(modelA.toString(), resolveCodexTargetModelUuid(trialDialog, lookup))
+
+        // 2. dialog.turn.modelUuid wins when dialog.trial is absent
+        assertEquals(modelD.toString(), resolveCodexTargetModelUuid(trialDialog.copy(trial = null), lookup))
+
+        // 3. Paused queue head (modelB) wins when trial and turn are absent (never mis-targets default modelA/modelDefault!)
+        assertEquals(modelB.toString(), resolveCodexTargetModelUuid(CodexDialog(conflict = "image_generation_plan"), lookup))
+
+        // 4. Pending regenerate modelUuid wins when queue is empty
+        val emptyQueueLookup = lookup.copy(queuedHeadModelOverrideId = null)
+        assertEquals(modelC.toString(), resolveCodexTargetModelUuid(CodexDialog(conflict = "image_generation_plan"), emptyQueueLookup))
+
+        // 5. Fallback to session override -> assistant default when everything else is absent
+        val fallbackLookup = emptyQueueLookup.copy(pendingRegenerateModelUuid = null)
+        assertEquals(modelD.toString(), resolveCodexTargetModelUuid(CodexDialog(conflict = "image_generation_plan"), fallbackLookup))
+        assertEquals(
+            modelDefault.toString(),
+            resolveCodexTargetModelUuid(CodexDialog(conflict = "image_generation_plan"), fallbackLookup.copy(sessionModelOverrideId = null)),
+        )
+
+        // 6. applyCodexResumeDialog disables image generation ONLY on paused queue model B (not default modelDefault),
+        //    clears approvedImageTrial while keeping an unrelated audio approvedTrial intact
+        val pausedQueueDialog = CodexDialog(
+            conflict = "trial",
+            trial = "acc-1/$modelB/image_generation_plan",
+            approvedTrial = "acc-1/$modelB/audio",
+            approvedImageTrial = "acc-1/$modelB/image_generation_plan",
+        )
+        val disabled = applyCodexResumeDialog(
+            dialog = pausedQueueDialog,
+            lookup = lookup,
+            key = null,
+            once = false,
+            normal = false,
+            disableImageGen = true,
+        )
+        assertEquals(mapOf(modelB.toString() to false), disabled.imageGeneration)
+        assertNull(disabled.conflict)
+        assertNull(disabled.trial)
+        assertNull(disabled.approvedImageTrial)
+        assertEquals("acc-1/$modelB/audio", disabled.approvedTrial)
+
+        // Switching to another account clears trial permits bound to the old account
+        val switched = applyCodexResumeDialog(
+            dialog = pausedQueueDialog,
+            lookup = lookup,
+            key = "acc-2",
+            once = false,
+            normal = false,
+            disableImageGen = false,
+        )
+        assertEquals("acc-2", switched.account)
+        assertNull(switched.approvedTrial)
+        assertNull(switched.approvedImageTrial)
+    }
+
+    @Test
+    fun `PendingCodexRegenerate validates exact target conversation state and clears on new run or cleanup`() =
+        runBlocking {
+            val scope = newScope()
+            val convId = Uuid.random()
+            val assistantId = Uuid.random()
+            val userMsg = UIMessage.user("draw a cat")
+            val oldReply = UIMessage.assistant("old")
+            val altReply = UIMessage.assistant("alt")
+            val initial = Conversation.ofId(
+                id = convId,
+                assistantId = assistantId,
+                messages = listOf(
+                    MessageNode.of(userMsg),
+                    MessageNode(messages = listOf(oldReply, altReply), selectIndex = 0),
+                ),
+            )
+            val pending = PendingCodexRegenerate(
+                message = oldReply,
+                regenerateAssistantMsg = true,
+                modelUuid = "model-b",
+                expectedGeneration = initial.generation,
+                expectedAssistantId = initial.assistantId,
+                expectedReplyEpoch = initial.replyEpoch,
+                expectedPathStamp = initial.replyPathStamp,
+            )
+
+            assertTrue(pending.isValidFor(initial, "model-b"))
+            // Model switch invalidates pending regenerate (C-P1-E)
+            assertFalse(pending.isValidFor(initial, "model-other"))
+            assertFalse(pending.isValidFor(initial, null))
+            // Branch switch invalidates pending regenerate
+            val switchedBranch = initial.copy(
+                messageNodes = listOf(initial.messageNodes[0], initial.messageNodes[1].copy(selectIndex = 1)),
+            )
+            assertFalse(pending.isValidFor(switchedBranch, "model-b"))
+            // Generation / epoch / assistant drift or CLI session invalidates pending regenerate
+            assertFalse(pending.isValidFor(initial.copy(generation = initial.generation + 1), "model-b"))
+            assertFalse(pending.isValidFor(initial.copy(replyEpoch = initial.replyEpoch + 1), "model-b"))
+            assertFalse(pending.isValidFor(initial.copy(assistantId = Uuid.random()), "model-b"))
+            assertFalse(pending.isValidFor(initial.copy(cliSession = ConversationCliSession(agentId = CliAgent.AGY)), "model-b"))
+            // Deleted target message invalidates pending regenerate
+            assertFalse(pending.isValidFor(initial.copy(messageNodes = listOf(initial.messageNodes[0])), "model-b"))
+
+            val session = ConversationSession(convId, initial, scope, {})
+            try {
+                session.pendingCodexRegenerate = pending
+                session.beginMessageRun(QueuedMessage(parts = listOf(UIMessagePart.Text("next"))))
+                assertNull("Starting a new message run must clear pending regenerate", session.pendingCodexRegenerate)
+
+                session.pendingCodexRegenerate = pending
+                session.cleanup()
+                assertNull("Session cleanup must clear pending regenerate", session.pendingCodexRegenerate)
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `C-P1-E decideCodexResumeAction prioritizes valid regenerate over queue and aborts stale regenerate without leaking trials`() {
+        val convId = Uuid.random()
+        val assistantId = Uuid.random()
+        val userMsg = UIMessage.user("draw a cat")
+        val oldReply = UIMessage.assistant("old")
+        val conv = Conversation.ofId(
+            id = convId,
+            assistantId = assistantId,
+            messages = listOf(MessageNode.of(userMsg), MessageNode.of(oldReply)),
+        )
+        val pending = PendingCodexRegenerate(
+            message = oldReply,
+            regenerateAssistantMsg = true,
+            modelUuid = "model-a",
+            expectedGeneration = conv.generation,
+            expectedAssistantId = conv.assistantId,
+            expectedReplyEpoch = conv.replyEpoch,
+            expectedPathStamp = conv.replyPathStamp,
+        )
+
+        val regenTrialBefore = CodexDialog(
+            conflict = "trial",
+            trial = "acc-1/model-a/image_generation_plan",
+            approvedImageTrial = "acc-1/model-a/image_generation_plan",
+        )
+        val updatedNoTurn = regenTrialBefore.copy(conflict = null, trial = null)
+
+        // 1. Conflict from regenerate + non-empty queue + matching model -> RESUME_REGENERATE (never stolen by queue!)
+        assertEquals(
+            CodexResumeAction.RESUME_REGENERATE,
+            decideCodexResumeAction(
+                beforeDialog = regenTrialBefore,
+                updatedDialog = updatedNoTurn,
+                pendingRegenerate = pending,
+                conversation = conv,
+                currentModelUuid = "model-a",
+                targetModelUuid = "model-a",
+                hasQueuedMessages = true,
+            ),
+        )
+
+        // 2. User switched model to model-b -> ABORT_STALE_REGENERATE (never regenerates wrong model, never hands trial to queue!)
+        assertEquals(
+            CodexResumeAction.ABORT_STALE_REGENERATE,
+            decideCodexResumeAction(
+                beforeDialog = regenTrialBefore,
+                updatedDialog = updatedNoTurn,
+                pendingRegenerate = pending,
+                conversation = conv,
+                currentModelUuid = "model-b",
+                targetModelUuid = "model-a",
+                hasQueuedMessages = true,
+            ),
+        )
+
+        // 3. Conversation branch/epoch drifted -> ABORT_STALE_REGENERATE even with non-empty queue
+        assertEquals(
+            CodexResumeAction.ABORT_STALE_REGENERATE,
+            decideCodexResumeAction(
+                beforeDialog = regenTrialBefore,
+                updatedDialog = updatedNoTurn,
+                pendingRegenerate = pending,
+                conversation = conv.copy(replyEpoch = conv.replyEpoch + 1),
+                currentModelUuid = "model-a",
+                targetModelUuid = "model-a",
+                hasQueuedMessages = true,
+            ),
+        )
+
+        // 4. Non-trial conflict from regenerate (trial == null, targetModelUuid == model-a) -> still prioritizes regenerate
+        val nonTrialBefore = CodexDialog(conflict = "image")
+        assertEquals(
+            CodexResumeAction.RESUME_REGENERATE,
+            decideCodexResumeAction(
+                beforeDialog = nonTrialBefore,
+                updatedDialog = CodexDialog(),
+                pendingRegenerate = pending,
+                conversation = conv,
+                currentModelUuid = "model-a",
+                targetModelUuid = "model-a",
+                hasQueuedMessages = true,
+            ),
+        )
+
+        // 5. Conflict from a DIFFERENT model in queue -> RESUME_QUEUE
+        val queueTrialBefore = CodexDialog(conflict = "trial", trial = "acc-1/model-queue/image_generation_plan")
+        assertEquals(
+            CodexResumeAction.RESUME_QUEUE,
+            decideCodexResumeAction(
+                beforeDialog = queueTrialBefore,
+                updatedDialog = CodexDialog(approvedImageTrial = "acc-1/model-queue/image_generation_plan"),
+                pendingRegenerate = pending,
+                conversation = conv,
+                currentModelUuid = "model-a",
+                targetModelUuid = "model-queue",
+                hasQueuedMessages = true,
+            ),
+        )
+
+        // 6. Paused turn always wins -> RESUME_PAUSED_TURN
+        val pausedTurn = CodexTurn("r1", "acc-1", "m", true, false, 4000, paused = true, modelUuid = "model-a")
+        assertEquals(
+            CodexResumeAction.RESUME_PAUSED_TURN,
+            decideCodexResumeAction(
+                beforeDialog = CodexDialog(turn = pausedTurn, conflict = "interrupted"),
+                updatedDialog = CodexDialog(turn = pausedTurn),
+                pendingRegenerate = pending,
+                conversation = conv,
+                currentModelUuid = "model-b",
+                targetModelUuid = "model-a",
+                hasQueuedMessages = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `C-P0-B configuration undo persistence projects temporary image preview without mutating live memory`() {
+        val convId = Uuid.random()
+        val liveReplyId = Uuid.random()
+        val livePreviewReply = UIMessage(
+            id = liveReplyId,
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Text("Generating..."),
+                UIMessagePart.Image(
+                    url = "data:image/png;base64,LIVE_PREVIEW_BLOB",
+                    metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW),
+                ),
+            ),
+        )
+        val current = Conversation.ofId(
+            id = convId,
+            messages = listOf(MessageNode.of(UIMessage.user("draw")), MessageNode.of(livePreviewReply)),
+        ).copy(title = "Edited Title", customSystemPrompt = "New Prompt")
+
+        // Simulate configuration undo restoring metadata while image generation preview is live in memory
+        val next = current.copy(title = "Original Title", customSystemPrompt = "Old Prompt")
+        assertTrue(
+            "Raw in-memory next still carries live preview (would trip ConversationRepository hasBase64Part assert)",
+            next.messageNodes.any { node -> node.messages.any { it.hasBase64Part() } },
+        )
+
+        val persistedCopy = next.projectForPersistence(transientReplyId = liveReplyId)
+        assertFalse(
+            "Projected DB copy must contain zero base64 parts so persistConversationCas passes ConversationRepository assert",
+            persistedCopy.messageNodes.any { node -> node.messages.any { it.hasBase64Part() } },
+        )
+        assertEquals("Original Title", persistedCopy.title)
+        assertEquals("Old Prompt", persistedCopy.customSystemPrompt)
+        // Live memory next remains untouched with its preview image
+        assertEquals(2, next.messageNodes[1].currentMessage.parts.size)
+        assertTrue(next.messageNodes[1].currentMessage.hasBase64Part())
+    }
+
+    @Test
+    fun `C-P1-F finishGenerationAfterStream failure drops emptied transient draft by attempt id even with finishedAt while keeping historical records`() =
+        runBlocking {
+            val scope = newScope()
+            val convId = Uuid.random()
+            val userMsg = UIMessage.user("draw")
+            val historicalEmpty = UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = emptyList(),
+                usageComplete = null,
+                finishedAt = kotlinx.datetime.LocalDateTime(2026, 1, 1, 12, 0),
+            )
+            val failedAttemptId = Uuid.random()
+            val emptiedFinishedDraft = UIMessage(
+                id = failedAttemptId,
+                role = MessageRole.ASSISTANT,
+                parts = emptyList(),
+                usage = TokenUsage(promptTokens = 10, completionTokens = 5, totalTokens = 15),
+                usageComplete = true,
+                finishedAt = kotlinx.datetime.LocalDateTime(2026, 12, 24, 18, 0),
+            )
+            val conv = Conversation.ofId(
+                id = convId,
+                messages = listOf(
+                    MessageNode.of(userMsg),
+                    MessageNode.of(historicalEmpty),
+                    MessageNode.of(emptiedFinishedDraft),
+                ),
+            )
+            val session = ConversationSession(convId, conv, scope, {})
+            try {
+                val job = scope.launch(start = CoroutineStart.UNDISPATCHED) { awaitCancellation() }
+                session.setJob(job)
+                session.noteReply(job, emptiedFinishedDraft)
+
+                var saved: Conversation? = null
+                session.finishGenerationAfterStream(
+                    cause = ImageGenerationFailedException("Failed to save generated image"),
+                    save = { saved = it },
+                    onSaveFailure = { throw it },
+                )
+                assertNotNull(saved)
+                assertEquals(2, saved!!.messageNodes.size)
+                assertEquals(historicalEmpty.id, saved.messageNodes[1].currentMessage.id)
+                assertEquals(2, session.state.value.messageNodes.size)
+
+                job.cancel()
+                job.join()
+            } finally {
+                session.cleanup()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `ABORT_STALE_REGENERATE resumes empty paused queue and keeps non-empty queue paused`() {
+        // 1. Empty paused queue -> auto-resumes queue and clears orphan trials without launching callbacks
+        val emptyQueue = MessageQueue().apply { pause() }
+        assertTrue(emptyQueue.state.value.paused)
+        var emptyCallbacks = 0
+        val emptyOutcome = executeCodexResumeAction(
+            action = CodexResumeAction.ABORT_STALE_REGENERATE,
+            messageQueue = emptyQueue,
+            onResumePausedTurn = { emptyCallbacks++ },
+            onResumeRegenerate = { emptyCallbacks++ },
+            onResumeQueue = { emptyCallbacks++ },
+        )
+        assertTrue(emptyOutcome.clearOrphanTrials)
+        assertNull(emptyOutcome.launchFailure)
+        assertEquals(0, emptyCallbacks)
+        assertFalse("Empty paused queue must resume on ABORT_STALE_REGENERATE", emptyQueue.state.value.paused)
+
+        // 2. Non-empty paused queue -> stays paused waiting for explicit user action, never auto-dispatches
+        val nonEmptyQueue = MessageQueue().apply {
+            enqueue(listOf(UIMessagePart.Text("unrelated queued message")))
+            pause()
+        }
+        assertTrue(nonEmptyQueue.state.value.paused)
+        var nonEmptyCallbacks = 0
+        val nonEmptyOutcome = executeCodexResumeAction(
+            action = CodexResumeAction.ABORT_STALE_REGENERATE,
+            messageQueue = nonEmptyQueue,
+            onResumePausedTurn = { nonEmptyCallbacks++ },
+            onResumeRegenerate = { nonEmptyCallbacks++ },
+            onResumeQueue = { nonEmptyCallbacks++ },
+        )
+        assertTrue(nonEmptyOutcome.clearOrphanTrials)
+        assertNull(nonEmptyOutcome.launchFailure)
+        assertEquals(0, nonEmptyCallbacks)
+        assertTrue("Non-empty queue must stay paused on ABORT_STALE_REGENERATE", nonEmptyQueue.state.value.paused)
+        assertEquals(1, nonEmptyQueue.state.value.messages.size)
     }
 }

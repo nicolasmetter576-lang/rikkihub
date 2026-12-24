@@ -22,6 +22,7 @@ import {
   SettingsField,
   SettingsPageHeader,
   SettingsSegmented,
+  TextLimit,
 } from "@overlay/components/settings/settings-ui";
 import {
   QUBAGU_IMPORT_CHOICES,
@@ -257,11 +258,18 @@ function RuleDialog({
   const close = () => { remember(undefined); onClose(); };
   const [saving, setSaving] = React.useState(false);
   const savingRef = React.useRef(false);
+  const limit = draft.kind === "replace" ? QUBAGU_LIMITS.replacements : QUBAGU_LIMITS.words;
+  const terms = draft.kind === "replace" ? parseReplacements(list, limit + 1) : parseQuotaWords(list, limit + 1);
+  const invalid = terms.findIndex((term, index) => index >= limit || term.length > QUBAGU_LIMITS.termChars);
   const cleaned: QubaguRule =
     draft.kind === "replace"
-      ? { ...draft, name: draft.name.trim(), refinePrompt: draft.refinePrompt.trim(), find: draft.regex ? draft.find.trim() : draft.find, replacements: parseReplacements(list) }
-      : { ...draft, name: draft.name.trim(), refinePrompt: draft.refinePrompt.trim(), words: parseQuotaWords(list) };
-  const incomplete = cleaned.kind === "replace" ? cleaned.find.trim() === "" : cleaned.words.length === 0;
+      ? { ...draft, name: draft.name.trim(), refinePrompt: draft.refinePrompt.trim(), find: draft.regex ? draft.find.trim() : draft.find, replacements: terms }
+      : { ...draft, name: draft.name.trim(), refinePrompt: draft.refinePrompt.trim(), words: terms };
+  const findLength = cleaned.kind === "replace" ? cleaned.find.length : 0;
+  const tooLong = cleaned.name.length > QUBAGU_LIMITS.nameChars || findLength > QUBAGU_LIMITS.findChars ||
+    (cleaned.kind === "replace" && cleaned.sample.length > QUBAGU_LIMITS.sampleChars) ||
+    cleaned.refinePrompt.length > QUBAGU_LIMITS.ruleRefinePromptChars;
+  const incomplete = tooLong || invalid >= 0 || (cleaned.kind === "replace" ? cleaned.find.trim() === "" : cleaned.words.length === 0);
   return (
     <Dialog open onOpenChange={open => { if (!open) close(); }}>
       <DialogContent className="max-h-[90svh] overflow-y-auto">
@@ -270,20 +278,23 @@ function RuleDialog({
         </DialogHeader>
         <div className="space-y-3">
           <SettingsField label={t("qubagu.rule_name")}>
-            <Input value={draft.name} maxLength={QUBAGU_LIMITS.nameChars} data-testid="qubagu-rule-name"
+            <Input value={draft.name} data-testid="qubagu-rule-name"
               onChange={event => setDraft({ ...draft, name: event.target.value })} />
+            <TextLimit length={cleaned.name.length} limit={QUBAGU_LIMITS.nameChars} />
           </SettingsField>
           {draft.kind === "replace" ? (
             <>
               <SettingsField label={t("qubagu.rule_find")}>
-                <Textarea value={draft.find} rows={2} maxLength={QUBAGU_LIMITS.findChars} data-testid="qubagu-rule-find"
+                <Textarea value={draft.find} rows={2} data-testid="qubagu-rule-find"
                   onChange={event => setDraft({ ...draft, find: event.target.value })} />
+                <TextLimit length={findLength} limit={QUBAGU_LIMITS.findChars} />
               </SettingsField>
               <SettingsField label={t("qubagu.rule_replacements")} hint={t("qubagu.rule_replacements_hint")}>
                 <Textarea value={list} rows={2} data-testid="qubagu-rule-replacements" onChange={event => setList(event.target.value)} />
               </SettingsField>
               <SettingsField label={t("qubagu.rule_sample")}>
-                <Input value={draft.sample} maxLength={QUBAGU_LIMITS.sampleChars} onChange={event => setDraft({ ...draft, sample: event.target.value })} />
+                <Input value={draft.sample} onChange={event => setDraft({ ...draft, sample: event.target.value })} />
+                <TextLimit length={draft.sample.length} limit={QUBAGU_LIMITS.sampleChars} />
               </SettingsField>
               <SwitchLine label={t("qubagu.rule_regex")} hint={t("qubagu.rule_regex_hint")} checked={draft.regex}
                 onChange={regex => setDraft({ ...draft, regex })} testId="qubagu-rule-regex" />
@@ -302,9 +313,15 @@ function RuleDialog({
                 onCommit={max => setDraft({ ...draft, max })} testId="qubagu-rule-quota-max" />
             </>
           )}
+          {invalid >= 0 && (
+            <p role="alert" className="text-sm text-destructive">
+              {t("qubagu.terms_limit", { index: invalid + 1, limit, chars: QUBAGU_LIMITS.termChars })}
+            </p>
+          )}
           <SettingsField label={t("qubagu.rule_refine_prompt")} hint={t("qubagu.rule_refine_prompt_hint")}>
-            <Textarea value={draft.refinePrompt} rows={3} maxLength={QUBAGU_LIMITS.ruleRefinePromptChars} data-testid="qubagu-rule-refine-prompt"
+            <Textarea value={draft.refinePrompt} rows={3} data-testid="qubagu-rule-refine-prompt"
               onChange={event => setDraft({ ...draft, refinePrompt: event.target.value })} />
+            <TextLimit length={cleaned.refinePrompt.length} limit={QUBAGU_LIMITS.ruleRefinePromptChars} />
           </SettingsField>
         </div>
         <DialogFooter>
@@ -375,16 +392,19 @@ function PackDialog({
         </DialogHeader>
         <div className="space-y-3">
           <SettingsField label={t("qubagu.pack_name")}>
-            <Input value={name} maxLength={QUBAGU_LIMITS.nameChars} data-testid="qubagu-pack-name" onChange={event => remember({ name: event.target.value, description })} />
+            <Input value={name} data-testid="qubagu-pack-name" onChange={event => remember({ name: event.target.value, description })} />
+            <TextLimit length={name.trim().length} limit={QUBAGU_LIMITS.nameChars} />
           </SettingsField>
           <SettingsField label={t("qubagu.pack_description")}>
-            <Textarea value={description} rows={3} maxLength={QUBAGU_LIMITS.descriptionChars} onChange={event => remember({ name, description: event.target.value })} />
+            <Textarea value={description} rows={3} onChange={event => remember({ name, description: event.target.value })} />
+            <TextLimit length={description.trim().length} limit={QUBAGU_LIMITS.descriptionChars} />
           </SettingsField>
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={close}>{t("common.cancel")}</Button>
           <Button
-            disabled={saving || name.trim() === ""}
+            disabled={saving || name.trim() === "" || name.trim().length > QUBAGU_LIMITS.nameChars ||
+              description.trim().length > QUBAGU_LIMITS.descriptionChars}
             data-testid="qubagu-pack-save"
             onClick={submit}
           >
@@ -682,15 +702,16 @@ export default function SettingsQubaguPage() {
           choice={{ modelId: config.refineModelId, cliEffort: config.refineCliEffort }}
           onChange={({ modelId, cliEffort }) => fire({ refineModelId: modelId, refineCliEffort: cliEffort })} />
         <SettingsField label={t("qubagu.refine_prompt")} hint={t("qubagu.refine_prompt_hint")}>
-          <Textarea value={promptValue} rows={8} maxLength={QUBAGU_LIMITS.refinePromptChars} data-testid="qubagu-refine-prompt"
+          <Textarea value={promptValue} rows={8} data-testid="qubagu-refine-prompt"
             onChange={event => setPromptDraft(event.target.value)} />
+          <TextLimit length={promptValue.length} limit={QUBAGU_LIMITS.refinePromptChars} />
           <div className="flex justify-end gap-2">
             {config.refinePrompt ? (
               <Button variant="ghost" size="sm" onClick={() => void apply({ refinePrompt: null }).then(ok => { if (ok) setPromptDraft(current => current === promptDraft ? undefined : current); })}>
                 {t("qubagu.reset")}
               </Button>
             ) : null}
-            <Button size="sm" disabled={promptDraft === undefined || promptDraft === savedPrompt}
+            <Button size="sm" disabled={promptDraft === undefined || promptDraft === savedPrompt || promptValue.length > QUBAGU_LIMITS.refinePromptChars}
               onClick={() => void apply({ refinePrompt: promptValue }).then(ok => { if (ok) setPromptDraft(current => current === promptDraft ? undefined : current); })}>
               {t("common.save")}
             </Button>

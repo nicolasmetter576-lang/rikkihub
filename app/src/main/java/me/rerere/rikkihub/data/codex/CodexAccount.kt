@@ -20,6 +20,7 @@ data class CodexAccount(
     val catalogFailed: Boolean = false,
     val deniedModels: Set<String> = emptySet(),
     val verifiedInputs: Set<String> = emptySet(),
+    val planType: String? = null,
 ) {
     val key: String get() = java.util.UUID.nameUUIDFromBytes(id.encodeToByteArray()).toString()
 }
@@ -52,3 +53,8 @@ internal fun CodexAccount.isAvailable(nowMillis: Long = System.currentTimeMillis
         .any { it.usedPercent >= 100.0 && (it.resetsAt == null || it.resetsAt * 1000 > nowMillis) }
     return !exhausted
 }
+
+internal fun CodexAccount.freePlan(): Boolean? =
+    planType?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { it == "free" }
+
+internal fun CodexAccount.isKnownFreePlan(): Boolean = freePlan() == true

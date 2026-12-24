@@ -8,6 +8,7 @@ import me.rerere.ai.provider.ProviderSetting
 import kotlin.uuid.Uuid
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.SharingStarted
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.MemoryDreamConfig
 import me.rerere.rikkihub.data.ai.mcp.McpManager
@@ -27,8 +29,25 @@ import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.applyDisplaySettingsPatch
+import me.rerere.rikkihub.data.mutation.MutationConflictException
+import me.rerere.rikkihub.data.mutation.MutationFencedException
 
 internal data class ProviderDraft<T>(val base: T, val edited: T)
+
+internal class SettingItemEdit<T>(val item: T, val isNew: Boolean, val epoch: Long) {
+    var saving by mutableStateOf(false)
+    var saveCopy by mutableStateOf(false)
+    var error by mutableStateOf<Int?>(null)
+
+    class Changed : Exception()
+    class Full : Exception()
+}
+
+internal fun <T> mergeSettingField(base: T, edited: T, latest: T): T = when {
+    edited == base -> latest
+    latest == base || latest == edited -> edited
+    else -> throw SettingItemEdit.Changed()
+}
 
 class SettingVM(
     private val settingsStore: SettingsStore,
@@ -52,6 +71,38 @@ class SettingVM(
 
     internal fun saveProvider(transform: (Settings) -> Settings) = appScope.async {
         settingsStore.tryUpdate(transform)
+    }
+
+    internal fun commitItem(edit: SettingItemEdit<*>, onSaved: () -> Unit, change: (Settings) -> Settings) {
+        if (edit.saving) return
+        edit.saving = true
+        appScope.launch {
+            edit.error = try {
+                settingsStore.update { current ->
+                    if (current.readEpoch != edit.epoch) throw MutationConflictException("Settings restored")
+                    change(current)
+                }
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: SettingItemEdit.Changed) {
+                edit.saveCopy = true
+                R.string.settings_item_changed
+            } catch (_: SettingItemEdit.Full) {
+                R.string.settings_items_full
+            } catch (_: MutationConflictException) {
+                R.string.settings_write_conflict
+            } catch (_: MutationFencedException) {
+                R.string.settings_write_busy
+            } catch (_: IllegalArgumentException) {
+                R.string.settings_write_rejected
+            } catch (_: Exception) {
+                R.string.settings_write_unavailable
+            } finally {
+                edit.saving = false
+            }
+            if (edit.error == null) onSaved()
+        }
     }
 
     internal fun updateIcon(id: String, encoded: String?): Deferred<Boolean> = appScope.async {

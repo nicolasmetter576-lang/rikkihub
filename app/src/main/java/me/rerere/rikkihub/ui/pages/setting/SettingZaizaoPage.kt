@@ -227,7 +227,8 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
                             title = stringResource(R.string.zaizao_prompt_title, stringResource(type.labelRes)),
                             promptDescription = stringResource(R.string.zaizao_prompt_vars),
                             promptValue = config.promptFor(type),
-                            onPromptChange = { value -> vm.updateZaizao { it.withPrompt(type, value.take(ZaizaoConfig.MAX_PROMPT_CHARS)) } },
+                            maxChars = ZaizaoConfig.MAX_PROMPT_CHARS,
+                            onPromptChange = { value -> vm.updateZaizao { it.withPrompt(type, value) } },
                             onResetPrompt = { vm.updateZaizao { it.withPrompt(type, null) } },
                             defaultPrompt = ZaizaoPrompts.defaultFor(type),
                         )

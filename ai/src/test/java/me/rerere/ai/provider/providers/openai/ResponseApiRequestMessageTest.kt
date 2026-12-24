@@ -537,6 +537,184 @@ class ResponseApiRequestMessageTest {
         assertEquals("user", items.single().jsonObject["role"]?.jsonPrimitive?.content)
     }
 
+    @Test
+    fun `urlContext only should not emit empty tools array`() {
+        val requestBody = invokeBuildRequestBody(
+            providerSetting = ProviderSetting.OpenAI(baseUrl = "https://api.openai.com/v1"),
+            params = createToolParams(builtInTools = setOf(BuiltInTools.UrlContext)),
+        )
+
+        assertFalse("tools key should be absent when only UrlContext is selected", requestBody.containsKey("tools"))
+    }
+
+    @Test
+    fun `codex built-in image generation omits model parameter`() {
+        val codexApi = ResponseAPI(OkHttpClient(), codexAccount = "acc-1")
+        val requestBody = codexApi.buildRequestBody(
+            providerSetting = ProviderSetting.OpenAI(baseUrl = "https://chatgpt.com/backend-api/codex"),
+            messages = listOf(UIMessage.user("draw")),
+            params = createToolParams(builtInTools = setOf(BuiltInTools.ImageGeneration)),
+            stream = true,
+        )
+
+        val tool = requestBody["tools"]!!.jsonArray.single().jsonObject
+        assertEquals("image_generation", tool["type"]?.jsonPrimitive?.content)
+        assertFalse("Codex image_generation should omit model", tool.containsKey("model"))
+    }
+
+    @Test
+    fun `codex missing historical image throws instead of emitting broken input_text with detail`() {
+        val codexApi = ResponseAPI(OkHttpClient(), codexAccount = "acc-1")
+        val missingImage = UIMessagePart.Image(
+            url = "file:///nonexistent/codex-missing-image-test.png",
+            originalDetail = true,
+        )
+        val messages = listOf(
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Text("edit this"), missingImage),
+            ),
+        )
+
+        val error = org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            codexApi.buildMessages(messages)
+        }
+        assertTrue(error.message.orEmpty().contains("Unable to encode Codex image"))
+    }
+
+    @Test
+    fun `non codex missing historical image keeps input_text fallback without detail`() {
+        val missingImage = UIMessagePart.Image(
+            url = "file:///nonexistent/openai-missing-image-test.png",
+            originalDetail = true,
+        )
+        val messages = listOf(
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Text("edit this"), missingImage),
+            ),
+        )
+
+        val content = invokeBuildMessages(messages).single().jsonObject["content"]!!.jsonArray
+        val fallbackItem = content[1].jsonObject
+        assertEquals("input_text", fallbackItem["type"]?.jsonPrimitive?.content)
+        assertEquals("Error: Failed to encode image to base64", fallbackItem["text"]?.jsonPrimitive?.content)
+        assertFalse("Fallback input_text must never include detail", fallbackItem.containsKey("detail"))
+    }
+
+    @Test
+    fun `parseResponseOutput rejects failed cancelled incomplete image_generation_call even with result`() {
+        for (status in listOf("failed", "cancelled", "incomplete")) {
+            val failedOnly = buildJsonObject {
+                put("id", "resp_fail_$status")
+                put("model", "gpt-5")
+                put("status", "completed")
+                put("output", kotlinx.serialization.json.buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", "image_generation_call")
+                        put("id", "im_bad")
+                        put("status", status)
+                        put("result", "QQ==")
+                    })
+                })
+            }
+            org.junit.Assert.assertThrows(me.rerere.ai.util.HttpException::class.java) {
+                api.parseResponseOutput(failedOnly)
+            }
+
+            val withText = buildJsonObject {
+                put("id", "resp_partial_$status")
+                put("model", "gpt-5")
+                put("status", "completed")
+                put("output", kotlinx.serialization.json.buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", "image_generation_call")
+                        put("id", "im_bad")
+                        put("status", status)
+                        put("result", "QQ==")
+                    })
+                    add(buildJsonObject {
+                        put("type", "message")
+                        put("content", kotlinx.serialization.json.buildJsonArray {
+                            add(buildJsonObject {
+                                put("type", "output_text")
+                                put("text", "Could not draw that")
+                            })
+                        })
+                    })
+                })
+            }
+            val parsed = api.parseResponseOutput(withText)
+            assertTrue("Rejected image must not be added to parts ($status)",
+                parsed.message.parts.filterIsInstance<UIMessagePart.Image>().isEmpty())
+            assertEquals("Could not draw that", parsed.message.toText())
+            assertEquals("completed", parsed.finishReason)
+        }
+    }
+
+    @Test
+    fun `parseResponseOutput rejects invalid base64 image result and keeps other valid output`() {
+        val invalidOnly = buildJsonObject {
+            put("id", "resp_bad_b64")
+            put("model", "gpt-5")
+            put("status", "completed")
+            put("output", kotlinx.serialization.json.buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "image_generation_call")
+                    put("id", "im_bad")
+                    put("status", "completed")
+                    put("result", "%%%")
+                })
+            })
+        }
+        org.junit.Assert.assertThrows(me.rerere.ai.util.HttpException::class.java) {
+            api.parseResponseOutput(invalidOnly)
+        }
+
+        val partial = buildJsonObject {
+            put("id", "resp_partial_b64")
+            put("model", "gpt-5")
+            put("status", "completed")
+            put("output", kotlinx.serialization.json.buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "image_generation_call")
+                    put("id", "im_bad")
+                    put("status", "completed")
+                    put("result", "%%%")
+                })
+                add(buildJsonObject {
+                    put("type", "image_generation_call")
+                    put("id", "im_ok")
+                    put("status", "completed")
+                    put("output_format", "webp")
+                    put("result", "UklGRg==")
+                })
+            })
+        }
+        val parsed = api.parseResponseOutput(partial)
+        assertEquals(
+            listOf("data:image/webp;base64,UklGRg=="),
+            parsed.message.parts.filterIsInstance<UIMessagePart.Image>().map { it.url },
+        )
+        assertEquals("completed", parsed.finishReason)
+    }
+
+    @Test
+    fun `codex valid original detail image includes detail field on input_image`() {
+        val codexApi = ResponseAPI(OkHttpClient(), codexAccount = "acc-1")
+        val image = UIMessagePart.Image(
+            url = "data:image/png;base64,QQ==",
+            originalDetail = true,
+        )
+        val content = codexApi.buildMessages(
+            listOf(UIMessage(role = MessageRole.USER, parts = listOf(image))),
+        ).single().jsonObject["content"]!!.jsonArray
+        val item = content.single().jsonObject
+        assertEquals("input_image", item["type"]?.jsonPrimitive?.content)
+        assertEquals("data:image/png;base64,QQ==", item["image_url"]?.jsonPrimitive?.content)
+        assertEquals("original", item["detail"]?.jsonPrimitive?.content)
+    }
+
     // ==================== Helper Functions ====================
 
     private fun createToolParams(

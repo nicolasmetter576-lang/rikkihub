@@ -429,6 +429,7 @@ private fun AssistantActionSheet(
     onDelete: () -> Unit
 ) {
     var showDeleteDialog by remember { mutableStateOf(false) }
+    val name = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss
@@ -447,12 +448,12 @@ private fun AssistantActionSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 UIAvatar(
-                    name = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) },
+                    name = name,
                     value = assistant.avatar,
                     modifier = Modifier.size(36.dp)
                 )
                 Text(
-                    text = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) },
+                    text = name,
                     style = MaterialTheme.typography.titleMedium.copy(
                         fontSize = 15.5.sp,
                         lineHeight = 20.sp,
@@ -527,14 +528,14 @@ private fun AssistantActionSheet(
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             title = { Text(stringResource(R.string.assistant_page_delete)) },
-            text = { Text(stringResource(R.string.assistant_page_delete_dialog_text)) },
+            text = { Text(stringResource(R.string.assistant_page_delete_dialog_text, name)) },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showDeleteDialog = false
                         onDelete()
                     }) {
-                    Text(stringResource(R.string.confirm))
+                    Text(stringResource(R.string.assistant_page_delete))
                 }
             },
             dismissButton = {

@@ -427,7 +427,7 @@ private fun ZaizaoComposer(
         Row(verticalAlignment = Alignment.Bottom) {
             OutlinedTextField(
                 value = entry.draftText,
-                onValueChange = { entry.draftText = it.take(ZaizaoConfig.MAX_REQUIREMENT_CHARS) },
+                onValueChange = { entry.draftText = it },
                 placeholder = {
                     Text(stringResource(if (entry.started) R.string.zaizao_requirement_hint_next else R.string.zaizao_requirement_hint))
                 },

@@ -357,6 +357,17 @@
       "undo_unavailable": "当前无法撤销，原稿不可用或权限已变化。"
     }
   },
+  "image": {
+    "failed_to_load": "图片加载失败",
+    "loading": "正在加载图片…",
+    "attachment_alt": "消息图片",
+    "generating": "正在生成图片…",
+    "preview": "预览",
+    "open_original": "打开原图",
+    "download": "下载图片",
+    "incomplete_export": "图片尚未完成",
+    "export_failed": "未能导出图片"
+  },
   "media_part": {
     "video_load_failed": "加载视频失败：{{url}}",
     "open_video_in_new_window": "在新窗口打开视频",

@@ -1,6 +1,6 @@
 import { useSettingsRead } from "@overlay/hooks/use-settings-read";
 import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
-import { SettingsReadStatus } from "@overlay/components/settings/settings-ui";
+import { reportSettingsError, SettingsReadStatus } from "@overlay/components/settings/settings-ui";
 import { ModelField } from "@overlay/components/settings/model-field";
 import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
@@ -17,9 +17,10 @@ import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
-import { SettingsField, SettingsPageHeader, SettingsSegmented, SettingsSelectField } from "@overlay/components/settings/settings-ui";
+import { SettingsField, SettingsPageHeader, SettingsSegmented, SettingsSelectField, TextLimit } from "@overlay/components/settings/settings-ui";
 import {
   fetchZaizaoConfig,
+  forgetZaizaoRequirement,
   updateZaizaoConfig,
   ZAIZAO_REASONING_LEVELS,
   ZAIZAO_TYPES,
@@ -124,15 +125,16 @@ export default function SettingsZaizaoPage() {
           const dirty = promptDrafts[type] !== undefined && promptDrafts[type] !== saved;
           return (
             <SettingsField key={type} label={t("zaizao.prompt", { type: t(`zaizao.types.${type}`) })}>
-              <Textarea value={value} rows={5} maxLength={config.maxPromptChars} data-testid={`zaizao-prompt-${type}`}
+              <Textarea value={value} rows={5} data-testid={`zaizao-prompt-${type}`}
                 onChange={event => setPromptDrafts(drafts => ({ ...drafts, [type]: event.target.value }))} />
+              <TextLimit length={value.length} limit={config.maxPromptChars} />
               <div className="flex justify-end gap-2">
                 {config.prompts[type] ? (
                   <Button variant="ghost" size="sm" onClick={() => void apply({ prompts: { [type]: null } }).then(ok => {
                     if (ok) setPromptDrafts(drafts => drafts[type] === promptDrafts[type] ? { ...drafts, [type]: undefined } : drafts);
                   })}>{t("zaizao.reset_prompt")}</Button>
                 ) : null}
-                <Button size="sm" disabled={!dirty} data-testid={`zaizao-prompt-save-${type}`}
+                <Button size="sm" disabled={!dirty || value.length > config.maxPromptChars} data-testid={`zaizao-prompt-save-${type}`}
                   onClick={() => void apply({ prompts: { [type]: value } }).then(ok => {
                     if (ok) setPromptDrafts(drafts => drafts[type] === promptDrafts[type] ? { ...drafts, [type]: undefined } : drafts);
                   })}>{t("common.save")}</Button>
@@ -152,7 +154,8 @@ export default function SettingsZaizaoPage() {
               <li key={text} className="flex items-center gap-2 px-3 py-1.5 text-sm">
                 <span className="min-w-0 flex-1 truncate" title={text}>{text}</span>
                 <Button variant="ghost" size="icon" className="size-7" aria-label={t("zaizao.recent_remove")}
-                  onClick={() => void apply({ recentRequirements: config.recentRequirements.filter(item => item !== text) })}>
+                  onClick={() => void forgetZaizaoRequirement(text).then(setConfig)
+                    .catch(reason => reportSettingsError(reason, t("common.delete_failed")))}>
                   <X className="size-3.5" />
                 </Button>
               </li>

@@ -45,6 +45,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -75,11 +76,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastAll
 import androidx.compose.ui.util.fastForEach
 import androidx.compose.ui.util.fastForEachIndexed
@@ -94,8 +98,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
+import me.rerere.ai.ui.IMAGE_STAGE_PENDING
+import me.rerere.ai.ui.IMAGE_STAGE_PREVIEW
 import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.displayTextOf
+import me.rerere.ai.ui.imageStage
+import me.rerere.ai.ui.isTemporaryImagePreview
 import me.rerere.ai.ui.stripMessageTitle
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
@@ -1129,25 +1137,86 @@ internal fun MessagePartsBlock(
                     }
 
                     is UIMessagePart.Image -> {
+                        val stage = part.imageStage()
                         val isImageLoading =
-                            part.url.isBlank() || part.url.matches(BASE64_IMAGE_PLACEHOLDER_REGEX)
+                            stage == IMAGE_STAGE_PENDING ||
+                                part.url.isBlank() ||
+                                part.url.matches(BASE64_IMAGE_PLACEHOLDER_REGEX)
+                        val isImagePreview = stage == IMAGE_STAGE_PREVIEW
+                        val isTemporaryPreview = part.isTemporaryImagePreview()
                         if (isImageLoading) {
-                            Box(
+                            val generatingLabel = stringResource(R.string.codex_image_generating)
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 modifier = Modifier
-                                    .size(72.dp)
-                                    .clip(MaterialTheme.shapes.medium)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .shimmer(isLoading = true)
-                            )
+                                    .heightIn(min = 56.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = generatingLabel
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .shimmer(isLoading = true)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Text(
+                                        text = generatingLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         } else {
-                            ZoomableAsyncImage(
-                                model = part.url,
-                                onClick = tabletAttachmentAction(conversationId, assistant?.id, messageId, block.index, part),
-                                contentDescription = null,
-                                modifier = Modifier
-                                    .clip(MaterialTheme.shapes.medium)
-                                    .height(72.dp)
+                            val previewLabel = if (isImagePreview) {
+                                stringResource(R.string.codex_image_preview_badge)
+                            } else null
+                            val tabletClick = tabletAttachmentAction(
+                                chat = conversationId,
+                                assistant = assistant?.id,
+                                message = messageId,
+                                index = block.index,
+                                part = part,
+                                loading = loading,
                             )
+                            val imageView = @Composable {
+                                ZoomableAsyncImage(
+                                    model = part.url,
+                                    onClick = tabletClick,
+                                    allowDownload = !isTemporaryPreview,
+                                    contentDescription = previewLabel,
+                                    modifier = Modifier
+                                        .clip(MaterialTheme.shapes.medium)
+                                        .height(72.dp),
+                                )
+                            }
+                            if (previewLabel != null) {
+                                Box {
+                                    imageView()
+                                    Text(
+                                        text = previewLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 10.sp,
+                                            lineHeight = 12.sp,
+                                        ),
+                                        color = Color.White,
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(4.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(Color.Black.copy(alpha = 0.58f))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            } else {
+                                imageView()
+                            }
                         }
                     }
 

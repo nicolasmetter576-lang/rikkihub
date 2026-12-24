@@ -182,7 +182,10 @@ sealed class StreamChunk {
         val data: String,
         val metadata: JsonObject? = null,
         val mimeType: String? = null,
-    ) : StreamChunk()
+    ) : StreamChunk() {
+        val isTemporaryPreview: Boolean
+            get() = metadata.imageStage().let { it == IMAGE_STAGE_PENDING || it == IMAGE_STAGE_PREVIEW }
+    }
 
     @Serializable
     @SerialName("image_end")

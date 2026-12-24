@@ -19,10 +19,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +59,7 @@ import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.rememberDraftSheetState
 import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.components.ui.cardGroupItemShape
 import me.rerere.rikkihub.ui.pages.extensions.QuickMessagesVM.Target
@@ -246,11 +245,16 @@ private fun QuickMessageLibrary(
     }
     val target = editing
     if (assistant != null || target != null) {
+        val original = target?.original
+        var title by rememberSaveable(ownerId, target) { mutableStateOf(original?.title.orEmpty()) }
+        var content by rememberSaveable(ownerId, target) { mutableStateOf(original?.content.orEmpty()) }
+        val dismiss = { editing = null; onDismiss() }
         ModalBottomSheet(
-            onDismissRequest = { if (!busy) { editing = null; onDismiss() } },
-            sheetState = rememberBottomSheetState(
-                initialValue = SheetValue.Hidden,
-                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            onDismissRequest = { if (!busy) dismiss() },
+            sheetState = rememberDraftSheetState(
+                dirty = title != original?.title.orEmpty() || content != original?.content.orEmpty(),
+                saving = busy,
+                onDiscard = dismiss,
             ),
             sheetGesturesEnabled = !busy && target == null,
             modifier = Modifier.testTag("quick_messages_sheet"),
@@ -284,6 +288,10 @@ private fun QuickMessageLibrary(
                 } else {
                     QuickMessageEditor(
                         target, ownerName, busy, canChange, failure,
+                        title = title,
+                        content = content,
+                        onTitleChange = { title = it },
+                        onContentChange = { content = it },
                         onCancel = { editing = null; failure = null },
                         onSave = { title, content, copy ->
                             val base = if (copy) Target(settings) else target
@@ -336,12 +344,14 @@ private fun QuickMessageEditor(
     busy: Boolean,
     canChange: Boolean,
     failure: Int?,
+    title: String,
+    content: String,
+    onTitleChange: (String) -> Unit,
+    onContentChange: (String) -> Unit,
     onCancel: () -> Unit,
     onSave: (String, String, Boolean) -> Unit,
 ) {
     val original = target.original
-    var title by rememberSaveable(original?.id) { mutableStateOf(original?.title.orEmpty()) }
-    var content by rememberSaveable(original?.id) { mutableStateOf(original?.content.orEmpty()) }
     val saveCopy = failure == R.string.quick_conflict
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -371,13 +381,13 @@ private fun QuickMessageEditor(
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         OutlinedTextField(
-            value = title, onValueChange = { title = it }, readOnly = busy,
+            value = title, onValueChange = onTitleChange, readOnly = busy,
             modifier = Modifier.fillMaxWidth().testTag("quick_title"),
             label = { Text(stringResource(R.string.assistant_page_quick_message_title)) },
             singleLine = true,
         )
         OutlinedTextField(
-            value = content, onValueChange = { content = it }, readOnly = busy,
+            value = content, onValueChange = onContentChange, readOnly = busy,
             modifier = Modifier.fillMaxWidth().testTag("quick_content"),
             label = { Text(stringResource(R.string.assistant_page_quick_message_content)) },
             minLines = 3, maxLines = 8,

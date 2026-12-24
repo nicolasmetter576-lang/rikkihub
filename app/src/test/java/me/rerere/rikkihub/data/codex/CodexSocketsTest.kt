@@ -20,6 +20,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.ai.provider.providers.openai.CodexEvents
 import me.rerere.ai.provider.stream.SseEvent
 import okhttp3.OkHttpClient
@@ -89,6 +90,75 @@ class CodexSocketsTest {
                 assertEquals("HTTP 426", send(first, path = "/reject"))
                 val error = runCatching { send(first, path = "/drop") }.exceptionOrNull()
                 assertTrue(error.toString(), error is CodexProvider.DeliveryUncertain)
+            }
+        } finally {
+            sockets.clearIdle()
+            server.stop(0, 500)
+        }
+    }
+
+    @Test fun imageGenerationTurnSkipsContinuationReusesSocketWithFullSendAndAccurateCapture() = runBlocking {
+        val opened = AtomicInteger()
+        val frames = CopyOnWriteArrayList<JsonObject>()
+        val imageCompleted = """{"type":"response.completed","response":{"id":"r-img","status":"completed","output":[{"type":"image_generation_call","id":"img1","status":"completed","result":"QQ=="}]}}"""
+        val partialFailedCompleted = """{"type":"response.completed","response":{"id":"r-part","status":"completed","output":[{"type":"image_generation_call","id":"img1","status":"completed","result":"QQ=="},{"type":"image_generation_call","id":"img2","status":"failed"}]}}"""
+        val textCompleted = """{"type":"response.completed","response":{"id":"r-txt","status":"completed","output":[$output]}}"""
+        val replies = ArrayDeque(listOf(imageCompleted, textCompleted, textCompleted, partialFailedCompleted, textCompleted))
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            install(WebSockets)
+            routing {
+                webSocket("/responses") {
+                    opened.incrementAndGet()
+                    for (frame in incoming) {
+                        frames.add(Json.parseToJsonElement((frame as Frame.Text).readText()).jsonObject)
+                        send(replies.removeFirst())
+                    }
+                }
+            }
+        }.start(wait = false)
+        val sockets = CodexSockets(OkHttpClient(), this)
+        val url = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
+        val captureSources = CopyOnWriteArrayList<String>()
+        val capture = TextRequestCapture("m", 1, emptyList()) { kind, _, _, source, _ ->
+            if (kind == "status") captureSources += source
+        }
+        suspend fun send(body: JsonObject): String? {
+            val request = Request.Builder().url("$url/responses").header("Authorization", "Bearer a").build()
+            val decoder = CodexEvents("a") { it }
+            return sockets.send("session-img", "a", request, body, decoder, capture) { raw ->
+                !decoder.accept(SseEvent(data = raw)).completed
+            }
+        }
+        try {
+            withTimeout(15_000) {
+                // 1. Image generation turn -> opens socket #1, does NOT build Continuation
+                assertNull(send(first))
+                assertEquals(1, opened.get())
+                assertTrue(captureSources[0].contains("new"))
+                assertTrue(captureSources[0].contains("full"))
+
+                // 2. Follow-up after image generation -> reuses socket #1, sends FULL input (no previous_response_id), capture says reused + full!
+                assertNull(send(first))
+                assertEquals(1, opened.get())
+                assertNull(frames[1]["previous_response_id"])
+                assertEquals(first["input"], frames[1]["input"])
+                assertTrue(captureSources[1], captureSources[1].contains("reused"))
+                assertTrue(captureSources[1], captureSources[1].contains("full"))
+
+                // 3. Follow-up after pure text turn -> reuses socket #1 AND uses incremental delta!
+                assertNull(send(follow))
+                assertEquals(1, opened.get())
+                assertEquals(JsonPrimitive("r-txt"), frames[2]["previous_response_id"])
+                assertEquals(1, frames[2].getValue("input").jsonArray.size)
+                assertTrue(captureSources[2], captureSources[2].contains("reused"))
+                assertTrue(captureSources[2], captureSources[2].contains("delta"))
+
+                // 4. Partial image failure -> closes socket (no reuse on next turn)
+                assertNull(send(first))
+                assertEquals(1, opened.get())
+                assertNull(send(first))
+                assertEquals(2, opened.get())
+                assertTrue(captureSources[4], captureSources[4].contains("new"))
             }
         } finally {
             sockets.clearIdle()

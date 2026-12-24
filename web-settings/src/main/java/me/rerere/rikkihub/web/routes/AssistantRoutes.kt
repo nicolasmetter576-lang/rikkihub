@@ -24,6 +24,7 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.Tag
 import me.rerere.rikkihub.data.mutation.MutationConflictException
+import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.data.repository.memoryId
@@ -46,6 +47,7 @@ fun Route.assistantRoutes(
     // null = 不校验工作区是否存在（旧调用点）；聊天栏换绑工作区用
     workspaceExists: (suspend (String) -> Boolean)? = null,
     memoryScheduler: MemoryConsolidationScheduler? = null,
+    boardRepository: BoardRepository? = null,
 ) {
     route("/assistants") {
         fun createdAssistant(id: Uuid): JsonObject {
@@ -243,19 +245,19 @@ fun Route.assistantRoutes(
             if (isDefaultAssistant(id)) {
                 throw BadRequestException("Cannot delete default assistant")
             }
-            val settings = settingsStore.settingsFlow.value
-            val existing = settings.assistants.find { it.id == id }
-                ?: throw NotFoundException("Assistant not found")
-
-            cleanupAssistantFiles(existing, filesManager)
+            lateinit var existing: Assistant
             settingsStore.update { current ->
+                existing = current.assistants.find { it.id == id }
+                    ?: throw NotFoundException("Assistant not found")
                 current.copy(
                     assistants = current.assistants.filter { it.id != id },
                     assistantId = if (current.assistantId == id) DEFAULT_ASSISTANT_ID else current.assistantId,
                 )
             }
+            cleanupAssistantFiles(existing, filesManager)
             memoryRepo.deleteFilesOfAssistant(id.toString())
             conversationRepo.deleteConversationOfAssistant(id)
+            boardRepository?.unbindAssistant(id.toString())
             call.respond(HttpStatusCode.NoContent)
         }
 

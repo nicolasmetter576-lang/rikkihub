@@ -32,6 +32,7 @@ fun ZoomableAsyncImage(
     alpha: Float = DefaultAlpha,
     memoryCacheKey: String? = null,
     onClick: (() -> Unit)? = null,
+    allowDownload: Boolean = true,
 ) {
     var showImageViewer by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -65,7 +66,7 @@ fun ZoomableAsyncImage(
         },
     )
     if (showImageViewer) {
-        ImagePreviewDialog(images = listOf(model ?: "")) {
+        ImagePreviewDialog(images = listOf(model ?: ""), allowDownload = allowDownload) {
             showImageViewer = false
         }
     }

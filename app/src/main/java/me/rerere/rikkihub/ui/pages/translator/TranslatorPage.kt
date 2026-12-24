@@ -19,6 +19,7 @@ import me.rerere.ai.provider.Model
 import androidx.compose.ui.text.style.TextOverflow
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.data.ai.translationModel
 import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
@@ -136,9 +137,38 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     val bodyStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 25.sp)
     val sourceList = rememberLazyListState()
     val resultList = rememberLazyListState()
+    val previousResult = translatedText.isNotBlank() && vm.isPreviousResult(inputText, settings)
+    var pendingReplacement by remember(vm) { mutableStateOf<(() -> Unit)?>(null) }
+    fun replaceInput(next: String, apply: () -> Unit) {
+        val original = vm.inputText.value
+        if (vm.wouldReplaceDraft(next, history.itemSnapshotList.items)) {
+            pendingReplacement = { if (vm.inputText.value == original) apply() }
+        } else {
+            apply()
+        }
+    }
+    pendingReplacement?.let { replace ->
+        AlertDialog(
+            onDismissRequest = { pendingReplacement = null },
+            title = { Text(stringResource(R.string.translator_page_replace_input_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingReplacement = null
+                    replace()
+                }) { Text(stringResource(R.string.confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingReplacement = null }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
     fun paste() {
+        val original = vm.inputText.value
         scope.launch {
-            clipboard.getClipEntry()?.clipData?.getText()?.let(vm::updateInputText)
+            val text = clipboard.getClipEntry()?.clipData?.getText() ?: return@launch
+            if (vm.inputText.value == original && pendingReplacement == null) {
+                replaceInput(text) { vm.updateInputText(text) }
+            }
         }
     }
     fun copy(text: String) {
@@ -169,6 +199,13 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
             }
             if (translatedText.isNotBlank()) item(key = "result") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (previousResult && !wide) {
+                        Text(
+                            stringResource(R.string.translator_page_previous_result),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     SelectionContainer {
                         Text(
                             text = translatedText,
@@ -184,7 +221,18 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                             GlyphIcon(Glyphs.Copy, null, size = 18.dp)
                             Text(stringResource(R.string.copy), modifier = Modifier.padding(start = 4.dp))
                         }
-                        OutlinedButton(enabled = !translating && longText == null, onClick = vm::useResultAsInput, shape = MaterialTheme.shapes.medium) {
+                        OutlinedButton(
+                            enabled = !translating && longText == null,
+                            onClick = {
+                                val result = translatedText
+                                replaceInput(result) {
+                                    if (!vm.translating.value && vm.longText == null && vm.translatedText.value == result) {
+                                        vm.useResultAsInput()
+                                    }
+                                }
+                            },
+                            shape = MaterialTheme.shapes.medium,
+                        ) {
                             Icon(HugeIcons.ArrowDataTransferVertical, null)
                             Text(
                                 stringResource(R.string.translator_page_use_as_input),
@@ -230,7 +278,7 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                     if (wide) {
                         AppTopBar(
                             modifier = Modifier.weight(1f),
-                            title = { Text(stringResource(R.string.translation_text)) },
+                            title = { Text(stringResource(if (previousResult) R.string.translator_page_previous_result else R.string.translation_text)) },
                             actions = {
                                 if (translatedText.isNotBlank()) AppBarAction(onClick = { copy(translatedText) }) {
                                     GlyphIcon(Glyphs.Copy, null)
@@ -342,7 +390,9 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                                     Text(stringResource(R.string.translator_page_paste), modifier = Modifier.padding(start = 4.dp))
                                 }
                                 AnimatedVisibility(inputText.isNotEmpty()) {
-                                    IconButton(modifier = Modifier.size(36.dp), onClick = { vm.updateInputText("") }) {
+                                    IconButton(modifier = Modifier.size(36.dp), onClick = {
+                                        replaceInput("") { vm.updateInputText("") }
+                                    }) {
                                         Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.translator_page_clear_input))
                                     }
                                 }
@@ -374,10 +424,12 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                         TranslationHistoryItem(
                             entry = entry,
                             onClick = {
-                                vm.restoreHistory(entry)
-                                if (wide) {
-                                    sourceList.requestScrollToItem(0)
-                                    resultList.requestScrollToItem(0)
+                                replaceInput(entry.sourceText) {
+                                    vm.restoreHistory(entry)
+                                    if (wide) {
+                                        sourceList.requestScrollToItem(0)
+                                        resultList.requestScrollToItem(0)
+                                    }
                                 }
                             },
                             onDelete = { vm.deleteHistory(entry) },

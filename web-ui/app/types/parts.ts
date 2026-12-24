@@ -26,7 +26,14 @@ export interface TextPart extends BaseMessagePart {
   text: string;
 }
 
+export type ImageStage = "pending" | "preview";
+
+export interface ImagePartMetadata {
+  image_stage?: ImageStage | string;
+}
+
 export interface ImagePart extends BaseMessagePart {
+  metadata?: (Record<string, unknown> & ImagePartMetadata) | null;
   originalDetail?: boolean;
   type: "image";
   url: string;

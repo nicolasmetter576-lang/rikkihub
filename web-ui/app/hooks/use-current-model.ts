@@ -7,6 +7,26 @@ export interface UseCurrentModelResult {
   currentModelId: string | null;
   currentModel: ProviderModel | null;
   currentProvider: ProviderProfile | null;
+  effectiveProvider: ProviderProfile | null;
+}
+
+export function resolveEffectiveProvider(
+  model: ProviderModel | null | undefined,
+  provider: ProviderProfile | null | undefined,
+): ProviderProfile | null {
+  const overwrite = model?.providerOverwrite;
+  if (overwrite !== undefined && overwrite !== null) {
+    if (
+      typeof overwrite === "object" &&
+      "type" in overwrite &&
+      typeof overwrite.type === "string" &&
+      overwrite.type.trim().length > 0
+    ) {
+      return overwrite as ProviderProfile;
+    }
+    return null;
+  }
+  return provider ?? null;
 }
 
 export function useCurrentModel(): UseCurrentModelResult {
@@ -14,11 +34,12 @@ export function useCurrentModel(): UseCurrentModelResult {
 
   const currentModelId = currentAssistant?.chatModelId ?? settings?.chatModelId ?? null;
 
-  const { currentModel, currentProvider } = React.useMemo(() => {
+  const { currentModel, currentProvider, effectiveProvider } = React.useMemo(() => {
     if (!settings || !currentModelId) {
       return {
         currentModel: null,
         currentProvider: null,
+        effectiveProvider: null,
       };
     }
 
@@ -28,6 +49,7 @@ export function useCurrentModel(): UseCurrentModelResult {
         return {
           currentModel: model,
           currentProvider: provider,
+          effectiveProvider: resolveEffectiveProvider(model, provider),
         };
       }
     }
@@ -35,6 +57,7 @@ export function useCurrentModel(): UseCurrentModelResult {
     return {
       currentModel: null,
       currentProvider: null,
+      effectiveProvider: null,
     };
   }, [currentModelId, settings]);
 
@@ -42,5 +65,6 @@ export function useCurrentModel(): UseCurrentModelResult {
     currentModelId,
     currentModel,
     currentProvider,
+    effectiveProvider,
   };
 }

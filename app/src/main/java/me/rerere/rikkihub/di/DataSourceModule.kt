@@ -248,11 +248,13 @@ val dataSourceModule = module {
     single { WorkspaceRuntimeGate() }
 
     single {
+        val filesManager: me.rerere.rikkihub.data.files.FilesManager = get()
         GenerationLoop(
             context = get(),
             providerManager = get(),
             json = get(),
             usageRecorder = get(),
+            persistGeneratedImage = filesManager::saveBase64ImagePart,
         )
     }
 

@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.files
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
@@ -13,6 +14,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
+import java.util.zip.CRC32
 import kotlin.uuid.Uuid
 
 object FileUtils {
@@ -215,6 +217,338 @@ object FileUtils {
         if (read <= 0) return null
         return sniffImageFormat(if (read == header.size) header else header.copyOf(read))
     }
+
+    internal fun isJvmTestEnvironment(fingerprint: String? = Build.FINGERPRINT): Boolean =
+        fingerprint == null || fingerprint.equals("robolectric", ignoreCase = true)
+
+    internal fun isJvmAndroidStubError(
+        error: Throwable,
+        fingerprint: String? = Build.FINGERPRINT,
+    ): Boolean = when (error) {
+        is UnsatisfiedLinkError -> isJvmTestEnvironment(fingerprint) ||
+            error.message?.contains("not mocked", ignoreCase = true) == true
+        is RuntimeException -> error.message?.contains("not mocked", ignoreCase = true) == true
+        else -> false
+    }
+
+    /**
+     * 校验字节数组是否为结构完整且可解码的主流标准图片格式，返回 `(mimeType, extension)`。
+     * 魔数正确但截断或结构损坏的假 PNG/JPEG/WebP/GIF 会返回 null。
+     *
+     * Android 上先做容器结构完整性检查，再结合 `BitmapFactory.decodeByteArray` 做完整解码校验；
+     * JVM 单测可经 [platformDecoder] 注入校验实现，仅明确 JVM 测试环境（`Build.FINGERPRINT == null` 或
+     * `"robolectric"`）或消息含 `"not mocked"` 的 Android stub 异常允许回退容器校验，
+     * Android 真机/模拟器上的任何解码异常一律返回 null（fail-closed）。
+     */
+    fun validateImageBytes(
+        bytes: ByteArray,
+        platformDecoder: ((ByteArray) -> Boolean)? = null,
+    ): Pair<String, String>? = validateImageBytes(
+        bytes = bytes,
+        buildFingerprint = Build.FINGERPRINT,
+        platformDecoder = platformDecoder,
+    )
+
+    internal fun validateImageBytes(
+        bytes: ByteArray,
+        buildFingerprint: String?,
+        platformDecoder: ((ByteArray) -> Boolean)? = null,
+    ): Pair<String, String>? {
+        val format = sniffImageFormat(bytes) ?: return null
+        if (!hasValidImageStructure(bytes, format.first)) return null
+        val decoded = if (platformDecoder != null) {
+            try {
+                platformDecoder(bytes)
+            } catch (error: UnsatisfiedLinkError) {
+                isJvmAndroidStubError(error, buildFingerprint)
+            } catch (error: RuntimeException) {
+                isJvmAndroidStubError(error, buildFingerprint)
+            } catch (_: OutOfMemoryError) {
+                false
+            }
+        } else {
+            decodeImageWithBitmapFactory(bytes, buildFingerprint) ?: true
+        }
+        return if (decoded) format else null
+    }
+
+    internal fun hasValidImageStructure(bytes: ByteArray, mimeType: String): Boolean = when (mimeType) {
+        "image/png" -> isValidPngStructure(bytes)
+        "image/jpeg" -> isValidJpegStructure(bytes)
+        "image/webp" -> isValidWebpStructure(bytes)
+        "image/gif" -> isValidGifStructure(bytes)
+        else -> false
+    }
+
+    private fun decodeImageWithBitmapFactory(
+        bytes: ByteArray,
+        buildFingerprint: String?,
+    ): Boolean? {
+        val bounds = try {
+            BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        } catch (error: UnsatisfiedLinkError) {
+            return if (isJvmAndroidStubError(error, buildFingerprint)) null else false
+        } catch (error: RuntimeException) {
+            return if (isJvmAndroidStubError(error, buildFingerprint)) null else false
+        } catch (_: OutOfMemoryError) {
+            return false
+        }
+        try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        } catch (error: UnsatisfiedLinkError) {
+            return if (isJvmAndroidStubError(error, buildFingerprint)) null else false
+        } catch (error: RuntimeException) {
+            return if (isJvmAndroidStubError(error, buildFingerprint)) null else false
+        } catch (_: OutOfMemoryError) {
+            return false
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > 1024 || bounds.outHeight / sampleSize > 1024) {
+            sampleSize *= 2
+        }
+        val decodeOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = false
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bitmap = try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
+        } catch (error: UnsatisfiedLinkError) {
+            return if (isJvmAndroidStubError(error, buildFingerprint)) null else false
+        } catch (error: RuntimeException) {
+            return if (isJvmAndroidStubError(error, buildFingerprint)) null else false
+        } catch (_: OutOfMemoryError) {
+            return false
+        } ?: return false
+        val valid = bitmap.width > 0 && bitmap.height > 0
+        bitmap.recycle()
+        return valid
+    }
+
+    private fun isValidPngStructure(bytes: ByteArray): Boolean {
+        if (bytes.size < 33 || !bytes.startsWithBytes(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)) {
+            return false
+        }
+        var offset = 8
+        var hasIhdr = false
+        var hasIdat = false
+        val crc = CRC32()
+        while (offset + 12L <= bytes.size) {
+            val chunkLen = readBe32(bytes, offset)
+            if (chunkLen < 0) return false
+            val nextOffset = offset.toLong() + 12L + chunkLen.toLong()
+            if (nextOffset > bytes.size) return false
+            for (i in 4 until 8) {
+                val c = bytes[offset + i].toInt() and 0xFF
+                if (c !in 'A'.code..'Z'.code && c !in 'a'.code..'z'.code) return false
+            }
+            crc.reset()
+            crc.update(bytes, offset + 4, 4 + chunkLen)
+            val expectedCrc = readBe32Unsigned(bytes, offset + 8 + chunkLen)
+            if (crc.value != expectedCrc) return false
+            val chunkType = String(bytes, offset + 4, 4, Charsets.US_ASCII)
+            if (!hasIhdr) {
+                if (chunkType != "IHDR" || chunkLen != 13) return false
+                val width = readBe32(bytes, offset + 8)
+                val height = readBe32(bytes, offset + 12)
+                if (width <= 0 || height <= 0) return false
+                hasIhdr = true
+            } else when (chunkType) {
+                "IDAT" -> if (chunkLen > 0) hasIdat = true
+                "IEND" -> return chunkLen == 0 && hasIdat
+            }
+            offset = nextOffset.toInt()
+        }
+        return false
+    }
+
+    private fun isValidJpegStructure(bytes: ByteArray): Boolean {
+        if (bytes.size < 16 || !bytes.startsWithBytes(0xFF, 0xD8, 0xFF)) return false
+        var pos = 2
+        var hasSof = false
+        var hasSos = false
+        var foundEoi = false
+        while (pos < bytes.size) {
+            if ((bytes[pos].toInt() and 0xFF) != 0xFF) return false
+            while (pos < bytes.size && (bytes[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= bytes.size) return false
+            val marker = bytes[pos++].toInt() and 0xFF
+            if (marker == 0xD9) {
+                foundEoi = true
+                break
+            }
+            if (marker == 0x00 || marker == 0x01 || marker in 0xD0..0xD8) continue
+            if (pos + 2 > bytes.size) return false
+            val segLen = readBe16(bytes, pos)
+            if (segLen < 2 || pos + segLen > bytes.size) return false
+            if (marker in JPEG_SOF_MARKERS) {
+                if (segLen < 8) return false
+                val height = readBe16(bytes, pos + 3)
+                val width = readBe16(bytes, pos + 5)
+                if (width <= 0 || height <= 0) return false
+                hasSof = true
+            }
+            pos += segLen
+            if (marker == 0xDA) {
+                hasSos = true
+                while (pos < bytes.size) {
+                    if ((bytes[pos].toInt() and 0xFF) != 0xFF) {
+                        pos++
+                        continue
+                    }
+                    while (pos < bytes.size && (bytes[pos].toInt() and 0xFF) == 0xFF) pos++
+                    if (pos >= bytes.size) return false
+                    val next = bytes[pos].toInt() and 0xFF
+                    if (next == 0x00 || next in 0xD0..0xD7) {
+                        pos++
+                        continue
+                    }
+                    pos--
+                    break
+                }
+            }
+        }
+        return hasSof && hasSos && foundEoi
+    }
+
+    private fun isValidWebpStructure(bytes: ByteArray): Boolean {
+        if (bytes.size < 20 || !bytes.startsWithBytes(0x52, 0x49, 0x46, 0x46) || !bytes.hasAsciiAt(8, "WEBP")) {
+            return false
+        }
+        val riffSize = readLe32Unsigned(bytes, 4)
+        val riffEnd = 8L + riffSize
+        if (riffSize < 12L || riffEnd > bytes.size) return false
+        var pos = 12L
+        var hasImageFrame = false
+        while (pos < riffEnd) {
+            if (pos + 8L > riffEnd) return false
+            val start = pos.toInt()
+            val fourCc = String(bytes, start, 4, Charsets.US_ASCII)
+            val chunkSize = readLe32Unsigned(bytes, start + 4)
+            val dataStart = pos + 8L
+            val dataEnd = dataStart + chunkSize
+            if (dataEnd > riffEnd) return false
+            val ds = dataStart.toInt()
+            when (fourCc) {
+                "VP8 " -> {
+                    if (chunkSize < 10L) return false
+                    val isKeyFrame = (bytes[ds].toInt() and 0x01) == 0
+                    val hasSyncCode = (bytes[ds + 3].toInt() and 0xFF) == 0x9D &&
+                        (bytes[ds + 4].toInt() and 0xFF) == 0x01 &&
+                        (bytes[ds + 5].toInt() and 0xFF) == 0x2A
+                    val width = readLe16(bytes, ds + 6) and 0x3FFF
+                    val height = readLe16(bytes, ds + 8) and 0x3FFF
+                    if (!isKeyFrame || !hasSyncCode || width <= 0 || height <= 0) return false
+                    hasImageFrame = true
+                }
+                "VP8L" -> {
+                    if (chunkSize < 5L) return false
+                    if ((bytes[ds].toInt() and 0xFF) != 0x2F) return false
+                    val bits = readLe32Unsigned(bytes, ds + 1)
+                    val width = (bits and 0x3FFFL) + 1L
+                    val height = ((bits ushr 14) and 0x3FFFL) + 1L
+                    if (width <= 0L || height <= 0L) return false
+                    hasImageFrame = true
+                }
+                "VP8X" -> {
+                    if (chunkSize != 10L) return false
+                    val width = readLe24(bytes, ds + 4) + 1
+                    val height = readLe24(bytes, ds + 7) + 1
+                    if (width <= 0 || height <= 0) return false
+                }
+                "ANMF" -> {
+                    if (chunkSize < 24L) return false
+                    val width = readLe24(bytes, ds + 6) + 1
+                    val height = readLe24(bytes, ds + 9) + 1
+                    if (width <= 0 || height <= 0) return false
+                    hasImageFrame = true
+                }
+            }
+            pos = dataEnd + (chunkSize and 1L)
+        }
+        return hasImageFrame
+    }
+
+    private fun isValidGifStructure(bytes: ByteArray): Boolean {
+        if (bytes.size < 14 || (!bytes.hasAsciiAt(0, "GIF87a") && !bytes.hasAsciiAt(0, "GIF89a"))) {
+            return false
+        }
+        val width = readLe16(bytes, 6)
+        val height = readLe16(bytes, 8)
+        if (width <= 0 || height <= 0) return false
+        val packed = bytes[10].toInt() and 0xFF
+        val gctSize = if ((packed and 0x80) != 0) 3 * (1 shl ((packed and 0x07) + 1)) else 0
+        var pos = 13 + gctSize
+        if (pos >= bytes.size) return false
+        var hasImageDescriptor = false
+        while (pos < bytes.size) {
+            when (bytes[pos++].toInt() and 0xFF) {
+                0x2C -> {
+                    if (pos + 9 > bytes.size) return false
+                    val localPacked = bytes[pos + 8].toInt() and 0xFF
+                    val lctSize = if ((localPacked and 0x80) != 0) 3 * (1 shl ((localPacked and 0x07) + 1)) else 0
+                    pos += 9 + lctSize
+                    if (pos >= bytes.size) return false
+                    pos++ // LZW minimum code size
+                    pos = skipGifSubBlocks(bytes, pos) ?: return false
+                    hasImageDescriptor = true
+                }
+                0x21 -> {
+                    if (pos >= bytes.size) return false
+                    pos++ // extension label
+                    pos = skipGifSubBlocks(bytes, pos) ?: return false
+                }
+                0x3B -> return hasImageDescriptor
+                else -> return false
+            }
+        }
+        return false
+    }
+
+    private fun skipGifSubBlocks(bytes: ByteArray, start: Int): Int? {
+        var pos = start
+        while (pos < bytes.size) {
+            val blockSize = bytes[pos++].toInt() and 0xFF
+            if (blockSize == 0) return pos
+            if (pos + blockSize > bytes.size) return null
+            pos += blockSize
+        }
+        return null
+    }
+
+    private val JPEG_SOF_MARKERS = setOf(
+        0xC0, 0xC1, 0xC2, 0xC3,
+        0xC5, 0xC6, 0xC7,
+        0xC9, 0xCA, 0xCB,
+        0xCD, 0xCE, 0xCF,
+    )
+
+    private fun readBe16(bytes: ByteArray, offset: Int): Int =
+        ((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)
+
+    private fun readBe32(bytes: ByteArray, offset: Int): Int =
+        ((bytes[offset].toInt() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF)
+
+    private fun readBe32Unsigned(bytes: ByteArray, offset: Int): Long =
+        readBe32(bytes, offset).toLong() and 0xFFFFFFFFL
+
+    private fun readLe16(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+
+    private fun readLe24(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16)
+
+    private fun readLe32Unsigned(bytes: ByteArray, offset: Int): Long =
+        (bytes[offset].toLong() and 0xFFL) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
 
     fun lossyWebpFormat(): Bitmap.CompressFormat =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

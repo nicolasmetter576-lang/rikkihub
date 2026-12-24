@@ -17,11 +17,11 @@ import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores/settings";
 import { createLongPress } from "@overlay/lib/long-press";
+import { reportSettingsError } from "@overlay/components/settings/settings-ui";
 import { tuiqiaoNormalize } from "@overlay/lib/tuiqiao-cache";
 import {
   fetchZaizaoRange,
-  updateZaizaoConfig,
-  ZAIZAO_MAX_REQUIREMENT_CHARS,
+  forgetZaizaoRequirement,
   ZAIZAO_TYPES,
   type ZaizaoType,
 } from "@overlay/lib/zaizao";
@@ -181,7 +181,7 @@ export function WorkspaceZaizaoPanel({
   };
 
   const forget = (requirement: string) => {
-    updateZaizaoConfig({ recentRequirements: recent.filter(item => item !== requirement) }).catch(() => toast.error(t("zaizao.errors.MODEL_ERROR")));
+    void forgetZaizaoRequirement(requirement).catch(reason => reportSettingsError(reason, t("settings:common.delete_failed")));
   };
 
   const busy = state ? zaizaoBusy(state) : false;
@@ -310,7 +310,6 @@ export function WorkspaceZaizaoPanel({
                   <textarea
                     ref={inputRef}
                     value={state.draftText}
-                    maxLength={ZAIZAO_MAX_REQUIREMENT_CHARS}
                     rows={2}
                     placeholder={started ? t("zaizao.requirement_next") : t("zaizao.requirement")}
                     className="min-h-[2.5rem] flex-1 resize-y rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"

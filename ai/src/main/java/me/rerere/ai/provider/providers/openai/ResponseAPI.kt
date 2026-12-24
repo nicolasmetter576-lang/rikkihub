@@ -393,7 +393,10 @@ class ResponseAPI(
             // 否则后写入的会覆盖前者
             val useFunctionTools =
                 params.model.abilities.contains(ModelAbility.TOOL) && params.tools.isNotEmpty()
-            if (useFunctionTools || params.model.tools.isNotEmpty()) {
+            val hasSupportedBuiltInTools = params.model.tools.any {
+                it == BuiltInTools.Search || it == BuiltInTools.ImageGeneration
+            }
+            if (useFunctionTools || hasSupportedBuiltInTools) {
                 putJsonArray("tools") {
                     if (useFunctionTools) {
                         params.tools.forEach { tool ->
@@ -601,7 +604,14 @@ class ResponseAPI(
                                                     put("type", "input_image")
                                                     put("image_url", encoded.base64)
                                                 }.onFailure {
-                                                    if (codexAccount != null) error("Unable to encode Codex image")
+                                                    if (codexAccount != null) {
+                                                        throw CodexExplicitFailureException(
+                                                            kind = CodexExplicitFailureKind.LOCAL_IMAGE_UNAVAILABLE,
+                                                            message = "Unable to encode Codex image",
+                                                            errorCode = "codex_image_unavailable",
+                                                            cause = null,
+                                                        )
+                                                    }
                                         if (sensitiveContent || part.url.startsWith("data:")) {
                                                         Log.w(TAG, "encode tool result image failed (${it.javaClass.simpleName})")
                                                     } else {
@@ -704,11 +714,19 @@ class ResponseAPI(
                             is UIMessagePart.Image -> {
                                 add(buildJsonObject {
                                     val preserve = codexAccount != null && part.originalDetail
-                                    if (preserve) put("detail", "original")
                                     part.encodeBase64(preserve = preserve).onSuccess { encodedImage ->
                                         put("type", "input_image")
                                         put("image_url", encodedImage.base64)
+                                        if (preserve) put("detail", "original")
                                     }.onFailure {
+                                        if (codexAccount != null) {
+                                            throw CodexExplicitFailureException(
+                                                kind = CodexExplicitFailureKind.LOCAL_IMAGE_UNAVAILABLE,
+                                                message = "Unable to encode Codex image",
+                                                errorCode = "codex_image_unavailable",
+                                                cause = null,
+                                            )
+                                        }
                                         if (sensitiveContent || part.url.startsWith("data:")) {
                                             Log.w(TAG, "encode image failed (${it.javaClass.simpleName})")
                                         } else {
@@ -793,6 +811,7 @@ class ResponseAPI(
         var recoveredPath: String? = null
         var hasText = false
         var invalidText = false
+        var failedImageCount = 0
         outputs.forEachIndexed { index, outputItem ->
             val output = outputItem.jsonObject
             val type = output["type"]?.jsonPrimitive?.content ?: error("output type not found")
@@ -881,8 +900,17 @@ class ResponseAPI(
                 }
 
                 "image_generation_call" -> {
-                    val (mime, data) = output.responseImage()
-                    parts.add(UIMessagePart.Image("data:$mime;base64,$data"))
+                    val callStatus = output["status"]?.jsonPrimitive?.contentOrNull
+                    if (callStatus in FAILED_IMAGE_STATUSES) {
+                        failedImageCount++
+                    } else {
+                        val image = output.responseImageOrNull()
+                        if (image != null) {
+                            parts.add(UIMessagePart.Image("data:${image.first};base64,${image.second}"))
+                        } else {
+                            failedImageCount++
+                        }
+                    }
                 }
 
                 "message" -> {
@@ -913,6 +941,27 @@ class ResponseAPI(
                 else -> if (isOpenAIServerToolCall(type)) {
                     parts.add(output.toOpenAIServerTool())
                 }
+            }
+        }
+
+        if (failedImageCount > 0) {
+            val hasValidOutput = parts.any { part ->
+                when (part) {
+                    is UIMessagePart.Image -> true
+                    is UIMessagePart.Text -> part.text.isNotBlank()
+                    is UIMessagePart.Tool, is UIMessagePart.ServerTool -> true
+                    else -> false
+                }
+            }
+            if (!hasValidOutput) {
+                throw HttpException(
+                    message = "Image generation failed",
+                    cause = CodexExplicitFailureException(
+                        kind = CodexExplicitFailureKind.IMAGE_GENERATION_FAILED,
+                        message = "Image generation failed",
+                        errorCode = "image_generation_failed",
+                    ),
+                )
             }
         }
 

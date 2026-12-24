@@ -82,6 +82,7 @@ export const QUBAGU_LIMITS = {
   descriptionChars: 500,
   findChars: 1500,
   replacements: 24,
+  termChars: 200,
   words: 60,
   ruleRefinePromptChars: 1000,
   refinePromptChars: 4000,
@@ -173,17 +174,17 @@ export function postQubaguMessageAction(
 }
 
 /** 「a / b / c」→ 候选替换词；空 = 删掉。 */
-export function parseReplacements(input: string): string[] {
+export function parseReplacements(input: string, limit: number = QUBAGU_LIMITS.replacements): string[] {
   const seen = new Set<string>();
   for (const piece of input.split("/")) {
     const word = piece.trim();
     if (word) seen.add(word);
   }
-  return [...seen].slice(0, QUBAGU_LIMITS.replacements);
+  return [...seen].slice(0, limit);
 }
 
-export function parseQuotaWords(input: string): string[] {
-  return [...new Set(input.split(/[,，、\s]+/).filter(word => word.length > 0))].slice(0, QUBAGU_LIMITS.words);
+export function parseQuotaWords(input: string, limit: number = QUBAGU_LIMITS.words): string[] {
+  return [...new Set(input.split(/[,，、\s]+/).filter(word => word.length > 0))].slice(0, limit);
 }
 
 // ---------------------------------------------------------------------------------------------

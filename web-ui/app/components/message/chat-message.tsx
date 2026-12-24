@@ -39,8 +39,9 @@ import { toast } from "sonner";
 import { agyEditableBody } from "~/lib/cli";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import type { InsertDraft } from "~/lib/draft-insertion";
+import { getImageStage, isRemoteHttpUrl, isTemporaryImagePart } from "~/lib/files";
 import { stripTitleFromParts } from "~/lib/message-title";
-import { convertMessageToMarkdown, downloadMarkdown } from "~/lib/export-markdown";
+import { downloadMarkdown, exportMessageToMarkdownAsync } from "~/lib/export-markdown";
 import { cn } from "~/lib/utils";
 import { messageUsageStats, reportedTokenCount, type UsageMessage } from "~/lib/message-usage";
 import { Button } from "~/components/ui/button";
@@ -117,6 +118,7 @@ function hasRenderablePart(part: UIMessagePart): boolean {
     case "text":
       return part.text.trim().length > 0;
     case "image":
+      return part.url.trim().length > 0 || getImageStage(part.metadata) === "pending";
     case "video":
     case "audio":
       return part.url.trim().length > 0;
@@ -130,12 +132,18 @@ function hasRenderablePart(part: UIMessagePart): boolean {
   }
 }
 
-function formatPartForCopy(part: UIMessagePart, t: TFunction): string | null {
+export function formatPartForCopy(part: UIMessagePart, t: TFunction): string | null {
   switch (part.type) {
     case "text":
       return part.text;
     case "image":
-      return `[${t("chat_message.copy_image")}] ${part.url}`;
+      if (isTemporaryImagePart(part.url, part.metadata)) {
+        return `[${t("image.incomplete_export")}]`;
+      }
+      if (isRemoteHttpUrl(part.url)) {
+        return `[${t("chat_message.copy_image")}] ${part.url.trim()}`;
+      }
+      return `[${t("chat_message.copy_image")}]`;
     case "video":
       return `[${t("chat_message.copy_video")}] ${part.url}`;
     case "audio":
@@ -435,7 +443,25 @@ const ChatMessageActionsRow = React.memo(
     const [copied, setCopied] = React.useState(false);
     const copyTimer = React.useRef(0);
     const [manualCopy, setManualCopy] = React.useState<{ title: string; text: string }>();
+    const [exporting, setExporting] = React.useState(false);
+    const exportingRef = React.useRef(false);
     React.useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+
+    const handleExportMarkdown = React.useCallback(
+      async (includeReasoning: boolean) => {
+        if (exportingRef.current) return;
+        exportingRef.current = true;
+        setExporting(true);
+        try {
+          const content = await exportMessageToMarkdownAsync(message, includeReasoning);
+          downloadMarkdown(content, `message-${message.id}.md`);
+        } finally {
+          exportingRef.current = false;
+          setExporting(false);
+        }
+      },
+      [message],
+    );
 
     const captureSelection = (event: React.SyntheticEvent<HTMLButtonElement>) => {
       const container = event.currentTarget.closest("[data-message-role]");
@@ -800,18 +826,18 @@ const ChatMessageActionsRow = React.memo(
               {t("chat_message.usage_open_breakdown")}
             </DropdownMenuItem>}
             <DropdownMenuItem
+              disabled={exporting}
               onSelect={() => {
-                const content = convertMessageToMarkdown(message, false);
-                downloadMarkdown(content, `message-${message.id}.md`);
+                void handleExportMarkdown(false);
               }}
             >
               <FileDown className="size-3.5" />
               {t("chat_message.export_markdown")}
             </DropdownMenuItem>
             <DropdownMenuItem
+              disabled={exporting}
               onSelect={() => {
-                const content = convertMessageToMarkdown(message, true);
-                downloadMarkdown(content, `message-${message.id}.md`);
+                void handleExportMarkdown(true);
               }}
             >
               <FileDown className="size-3.5" />

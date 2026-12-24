@@ -6,6 +6,8 @@
  */
 
 import api from "~/services/api";
+import { panelSession } from "~/hooks/use-panel-draft";
+import { queueSetting } from "@overlay/hooks/use-settings-draft";
 import { streamWritingTask, type LongTask, type StreamTranslateOptions } from "@overlay/lib/translator";
 
 export type ZaizaoType = "MODIFY" | "INCREMENT" | "REWRITE";
@@ -89,6 +91,18 @@ export function fetchZaizaoConfig(): Promise<ZaizaoConfig> {
 
 export function updateZaizaoConfig(patch: ZaizaoConfigPatch): Promise<ZaizaoConfig> {
   return api.put<ZaizaoConfig>("zaizao/config", patch);
+}
+
+export function forgetZaizaoRequirement(requirement: string) {
+  return queueSetting("zaizao", async () => {
+    const session = panelSession();
+    // The endpoint replaces the whole list. Read after earlier removals settle.
+    const current = await api.get<ZaizaoConfig>("zaizao/config", { cache: "no-store" });
+    if (panelSession() !== session) throw new DOMException("Session changed", "AbortError");
+    if (!current.recentRequirements.includes(requirement)) return current;
+    const recentRequirements = current.recentRequirements.filter(item => item !== requirement);
+    return api.put<ZaizaoConfig>("zaizao/config", { recentRequirements }, { retry: 0 });
+  });
 }
 
 /** 第一轮之前：规整选区，[expand] 时扩到整句 / 整段（服务端规则）。选区为空时抛错。 */

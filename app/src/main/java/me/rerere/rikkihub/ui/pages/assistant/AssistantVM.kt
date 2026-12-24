@@ -22,6 +22,7 @@ import me.rerere.rikkihub.data.character.undoPresetImport
 import me.rerere.rikkihub.ui.pages.assistant.detail.readPreset
 import android.content.Context
 import android.net.Uri
+import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
@@ -38,6 +39,7 @@ class AssistantVM(
     private val conversationRepo: ConversationRepository,
     private val filesManager: FilesManager,
     private val boardRepository: BoardRepository,
+    private val appScope: AppScope,
 ) : ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
@@ -139,12 +141,15 @@ class AssistantVM(
     }
 
     fun removeAssistant(assistant: Assistant) {
-        viewModelScope.launch {
-            cleanupAssistantFiles(assistant)
-
-            settingsStore.tryUpdate { latest -> latest.copy(
-                    assistants = latest.assistants.filter { it.id != assistant.id }
-                ) }
+        // 设置写入后还要逐条清理，离开页面不能让它停在半途。
+        appScope.launch {
+            var removed: Assistant? = null
+            val saved = settingsStore.tryUpdate { latest ->
+                removed = latest.assistants.find { it.id == assistant.id } ?: return@tryUpdate latest
+                latest.copy(assistants = latest.assistants.filterNot { it.id == assistant.id })
+            }
+            if (!saved) return@launch
+            cleanupAssistantFiles(removed ?: return@launch)
             memoryRepository.deleteFilesOfAssistant(assistant.id.toString())
             conversationRepo.deleteConversationOfAssistant(assistant.id)
             // Persistent boards outlive the assistant; only its binding goes.

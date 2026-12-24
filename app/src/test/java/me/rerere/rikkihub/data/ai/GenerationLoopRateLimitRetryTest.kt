@@ -1,20 +1,32 @@
 package me.rerere.rikkihub.data.ai
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.util.HttpException
+import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.codex.CodexAccount
+import me.rerere.rikkihub.data.codex.CodexAccountRepository
+import me.rerere.rikkihub.data.codex.CodexAccountState
+import me.rerere.rikkihub.data.codex.CodexCapability
+import me.rerere.rikkihub.data.codex.CodexProvider
 import me.rerere.rikkihub.data.datastore.NetworkSetting
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.utils.JsonInstant
@@ -241,6 +253,147 @@ class GenerationLoopRateLimitRetryTest {
                 seenStatus.any { it == "status:${R.string.chat_generation_credential_switching}:Primary, (HTTP 429),Backup,2,2" },
             )
             assertNull(status.value)
+        }
+    }
+
+    @Test
+    fun `C-P1-A Codex NonRetryableException wrapping 429 usage_limit_reached or post-tool 503 is never retried`() = runBlocking {
+        assertNull(
+            "NonRetryableException wrapping 429 must return null from rateLimitedStatus",
+            rateLimitedStatus(
+                CodexProvider.NonRetryableException(
+                    "Codex HTTP 429 usage_limit_reached",
+                    HttpException("Codex HTTP 429 usage_limit_reached", statusCode = 429),
+                )
+            ),
+        )
+        assertNull(
+            "NonRetryableException wrapping 503 must return null from rateLimitedStatus",
+            rateLimitedStatus(
+                CodexProvider.NonRetryableException(
+                    "Codex HTTP 503",
+                    HttpException("Codex HTTP 503", statusCode = 503),
+                )
+            ),
+        )
+
+        val codexModel = Model(modelId = "gpt-5.4", abilities = listOf(ModelAbility.TOOL))
+        val codexSetting = ProviderSetting.Codex(models = listOf(codexModel))
+        val codexAcc = CodexAccount(
+            id = "c-limit",
+            name = "c-limit",
+            chatgptAccountId = "acct-limit",
+            accessToken = "tok",
+            refreshToken = "ref",
+            expiresAt = Long.MAX_VALUE,
+            catalogAt = System.currentTimeMillis(),
+            models = listOf(CodexCapability("gpt-5.4", "GPT-5.4")),
+        )
+
+        // Case 1: HTTP 429 usage_limit_reached -> 0 retries (exactly 1 HTTP request!)
+        val limitCalls = AtomicInteger(0)
+        val limitClient = OkHttpClient.Builder().addInterceptor { chain ->
+            limitCalls.incrementAndGet()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(429).message("Too Many Requests")
+                .body("""{"error":{"type":"usage_limit_reached","message":"Limit reached"}}""".toResponseBody("application/json".toMediaType()))
+                .build()
+        }.build()
+        val scope = AppScope()
+        try {
+            val limitRepo = CodexAccountRepository(CodexAccountState(listOf(codexAcc)), limitClient, Json) {}
+            val limitCodex = CodexProvider(limitClient, limitRepo, Json, scope)
+            val context = FakeContext(tempFolder.newFolder())
+            val loop = GenerationLoop(
+                context = context,
+                providerManager = ProviderManager(OkHttpClient(), context).apply {
+                    registerProvider("codex", limitCodex)
+                },
+                json = JsonInstant,
+            ).apply {
+                statusStrings = StatusStringResolver { resId, args -> "status:$resId:" + args.joinToString(",") }
+                rateLimitRetryPolicy = fast
+            }
+
+            val err = runCatching {
+                withTimeout(10_000) {
+                    loop.generateTextObserved(
+                        settings = Settings(
+                            providers = listOf(codexSetting),
+                            networkSetting = NetworkSetting(enableRateLimitRetry = true, enableAutoRetry = true),
+                        ),
+                        model = codexModel,
+                        messages = listOf(UIMessage.user("hi")),
+                        assistant = testAssistant(streamOutput = true),
+                        tools = emptyList(),
+                    ).toList()
+                }
+            }.exceptionOrNull()
+            assertTrue("Expected NonRetryableException, got $err", err is CodexProvider.NonRetryableException)
+            assertEquals("usage_limit_reached must NEVER trigger implicit 429 retries", 1, limitCalls.get())
+
+            // Case 2: Real 2-step tool execution -> step 2 HTTP 503 -> 0 retries (1 tool-call request + 1 post-tool 503 = 2 total)
+            val postToolCalls = AtomicInteger(0)
+            val toolRan = AtomicInteger(0)
+            val postToolClient = OkHttpClient.Builder().addInterceptor { chain ->
+                val callNo = postToolCalls.incrementAndGet()
+                if (callNo == 1) {
+                    val toolSse = listOf(
+                        """{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ping","arguments":"{}"}}""",
+                        """{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ping","arguments":"{}"}}""",
+                        """{"type":"response.completed","response":{"id":"r_tool","model":"gpt-5.4","status":"completed","output":[]}}""",
+                    ).joinToString("") { "data: $it\n\n" }
+                    Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                        .code(200).message("OK")
+                        .body(toolSse.toResponseBody("text/event-stream".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                        .code(503).message("Service Unavailable")
+                        .body("""{"error":{"message":"backend busy"}}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }.build()
+            val postToolRepo = CodexAccountRepository(CodexAccountState(listOf(codexAcc)), postToolClient, Json) {}
+            val postToolCodex = CodexProvider(postToolClient, postToolRepo, Json, scope)
+            val postToolLoop = GenerationLoop(
+                context = context,
+                providerManager = ProviderManager(OkHttpClient(), context).apply {
+                    registerProvider("codex", postToolCodex)
+                },
+                json = JsonInstant,
+            ).apply {
+                statusStrings = StatusStringResolver { resId, args -> "status:$resId:" + args.joinToString(",") }
+                rateLimitRetryPolicy = fast
+            }
+            val pingTool = Tool(
+                name = "ping",
+                description = "ping",
+                parameters = { InputSchema.Obj(properties = JsonObject(emptyMap()), required = null) },
+                execute = {
+                    toolRan.incrementAndGet()
+                    listOf(UIMessagePart.Text("pong"))
+                },
+            )
+            val postToolErr = runCatching {
+                withTimeout(10_000) {
+                    postToolLoop.generateTextObserved(
+                        settings = Settings(
+                            providers = listOf(codexSetting),
+                            networkSetting = NetworkSetting(enableRateLimitRetry = true, enableAutoRetry = true),
+                        ),
+                        model = codexModel,
+                        messages = listOf(UIMessage.user("hi")),
+                        assistant = testAssistant(streamOutput = true),
+                        tools = listOf(pingTool),
+                    ).toList()
+                }
+            }.exceptionOrNull()
+            assertEquals("Tool must execute in step 1", 1, toolRan.get())
+            assertTrue("Expected NonRetryableException, got $postToolErr", postToolErr is CodexProvider.NonRetryableException)
+            assertEquals("Post-tool 503 must NEVER trigger implicit retries (1 step1 + 1 step2 = 2)", 2, postToolCalls.get())
+        } finally {
+            scope.cancel()
         }
     }
 }

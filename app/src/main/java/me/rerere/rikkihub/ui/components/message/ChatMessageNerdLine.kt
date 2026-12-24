@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupPositionProvider
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.ui.CodexReceipt
 import me.rerere.ai.ui.UIMessage
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Repeat
@@ -128,9 +129,11 @@ fun ChatMessageNerdLine(
                         val account = accounts.accounts.value.find { it.key == request.account }
                         val identity = account?.displayIdentity() ?: stringResource(R.string.codex_relink)
                         Text(if (message.stepCount == 1) identity else stringResource(R.string.codex_usage_last_account, identity))
-                        Text(stringResource(R.string.codex_requested) + " · " + listOfNotNull(
-                            request.model, request.effort, "Fast".takeIf { request.fast }, request.transport, request.fallback,
-                        ).joinToString(" · "))
+                        val requestedParts = codexRequestedLineParts(
+                            request = request,
+                            imageAutoEffortLabel = stringResource(R.string.codex_image_auto_effort),
+                        )
+                        Text(stringResource(R.string.codex_requested) + " · " + requestedParts.joinToString(" · "))
                         Text(stringResource(R.string.codex_reported) + " · " + listOfNotNull(
                             request.confirmedModel, request.confirmedTier,
                         ).joinToString(" · ").ifBlank { "—" })
@@ -460,5 +463,17 @@ private fun StatsItem(
         content()
     }
 }
+
+internal fun codexRequestedLineParts(
+    request: CodexReceipt,
+    imageAutoEffortLabel: String,
+): List<String> = listOfNotNull(
+    request.model,
+    request.effort,
+    imageAutoEffortLabel.takeIf { request.imageAutoEffort },
+    "Fast".takeIf { request.fast },
+    request.transport,
+    request.fallback,
+)
 
 private fun Int.exact(): String = NumberFormat.getIntegerInstance().format(this)

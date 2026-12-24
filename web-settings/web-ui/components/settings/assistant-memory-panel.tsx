@@ -21,7 +21,7 @@ import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
 import { getAssistantDisplayName } from "~/lib/display";
 import api, { ApiError } from "~/services/api";
-import { ConfirmDeleteDialog, reportSettingsError } from "@overlay/components/settings/settings-ui";
+import { ConfirmDeleteDialog, reportSettingsError, SettingsDialogContent } from "@overlay/components/settings/settings-ui";
 
 /** Same limits as the server (MemoryFile.MAX_BYTES / normalizePath). */
 export const MEMORY_FILE_MAX_BYTES = 48 * 1024;
@@ -86,6 +86,7 @@ export interface MemoryMigrationConflict {
   targetBytes: number;
   mergedBytes: number;
   mergeExceedsLimit: boolean;
+  mergeChanges?: boolean;
 }
 
 export interface MemoryMigrationPreview {
@@ -200,6 +201,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
   const [migrateLoading, setMigrateLoading] = React.useState(false);
   const [migrateStrategy, setMigrateStrategy] = React.useState<ConflictStrategy>("merge");
   const [migrateSyncMarks, setMigrateSyncMarks] = React.useState(true);
+  const [showAllConflicts, setShowAllConflicts] = React.useState(false);
   const [pickerOpen, setPickerOpen] = React.useState(false);
 
   // Backfill dialog state
@@ -259,6 +261,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
     setMigratePreview(null);
     setMigrateStrategy("merge");
     setMigrateSyncMarks(true);
+    setShowAllConflicts(false);
     api
       .get<MemoryMigrationPreview>(migrateSource.previewUrl)
       .then((preview) => {
@@ -508,7 +511,8 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
     !migrateLoading &&
     !busy &&
     (migratePreview.newPaths.length > 0 ||
-      (migratePreview.conflicts.length > 0 && migrateStrategy !== "skip") ||
+      (migrateStrategy === "overwrite" && migratePreview.conflicts.length > 0) ||
+      (migrateStrategy === "merge" && migratePreview.conflicts.some(c => c.mergeChanges !== false)) ||
       (migrateSyncMarks && migratePreview.sourceCount > 0));
 
   return (
@@ -807,7 +811,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
           }
         }}
       >
-        <DialogContent>
+        <SettingsDialogContent>
           <DialogHeader>
             <DialogTitle>{t("assistants.memory.migrate_dialog_title")}</DialogTitle>
             <DialogDescription>
@@ -835,13 +839,17 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
                     <p className="text-xs font-medium text-muted-foreground">
                       {t("assistants.memory.migrate_conflicts_label")}
                     </p>
-                    <p className="font-mono text-xs text-muted-foreground">
-                      {migratePreview.conflicts
-                        .slice(0, 6)
-                        .map((c) => c.path)
-                        .join(", ")}
-                      {migratePreview.conflicts.length > 6 ? ` +${migratePreview.conflicts.length - 6}` : ""}
+                    <p className="whitespace-pre-wrap break-all font-mono text-xs text-muted-foreground">
+                      {(showAllConflicts ? migratePreview.conflicts : migratePreview.conflicts.slice(0, 6))
+                        .map((c) => c.path).join("\n")}
                     </p>
+                    {migratePreview.conflicts.length > 6 && (
+                      <Button type="button" size="sm" variant="ghost" aria-expanded={showAllConflicts}
+                        onClick={() => setShowAllConflicts(current => !current)}>
+                        {showAllConflicts ? t("assistants.memory.migrate_show_less")
+                          : t("assistants.memory.migrate_show_all", { count: migratePreview.conflicts.length })}
+                      </Button>
+                    )}
                     <div className="space-y-1.5 pt-1">
                       {(["merge", "skip", "overwrite"] as const).map((opt) => (
                         <label key={opt} className="flex cursor-pointer items-start gap-2 text-xs">
@@ -894,7 +902,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
               {busy ? t("common.saving") : t("assistants.memory.migrate_confirm")}
             </Button>
           </DialogFooter>
-        </DialogContent>
+        </SettingsDialogContent>
       </Dialog>
 
       {/* Backfill dialog */}

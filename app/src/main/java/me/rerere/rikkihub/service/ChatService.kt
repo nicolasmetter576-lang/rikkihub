@@ -18,6 +18,7 @@ import me.rerere.ai.ui.extractMessageTitle
 import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeToolRunner
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.common.prompt.PromptTexts
@@ -34,7 +35,9 @@ import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.codex.CodexProvider
 import me.rerere.rikkihub.data.codex.previewModel
 import me.rerere.rikkihub.data.codex.CodexDialog
+import me.rerere.rikkihub.data.codex.CodexImagePolicy
 import me.rerere.rikkihub.data.codex.CodexSelectionError
+import me.rerere.rikkihub.data.codex.contextHasCodexInputImage
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.workspace.WorkspaceFileSnapshotTransformer
 import me.rerere.rikkihub.data.workspace.withWorkspaceFileSnapshot
@@ -186,6 +189,7 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.provider.providers.openai.CodexExplicitFailureException
 import me.rerere.ai.ui.ContextCheckpointKind
 import me.rerere.ai.ui.ContextCheckpointMetadata
 import me.rerere.ai.ui.MessageStopReason
@@ -198,6 +202,7 @@ import me.rerere.ai.ui.classifyProviderFinishReason
 import me.rerere.ai.ui.finishPendingTools
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.ai.ui.limitContext
+import me.rerere.ai.ui.withoutTemporaryImagePreviews
 import me.rerere.ai.provider.WorkspaceToolWirePolicy
 import me.rerere.common.android.Logging
 import me.rerere.rikkihub.AppScope
@@ -224,6 +229,7 @@ import me.rerere.rikkihub.data.repository.BoardAwarenessSnapshot
 import me.rerere.rikkihub.data.ai.GenerationAttemptProtocolException
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.GenerationLoop
+import me.rerere.rikkihub.data.ai.ImageGenerationFailedException
 import me.rerere.rikkihub.data.ai.StepMessages
 import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
 import me.rerere.rikkihub.utils.JsonInstant
@@ -405,12 +411,15 @@ import me.rerere.rikkihub.data.ai.prompts.builtInCompressStructure
 import me.rerere.tavern.prompt.AssembledItem
 import me.rerere.tavern.prompt.PromptMarkers
 import me.rerere.tavern.token.TokenCounter
+import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.isContextLengthError
 import me.rerere.ai.core.sum
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
@@ -1053,7 +1062,9 @@ class ChatService(
                             val updated = if (cli?.acpSessionId == sid && cli.historyFingerprint == fingerprint(current)) {
                                 next.copy(cliSession = cli.copy(historyFingerprint = fingerprint(next)))
                             } else next
-                            val saved = conversationRepo.updateConversation(updated)
+                            val saved = conversationRepo.updateConversation(
+                                updated.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                            )
                             session.updateState { it.copy(messageNodes = updated.messageNodes,
                                 cliSession = updated.cliSession, revision = saved.revision) }
                             trackAgyCommands(updated)
@@ -1909,8 +1920,10 @@ class ChatService(
                                     else -> node
                                 }
                             }
-                            val saved = conversationRepo.commitReplyChange(plan,
-                                stored.copy(messageNodes = nodes, tavernMetadata = item.metadata))
+                            val saved = conversationRepo.commitReplyChange(
+                                plan,
+                                stored.copy(messageNodes = nodes, tavernMetadata = item.metadata).projectForPersistence(),
+                            )
                             session.updateState { saved }
                             replyFile(id).delete()
                             freezeConflictingQueueInMemory(session)
@@ -1975,9 +1988,9 @@ class ChatService(
                                     } else {
                                         val plan = point?.let { conversationRepo.planReplyChange(saved, it, pending.operations.keys.firstOrNull()) }
                                         settingsStore.withCurrentWorkspaceBinding(saved.assistantId, binding) {
-                                            if (plan != null) conversationRepo.commitReplyChange(plan, next,
+                                            if (plan != null) conversationRepo.commitReplyChange(plan, next.projectForPersistence(),
                                                 agyOperations = pending.operations, recovered = pending)
-                                            else next.copy(revision = conversationRepo.commitRecoveredAgyTurn(next, pending).revision)
+                                            else next.copy(revision = conversationRepo.commitRecoveredAgyTurn(next.projectForPersistence(), pending).revision)
                                         }
                                     }
                                     active.updateState { retained }
@@ -2192,7 +2205,7 @@ class ChatService(
                 ),
             )
             if (!current()) return saved
-            val version = conversationRepo.updateConversation(next)
+            val version = conversationRepo.updateConversation(next.projectForPersistence())
             next.copy(revision = version.revision)
         } catch (cancel: CancellationException) {
             throw cancel
@@ -2340,7 +2353,9 @@ class ChatService(
             })
         })
         if (closed != saved) {
-            val revision = conversationRepo.updateConversation(closed)
+            val revision = conversationRepo.updateConversation(
+                closed.projectForPersistence(transientReplyId = session.replyMessageId.value),
+            )
             session.updateState { closed.copy(revision = revision.revision) }
         }
     }
@@ -2686,7 +2701,12 @@ class ChatService(
                 if (row?.deletedAt != null) revisionUnavailable()
                 if (row == null) {
                     if (!current.newConversation && current.revision > 0L) revisionUnavailable()
-                    adoptDurableVersion(chat.id, conversationRepo.insertConversation(current))
+                    adoptDurableVersion(
+                        chat.id,
+                        conversationRepo.insertConversation(
+                            current.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                        ),
+                    )
                 }
                 val saved = conversationRepo.chatSends.save(chat.id, target, message.parts,
                     if (held) "HELD" else "QUEUED", edit = false)
@@ -4630,17 +4650,47 @@ class ChatService(
             ?: return null
         val setting = model.findProvider(settings.providers) as? ProviderSetting.Codex ?: return null
         val provider = codex ?: return null
-        val prepared = session.codexTurn?.takeIf { it.id == next.runId.toString() && it.modelUuid == model.id.toString() }
+        val prepared = session.codexTurn?.takeIf {
+            it.id == next.runId.toString() &&
+                it.modelUuid == model.id.toString() &&
+                provider.sessions?.isTurnConsistent(session.id.toString(), it, model) != false
+        }
         if (prepared != null) {
             if (model.codexManualContext == true && model.contextLength != prepared.contextLength) {
                 session.codexTurn = prepared.copy(contextLength = model.contextLength)
             }
             return null
         }
+        session.codexTurn = null
+        session.pendingCodexRegenerate = null
 
         val job = startGenerationJob(session.id, keepAliveInBackground = false) {
             try {
-                val turn = provider.prepare(setting, session.id.toString(), next.runId.toString(), model, next.parts)
+                val policy = ContextJournal.policy(session.id)
+                val effectiveAssistant = policy.assistant(assistant)
+                val freehand = if (session.state.value.cliSession == null) freehandWorkspace(effectiveAssistant) else null
+                val turn = provider.prepare(
+                    setting = setting,
+                    conversation = session.id.toString(),
+                    runId = next.runId.toString(),
+                    model = model,
+                    parts = next.parts,
+                    resume = false,
+                    customBody = assistant.customBodies + model.customBodies,
+                    toolsCleared = freehand != null ||
+                        next.recovery?.pureTextWithoutTools == true ||
+                        session.pureTextModel == model.id,
+                    contextInputImage = codexContextHasInputImage(
+                        conversation = session.state.value,
+                        messageRange = null,
+                        appendedParts = next.parts,
+                        assistant = effectiveAssistant,
+                        model = model,
+                        settings = settings,
+                        recovery = next.recovery,
+                        freehandWorkspace = freehand,
+                    ),
+                )
                 synchronized(session) {
                     if (session.messageQueue.peekNext() == next) {
                         session.codexTurn = turn
@@ -4659,33 +4709,159 @@ class ChatService(
         return job
     }
 
-    internal suspend fun resumeCodex(id: Uuid, key: String?, once: Boolean, normal: Boolean) {
+    private suspend fun codexContextHasInputImage(
+        conversation: Conversation,
+        messageRange: ClosedRange<Int>?,
+        appendedParts: List<UIMessagePart>?,
+        assistant: Assistant,
+        model: Model,
+        settings: Settings,
+        recovery: ChatRequestRecovery?,
+        freehandWorkspace: WorkspaceEntity?,
+    ): Boolean {
+        val policy = ContextJournal.policy(conversation.id)
+        val scoped = if (messageRange == null) {
+            conversation
+        } else {
+            conversation.copy(messageNodes = conversation.messageNodes.take(messageRange.endInclusive + 1))
+        }
+        val projected = policy.project(scoped).currentMessages
+        val withPending = if (appendedParts == null) {
+            projected
+        } else {
+            projected + UIMessage(role = MessageRole.USER, parts = appendedParts)
+        }
+        val freehandProjector: (suspend (List<UIMessage>) -> List<UIMessage>)? = if (freehandWorkspace != null) {
+            val freehandName = if (freehandWorkspace.isFreehandCommandEnabled() &&
+                freehandWorkspace.shellReady &&
+                !(freehandWorkspace.remoteEnabled && scoped.workspaceCwdScoped && !scoped.workspaceCwd.isNullOrBlank()) &&
+                ModelAbility.TOOL in model.abilities
+            ) {
+                "bash"
+            } else {
+                null
+            }
+            { messages ->
+                freehandExecutor(freehandWorkspace, scoped, assistant, model)
+                    .project(messages, freehandName, readOnly = true)
+            }
+        } else {
+            null
+        }
+        val ocrTransformsInline = settings.findModelById(settings.ocrModelId)
+            ?.findProvider(settings.providers) is ProviderSetting.AntigravityCli
+        return codexContextHasInputImageWithProjection(
+            messages = withPending,
+            contextLimit = assistant.contextMessageLimit,
+            model = model,
+            ocrRecovery = recovery?.ocr,
+            ocrTransformsInlineDataUrl = ocrTransformsInline,
+            freehand = freehandWorkspace != null,
+            projectFreehandReadOnly = freehandProjector,
+        )
+    }
+
+    internal suspend fun resumeCodex(
+        id: Uuid,
+        key: String?,
+        once: Boolean,
+        normal: Boolean,
+        disableImageGen: Boolean = false,
+    ) {
         val dialogs = codex?.sessions ?: error("Codex unavailable")
         withConversationSession(id) { session ->
             initializeSession(session)
             requireIdle(session, id, allowQueued = true)
+            val modelLookup = captureCodexModelLookup(session)
+            var beforeDialog = CodexDialog()
             val updated = dialogs.edit(id.toString()) { dialog ->
-                val previous = dialog.turn?.takeIf { it.paused }
-                check(previous != null || dialog.conflict != null) { "No suspended Codex request" }
-                dialog.copy(
-                    account = if (key != null && !once) key else dialog.account,
-                    turn = previous?.copy(
-                        key = key ?: previous.key,
-                        pinned = key != null || previous.pinned,
-                        fast = !normal && previous.fast,
-                    ),
-                    normalOnce = normal,
-                    conflict = null,
+                beforeDialog = dialog
+                applyCodexResumeDialog(
+                    dialog = dialog,
+                    lookup = modelLookup,
+                    key = key,
+                    once = once,
+                    normal = normal,
+                    disableImageGen = disableImageGen,
                 )
             }
+            val targetModelUuid = resolveCodexTargetModelUuid(beforeDialog, modelLookup)
+            var shouldClearOrphanTrials = false
+            var launchFailure: Throwable? = null
             synchronized(session) {
                 session.codexTurn = null
-                if (updated.turn?.paused == true) {
-                    requireIdle(session, id, allowQueued = true)
-                    continueGenerationLocked(session, null)
-                } else resumeMessageQueue(id)
+                val pendingRegenerate = session.pendingCodexRegenerate
+                session.pendingCodexRegenerate = null
+                val currentConversation = session.state.value
+                val currentModelUuid = resolveRegenerateCodexModelUuid(session, currentConversation)
+                val hasQueued = session.messageQueue.state.value.messages.isNotEmpty()
+                val action = decideCodexResumeAction(
+                    beforeDialog = beforeDialog,
+                    updatedDialog = updated,
+                    pendingRegenerate = pendingRegenerate,
+                    conversation = currentConversation,
+                    currentModelUuid = currentModelUuid,
+                    targetModelUuid = targetModelUuid,
+                    hasQueuedMessages = hasQueued,
+                )
+                val outcome = executeCodexResumeAction(
+                    action = action,
+                    messageQueue = session.messageQueue,
+                    onResumePausedTurn = {
+                        requireIdle(session, id, allowQueued = true)
+                        continueGenerationLocked(session, null)
+                    },
+                    onResumeRegenerate = {
+                        requireIdle(session, id, allowQueued = true)
+                        regenerateAtMessageLocked(
+                            session = session,
+                            message = pendingRegenerate!!.message,
+                            regenerateAssistantMsg = pendingRegenerate.regenerateAssistantMsg,
+                            siwcPermit = pendingRegenerate.siwcPermit,
+                            recovery = pendingRegenerate.recovery,
+                        )
+                    },
+                    onResumeQueue = {
+                        resumeMessageQueue(id)
+                    },
+                )
+                shouldClearOrphanTrials = outcome.clearOrphanTrials
+                launchFailure = outcome.launchFailure
             }
+            if (shouldClearOrphanTrials) {
+                dialogs.edit(id.toString()) { dialog ->
+                    dialog.copy(approvedTrial = null, approvedImageTrial = null)
+                }
+            }
+            launchFailure?.let { throw it }
         }
+    }
+
+    private fun captureCodexModelLookup(session: ConversationSession): CodexModelLookup {
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getAssistantById(session.state.value.assistantId) ?: settings.getCurrentAssistant()
+        return synchronized(session) {
+            val pendingRegenModel = session.pendingCodexRegenerate?.modelUuid
+            CodexModelLookup(
+                queuedHeadModelOverrideId = if (pendingRegenModel != null) {
+                    null
+                } else {
+                    session.messageQueue.state.value.messages.firstOrNull()?.modelOverrideId
+                },
+                pendingRegenerateModelUuid = pendingRegenModel,
+                sessionModelOverrideId = session.modelOverrideId,
+                assistantDefaultModelId = assistant.chatModelId,
+                globalDefaultModelId = settings.chatModelId,
+                findModelUuid = { uuid -> settings.findModelById(uuid)?.id?.toString() },
+            )
+        }
+    }
+
+    private fun resolveRegenerateCodexModelUuid(session: ConversationSession, conversation: Conversation): String? {
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
+        val modelId = session.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId
+        return settings.findModelById(modelId)?.id?.toString()
     }
 
     private fun dispatchNextQueuedMessage(conversationId: Uuid, preview: PreviewTicket? = null): Job? {
@@ -5545,6 +5721,7 @@ class ChatService(
         val conversationId = session.id
         requireNotCompressing(session)
         if (session.savingReply != null) throw ConversationBusyException(conversationId.toString(), listOf("SUBMITTING"))
+        session.pendingCodexRegenerate = null
         if (message.role == MessageRole.USER && regenerateAssistantMsg && !includeOnce &&
             repaired == null && reusePreparedTurn == null
         ) {
@@ -5727,6 +5904,20 @@ class ChatService(
                 addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
             } finally {
                 restoreReplyAfterFailure(session, failure)
+                if (failure is CodexSelectionError && question == null && (message.role == MessageRole.USER || regenerateAssistantMsg)) {
+                    val current = session.state.value
+                    session.pendingCodexRegenerate = PendingCodexRegenerate(
+                        message = message,
+                        regenerateAssistantMsg = regenerateAssistantMsg,
+                        modelUuid = resolveRegenerateCodexModelUuid(session, current),
+                        expectedGeneration = current.generation,
+                        expectedAssistantId = current.assistantId,
+                        expectedReplyEpoch = current.replyEpoch,
+                        expectedPathStamp = current.replyPathStamp,
+                        recovery = recovery,
+                        siwcPermit = siwcPermit,
+                    )
+                }
             }
         }
 
@@ -5929,7 +6120,8 @@ class ChatService(
             val operations = activeRegenerations[session.id]?.requests.orEmpty()
             if (replacement == null && complete && operations.isNotEmpty()) {
                 adoptDurableVersion(session.id, conversationRepo.updateConversationWithSend(
-                    finished, agyOperations = operations, confirmedSend = confirmedSend,
+                    finished.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                    agyOperations = operations, confirmedSend = confirmedSend,
                 ))
             } else persistConversationSnapshot(finished, confirmedSend = confirmedSend)
             if (replacement == null && (finished.cliSession != session.state.value.cliSession ||
@@ -5949,12 +6141,16 @@ class ChatService(
         val plan = session.replyPlan
         val operations = activeRegenerations[session.id]?.requests.orEmpty()
         val published = if (plan != null) {
-            conversationRepo.commitReplyChange(plan, candidate, agyOperations = operations,
-                confirmedSend = confirmedSend, invalidatedAttachedIds = replacement.invalidatedAttachedIds)
+            conversationRepo.commitReplyChange(
+                plan, candidate.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                agyOperations = operations,
+                confirmedSend = confirmedSend, invalidatedAttachedIds = replacement.invalidatedAttachedIds,
+            )
         } else {
             val linear = replacement.original.withAgyReply(replacement.input.size, candidate)
             val version = conversationRepo.updateConversationWithSend(
-                linear, agyOperations = operations, confirmedSend = confirmedSend,
+                linear.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                agyOperations = operations, confirmedSend = confirmedSend,
                 invalidatedAttachedIds = replacement.invalidatedAttachedIds,
             )
             linear.copy(generation = version.generation, revision = version.revision)
@@ -6753,6 +6949,7 @@ class ChatService(
         val session = getOrCreateSession(conversationId)
         val streamJob = session.getJob()
         val completedTools = GenerationLoop.CompletedTools()
+        val cancelledRetainedMessages = AtomicReference<List<UIMessage>?>(null)
         val workRun = currentCoroutineContext()[WorkRun]
         val agyDispatch = currentCoroutineContext()[AgyDispatch] ?: AgyDispatch()
         val previousOverflow = synchronized(session) { session.lastOverflowFailure }
@@ -6804,21 +7001,41 @@ class ChatService(
             ) { context.getString(R.string.siwc_personal_chat) }
         }
         val codexSetting = baseModel.findProvider(settings.providers) as? ProviderSetting.Codex
+        val toolsCleared = freehandWorkspace != null ||
+            recovery?.pureTextWithoutTools == true ||
+            session.pureTextModel == baseModel.id
         val selected = if (codexSetting == null) null else {
+            codex?.sessions?.get(conversationId.toString())
             session.codexTurn?.takeIf {
-                runId != null && it.id == runId.toString() && it.modelUuid == baseModel.id.toString() && previous == null
+                runId != null && it.id == runId.toString() && it.modelUuid == baseModel.id.toString() && previous == null &&
+                    it.toolsCleared == toolsCleared &&
+                    codex?.sessions?.isTurnConsistent(conversationId.toString(), it, baseModel) != false
             } ?: codex?.prepare(
-                codexSetting, conversationId.toString(), previous?.id ?: Uuid.random().toString(), baseModel,
-                initialConversation.currentMessages.take((messageRange?.endInclusive ?: Int.MAX_VALUE - 1) + 1)
-                    .lastOrNull { it.role == MessageRole.USER }?.parts.orEmpty(), resume = previous != null,
+                setting = codexSetting,
+                conversation = conversationId.toString(),
+                runId = previous?.id ?: runId?.toString() ?: Uuid.random().toString(),
+                model = baseModel,
+                parts = initialConversation.currentMessages.take((messageRange?.endInclusive ?: Int.MAX_VALUE - 1) + 1)
+                    .lastOrNull { it.role == MessageRole.USER }?.parts.orEmpty(),
+                resume = previous != null,
+                customBody = baseAssistant.customBodies + baseModel.customBodies,
+                toolsCleared = toolsCleared,
+                contextInputImage = codexContextHasInputImage(
+                    conversation = initialConversation,
+                    messageRange = messageRange,
+                    appendedParts = null,
+                    assistant = baseAssistant,
+                    model = baseModel,
+                    settings = settings,
+                    recovery = recovery,
+                    freehandWorkspace = freehandWorkspace,
+                ),
             )
         }
         session.codexTurn = selected
         val assistant = if (freehandWorkspace != null) baseAssistant.copy(enableWebSearch = false)
             else selected?.search?.let { baseAssistant.copy(enableWebSearch = it == "local") } ?: baseAssistant
-        val model = selected?.let {
-            CodexDialog(search = it.search).modelFor(baseModel).copy(contextLength = it.contextLength)
-        } ?: baseModel
+        val model = selected?.modelFor(baseModel) ?: baseModel
 
         val senderName = if (assistant.useAssistantAvatar) {
             assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
@@ -7037,6 +7254,7 @@ class ChatService(
             // Hand off tool results before a following provider failure can cancel the stream.
             generationLoop.generateTextObserved(
                 completedTools = completedTools,
+                onCancelledRetainedReply = { cancelledRetainedMessages.set(it) },
                 toolChanges = toolChanges,
                 agyDispatch = agyDispatch.takeIf { owner is ProviderSetting.AntigravityCli },
                 usageTag = if (selected != null || siwcPermit != null) {
@@ -7150,10 +7368,41 @@ class ChatService(
             ).let { if (freehand != null) it.flowOn(freehand) else it }
                 .let { if (scripts != null) it.flowOn(scripts) else it }
                 .let { if (journal != null) it.flowOn(journal) else it }.buffer(0).onCompletion { cause ->
-                session.finishReply(streamJob)?.let { frozen ->
-                    val final = completedTools.merge(frozen)
+                val frozenReply = session.finishReply(streamJob)
+                val cancelledRetained = cancelledRetainedMessages.getAndSet(null)
+                if (frozenReply != null) {
+                    val base = cancelledRetained?.lastOrNull()
+                        ?.takeIf { it.id == frozenReply.id && it.parts.size > frozenReply.parts.size }
+                        ?.withoutTemporaryImagePreviews()
+                        ?.freezeAgyStop()
+                        ?: frozenReply
+                    val final = completedTools.merge(base)
                     session.updateStoppedReply(streamJob, final)
                     updateConversationNodeMessage(conversationId, final.id) { final }
+                } else if (cancelledRetained != null && (session.stopped(streamJob) || cause is CancellationException)) {
+                    val tagged = ActivationRecord.attach(cancelledRetained, knownMessageIds, activationRecord)
+                    val chunkMessages = if (revision == null) tagged else tagged.map { message ->
+                        if (message.role == MessageRole.ASSISTANT && message.id !in knownMessageIds) revision.revision.attach(message) else message
+                    }
+                    val cleanedLast = chunkMessages.lastOrNull()
+                        ?.takeIf { it.role == MessageRole.ASSISTANT }
+                        ?.withoutTemporaryImagePreviews()
+                        ?.takeIf { it.parts.isNotEmpty() }
+                    if (cleanedLast != null) {
+                        val final = completedTools.merge(cleanedLast.freezeAgyStop())
+                        val displayed = toDisplay(chunkMessages.dropLast(1) + final)
+                        synchronized(session) {
+                            val currentConv = getConversationFlow(conversationId).value
+                            if (revision == null) {
+                                val (updated, _) = replies.update(currentConv, displayed)
+                                updateConversation(conversationId, updated, checkFileRefs = false)
+                            } else if (final.id !in knownMessageIds) {
+                                session.updateState { revision.publish(it, final) }
+                            }
+                            lastGeneratedReplyId = final.id
+                            session.adoptStoppedReply(streamJob, final)
+                        }
+                    }
                 }
                 if (session.stopped(streamJob)) completeReply = false
                 if (cause != null) scripts?.stop()
@@ -7202,7 +7451,7 @@ class ChatService(
                             ) {
                                 if (lastGeneratedReplyId != plan.attempts.last()) revisionUnavailable()
                                 val saved = try {
-                                    conversationRepo.commitReplyChange(plan, snapshot, confirmedSend = apiConfirm)
+                                    conversationRepo.commitReplyChange(plan, snapshot.projectForPersistence(), confirmedSend = apiConfirm)
                                 } catch (failure: Exception) {
                                     if (failure is CancellationException || !storageUnavailable(failure) || apiConfirm != null) throw failure
                                     retainReceivedReply(session, plan, snapshot, failure)
@@ -7430,10 +7679,37 @@ class ChatService(
                 record
             }
             if (selected != null && failure == null && !historicalRegenerate) {
+                val hasExecutedTool = completedTools.anyToolExecuted || midTurnAfterToolExecution
+                if (shouldPauseCodexTurnOnFailure(it, hasExecutedTool)) {
+                    codex?.sessions?.edit(conversationId.toString()) { dialog ->
+                        if (dialog.turn?.id != selected.id) dialog
+                        else {
+                            val selection = it as? CodexSelectionError
+                            dialog.copy(
+                                turn = selected.copy(paused = true),
+                                conflict = selection?.reasons?.joinToString() ?: "interrupted",
+                                trial = selection?.trial,
+                            )
+                        }
+                    }
+                } else {
+                    codex?.sessions?.edit(conversationId.toString()) { dialog ->
+                        if (dialog.turn?.id != selected.id) dialog
+                        else dialog.copy(
+                            turn = selected.copy(paused = false, awaitingApproval = false),
+                            conflict = null,
+                            trial = null,
+                        )
+                    }
+                }
+            } else if (selected != null && failure == null && historicalRegenerate && it is CodexSelectionError) {
                 codex?.sessions?.edit(conversationId.toString()) { dialog ->
                     if (dialog.turn?.id != selected.id) dialog
-                    else dialog.copy(turn = selected.copy(paused = true),
-                        conflict = (it as? CodexSelectionError)?.reasons?.joinToString() ?: "interrupted")
+                    else dialog.copy(
+                        turn = null,
+                        conflict = it.reasons.joinToString(),
+                        trial = it.trial,
+                    )
                 }
             }
             if (failure != null && it !is CliInputTooLargeException) scheduleOverflowRetry(session, failure)
@@ -11572,15 +11848,17 @@ class ChatService(
         val session = sessions[conversation.id]
         val replacement = session?.let { cliReplacements[it] }
         val plan = session?.replyPlan
+        val transientReplyId = session?.replyMessageId?.value
+        val projected = conversation.projectForPersistence(transientReplyId = transientReplyId)
         if (plan != null && plan.regenerate) {
             if (webOperation != null || queued != null || conversation.generation != plan.current.generation ||
                 conversation.replyEpoch != plan.point.epoch || conversation.assistantId != plan.current.assistantId
             ) throw MutationConflictException(context.getString(R.string.history_edit_changed))
-            val attempt = plan.attempts.last()
-            val reply = conversation.getMessageNodeByMessageId(attempt)?.messages?.first { it.id == attempt }
+            val attempt = plan.attempts.lastOrNull() ?: return
+            val reply = projected.getMessageNodeByMessageId(attempt)?.messages?.firstOrNull { it.id == attempt }
             // The durable selection changes only after a completed answer. Checkpoints retain the previous tail.
             if (reply == null || reply.parts.isEmpty()) return
-            val staged = if (replacement == null) conversation else conversation.copy(
+            val staged = if (replacement == null) projected else projected.copy(
                 cliSession = replacement.durableCli, tavernMetadata = replacement.original.tavernMetadata,
             )
             val version = conversationRepo.updateConversationWithSend(staged, replyPlan = plan)
@@ -11592,6 +11870,7 @@ class ChatService(
                 throw MutationConflictException("CLI reply changed")
             }
             val retained = replacement.recover(conversation, context.getString(R.string.cli_tool_interrupted))
+                .projectForPersistence(transientReplyId = transientReplyId)
             adoptDurableVersion(conversation.id, conversationRepo.updateConversationWithSend(
                 retained, deletedMessageIds, confirmedSend = confirmedSend,
                 freezeUnwrittenSends = freezeUnwrittenSends, invalidatedAttachedIds = invalidatedAttachedIds,
@@ -11600,25 +11879,26 @@ class ChatService(
             return
         }
         val exists = conversationRepo.existsConversationById(conversation.id)
-        if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) return
+        if (!exists && projected.title.isBlank() && projected.messageNodes.isEmpty()) return
         suspend fun persist(snapshot: Conversation, update: Boolean): ConversationVersion {
+            val clean = snapshot.projectForPersistence(transientReplyId = transientReplyId)
             if (queued != null) {
-                val revision = conversationRepo.attachQueuedMessage(snapshot, queued)
-                return ConversationVersion(0, snapshot.generation, revision)
+                val revision = conversationRepo.attachQueuedMessage(clean, queued)
+                return ConversationVersion(0, clean.generation, revision)
             }
             if (webOperation != null) {
                 // Record delivery in the same transaction as the user message.
                 val revision = conversationRepo.persistConversationCas(
-                    snapshot, "web-send:${snapshot.id}:$webOperation", freezeUnwrittenSends = freezeUnwrittenSends,
+                    clean, "web-send:${clean.id}:$webOperation", freezeUnwrittenSends = freezeUnwrittenSends,
                     cancelConflictingAttached = cancelConflictingAttached,
                 )
-                return ConversationVersion(0, snapshot.generation, revision)
+                return ConversationVersion(0, clean.generation, revision)
             }
             return if (update) conversationRepo.updateConversationWithSend(
-                snapshot, deletedMessageIds, confirmedSend = confirmedSend,
+                clean, deletedMessageIds, confirmedSend = confirmedSend,
                 freezeUnwrittenSends = freezeUnwrittenSends, invalidatedAttachedIds = invalidatedAttachedIds,
                 cancelConflictingAttached = cancelConflictingAttached,
-            ) else conversationRepo.insertConversation(snapshot)
+            ) else conversationRepo.insertConversation(clean)
         }
         val written = try {
             persist(conversation, exists)
@@ -12609,7 +12889,10 @@ class ChatService(
         val candidate = updated.copy(newConversation = false, cliSession = updated.cliSession?.let {
             if (it.agentId == CliAgent.AGY) it else it.reset()
         }, chatSuggestions = emptyList())
-        val version = conversationRepo.updateConversation(candidate, cancelConflictingAttached = cancelConflictingAttached)
+        val version = conversationRepo.updateConversation(
+            candidate.projectForPersistence(transientReplyId = session.replyMessageId.value),
+            cancelConflictingAttached = cancelConflictingAttached,
+        )
         session.updateState { current ->
             current.copy(
                 messageNodes = candidate.messageNodes,
@@ -14639,7 +14922,12 @@ class ChatService(
             session.withPersistence {
                 if (conversationRepo.existsConversationById(conversationId)) return@withPersistence
                 val conversation = session.state.value.fillModelSnapshots(settingsStore.settingsFlow.value)
-                adoptDurableVersion(conversationId, conversationRepo.insertConversation(conversation))
+                adoptDurableVersion(
+                    conversationId,
+                    conversationRepo.insertConversation(
+                        conversation.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                    ),
+                )
             }
         }
     }
@@ -15023,7 +15311,7 @@ class ChatService(
                 registry.requireOrdinaryAssistantId(created.assistantId)
                 withConversationSession(conversationId) { session ->
                     session.withPersistence {
-                        val revision = conversationRepo.persistConversationCas(created, operationId)
+                        val revision = conversationRepo.persistConversationCas(created.projectForPersistence(), operationId)
                         val version = ConversationVersion(0, created.generation, revision)
                         session.updateState { created.copy(revision = revision) }
                         version
@@ -15080,6 +15368,7 @@ class ChatService(
                     val retained = conversationRepo.retentionForReleasedFiles(conversationId,
                         result.releasedFiles, "management-command")
                     val freeze = conflictsQueuedSends(current, result.conversation)
+                    val transientId = session.replyMessageId.value
                     val committed = when (command) {
                         is ConversationMutationCommand.EditPlainTextAsNewCandidate,
                         is ConversationMutationCommand.SelectCandidate,
@@ -15091,12 +15380,16 @@ class ChatService(
                             val deleted = current.messageNodes.flatMapTo(hashSetOf()) { node ->
                                 node.messages.map { it.id }.filterNot { it in surviving }
                             }
-                            conversationRepo.commitMessageChange(result.conversation, operationId = operationId,
+                            conversationRepo.commitMessageChange(
+                                result.conversation.projectForPersistence(transientReplyId = transientId),
+                                operationId = operationId,
                                 retainedFiles = retained, deletedMessageIds = deleted,
-                                freezeUnwrittenSends = freeze, cancelConflictingAttached = freeze)
+                                freezeUnwrittenSends = freeze, cancelConflictingAttached = freeze,
+                            )
                         }
                         else -> result.conversation.copy(revision = conversationRepo.persistConversationCas(
-                            result.conversation, operationId, retained,
+                            result.conversation.projectForPersistence(transientReplyId = transientId),
+                            operationId, retained,
                             freezeUnwrittenSends = freeze,
                             cancelConflictingAttached = freeze,
                         ))
@@ -15164,7 +15457,10 @@ class ChatService(
                 val released = if (next.messageNodes === current.messageNodes) emptySet()
                     else current.localFileUrls() - next.localFileUrls()
                 val retained = conversationRepo.retentionForReleasedFiles(conversationId, released, "configuration-undo")
-                val revision = conversationRepo.persistConversationCas(next, retainedFiles = retained)
+                val revision = conversationRepo.persistConversationCas(
+                    next.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                    retainedFiles = retained,
+                )
                 session.updateState { latest ->
                     val updated = if (missing != null || latest === current) next else restore(latest)
                     updated.copy(revision = revision)
@@ -15883,7 +16179,8 @@ class ChatService(
         )
         val record = if (onDeletion != null) prepareDeletion(original, changed, deleted) else null
         suspend fun save(next: Conversation) = conversationRepo.commitMessageChange(
-            next, deletion = record?.first, undo = undo, deletedMessageIds = deleted,
+            next.projectForPersistence(transientReplyId = session.replyMessageId.value),
+            deletion = record?.first, undo = undo, deletedMessageIds = deleted,
             expectedDeletionImpact = expectedDeletionImpact, editedFrom = editedFrom,
             retainedFiles = retained, freezeUnwrittenSends = conflictsQueuedSends(original, next),
             invalidatedAttachedIds = invalidatedAttachedIds,
@@ -17009,9 +17306,11 @@ class ChatService(
                 val prepared = latest.copy(messageNodes = target.messageNodes, cliSession = target.cliSession)
                 withContext(NonCancellable) {
                     val commit = suspend {
-                        conversationRepo.commitReplyChange(plan, prepared,
+                        conversationRepo.commitReplyChange(
+                            plan, prepared.projectForPersistence(transientReplyId = session.replyMessageId.value),
                             invalidatedAttachedIds = current.currentMessages.mapTo(hashSetOf()) { it.id } -
-                                target.currentMessages.mapTo(hashSetOf()) { it.id })
+                                target.currentMessages.mapTo(hashSetOf()) { it.id },
+                        )
                     }
                     val saved = if (!agy) commit() else settingsStore.withWorkspaceBindingSnapshot(
                         latest.assistantId, settings.workspaceBinding(latest.assistantId),
@@ -17125,8 +17424,11 @@ class ChatService(
             val next = latest.copy(messageNodes = latest.messageNodes.map { node ->
                 if (node.id == nodeId) node.copy(selectIndex = targetIndex) else node
             })
-            val saved = conversationRepo.commitMessageChange(next, invalidatedAttachedIds = setOf(fromId),
-                freezeUnwrittenSends = conflictsQueuedSends(latest, next))
+            val saved = conversationRepo.commitMessageChange(
+                next.projectForPersistence(transientReplyId = session.replyMessageId.value),
+                invalidatedAttachedIds = setOf(fromId),
+                freezeUnwrittenSends = conflictsQueuedSends(latest, next),
+            )
             session.updateState { saved }
             if (session.attachedSend.value != null || fromId != targetId) refreshAttachedSend(session)
             freezeConflictingQueueInMemory(session)
@@ -18454,3 +18756,352 @@ internal fun classifyCliStopReason(stopReason: String?): MessageStopReason? =
         "refusal" -> MessageStopReason.CONTENT_FILTER
         else -> null
     }
+
+/**
+ * 持久化出口无副作用投影：剥离带显式 `image_stage` 临时标记的预览图，
+ * 绝不碰无标记裸 `data:`（完整保留 `ConversationRepository.conversationToConversationEntity`
+ * 对真实泄露的断言兜底），且不触碰内存中正在展示的活跃 UI 状态。
+ *
+ * 下列当前步骤新建但已无任何可见内容的临时助手草稿（即便已附带 `usage`）也会一并移除并修正 `selectIndex`，
+ * 避免向 DB 写入空白幽灵气泡，同时绝不误删历史上已合法保存的旧记录：
+ * - 本次投影剥离临时预览后变空的助手消息；
+ * - 属于当前活跃回复 [transientReplyId] 且尚未完成（`finishedAt == null`）的空助手消息；
+ * - 当前步骤尚未完成且未冻结的空预览草稿（`finishedAt == null && usageComplete == false && stopped == null`）。
+ */
+internal fun Conversation.projectForPersistence(
+    transientReplyId: Uuid? = null,
+    preferredSelectId: Uuid? = null,
+    dropEmptyTransientEvenIfFinished: Boolean = false,
+): Conversation {
+    var anyChanged = false
+    val projectedNodes = ArrayList<MessageNode>(messageNodes.size)
+    for (node in messageNodes) {
+        var nodeChanged = false
+        val keptMessages = ArrayList<UIMessage>(node.messages.size)
+        var newSelectIndex = node.selectIndex
+        var removedSelected = false
+        for (i in node.messages.indices) {
+            val original = node.messages[i]
+            val cleaned = original.withoutTemporaryImagePreviews()
+            val strippedTemporary = cleaned !== original
+            if (strippedTemporary) nodeChanged = true
+            val dropEmptyDraft = cleaned.isEmptyAssistantDraft() && (
+                strippedTemporary ||
+                    (transientReplyId != null && original.id == transientReplyId &&
+                        (dropEmptyTransientEvenIfFinished || cleaned.finishedAt == null)) ||
+                    (cleaned.finishedAt == null && cleaned.usageComplete == false && cleaned.stopped == null)
+                )
+            if (dropEmptyDraft) {
+                nodeChanged = true
+                if (i == node.selectIndex) removedSelected = true
+                if (i < newSelectIndex) newSelectIndex--
+                continue
+            }
+            keptMessages.add(cleaned)
+        }
+        if (keptMessages.isEmpty()) {
+            anyChanged = true
+            continue
+        }
+        val preferredIndex = if (removedSelected && preferredSelectId != null) {
+            keptMessages.indexOfFirst { it.id == preferredSelectId }.takeIf { it >= 0 }
+        } else null
+        val clampedIndex = preferredIndex ?: newSelectIndex.coerceIn(0, keptMessages.lastIndex)
+        if (clampedIndex != node.selectIndex) nodeChanged = true
+        if (nodeChanged) {
+            anyChanged = true
+            projectedNodes.add(node.copy(messages = keptMessages, selectIndex = clampedIndex))
+        } else {
+            projectedNodes.add(node)
+        }
+    }
+    return if (anyChanged) copy(messageNodes = projectedNodes) else this
+}
+
+internal fun UIMessage.isEmptyAssistantDraft(): Boolean =
+    role == MessageRole.ASSISTANT &&
+        !isContextCheckpoint &&
+        !isSynthetic &&
+        parts.isEmpty() &&
+        annotations.isEmpty()
+
+internal fun Conversation.withoutMessageId(
+    messageId: Uuid,
+    preferredSelectId: Uuid? = null,
+): Conversation {
+    var changed = false
+    val updatedNodes = ArrayList<MessageNode>(messageNodes.size)
+    for (node in messageNodes) {
+        val removeIndex = node.messages.indexOfFirst { it.id == messageId }
+        if (removeIndex < 0) {
+            updatedNodes.add(node)
+            continue
+        }
+        changed = true
+        val remaining = node.messages.toMutableList().apply { removeAt(removeIndex) }
+        if (remaining.isEmpty()) continue
+        val preferredIndex = if (removeIndex == node.selectIndex && preferredSelectId != null) {
+            remaining.indexOfFirst { it.id == preferredSelectId }.takeIf { it >= 0 }
+        } else null
+        val nextSelect = preferredIndex ?: when {
+            removeIndex < node.selectIndex -> node.selectIndex - 1
+            removeIndex == node.selectIndex -> (node.selectIndex - 1).coerceAtLeast(0)
+            else -> node.selectIndex
+        }.coerceIn(0, remaining.lastIndex)
+        updatedNodes.add(node.copy(messages = remaining, selectIndex = nextSelect))
+    }
+    return if (changed) copy(messageNodes = updatedNodes) else this
+}
+
+internal suspend fun codexContextHasInputImageWithProjection(
+    messages: List<UIMessage>,
+    contextLimit: Int,
+    model: Model,
+    ocrRecovery: me.rerere.rikkihub.data.ai.transformers.OcrRecovery? = null,
+    ocrTransformsInlineDataUrl: Boolean = false,
+    freehand: Boolean = false,
+    projectFreehandReadOnly: (suspend (List<UIMessage>) -> List<UIMessage>)? = null,
+): Boolean {
+    val effective = if (freehand && projectFreehandReadOnly != null) {
+        runCatching { projectFreehandReadOnly(messages) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
+            ?: messages.limitContext(contextLimit)
+    } else {
+        messages.limitContext(contextLimit)
+    }
+    return contextHasCodexInputImage(
+        messages = effective,
+        model = model,
+        ocrRecovery = ocrRecovery,
+        ocrTransformsInlineDataUrl = ocrTransformsInlineDataUrl,
+        freehand = freehand,
+    )
+}
+
+internal enum class CodexResumeAction {
+    RESUME_PAUSED_TURN,
+    RESUME_REGENERATE,
+    ABORT_STALE_REGENERATE,
+    RESUME_QUEUE,
+    IDLE_CLEAR_TRIALS,
+}
+
+internal data class CodexResumeOutcome(
+    val clearOrphanTrials: Boolean = false,
+    val launchFailure: Throwable? = null,
+)
+
+internal fun executeCodexResumeAction(
+    action: CodexResumeAction,
+    messageQueue: MessageQueue,
+    onResumePausedTurn: () -> Unit = {},
+    onResumeRegenerate: () -> Unit = {},
+    onResumeQueue: () -> Unit = {},
+): CodexResumeOutcome {
+    val hasQueued = messageQueue.state.value.messages.isNotEmpty()
+    return when (action) {
+        CodexResumeAction.RESUME_PAUSED_TURN -> {
+            onResumePausedTurn()
+            CodexResumeOutcome()
+        }
+        CodexResumeAction.RESUME_REGENERATE -> {
+            try {
+                onResumeRegenerate()
+                if (!hasQueued) messageQueue.resume()
+                CodexResumeOutcome()
+            } catch (error: Throwable) {
+                CodexResumeOutcome(clearOrphanTrials = true, launchFailure = error)
+            }
+        }
+        CodexResumeAction.ABORT_STALE_REGENERATE -> {
+            if (!hasQueued) messageQueue.resume()
+            CodexResumeOutcome(clearOrphanTrials = true)
+        }
+        CodexResumeAction.RESUME_QUEUE -> {
+            onResumeQueue()
+            CodexResumeOutcome()
+        }
+        CodexResumeAction.IDLE_CLEAR_TRIALS -> {
+            messageQueue.resume()
+            CodexResumeOutcome(clearOrphanTrials = true)
+        }
+    }
+}
+
+internal fun isConflictFromPendingRegenerate(
+    beforeDialog: CodexDialog,
+    pendingRegenerate: PendingCodexRegenerate?,
+    targetModelUuid: String?,
+): Boolean {
+    if (pendingRegenerate == null) return false
+    if (beforeDialog.turn != null) return false
+    val trialModelUuid = beforeDialog.trial?.split('/')?.getOrNull(1)?.takeIf { it.isNotBlank() }
+    if (trialModelUuid != null) {
+        return trialModelUuid == pendingRegenerate.modelUuid
+    }
+    if (targetModelUuid != null && pendingRegenerate.modelUuid != null) {
+        return targetModelUuid == pendingRegenerate.modelUuid
+    }
+    return beforeDialog.conflict != null
+}
+
+internal fun decideCodexResumeAction(
+    beforeDialog: CodexDialog,
+    updatedDialog: CodexDialog,
+    pendingRegenerate: PendingCodexRegenerate?,
+    conversation: Conversation,
+    currentModelUuid: String?,
+    targetModelUuid: String?,
+    hasQueuedMessages: Boolean,
+): CodexResumeAction {
+    if (updatedDialog.turn?.paused == true) {
+        return CodexResumeAction.RESUME_PAUSED_TURN
+    }
+    if (isConflictFromPendingRegenerate(beforeDialog, pendingRegenerate, targetModelUuid)) {
+        return if (pendingRegenerate!!.isValidFor(conversation, currentModelUuid)) {
+            CodexResumeAction.RESUME_REGENERATE
+        } else {
+            CodexResumeAction.ABORT_STALE_REGENERATE
+        }
+    }
+    return if (hasQueuedMessages) {
+        CodexResumeAction.RESUME_QUEUE
+    } else {
+        CodexResumeAction.IDLE_CLEAR_TRIALS
+    }
+}
+
+internal data class CodexModelLookup(
+    val queuedHeadModelOverrideId: Uuid?,
+    val pendingRegenerateModelUuid: String?,
+    val sessionModelOverrideId: Uuid?,
+    val assistantDefaultModelId: Uuid?,
+    val globalDefaultModelId: Uuid?,
+    val findModelUuid: (Uuid) -> String?,
+)
+
+internal fun resolveCodexTargetModelUuid(
+    dialog: CodexDialog,
+    lookup: CodexModelLookup,
+): String? {
+    dialog.trial?.split('/')?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { return it }
+    dialog.turn?.modelUuid?.takeIf { it.isNotBlank() }?.let { return it }
+    lookup.queuedHeadModelOverrideId?.let(lookup.findModelUuid)?.let { return it }
+    lookup.pendingRegenerateModelUuid?.takeIf { it.isNotBlank() }?.let { return it }
+    val fallback = lookup.sessionModelOverrideId ?: lookup.assistantDefaultModelId ?: lookup.globalDefaultModelId
+    return fallback?.let(lookup.findModelUuid)
+}
+
+internal fun applyCodexResumeDialog(
+    dialog: CodexDialog,
+    lookup: CodexModelLookup,
+    key: String?,
+    once: Boolean,
+    normal: Boolean,
+    disableImageGen: Boolean,
+): CodexDialog {
+    val previous = dialog.turn?.takeIf { it.paused }
+    check(previous != null || dialog.conflict != null) { "No suspended Codex request" }
+    val targetModelUuid = resolveCodexTargetModelUuid(dialog, lookup)
+    val updatedImageGen = if (disableImageGen && targetModelUuid != null) {
+        dialog.imageGeneration + (targetModelUuid to false)
+    } else {
+        dialog.imageGeneration
+    }
+    val switchedAccount = key != null && key != previous?.key
+    val nextApprovedTrial = dialog.approvedTrial?.takeUnless {
+        switchedAccount && !it.startsWith("$key/")
+    }
+    val nextApprovedImageTrial = if (disableImageGen) {
+        null
+    } else {
+        dialog.approvedImageTrial?.takeUnless { switchedAccount && !it.startsWith("$key/") }
+    }
+    return dialog.copy(
+        account = if (key != null && !once) key else dialog.account,
+        turn = previous?.copy(
+            key = key ?: previous.key,
+            pinned = key != null || previous.pinned,
+            fast = !normal && previous.fast,
+            imageGeneration = if (disableImageGen) CodexImagePolicy.OFF else previous.imageGeneration,
+            imageGenerationDisabled = if (disableImageGen) true else previous.imageGenerationDisabled,
+            approvedImageTrial = if (disableImageGen || switchedAccount) {
+                null
+            } else {
+                previous.approvedImageTrial
+            },
+        ),
+        normalOnce = normal,
+        conflict = null,
+        trial = null,
+        approvedTrial = nextApprovedTrial,
+        approvedImageTrial = nextApprovedImageTrial,
+        imageGeneration = updatedImageGen,
+    )
+}
+
+/**
+ * 判定 Codex 本轮失败是否应将 `CodexDialog.turn` 标记为 `paused = true, conflict = ...`。
+ *
+ * 优先基于结构化异常类型与 `errorCode` 判断：
+ * - `CodexSelectionError` / 已执行本地工具 / `DeliveryUncertain` / `FinalAnswerInterruptedException` → 必须 pause；
+ * - 明确的结构化非中断失败（[CodexExplicitFailureException]，含包裹磁盘 `IOException` 的
+ *   [ImageGenerationFailedException]、本地缺图回放失败、内容/参数拒绝，以及 HTTP 400）**优先于通用 `IOException` 判断**返回 false；
+ * - 其余通用网络 `IOException` 或 5xx 等不确定失败返回 true。
+ */
+internal fun shouldPauseCodexTurnOnFailure(
+    error: Throwable,
+    executedLocalTool: Boolean,
+): Boolean {
+    if (error is CodexSelectionError) return true
+    if (executedLocalTool) return true
+    val chain = generateSequence(error) { it.cause }.take(8).toList()
+    if (chain.any {
+            it is CodexProvider.DeliveryUncertain ||
+                it is CodexProvider.FinalAnswerInterruptedException
+        }
+    ) {
+        return true
+    }
+    // 结构化明确失败（如本地写盘失败的 ImageGenerationFailedException、缺图编码、内容/参数拒绝）
+    // 必须优先于通用 IOException，避免被 cause 链里的磁盘 IOException / FileNotFoundException 误标 interrupted。
+    if (chain.any { it is CodexExplicitFailureException }) return false
+    if (chain.any { it is HttpException && it.statusCode == 400 }) return false
+    if (isDefinitiveCodexImageOrParamRejection(chain)) return false
+    if (chain.any { it is IOException }) return true
+    return true
+}
+
+private fun isDefinitiveCodexImageOrParamRejection(chain: List<Throwable>): Boolean {
+    return chain.any { cause ->
+        val rawMessage = cause.message ?: return@any false
+        val message = rawMessage.lowercase()
+        val codexFinishReason = message.substringAfter("codex:", missingDelimiterValue = "").trim()
+        if (codexFinishReason.isNotEmpty() &&
+            classifyProviderFinishReason(codexFinishReason) == MessageStopReason.CONTENT_FILTER
+        ) {
+            return@any true
+        }
+        "codex http 400" in message ||
+            "unable to encode codex image" in message ||
+            "incomplete:content_filter" in message ||
+            "image_generation_user_error" in message ||
+            "image generation failed" in message ||
+            "image generation ended without a final image" in message ||
+            "without a final image" in message ||
+            "content_policy_violation" in message ||
+            "moderation_blocked" in message ||
+            "safety_system" in message ||
+            "image_safety" in message ||
+            "image_prohibited_content" in message ||
+            ("image_generation" in message && (
+                "failed" in message || "error" in message || "rejected" in message ||
+                    "invalid" in message || "unsupported" in message
+                )) ||
+            ("complexity" in message && (
+                "invalid" in message || "unsupported" in message || "param" in message ||
+                    "400" in message || "image" in message
+                ))
+    }
+}

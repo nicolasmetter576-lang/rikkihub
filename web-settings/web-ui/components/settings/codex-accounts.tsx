@@ -7,12 +7,23 @@ import { Switch } from "~/components/ui/switch";
 import api from "~/services/api";
 
 type WindowReading = { usedPercent: number; windowMinutes?: number; resetsAt?: number };
-type Account = {
+export type CodexCapability = {
+  slug: string;
+  fast?: boolean;
+  image?: boolean;
+  audio?: boolean;
+  original?: boolean;
+  useResponsesLite?: boolean | null;
+  context?: number;
+  maxContext?: number;
+};
+export type CodexAccountView = {
   key: string;
   label: string;
   enabled: boolean;
   available: boolean;
-  models: { slug: string; fast?: boolean; audio?: boolean; original?: boolean; context?: number; maxContext?: number }[];
+  freePlan?: boolean | null;
+  models: CodexCapability[];
   catalogAt: number;
   stale: boolean;
   status: string;
@@ -20,7 +31,7 @@ type Account = {
 };
 type Login = { phase: string; attempt: string; identity?: string; target?: string; userCode?: string };
 type Accounts = {
-  accounts?: Account[];
+  accounts?: CodexAccountView[];
   login?: Login;
   version: string;
   checked: string;
@@ -109,10 +120,15 @@ export function CodexAccounts() {
           </Button>}
         </div>
       )}
-      {accounts.map(({ key, label, status, enabled, usage, stale, catalogAt }) => (
+      {accounts.map(({ key, label, status, enabled, freePlan, usage, stale, catalogAt }) => (
         <div key={key} className="grid gap-2 p-3">
           <div className="flex flex-wrap items-center gap-2">
             <strong className="break-all">{label}</strong>
+            {freePlan === true && (
+              <span className="rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                {t("codex.freePlan")}
+              </span>
+            )}
             <span className="text-muted-foreground">{t(`codex.${status}`)}</span>
             {stale && <span>{t("codex.pending")} {catalogAt ? formatEpochMillis(catalogAt, i18n.language) : ""}</span>}
             <Switch className="ml-auto" checked={enabled} disabled={action.isPending} aria-label={label}

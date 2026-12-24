@@ -25,6 +25,7 @@ data class MemoryMigrationConflict(
     val targetBytes: Int,
     val mergedBytes: Int,
     val mergeExceedsLimit: Boolean,
+    val mergeChanges: Boolean,
 )
 
 data class MemoryMigrationPreview(
@@ -159,18 +160,16 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
                 target.version == source.version -> identicalPaths += source.path
                 else -> {
                     val outcome = mergeMemoryFiles(target, source)
-                    if (!outcome.changed) {
-                        identicalPaths += source.path
-                    } else {
-                        conflicts += MemoryMigrationConflict(
-                            path = source.path,
-                            title = target.title,
-                            sourceBytes = source.content.toByteArray().size,
-                            targetBytes = target.content.toByteArray().size,
-                            mergedBytes = outcome.bytes,
-                            mergeExceedsLimit = outcome.exceedsLimit,
-                        )
-                    }
+                    // 合并可能没有增量，但覆盖仍会丢掉目标独有的内容。
+                    conflicts += MemoryMigrationConflict(
+                        path = source.path,
+                        title = target.title,
+                        sourceBytes = source.content.toByteArray().size,
+                        targetBytes = target.content.toByteArray().size,
+                        mergedBytes = outcome.bytes,
+                        mergeExceedsLimit = outcome.exceedsLimit,
+                        mergeChanges = outcome.changed,
+                    )
                 }
             }
         }

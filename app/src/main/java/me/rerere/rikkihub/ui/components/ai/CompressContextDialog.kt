@@ -97,6 +97,7 @@ fun CompressContextDialog(
     val hasCheckpoint = remember(conversation.messageNodes) { hasContextCheckpoint(conversation.messageNodes) }
     var additionalPrompt by remember { mutableStateOf("") }
     var debouncedPrompt by remember { mutableStateOf(additionalPrompt) }
+    val promptTooLong = additionalPrompt.length > CompressRequest.MAX_ADDITIONAL_PROMPT
     LaunchedEffect(additionalPrompt) {
         if (additionalPrompt.isEmpty()) {
             debouncedPrompt = ""
@@ -219,7 +220,11 @@ fun CompressContextDialog(
 
                 OutlinedTextField(
                     value = additionalPrompt,
-                    onValueChange = { additionalPrompt = it.take(CompressRequest.MAX_ADDITIONAL_PROMPT) },
+                    onValueChange = { additionalPrompt = it },
+                    isError = promptTooLong,
+                    supportingText = if (promptTooLong) {
+                        { Text(stringResource(R.string.zaizao_error_requirement_too_long, CompressRequest.MAX_ADDITIONAL_PROMPT)) }
+                    } else null,
                     label = { Text(stringResource(R.string.chat_page_compress_additional_prompt)) },
                     placeholder = { Text(stringResource(R.string.chat_page_compress_additional_prompt_hint)) },
                     modifier = Modifier.fillMaxWidth(),
@@ -347,7 +352,7 @@ fun CompressContextDialog(
                         )
                         onDismiss()
                     },
-                    enabled = nothingToCompress == null,
+                    enabled = nothingToCompress == null && !promptTooLong,
                     modifier = Modifier.testTag("compress_confirm"),
                 ) {
                     Text(stringResource(R.string.confirm))
@@ -650,11 +655,18 @@ private fun CarryOriginalsSection(
 @Composable
 private fun EditCarriedOriginalDialog(
     item: CarriedOriginalItem,
-    onSave: (userText: String, replyText: String?) -> Unit,
+    onSave: (userText: String?, replyText: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var userText by remember(item) { mutableStateOf(item.userText) }
     var replyText by remember(item) { mutableStateOf(item.replyText.orEmpty()) }
+    // 原文本身可能超过编辑上限：没改过的一侧交回 null，沿用原文。
+    val userEdit = userText.takeIf { it != item.userText || it.length <= CarriedOriginalEdit.MAX_EDIT_LENGTH }
+    val replyEdit = replyText.takeIf {
+        item.replyText != null && (it != item.replyText || it.length <= CarriedOriginalEdit.MAX_EDIT_LENGTH)
+    }
+    val userTooLong = (userEdit?.length ?: 0) > CarriedOriginalEdit.MAX_EDIT_LENGTH
+    val replyTooLong = (replyEdit?.length ?: 0) > CarriedOriginalEdit.MAX_EDIT_LENGTH
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.chat_page_compress_carry_edit_title)) },
@@ -670,7 +682,11 @@ private fun EditCarriedOriginalDialog(
                 )
                 OutlinedTextField(
                     value = userText,
-                    onValueChange = { userText = it.take(CarriedOriginalEdit.MAX_EDIT_LENGTH) },
+                    onValueChange = { userText = it },
+                    isError = userTooLong,
+                    supportingText = if (userTooLong) {
+                        { Text(stringResource(R.string.settings_text_too_long, userText.length, CarriedOriginalEdit.MAX_EDIT_LENGTH)) }
+                    } else null,
                     label = { Text(stringResource(R.string.chat_page_compress_carry_user_label)) },
                     minLines = 3,
                     maxLines = 8,
@@ -679,7 +695,11 @@ private fun EditCarriedOriginalDialog(
                 if (item.replyText != null) {
                     OutlinedTextField(
                         value = replyText,
-                        onValueChange = { replyText = it.take(CarriedOriginalEdit.MAX_EDIT_LENGTH) },
+                        onValueChange = { replyText = it },
+                        isError = replyTooLong,
+                        supportingText = if (replyTooLong) {
+                            { Text(stringResource(R.string.settings_text_too_long, replyText.length, CarriedOriginalEdit.MAX_EDIT_LENGTH)) }
+                        } else null,
                         label = { Text(stringResource(R.string.chat_page_compress_carry_reply_label)) },
                         minLines = 2,
                         maxLines = 8,
@@ -690,8 +710,8 @@ private fun EditCarriedOriginalDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(userText, if (item.replyText != null) replyText else null) },
-                enabled = userText.isNotBlank(),
+                onClick = { onSave(userEdit, replyEdit) },
+                enabled = userText.isNotBlank() && !userTooLong && !replyTooLong,
                 modifier = Modifier.testTag("compress_carry_edit_save"),
             ) { Text(stringResource(R.string.confirm)) }
         },

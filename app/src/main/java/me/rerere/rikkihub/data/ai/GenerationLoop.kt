@@ -27,6 +27,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -78,6 +79,9 @@ import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.ai.provider.defaultTextSessionId
 import me.rerere.ai.provider.providers.google.StreamedArgumentsFallbackException
+import me.rerere.ai.provider.providers.openai.CodexExplicitFailureException
+import me.rerere.ai.provider.providers.openai.CodexExplicitFailureKind
+import me.rerere.ai.provider.providers.openai.IMAGE_GENERATION_FAILED_FINISH_REASON as AI_IMAGE_GENERATION_FAILED_FINISH_REASON
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.util.CredentialSwitchObserver
 import me.rerere.ai.util.isContextLengthError
@@ -87,6 +91,7 @@ import me.rerere.rikkihub.service.ContextRun
 import me.rerere.rikkihub.service.ReplyAttempt
 import me.rerere.rikkihub.service.inspectionText
 import me.rerere.rikkihub.service.prepareChunkingInputs
+import me.rerere.ai.ui.IMAGE_STAGE_PENDING
 import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.classifyProviderFinishReason
@@ -97,7 +102,11 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.ai.ui.handleTextGenerationResult
+import me.rerere.ai.ui.imageStageMetadata
+import me.rerere.ai.ui.isTemporaryImagePreview
 import me.rerere.ai.ui.limitContext
+import me.rerere.ai.ui.withoutImageStageMetadata
+import me.rerere.ai.ui.withoutTemporaryImagePreviews
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkihub.data.ai.transformers.MessageTransformer
@@ -224,15 +233,18 @@ internal data class RateLimitRetryPolicy(
 
 internal data class RateLimitedStatus(val statusCode: Int, val retryAfterMillis: Long?)
 
-/** 沿 cause 链找 HTTP 429/503（[HttpException] 或 Devin 的 [DevinApiException]）。 */
-internal fun rateLimitedStatus(error: Throwable): RateLimitedStatus? =
-    generateSequence(error) { it.cause }.take(8).firstNotNullOfOrNull { cause ->
+/** 沿 cause 链找 HTTP 429/503（[HttpException] 或 Devin 的 [DevinApiException]）；命中不可重试标记直接返回 null。 */
+internal fun rateLimitedStatus(error: Throwable): RateLimitedStatus? {
+    val chain = generateSequence(error) { it.cause }.take(8).toList()
+    if (chain.any { it is CodexProvider.NonRetryableException }) return null
+    return chain.firstNotNullOfOrNull { cause ->
         when (cause) {
             is me.rerere.ai.util.HttpException -> cause.statusCode?.let { RateLimitedStatus(it, cause.retryAfterMillis) }
             is me.rerere.ai.provider.providers.devin.DevinApiException -> RateLimitedStatus(cause.statusCode, null)
             else -> null
         }
     }?.takeIf { it.statusCode == 429 || it.statusCode == 503 }
+}
 
 internal fun requestPromptSection(
     assistant: Assistant,
@@ -266,6 +278,17 @@ private const val TOOL_OUTPUT_TTL_MILLIS = 7L * 24 * 60 * 60 * 1000
 private const val MAX_STALE_SNAPSHOT_REBUILDS = 3
 
 private class StreamChunkHandlingException(cause: Throwable) : RuntimeException(cause)
+
+internal class ImageGenerationFailedException(
+    message: String = "Image generation failed",
+    kind: CodexExplicitFailureKind = CodexExplicitFailureKind.IMAGE_GENERATION_FAILED,
+    cause: Throwable? = null,
+) : CodexExplicitFailureException(
+    kind = kind,
+    message = message,
+    errorCode = "image_generation_failed",
+    cause = cause,
+)
 
 /**
  * 一次待处理工具调用在其宿主消息里的确定位置。
@@ -493,27 +516,54 @@ class GenerationLoop(
     private val providerManager: ProviderManager,
     private val json: Json,
     private val usageRecorder: UsageRecorder? = null,
+    private val persistGeneratedImage: (suspend (UIMessagePart.Image) -> Result<UIMessagePart.Image>)? = null,
 ) {
     // The collector may already be cancelled when an in-flight tool returns.
     internal class CompletedTools {
         private val completed = mutableMapOf<Pair<Uuid, Int>, UIMessagePart.Tool>()
 
-        @Synchronized
-        fun record(messageId: Uuid, index: Int, tool: UIMessagePart.Tool) {
-            if (tool.finishedAt != null && tool.isExecuted) completed[messageId to index] = tool
+        @Volatile
+        var anyToolExecuted: Boolean = false
+            private set
+
+        fun markToolExecutionStarted() {
+            anyToolExecuted = true
         }
 
         @Synchronized
-        fun merge(frozen: UIMessage): UIMessage {
-            if (completed.isEmpty()) return frozen
-            return frozen.copy(parts = frozen.parts.mapIndexed { index, part ->
-                if (part !is UIMessagePart.Tool || part.isExecuted || part.isPending) return@mapIndexed part
-                val result = completed[frozen.id to index] ?: return@mapIndexed part
-                if (part.toolCallId != result.toolCallId || part.toolName != result.toolName ||
-                    part.input != result.input || part.approvalState != result.approvalState ||
-                    part.startedAt != null && part.startedAt != result.startedAt
-                ) part else result.mergeToolResult(part.metadata)
-            })
+        fun record(messageId: Uuid, index: Int, tool: UIMessagePart.Tool) {
+            if (tool.finishedAt != null && tool.isExecuted) {
+                anyToolExecuted = true
+                completed[messageId to index] = tool
+            }
+        }
+
+        @Synchronized
+        fun merge(
+            frozen: UIMessage,
+            originalPartIndexes: List<Int>? = frozen.partSourceIndexes,
+        ): UIMessage {
+            val mappedIndexes = originalPartIndexes?.takeIf { it.size == frozen.parts.size }
+            if (completed.isEmpty()) {
+                return if (frozen.partSourceIndexes != null) frozen.copy(partSourceIndexes = null) else frozen
+            }
+            return frozen.copy(
+                parts = frozen.parts.mapIndexed { index, part ->
+                    if (part !is UIMessagePart.Tool || part.isExecuted || part.isPending) return@mapIndexed part
+                    val originalIndex = mappedIndexes?.get(index) ?: index
+                    val result = completed[frozen.id to originalIndex] ?: return@mapIndexed part
+                    if (part.toolCallId != result.toolCallId ||
+                        part.toolName != result.toolName ||
+                        part.input != result.input ||
+                        part.approvalState != result.approvalState ||
+                        (part.startedAt != null && part.startedAt != result.startedAt)
+                    ) {
+                        return@mapIndexed part
+                    }
+                    result.mergeToolResult(part.metadata)
+                },
+                partSourceIndexes = null,
+            )
         }
     }
 
@@ -725,6 +775,7 @@ class GenerationLoop(
         archiveConversationId: Uuid? = if (usageTag == null) conversationId else usageTag.conversationId,
         completedTools: CompletedTools? = null,
         refineLocal: (suspend (UIMessage, Int, suspend () -> Unit) -> UIMessage)? = null,
+        onCancelledRetainedReply: ((List<UIMessage>) -> Unit)? = null,
     ): Flow<GenerationChunk> = channelFlowDeliveringFailure {
         // channelFlow 而非 flow{}：工具执行经 gate 会切到带 WorkspaceOpElement 的
         // SupervisorJob 上下文，flow{} 的 SafeCollector 对外来 emit 做严格 context
@@ -1099,8 +1150,10 @@ class GenerationLoop(
                     requestObserver = requestObserver,
                     onPreserveInterruptedAttempt = { updated, attemptSnapshot ->
                         if (continuing != null) return@generateInternal false
-                        val settled = updated.last()
+                        val sanitizedLast = updated.last().withoutTemporaryImagePreviews()
+                        val settled = sanitizedLast
                             .settleInterruptedAttempt(newPartsFrom, attemptSnapshot.pseudoIoFor(model), json, attemptSnapshot.texts)
+                            ?.withoutTemporaryImagePreviews()
                             ?: return@generateInternal false
                         val transformed = updated.replaceLast(settled).withTransformedStep(newPartsFrom) {
                             it.transforms(
@@ -1120,13 +1173,37 @@ class GenerationLoop(
                             )
                         }
                         val finalized = transformed.replaceLast(
-                            transformed.last().finishReasoning().copy(
+                            transformed.last().withoutTemporaryImagePreviews().finishReasoning().copy(
                                 finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
                             )
                         )
                         messages = finalized
                         send(GenerationChunk.Messages(finalized))
                         true
+                    },
+                    onCancelledRetainedAttempt = { retained, attemptSnapshot ->
+                        if (continuing != null) return@generateInternal
+                        val cleaned = retained.replaceLast(retained.last().withoutTemporaryImagePreviews(trackPartIndexes = true))
+                        val shown = attemptSnapshot.pseudoIoFor(model)?.let { names ->
+                            cleaned.replaceLast(PseudoIo.preview(cleaned.last(), newPartsFrom, names))
+                        } ?: cleaned
+                        val transformed = shown.withTransformedStep(newPartsFrom) {
+                            it.visualTransforms(
+                                transformers = outputTransformers,
+                                context = context,
+                                model = model,
+                                assistant = assistant,
+                                settings = settings,
+                                turn = turn,
+                                visualPass = VisualPass.SETTLED_PREVIEW,
+                            )
+                        }.let { list -> list.replaceLast(list.last().withoutTemporaryImagePreviews(trackPartIndexes = true)) }
+                        messages = transformed
+                        onCancelledRetainedReply?.invoke(transformed)
+                        notifyObserver(eventsObserver, GenerationChunk.Messages(transformed))
+                        if (!isClosedForSend) {
+                            runCatching { send(GenerationChunk.Messages(transformed)) }
+                        }
                     },
                 )
                 val stepOutcome = if (continuing == null) received else {
@@ -1154,27 +1231,17 @@ class GenerationLoop(
                 val issuedSnapshot = stepOutcome.toolSnapshot ?: fixedSnapshot
                 lastIssuedSnapshot = issuedSnapshot
                 val script = currentCoroutineContext()[TavernGeneration]
-                val receivedReply = stepOutcome.messages.last()
-                script?.reportResponse(receivedReply, stepOutcome.usage, stepOutcome.finishReason)
-                val scriptedReply = script?.handleFunctions(receivedReply, newPartsFrom) ?: receivedReply
-                val settled = scriptedReply.withStepStartMarked(newPartsFrom).let { last ->
-                    // An incomplete argument batch is a draft, not a request for another tool round.
-                    val incomplete = classifyProviderFinishReason(stepOutcome.finishReason) == MessageStopReason.MAX_TOKENS &&
-                        last.parts.drop(newPartsFrom).any {
-                            it is UIMessagePart.Tool && !it.isExecuted &&
-                                (it.input.isBlank() || runCatching { json.parseToJsonElement(it.input) }.isFailure)
-                        }
-                    if (incomplete) {
-                        val retained = last.parts.mapIndexed { index, part ->
-                            if (index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted) part
-                            else part.copy(output = unavailableToolParts(
-                                json, "OUTPUT_LIMIT_DRAFT", part.toolName, issuedSnapshot.texts,
-                            ))
-                        }
-                        PseudoIo.Settled(last.copy(parts = retained), retry = false)
-                    } else issuedSnapshot.pseudoIoFor(model)?.let { PseudoIo.settle(last, newPartsFrom, it) }
-                        ?: PseudoIo.Settled(last, retry = false)
-                }
+                val isImagePartialFailure = stepOutcome.finishReason == AI_IMAGE_GENERATION_FAILED_FINISH_REASON
+                val settled = settleReceivedStep(
+                    receivedReply = stepOutcome.messages.last(),
+                    newPartsFrom = newPartsFrom,
+                    finishReason = stepOutcome.finishReason,
+                    pseudoIo = issuedSnapshot.pseudoIoFor(model),
+                    json = json,
+                    texts = issuedSnapshot.texts,
+                    reportResponse = { reply -> script?.reportResponse(reply, stepOutcome.usage, stepOutcome.finishReason) },
+                    handleScriptFunctions = { reply -> script?.handleFunctions(reply, newPartsFrom) ?: reply },
+                )
                 messages = stepOutcome.messages.replaceLast(settled.message).withTransformedStep(newPartsFrom) {
                     it.transforms(
                         transformers = outputTransformers,
@@ -1208,28 +1275,32 @@ class GenerationLoop(
                     messages = messages.replaceLast(reply.copy(parts = original.dropLast(1) + previous.copy(text = previous.text + extra)))
                 }
                 messages = messages.replaceLast(
-                    messages.last().copy(
+                    messages.last().withoutTemporaryImagePreviews().copy(
                         finishedAt = Clock.System.now()
-                            .toLocalDateTime(TimeZone.currentSystemDefault())
+                            .toLocalDateTime(TimeZone.currentSystemDefault()),
+                        stopReason = if (isImagePartialFailure) MessageStopReason.INCOMPLETE else messages.last().stopReason,
+                        partSourceIndexes = null,
                     )
                 )
                 // 拼接参数（{A}{B}）拆回独立调用：须在审批判定前，让每个调用按
                 // 自己的参数审批/执行/回写。诊断日志只记身份与计数，不记参数正文。
                 // 名字不在本轮表里的调用不拆（执行端只会报 not found）。
-                val (splitLast, toolCallSplits) = messages.last()
-                    .splitConcatenatedToolCalls(json, issuedSnapshot.bindings.keys)
-                if (toolCallSplits.isNotEmpty()) {
-                    toolCallSplits.forEach { split ->
-                        Log.w(
-                            TAG,
-                            "generateText: split concatenated tool arguments " +
-                                "(tool=${split.toolName}, callId=${split.toolCallId}, " +
-                                "segments=${split.segments}, " +
-                                "duplicatesDropped=${split.duplicatesDropped}, " +
-                                "provider=${provider::class.simpleName}, model=${model.modelId})",
-                        )
+                if (!isImagePartialFailure) {
+                    val (splitLast, toolCallSplits) = messages.last()
+                        .splitConcatenatedToolCalls(json, issuedSnapshot.bindings.keys)
+                    if (toolCallSplits.isNotEmpty()) {
+                        toolCallSplits.forEach { split ->
+                            Log.w(
+                                TAG,
+                                "generateText: split concatenated tool arguments " +
+                                    "(tool=${split.toolName}, callId=${split.toolCallId}, " +
+                                    "segments=${split.segments}, " +
+                                    "duplicatesDropped=${split.duplicatesDropped}, " +
+                                    "provider=${provider::class.simpleName}, model=${model.modelId})",
+                            )
+                        }
+                        messages = messages.dropLast(1) + splitLast
                     }
-                    messages = messages.dropLast(1) + splitLast
                 }
                 // Provider metadata is untrusted. Mint grants only for this successful
                 // request, after splitting so even empty or duplicate call ids stay distinct.
@@ -1281,10 +1352,14 @@ class GenerationLoop(
                 // 的旧调用) 不参与: 回写一律经 ref 定位, 不会污染历史输出。
                 // 注意消息下标在生成后重新取: generateInternal 会把新的 assistant
                 // 消息追加到列表末尾。
-                val toolCallRefs = messages.last().parts.mapIndexedNotNull { index, part ->
-                    if (part is UIMessagePart.Tool && !part.isExecuted) {
-                        ToolPartRef(messages.lastIndex, index, part)
-                    } else null
+                val toolCallRefs = if (isImagePartialFailure) {
+                    emptyList()
+                } else {
+                    messages.last().parts.mapIndexedNotNull { index, part ->
+                        if (part is UIMessagePart.Tool && !part.isExecuted) {
+                            ToolPartRef(messages.lastIndex, index, part)
+                        } else null
+                    }
                 }
                 if (!stepOutcome.conversationTitle.isNullOrBlank()) {
                     titleStillNeeded = false
@@ -1312,7 +1387,7 @@ class GenerationLoop(
                 if (toolCallRefs.isEmpty()) {
                     // 伪工具读写给模型回了提示或报错：让它看到后再答一次
                     if (settled.retry) continue
-                    if (autoContinue && stepIndex + 1 < maxSteps && work?.waiting != true &&
+                    if (!isImagePartialFailure && autoContinue && stepIndex + 1 < maxSteps && work?.waiting != true &&
                         assistant.customBodies.isEmpty() && model.customBodies.isEmpty() &&
                         messages.last().parts.all { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
                     ) {
@@ -1596,6 +1671,9 @@ class GenerationLoop(
                         }
                         if (!command && provider is ProviderSetting.Codex && persistToolCheckpoint != null) {
                             messagesLock.withLock { persistToolCheckpoint(messages) }
+                            completedTools?.markToolExecutionStarted()
+                        }
+                        if (provider is ProviderSetting.Codex) {
                             currentCoroutineContext()[CodexTask]?.executedTool = true
                         }
                         val stable = toolDef.workspaceIdentity?.stableId ?:
@@ -2241,6 +2319,7 @@ class GenerationLoop(
         requestConversationTitle: Boolean = false,
         requestObserver: ProviderRequestObserver? = null,
         onPreserveInterruptedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Boolean = { _, _ -> false },
+        onCancelledRetainedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Unit = { _, _ -> },
     ): GenerationStepOutcome {
 
         var messages: List<UIMessage> = messages
@@ -2335,8 +2414,10 @@ class GenerationLoop(
         var stepConversationTitle: String? = null
         // 本次 step 成功 attempt 使用的工具快照（签发绑定/审批判定的冻结表）。
         var stepSnapshot: ChatToolSnapshot? = null
+        val useStreamTransport = stream || provider is ProviderSetting.Codex
+        val publishPreview = stream
         try {
-            if (stream) {
+            if (useStreamTransport) {
                 // 每次重试都从本次模型调用开始前的消息快照重新合并，避免将重试响应
                 // 追加到已经展示的半截回复后面。预先创建助手消息可让所有尝试复用同一 ID，
                 // ChatService 因而会覆盖当前分支，而不是创建新的候选消息。
@@ -2368,7 +2449,11 @@ class GenerationLoop(
                     history,
                     last().withStepStats(
                         stepBase = stepBase,
-                        stepTimeMillis = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
+                        stepTimeMillis = if (publishPreview) {
+                            firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L
+                        } else {
+                            requestMillis ?: firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L
+                        },
                         hasCompleteUsage = hasCompleteUsage,
                         stepFinished = requestMillis != null,
                     ).withRequestTiming(stepBase, requestMillis).withModelSnapshot(model).withCliInput()
@@ -2413,9 +2498,12 @@ class GenerationLoop(
                     var trailingFlushJob: Job? = null
                     var settleJob: Job? = null
                     var handlingError: Throwable? = null
+                    var stepImageFailureCount = 0
+                    var lastImageFailure: Throwable? = null
+                    val seenImageSlots = mutableSetOf<String>()
 
                     suspend fun flushPreviewLocked() {
-                        if (!dirty) return
+                        if (!publishPreview || !dirty) return
                         attemptMessages = streamChunkHandler.snapshot()
                         lastFlushMark = generationTimeSource.markNow()
                         val published = attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
@@ -2457,6 +2545,91 @@ class GenerationLoop(
                                 messages = internalMessages,
                                 params = params
                             ).collect { chunk ->
+                                if (chunk is StreamChunk.ImageSnapshot && !chunk.isTemporaryPreview && persistGeneratedImage != null) {
+                                    val candidate = try {
+                                        flushMutex.withLock {
+                                            handlingError?.let { throw it }
+                                            if (firstChunk == null) firstChunk = generationTimeSource.markNow()
+                                            if (retryCount > 0 || rateLimitRetries > 0 || credentialSwitched) {
+                                                processingStatus.value = null
+                                                credentialSwitched = false
+                                            }
+                                            if (chunk.id !in seenImageSlots) {
+                                                streamChunkHandler.ingest(
+                                                    attemptMessages,
+                                                    StreamChunk.ImageStart(
+                                                        id = chunk.id,
+                                                        mimeType = chunk.mimeType?.takeIf { it.isNotBlank() } ?: "image/png",
+                                                        metadata = imageStageMetadata(IMAGE_STAGE_PENDING),
+                                                    ),
+                                                )
+                                                seenImageSlots += chunk.id
+                                                hasIngested = true
+                                            }
+                                            val url = if (chunk.data.startsWith("data:")) {
+                                                chunk.data
+                                            } else {
+                                                val mime = chunk.mimeType?.takeIf { it.isNotBlank() } ?: "image/png"
+                                                "data:$mime;base64,${chunk.data}"
+                                            }
+                                            UIMessagePart.Image(
+                                                url = url,
+                                                metadata = chunk.metadata.withoutImageStageMetadata(),
+                                            )
+                                        }
+                                    } catch (error: CancellationException) {
+                                        throw error
+                                    } catch (error: Throwable) {
+                                        throw StreamChunkHandlingException(error)
+                                    }
+
+                                    // 单图解码校验与写盘在 flushMutex 之外的 Dispatchers.IO 执行；
+                                    // 失败绝不抛 StreamChunkHandlingException 杀流吞尾。
+                                    val persistedResult = try {
+                                        withContext(Dispatchers.IO) {
+                                            persistGeneratedImage.invoke(candidate)
+                                        }
+                                    } catch (error: CancellationException) {
+                                        throw error
+                                    } catch (error: Throwable) {
+                                        Result.failure(error)
+                                    }
+
+                                    try {
+                                        flushMutex.withLock {
+                                            handlingError?.let { throw it }
+                                            val persistedPart = persistedResult.getOrNull()
+                                                ?.takeIf { it.url.isNotBlank() && !it.url.startsWith("data:") }
+                                            if (persistedPart != null && streamChunkHandler.replaceImagePart(chunk.id, persistedPart)) {
+                                                hasIngested = true
+                                                dirty = true
+                                            } else {
+                                                stepImageFailureCount++
+                                                lastImageFailure = persistedResult.exceptionOrNull()
+                                                    ?: IllegalStateException("Failed to persist generated image")
+                                                Log.w(
+                                                    TAG,
+                                                    "generateInternal: image persistence failed for slot=${chunk.id} " +
+                                                        "(${lastImageFailure?.javaClass?.simpleName})",
+                                                )
+                                                streamChunkHandler.removeImagePart(chunk.id)
+                                                seenImageSlots.remove(chunk.id)
+                                                hasIngested = true
+                                                dirty = true
+                                            }
+                                            if (publishPreview) {
+                                                trailingFlushJob?.cancel()
+                                                trailingFlushJob = null
+                                                flushPreviewLocked()
+                                            }
+                                        }
+                                    } catch (error: CancellationException) {
+                                        throw error
+                                    } catch (error: Throwable) {
+                                        throw StreamChunkHandlingException(error)
+                                    }
+                                    return@collect
+                                }
                                 try {
                                     flushMutex.withLock {
                                         handlingError?.let { throw it }
@@ -2465,9 +2638,44 @@ class GenerationLoop(
                                             processingStatus.value = null
                                             credentialSwitched = false
                                         }
-                                        if (chunk is StreamChunk.Finish) {
-                                            attemptFinishReason = chunk.finishReason
-                                            attemptConversationTitle = chunk.conversationTitle
+                                        when (chunk) {
+                                            is StreamChunk.Reset -> {
+                                                seenImageSlots.clear()
+                                                stepImageFailureCount = 0
+                                                lastImageFailure = null
+                                            }
+                                            is StreamChunk.ImageStart -> seenImageSlots += chunk.id
+                                            is StreamChunk.ImageDelta -> seenImageSlots += chunk.id
+                                            is StreamChunk.ImageSnapshot -> seenImageSlots += chunk.id
+                                            is StreamChunk.Finish -> {
+                                                attemptFinishReason = chunk.finishReason
+                                                attemptConversationTitle = chunk.conversationTitle
+                                            }
+                                            else -> Unit
+                                        }
+                                        // 单图保存失败或上游生图失败且本步无任何有效交付内容时，
+                                        // 禁止在终帧写入 finishedAt 或发布空消息快照，直接交由流结束后的失败收口抛 ImageGenerationFailedException。
+                                        val suppressEmptyFailedFinish = chunk is StreamChunk.Finish &&
+                                            (stepImageFailureCount > 0 || chunk.finishReason == AI_IMAGE_GENERATION_FAILED_FINISH_REASON) &&
+                                            if (!hasIngested) {
+                                                true
+                                            } else {
+                                                val snap = streamChunkHandler.snapshot()
+                                                attemptMessages = snap
+                                                !snap.last()
+                                                    .withoutTemporaryImagePreviews()
+                                                    .hasDeliveredStepOutput(
+                                                        newPartsFrom = stepBase?.parts?.size ?: 0,
+                                                        requirePersistedImages = persistGeneratedImage != null,
+                                                    )
+                                            }
+                                        if (suppressEmptyFailedFinish) {
+                                            trailingFlushJob?.cancel()
+                                            trailingFlushJob = null
+                                            settleJob?.cancel()
+                                            settleJob = null
+                                            dirty = false
+                                            return@withLock
                                         }
                                         streamChunkHandler.ingest(attemptMessages, chunk)
                                         val isVisibleDelta = chunk.hasNonEmptyDelta()
@@ -2476,29 +2684,31 @@ class GenerationLoop(
                                         hasIngested = true
                                         dirty = true
 
-                                        val shouldFlushNow = lastFlushMark == null ||
-                                            (!hasFlushedVisibleDelta && isVisibleDelta) ||
-                                            chunk.isImmediatePreviewBarrier() ||
-                                            lastFlushMark!!.elapsedNow().inWholeMilliseconds >= STREAM_PREVIEW_COALESCE_MS
+                                        if (publishPreview) {
+                                            val shouldFlushNow = lastFlushMark == null ||
+                                                (!hasFlushedVisibleDelta && isVisibleDelta) ||
+                                                chunk.isImmediatePreviewBarrier() ||
+                                                lastFlushMark!!.elapsedNow().inWholeMilliseconds >= STREAM_PREVIEW_COALESCE_MS
 
-                                        if (shouldFlushNow) {
-                                            trailingFlushJob?.cancel()
-                                            trailingFlushJob = null
-                                            if (isVisibleDelta) hasFlushedVisibleDelta = true
-                                            flushPreviewLocked()
-                                        } else if (trailingFlushJob?.isActive != true) {
-                                            val elapsedMs = lastFlushMark!!.elapsedNow().inWholeMilliseconds
-                                            val waitMs = (STREAM_PREVIEW_COALESCE_MS - elapsedMs).coerceAtLeast(1L)
-                                            trailingFlushJob = previewScope.launch {
-                                                delay(waitMs)
-                                                flushMutex.withLock {
-                                                    if (!dirty || handlingError != null) return@withLock
-                                                    try {
-                                                        flushPreviewLocked()
-                                                    } catch (cancel: CancellationException) {
-                                                        throw cancel
-                                                    } catch (err: Throwable) {
-                                                        handlingError = err
+                                            if (shouldFlushNow) {
+                                                trailingFlushJob?.cancel()
+                                                trailingFlushJob = null
+                                                if (isVisibleDelta) hasFlushedVisibleDelta = true
+                                                flushPreviewLocked()
+                                            } else if (trailingFlushJob?.isActive != true) {
+                                                val elapsedMs = lastFlushMark!!.elapsedNow().inWholeMilliseconds
+                                                val waitMs = (STREAM_PREVIEW_COALESCE_MS - elapsedMs).coerceAtLeast(1L)
+                                                trailingFlushJob = previewScope.launch {
+                                                    delay(waitMs)
+                                                    flushMutex.withLock {
+                                                        if (!dirty || handlingError != null) return@withLock
+                                                        try {
+                                                            flushPreviewLocked()
+                                                        } catch (cancel: CancellationException) {
+                                                            throw cancel
+                                                        } catch (err: Throwable) {
+                                                            handlingError = err
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2522,6 +2732,34 @@ class GenerationLoop(
                             }
                             dirty = false
                         }
+                        attemptMessages = attemptMessages.replaceLast(
+                            attemptMessages.last().withoutTemporaryImagePreviews()
+                        )
+                        val imageFailed = stepImageFailureCount > 0 ||
+                            attemptFinishReason == AI_IMAGE_GENERATION_FAILED_FINISH_REASON
+                        if (imageFailed) {
+                            val hasDeliveredOutput = hasIngested && attemptMessages.last().hasDeliveredStepOutput(
+                                newPartsFrom = stepBase?.parts?.size ?: 0,
+                                requirePersistedImages = persistGeneratedImage != null,
+                            )
+                            if (!hasDeliveredOutput) {
+                                val storageFailure = lastImageFailure is IOException
+                                throw ImageGenerationFailedException(
+                                    message = if (storageFailure) {
+                                        "Failed to save generated image"
+                                    } else {
+                                        "Image generation failed"
+                                    },
+                                    kind = if (storageFailure) {
+                                        CodexExplicitFailureKind.LOCAL_STORAGE_FAILED
+                                    } else {
+                                        CodexExplicitFailureKind.IMAGE_GENERATION_FAILED
+                                    },
+                                    cause = lastImageFailure,
+                                )
+                            }
+                            attemptFinishReason = AI_IMAGE_GENERATION_FAILED_FINISH_REASON
+                        }
                         if (agy?.attempted != true && attemptFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
                             malformedToolCallRetries++
                             transientMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
@@ -2538,9 +2776,39 @@ class GenerationLoop(
                         stepSnapshot = attemptSnapshot
                         break
                     } catch (error: Throwable) {
+                        if (error is CancellationException) {
+                            withContext(NonCancellable) {
+                                previewScopeJob.cancel()
+                                previewScopeJob.join()
+                                if (!publishPreview && hasIngested) {
+                                    val retained = flushMutex.withLock {
+                                        val snap = streamChunkHandler.snapshot()
+                                        val cleaned = snap.last().withoutTemporaryImagePreviews()
+                                        if (cleaned.hasRetainableStepContent(
+                                                newPartsFrom = stepBase?.parts?.size ?: 0,
+                                                requirePersistedImages = persistGeneratedImage != null,
+                                            )
+                                        ) {
+                                            snap.replaceLast(cleaned.finishReasoning())
+                                                .withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
+                                        } else null
+                                    }
+                                    if (retained != null) {
+                                        try {
+                                            onCancelledRetainedAttempt(retained, attemptSnapshot)
+                                        } catch (publishError: Throwable) {
+                                            Log.w(TAG, "generateInternal: publishing cancelled retained snapshot failed", publishError)
+                                        }
+                                    }
+                                }
+                            }
+                            throw error
+                        }
                         previewScopeJob.cancel()
-                        if (error is CancellationException) throw error
                         previewScopeJob.join()
+                        if (error is ImageGenerationFailedException) {
+                            throw error
+                        }
                         val effectiveError = if (error !is StreamChunkHandlingException && handlingError != null) {
                             StreamChunkHandlingException(handlingError!!)
                         } else {
@@ -2595,14 +2863,24 @@ class GenerationLoop(
                             disableStreamedToolArgumentsForStep = true
                         }
                         val interrupted = if (hasIngested) {
-                            streamChunkHandler.snapshot().withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
+                            streamChunkHandler.snapshot()
+                                .let { snap -> snap.replaceLast(snap.last().withoutTemporaryImagePreviews()) }
+                                .withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
                         } else null
-                        if (interrupted != null) {
+                        val shouldPublishInterrupted = interrupted != null && if (publishPreview) {
+                            interrupted.last().parts.isNotEmpty() || stepBase != null
+                        } else {
+                            interrupted.last().hasRetainableStepContent(
+                                newPartsFrom = stepBase?.parts?.size ?: 0,
+                                requirePersistedImages = persistGeneratedImage != null,
+                            )
+                        }
+                        if (shouldPublishInterrupted) {
                             // 无论接下来重试还是失败，先把已收到的全部内容按定稿显示：合并缓冲里没发的
                             // 尾巴、节流还没追上的转换结果。等重试（可能好几秒）期间按停止，保存的也是它。
                             try {
                                 onUpdateMessages(
-                                    interrupted,
+                                    interrupted!!,
                                     attemptSnapshot,
                                     VisualPass.SETTLED_PREVIEW,
                                 )
@@ -2840,8 +3118,9 @@ class GenerationLoop(
         val internalMessages = PseudoIo.toWire(transformed, pseudo)
         origins?.bind(transformed, internalMessages, pseudo != null)
         freehand?.recordOutbound(internalMessages)
+        val clearBuiltInTools = freehand != null || cliChat?.pureTextWithoutTools == true
         val params = TextGenerationParams(
-            model = if (freehand != null) model.copy(tools = emptySet()) else model,
+            model = if (clearBuiltInTools) model.copy(tools = emptySet()) else model,
             cliEffort = if (cliChat != null) cliChat.effort else settings.chatEffort(assistant),
             cliBackground = cliBackground,
             cliOptionalTools = cliChat != null && freehand == null,
@@ -3302,6 +3581,55 @@ private fun StreamChunk.isImmediatePreviewBarrier(): Boolean = when (this) {
 internal fun ChatToolSnapshot.pseudoIoFor(model: Model): PseudoIoNames? =
     pseudoIo?.takeIf { ModelAbility.TOOL in model.abilities }
 
+/**
+ * 收到单步回复后的函数/脚本分流入口：
+ * 部分生图失败时必须在调用任何函数处理器（酒馆脚本 `handleFunctions`、伪工具 `PseudoIo`、
+ * 普通工具审批/执行）之前先剥离本步未执行工具并阻断执行，仅保留正文与有效成图并上报响应。
+ */
+internal suspend fun settleReceivedStep(
+    receivedReply: UIMessage,
+    newPartsFrom: Int,
+    finishReason: String?,
+    pseudoIo: PseudoIoNames?,
+    json: Json,
+    texts: PromptTexts,
+    reportResponse: suspend (UIMessage) -> Unit = {},
+    handleScriptFunctions: suspend (UIMessage) -> UIMessage = { it },
+): PseudoIo.Settled {
+    val isImagePartialFailure = finishReason == AI_IMAGE_GENERATION_FAILED_FINISH_REASON
+    val cleanedReply = receivedReply.withoutTemporaryImagePreviews().let { reply ->
+        if (!isImagePartialFailure) reply
+        else reply.copy(
+            parts = reply.parts.filterIndexed { index, part ->
+                index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted
+            }
+        )
+    }
+    reportResponse(cleanedReply)
+    if (isImagePartialFailure) {
+        return PseudoIo.Settled(cleanedReply.withStepStartMarked(newPartsFrom), retry = false)
+    }
+    val scriptedReply = handleScriptFunctions(cleanedReply)
+    val marked = scriptedReply.withStepStartMarked(newPartsFrom)
+    val incomplete = classifyProviderFinishReason(finishReason) == MessageStopReason.MAX_TOKENS &&
+        marked.parts.drop(newPartsFrom).any {
+            it is UIMessagePart.Tool && !it.isExecuted &&
+                (it.input.isBlank() || runCatching { json.parseToJsonElement(it.input) }.isFailure)
+        }
+    return if (incomplete) {
+        val retained = marked.parts.mapIndexed { index, part ->
+            if (index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted) part
+            else part.copy(output = unavailableToolParts(
+                json, "OUTPUT_LIMIT_DRAFT", part.toolName, texts,
+            ))
+        }
+        PseudoIo.Settled(marked.copy(parts = retained), retry = false)
+    } else {
+        pseudoIo?.let { PseudoIo.settle(marked, newPartsFrom, it) }
+            ?: PseudoIo.Settled(marked, retry = false)
+    }
+}
+
 internal const val INTERRUPTED_TOOL_CALL_REASON = "RESPONSE_INTERRUPTED"
 
 /**
@@ -3311,21 +3639,55 @@ internal const val INTERRUPTED_TOOL_CALL_REASON = "RESPONSE_INTERRUPTED"
  * 伪工具读写走 [PseudoIo.settleInterrupted]（write 变文字）。其余这一步里还没执行的调用写上
  * unavailable 结果：永远不会再执行，这个分支以后被接着聊时也是成对的调用与结果。
  */
+private fun UIMessage.hasDeliveredStepOutput(
+    newPartsFrom: Int,
+    requirePersistedImages: Boolean,
+): Boolean = parts.drop(newPartsFrom.coerceIn(0, parts.size)).any { part ->
+    when (part) {
+        is UIMessagePart.Text -> part.text.isNotBlank()
+        is UIMessagePart.Image -> !part.isTemporaryImagePreview() &&
+            part.url.isNotBlank() &&
+            (!requirePersistedImages || !part.url.startsWith("data:"))
+        is UIMessagePart.Tool -> part.isExecuted
+        is UIMessagePart.ServerTool -> part.output != null
+        else -> false
+    }
+}
+
+private fun UIMessage.hasRetainableStepContent(
+    newPartsFrom: Int,
+    requirePersistedImages: Boolean,
+): Boolean = parts.drop(newPartsFrom.coerceIn(0, parts.size)).any { part ->
+    when (part) {
+        is UIMessagePart.Text -> part.text.isNotBlank()
+        is UIMessagePart.Image -> !part.isTemporaryImagePreview() &&
+            part.url.isNotBlank() &&
+            (!requirePersistedImages || !part.url.startsWith("data:"))
+        else -> false
+    }
+}
+
 internal fun UIMessage.settleInterruptedAttempt(
     newPartsFrom: Int,
     pseudoIo: PseudoIoNames?,
     json: Json,
     texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): UIMessage? {
-    pseudoIo?.let { names -> PseudoIo.settleInterrupted(this, newPartsFrom, names)?.let { return it } }
-    val keepFrom = newPartsFrom.coerceIn(0, parts.size)
+    val rawKeepFrom = newPartsFrom.coerceIn(0, parts.size)
+    val removedBeforeKeepFrom = parts.take(rawKeepFrom)
+        .count { it is UIMessagePart.Image && it.isTemporaryImagePreview() }
+    val cleaned = withoutTemporaryImagePreviews()
+    val keepFrom = (rawKeepFrom - removedBeforeKeepFrom).coerceIn(0, cleaned.parts.size)
+    pseudoIo?.let { names -> PseudoIo.settleInterrupted(cleaned, keepFrom, names)?.let { return it } }
     fun isPseudoCall(part: UIMessagePart.Tool) = pseudoIo != null && part.toolName in setOf(pseudoIo.read, pseudoIo.write)
-    val visible = parts.drop(keepFrom).any { part ->
+    val visible = cleaned.parts.drop(keepFrom).any { part ->
         part is UIMessagePart.Text && part.text.isNotBlank() ||
+            part is UIMessagePart.Image && !part.isTemporaryImagePreview() &&
+                part.url.isNotBlank() && !part.url.startsWith("data:") ||
             part is UIMessagePart.Tool && !part.isExecuted && !isPseudoCall(part)
     }
     if (!visible) return null
-    val marked = withStepStartMarked(keepFrom)
+    val marked = cleaned.withStepStartMarked(keepFrom)
     return marked.copy(parts = marked.parts.mapIndexedNotNull { index, part ->
         when {
             index < keepFrom || part !is UIMessagePart.Tool || part.isExecuted -> part

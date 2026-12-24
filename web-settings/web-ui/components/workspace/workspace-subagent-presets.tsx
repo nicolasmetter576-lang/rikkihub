@@ -104,7 +104,7 @@ function PromptEditor({ draft, onChange }: {
             {t("presets.enabled")}
           </label>
         </div>
-        <Textarea data-testid={`specialist-section-content-${i}`} aria-label={part.title || t("presets.system_prompt")} maxLength={32768} rows={4} value={part.content}
+        <Textarea data-testid={`specialist-section-content-${i}`} aria-label={part.title || t("presets.system_prompt")} rows={4} value={part.content}
           onChange={(e) => update(i, { content: e.target.value })} />
         <div className="flex flex-wrap gap-1">
           <Button type="button" size="sm" variant="ghost" disabled={!i} onClick={() => move(i, -1)}>{t("presets.section_up")}</Button>
@@ -118,7 +118,7 @@ function PromptEditor({ draft, onChange }: {
         onClick={() => onChange(withPromptSections(draft, [...sections, { title: "", content: "", enabled: true }]))}>
         {t("presets.add_section")}
       </Button>
-    </> : <Textarea data-testid="specialist-field-prompt" aria-label={t("presets.system_prompt")} value={draft.systemPrompt} required maxLength={32768} rows={8}
+    </> : <Textarea data-testid="specialist-field-prompt" aria-label={t("presets.system_prompt")} value={draft.systemPrompt} required rows={8}
       onChange={(event) => onChange(withWholePrompt(draft, event.target.value))} />}
     <p className="text-xs text-muted-foreground">{t("presets.prompt_help")}</p>
   </section>;

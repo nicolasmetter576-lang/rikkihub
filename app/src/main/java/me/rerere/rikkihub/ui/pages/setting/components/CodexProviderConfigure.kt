@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.runtime.key
 import androidx.compose.ui.platform.LocalUriHandler
 import me.rerere.rikkihub.data.codex.displayIdentity
+import me.rerere.rikkihub.data.codex.isKnownFreePlan
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
@@ -299,20 +300,32 @@ private fun CodexAccountCard(
                 )
             }
 
-            Text(
-                text = when (account.tokenStatus) {
-                    CodexTokenStatus.AVAILABLE -> stringResource(R.string.codex_token_available)
-                    CodexTokenStatus.EXPIRED -> stringResource(R.string.codex_token_expired)
-                    CodexTokenStatus.INVALID -> stringResource(R.string.codex_token_unavailable)
-                    CodexTokenStatus.UNKNOWN -> stringResource(R.string.codex_token_not_checked)
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = when (account.tokenStatus) {
-                    CodexTokenStatus.AVAILABLE -> MaterialTheme.colorScheme.primary
-                    CodexTokenStatus.INVALID, CodexTokenStatus.EXPIRED -> MaterialTheme.colorScheme.error
-                    CodexTokenStatus.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = when (account.tokenStatus) {
+                        CodexTokenStatus.AVAILABLE -> stringResource(R.string.codex_token_available)
+                        CodexTokenStatus.EXPIRED -> stringResource(R.string.codex_token_expired)
+                        CodexTokenStatus.INVALID -> stringResource(R.string.codex_token_unavailable)
+                        CodexTokenStatus.UNKNOWN -> stringResource(R.string.codex_token_not_checked)
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = when (account.tokenStatus) {
+                        CodexTokenStatus.AVAILABLE -> MaterialTheme.colorScheme.primary
+                        CodexTokenStatus.INVALID, CodexTokenStatus.EXPIRED -> MaterialTheme.colorScheme.error
+                        CodexTokenStatus.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                if (account.isKnownFreePlan()) {
+                    Text(
+                        text = "· ${stringResource(R.string.codex_free_plan)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             account.usage?.primary?.let {
                 CodexUsageRow(

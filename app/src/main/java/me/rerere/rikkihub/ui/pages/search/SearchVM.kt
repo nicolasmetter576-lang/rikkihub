@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -61,7 +62,11 @@ class SearchVM(
         private set
     var isLoading by mutableStateOf(false)
         private set
+    var searchFailed by mutableStateOf(false)
+        private set
     var isRebuilding by mutableStateOf(false)
+        private set
+    var rebuildFailed by mutableStateOf(false)
         private set
     var rebuildProgress by mutableStateOf(0 to 0)
         private set
@@ -107,6 +112,7 @@ class SearchVM(
     }
 
     private fun requestSearch(debounce: Boolean = false) {
+        if (isRebuilding) return
         val assistantId = when (searchScope) {
             MessageSearchScope.CURRENT_ASSISTANT -> currentAssistantId
             MessageSearchScope.ALL_ASSISTANTS -> null
@@ -125,19 +131,26 @@ class SearchVM(
     fun rebuildIndex() {
         viewModelScope.launch {
             isRebuilding = true
+            rebuildFailed = false
             rebuildProgress = 0 to 0
             try {
                 conversationRepo.rebuildAllIndexes { current, total ->
                     rebuildProgress = current to total
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                rebuildFailed = true
             } finally {
                 isRebuilding = false
             }
+            search()
         }
     }
 
     private suspend fun performSearch(request: SearchRequest) {
         results = emptyList()
+        searchFailed = false
         if (request.query.isBlank() ||
             (request.scope == MessageSearchScope.CURRENT_ASSISTANT && request.assistantId == null)
         ) {
@@ -147,6 +160,10 @@ class SearchVM(
         try {
             if (request.debounce) delay(300L)
             results = conversationRepo.searchMessages(request.query, request.sort, request.assistantId)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            searchFailed = true
         } finally {
             isLoading = false
         }

@@ -22,6 +22,7 @@ import coil3.compose.rememberAsyncImagePainter
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import com.jvziyaoyao.scale.image.pager.ImagePager
 import com.jvziyaoyao.scale.zoomable.pager.rememberZoomablePagerState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Download01
@@ -41,6 +42,7 @@ fun ImagePreviewDialog(
     // 底部操作栏里额外的按钮，参数是当前页
     actions: @Composable RowScope.(page: Int) -> Unit = {},
     validateSave: (suspend () -> Boolean)? = null,
+    allowDownload: Boolean = true,
     onDismissRequest: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -84,33 +86,47 @@ fun ImagePreviewDialog(
                     .padding(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                IconButton(
-                    onClick = {
-                        lifecycleOwner.lifecycleScope.launch {
-                            runCatching {
-                                val progress = toaster.showProgress(context.getString(R.string.image_preview_saving))
+                if (allowDownload) {
+                    IconButton(
+                        onClick = {
+                            lifecycleOwner.lifecycleScope.launch {
+                                var validationFailed = false
                                 try {
-                                    if (validateSave?.invoke() == false) error(context.getString(R.string.tablet_missing))
-                                    val imgUrl = images[state.currentPage]
-                                    filesManager.saveMessageImage(context, imgUrl)
-                                } finally {
-                                    progress.dismiss()
+                                    val progress = toaster.showProgress(context.getString(R.string.image_preview_saving))
+                                    try {
+                                        if (validateSave?.invoke() == false) {
+                                            validationFailed = true
+                                        } else {
+                                            val imgUrl = images[state.currentPage]
+                                            filesManager.saveMessageImage(context, imgUrl)
+                                        }
+                                    } finally {
+                                        progress.dismiss()
+                                    }
+                                    if (validationFailed) {
+                                        toaster.show(
+                                            message = context.getString(R.string.tablet_missing),
+                                            type = ToastType.Error,
+                                        )
+                                    } else {
+                                        toaster.show(
+                                            message = context.getString(R.string.image_preview_saved),
+                                            type = ToastType.Success,
+                                        )
+                                    }
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    toaster.show(
+                                        message = context.getString(R.string.codex_image_save_failed),
+                                        type = ToastType.Error,
+                                    )
                                 }
-                                toaster.show(
-                                    message = context.getString(R.string.image_preview_saved),
-                                    type = ToastType.Success,
-                                )
-                            }.onFailure {
-                                it.printStackTrace()
-                                toaster.show(
-                                    message = it.toString(),
-                                    type = ToastType.Error
-                                )
                             }
                         }
+                    ) {
+                        Icon(HugeIcons.Download01, null, tint = Color.White)
                     }
-                ) {
-                    Icon(HugeIcons.Download01, null, tint = Color.White)
                 }
                 actions(state.currentPage)
             }

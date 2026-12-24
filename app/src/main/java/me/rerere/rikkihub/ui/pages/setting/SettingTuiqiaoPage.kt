@@ -37,7 +37,7 @@ import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import me.rerere.rikkihub.ui.components.ui.rememberDraftSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -74,6 +74,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.labelRes
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableColumn
+import kotlin.uuid.Uuid
 
 /**
  * 推敲 settings: candidate count and explanation, roles (sortable; each takes one candidate slot of the
@@ -83,7 +84,7 @@ import sh.calvin.reorderable.ReorderableColumn
 fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val config = settings.tuiqiao
-    var editing by remember { mutableStateOf<TuiqiaoRole?>(null) }
+    var editing by remember { mutableStateOf<SettingItemEdit<TuiqiaoRole>?>(null) }
     Scaffold(
         topBar = {
             AppTopBar(
@@ -100,7 +101,11 @@ fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item("candidates") { TuiqiaoCandidateSettings(settings, vm::updateTuiqiao) }
-            item("roles") { TuiqiaoRoleSettings(settings, vm::updateTuiqiao, onEdit = { editing = it }) }
+            item("roles") {
+                TuiqiaoRoleSettings(settings, vm::updateTuiqiao) { role ->
+                    editing = SettingItemEdit(role ?: TuiqiaoRole(), role == null, settings.readEpoch)
+                }
+            }
             item("prompts") {
                 Column(Modifier.padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionTitle(stringResource(R.string.tuiqiao_config_section_prompts))
@@ -119,29 +124,52 @@ fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
             item("files") { TuiqiaoFileSettings(config, vm::updateTuiqiao) }
         }
     }
-    editing?.let { role ->
+    editing?.let { edit ->
+        val saveCopy = edit.saveCopy
         TuiqiaoRoleEditor(
-            role = role,
-            isNew = config.roles.none { it.id == role.id },
+            edit = edit,
             settings = settings,
             onSave = { saved ->
-                vm.updateTuiqiao { latest ->
-                    val index = latest.roles.indexOfFirst { it.id == saved.id }
-                    when {
-                        index >= 0 -> latest.copy(roles = latest.roles.toMutableList().apply { set(index, saved) })
-                        latest.roles.size < TuiqiaoConfig.MAX_ROLES -> latest.copy(roles = latest.roles + saved)
-                        else -> latest
-                    }
+                val item = if (saveCopy) saved.copy(id = Uuid.random()) else saved
+                val original = edit.item.takeUnless { edit.isNew || saveCopy }
+                vm.commitItem(edit, { editing = null }) { latest ->
+                    latest.copy(tuiqiao = latest.tuiqiao.saveRole(original, item))
                 }
-                editing = null
             },
-            onDelete = { id ->
-                vm.updateTuiqiao { latest -> latest.copy(roles = latest.roles.filterNot { it.id == id }) }
-                editing = null
+            onDelete = {
+                vm.commitItem(edit, { editing = null }) { latest ->
+                    val roles = latest.tuiqiao.roles
+                    if (edit.item !in roles) throw SettingItemEdit.Changed()
+                    latest.copy(tuiqiao = latest.tuiqiao.copy(roles = roles - edit.item))
+                }
             },
             onDismiss = { editing = null },
         )
     }
+}
+
+private fun TuiqiaoConfig.saveRole(original: TuiqiaoRole?, saved: TuiqiaoRole): TuiqiaoConfig {
+    val index = roles.indexOfFirst { it.id == saved.id }
+    if (original == null) {
+        if (index >= 0) throw SettingItemEdit.Changed()
+        if (roles.size >= TuiqiaoConfig.MAX_ROLES) throw SettingItemEdit.Full()
+        return copy(roles = roles + saved)
+    }
+    val current = roles.getOrNull(index) ?: throw SettingItemEdit.Changed()
+    val (model, effort) = mergeSettingField(
+        original.modelId to original.cliEffort,
+        saved.modelId to saved.cliEffort,
+        current.modelId to current.cliEffort,
+    )
+    val merged = current.copy(
+        name = mergeSettingField(original.name, saved.name, current.name),
+        prompt = mergeSettingField(original.prompt, saved.prompt, current.prompt),
+        enabled = mergeSettingField(original.enabled, saved.enabled, current.enabled),
+        modes = mergeSettingField(original.modes, saved.modes, current.modes),
+        modelId = model,
+        cliEffort = effort,
+    )
+    return copy(roles = roles.toMutableList().apply { set(index, merged) })
 }
 
 @Composable
@@ -214,7 +242,7 @@ private fun TuiqiaoCandidateSettings(settings: Settings, update: ((TuiqiaoConfig
 private fun TuiqiaoRoleSettings(
     settings: Settings,
     update: ((TuiqiaoConfig) -> TuiqiaoConfig) -> Unit,
-    onEdit: (TuiqiaoRole) -> Unit,
+    onEdit: (TuiqiaoRole?) -> Unit,
 ) {
     val config = settings.tuiqiao
     val haptic = LocalHapticFeedback.current
@@ -298,7 +326,7 @@ private fun TuiqiaoRoleSettings(
             }
         }
         val full = config.roles.size >= TuiqiaoConfig.MAX_ROLES
-        OutlinedButton(onClick = { onEdit(TuiqiaoRole()) }, enabled = !full, modifier = Modifier.testTag("tuiqiao-role-add"), shape = MaterialTheme.shapes.medium) {
+        OutlinedButton(onClick = { onEdit(null) }, enabled = !full, modifier = Modifier.testTag("tuiqiao-role-add"), shape = MaterialTheme.shapes.medium) {
             Text(stringResource(R.string.tuiqiao_config_role_add))
         }
         if (full) {
@@ -363,33 +391,46 @@ private fun TuiqiaoFileSettings(config: TuiqiaoConfig, update: ((TuiqiaoConfig) 
 /** Edits a draft; nothing is saved until Save, so typing never races the settings store. */
 @Composable
 private fun TuiqiaoRoleEditor(
-    role: TuiqiaoRole,
-    isNew: Boolean,
+    edit: SettingItemEdit<TuiqiaoRole>,
     settings: Settings,
     onSave: (TuiqiaoRole) -> Unit,
-    onDelete: (kotlin.uuid.Uuid) -> Unit,
+    onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val role = edit.item
     var draft by remember(role.id) { mutableStateOf(role) }
     var showInvalid by remember(role.id) { mutableStateOf(false) }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    val nameTooLong = draft.name.trim().length > TuiqiaoRole.MAX_NAME_CHARS
+    val promptTooLong = draft.prompt.trim().length > TuiqiaoRole.MAX_PROMPT_CHARS
+    ModalBottomSheet(
+        onDismissRequest = { if (!edit.saving) onDismiss() },
+        sheetState = rememberDraftSheetState(dirty = draft != role, saving = edit.saving, onDiscard = onDismiss),
+        sheetGesturesEnabled = !edit.saving,
+    ) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp).imePadding(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(stringResource(if (isNew) R.string.tuiqiao_config_role_add else R.string.tuiqiao_config_role_edit),
+            Text(stringResource(if (edit.isNew) R.string.tuiqiao_config_role_add else R.string.tuiqiao_config_role_edit),
                 style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = draft.name,
-                onValueChange = { draft = draft.copy(name = it.take(TuiqiaoRole.MAX_NAME_CHARS)) },
+                enabled = !edit.saving,
+                onValueChange = { draft = draft.copy(name = it) },
+                isError = nameTooLong,
                 label = { Text(stringResource(R.string.tuiqiao_config_role_name)) },
                 singleLine = true,
-                supportingText = { Text("${draft.name.length}/${TuiqiaoRole.MAX_NAME_CHARS}") },
+                supportingText = { Text("${draft.name.trim().length}/${TuiqiaoRole.MAX_NAME_CHARS}") },
                 modifier = Modifier.fillMaxWidth().testTag("tuiqiao-role-name"),
             )
             OutlinedTextField(
                 value = draft.prompt,
-                onValueChange = { draft = draft.copy(prompt = it.take(TuiqiaoRole.MAX_PROMPT_CHARS)) },
+                enabled = !edit.saving,
+                onValueChange = { draft = draft.copy(prompt = it) },
+                isError = promptTooLong,
+                supportingText = if (promptTooLong) {
+                    { Text(stringResource(R.string.settings_text_too_long, draft.prompt.trim().length, TuiqiaoRole.MAX_PROMPT_CHARS)) }
+                } else null,
                 label = { Text(stringResource(R.string.tuiqiao_config_role_prompt)) },
                 placeholder = { Text(stringResource(R.string.tuiqiao_config_role_prompt_hint)) },
                 minLines = 3,
@@ -401,6 +442,7 @@ private fun TuiqiaoRoleEditor(
                 TuiqiaoMode.entries.forEach { mode ->
                     FilterChip(
                         selected = mode in draft.modes,
+                        enabled = !edit.saving,
                         onClick = { draft = draft.copy(modes = if (mode in draft.modes) draft.modes - mode else draft.modes + mode) },
                         label = { Text(stringResource(mode.labelRes)) },
                         modifier = Modifier.testTag("tuiqiao-role-mode-${mode.name}"),
@@ -415,7 +457,7 @@ private fun TuiqiaoRoleEditor(
                 allowClear = true,
                 currentCliEffort = draft.cliEffort,
                 onSelectWithEffort = { model, effort ->
-                    draft = draft.copy(modelId = model.takeIf { it.modelId.isNotBlank() }?.id, cliEffort = effort)
+                    if (!edit.saving) draft = draft.copy(modelId = model.takeIf { it.modelId.isNotBlank() }?.id, cliEffort = effort)
                 },
             )
             val missing = draft.modelId != null && settings.findModelById(draft.modelId) == null
@@ -426,28 +468,33 @@ private fun TuiqiaoRoleEditor(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.tuiqiao_config_role_enabled), modifier = Modifier.weight(1f))
-                Switch(checked = draft.enabled, onCheckedChange = { draft = draft.copy(enabled = it) })
+                Switch(checked = draft.enabled, enabled = !edit.saving, onCheckedChange = { draft = draft.copy(enabled = it) })
             }
             if (showInvalid) {
                 Text(stringResource(R.string.tuiqiao_config_role_invalid), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error)
             }
+            edit.error?.let {
+                Text(stringResource(it, TuiqiaoConfig.MAX_ROLES), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!isNew) {
-                    TextButton(onClick = { onDelete(role.id) }, modifier = Modifier.testTag("tuiqiao-role-delete")) {
+                if (!edit.isNew && !edit.saveCopy) {
+                    TextButton(enabled = !edit.saving, onClick = onDelete, modifier = Modifier.testTag("tuiqiao-role-delete")) {
                         Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                     }
                 }
                 Row(Modifier.weight(1f)) {}
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
+                TextButton(enabled = !edit.saving, onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
                 TextButton(
+                    enabled = !edit.saving && !nameTooLong && !promptTooLong,
                     onClick = {
                         val cleaned = draft.copy(name = draft.name.trim(), prompt = draft.prompt.trim())
                         if (cleaned.name.isEmpty() || cleaned.prompt.isEmpty() || cleaned.modes.isEmpty()) showInvalid = true
                         else onSave(cleaned)
                     },
                     modifier = Modifier.testTag("tuiqiao-role-save"),
-                ) { Text(stringResource(R.string.common_save)) }
+                ) { Text(stringResource(if (edit.saveCopy) R.string.settings_save_copy else R.string.common_save)) }
             }
         }
     }

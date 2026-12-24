@@ -4,6 +4,10 @@ import { chatChoice, isCliModel } from "~/lib/cli-models";
 import { ModelPicker } from "~/components/input/model-list";
 import { Checkpoints, InputDeliveryNotice, LongProgressView, ProgressLabel } from "./long-progress";
 import { newTask } from "@overlay/lib/translator";
+import { queueSetting, useSettingsDraft } from "@overlay/hooks/use-settings-draft";
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
+import { reportSettingsError, SettingsReadStatus } from "@overlay/components/settings/settings-ui";
+import { panelSession } from "~/hooks/use-panel-draft";
 import * as React from "react";
 
 import { ChevronDown, ChevronUp, Settings2 } from "lucide-react";
@@ -24,7 +28,6 @@ import {
   TUIQIAO_MODES,
   updateTuiqiaoConfig,
   type TuiqiaoCandidate,
-  type TuiqiaoConfig,
   type TuiqiaoConfigPatch,
   type TuiqiaoMode,
   type TuiqiaoPrepared,
@@ -33,6 +36,48 @@ import {
 
 const EMPTY_STATE: TuiqiaoEntryState = { prepared: null, items: [], slotStatus: {}, overall: { kind: "done" } };
 const noSubscribe = () => () => undefined;
+
+type QuickOptions = Pick<TuiqiaoConfigPatch, "candidateCount" | "explanation">;
+
+function TuiqiaoQuickSettings() {
+  const { t } = useTranslation("workspace");
+  const { config, setConfig, error, retry } = useSettingsRead("tuiqiao", fetchTuiqiaoConfig);
+  const [pending, setPending] = useSettingsDraft<QuickOptions[]>("tuiqiao-options", []);
+  const shown = pending.reduce<QuickOptions>((current, patch) => ({ ...current, ...patch }), config ?? {});
+  const saveConfig = (patch: QuickOptions) => {
+    const session = panelSession();
+    setPending(items => [...items, patch]);
+    void queueSetting("tuiqiao", async () => {
+      setConfig(await updateTuiqiaoConfig(patch));
+    }).catch(reason => {
+      if (session === panelSession()) reportSettingsError(reason, t("settings:common.save_failed"));
+    }).finally(() => setPending(items => items.filter(item => item !== patch)));
+  };
+
+  return (
+    <div className="flex flex-col gap-2 rounded-md border p-3 text-sm" data-testid="tuiqiao-settings" aria-busy={pending.length > 0}>
+      <SettingsReadStatus error={error} retry={retry} stale={!!config} />
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="w-20 text-muted-foreground">{t("tuiqiao.count")}</span>
+        {[3, 4, 5].map(count => (
+          <Button key={count} size="sm" variant={shown.candidateCount === count ? "default" : "outline"}
+            onClick={() => saveConfig({ candidateCount: count })}>{count}</Button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="w-20 text-muted-foreground">{t("tuiqiao.explanation")}</span>
+        {TUIQIAO_EXPLANATIONS.map(explanation => (
+          <Button key={explanation} size="sm" variant={shown.explanation === explanation ? "default" : "outline"}
+            onClick={() => saveConfig({ explanation })}>{t(`tuiqiao.explanations.${explanation}`)}</Button>
+        ))}
+      </div>
+      <p className="text-xs text-muted-foreground">{t("tuiqiao.settings_hint")}</p>
+      <Link to="/settings/tuiqiao" className="text-xs text-primary hover:underline" data-testid="tuiqiao-open-settings">
+        {t("tuiqiao.settings_all")}
+      </Link>
+    </div>
+  );
+}
 
 export interface TuiqiaoPanelRequest {
   /** 文件身份（工作区 + 区域 + 路径之类）：结果按它和原文缓存。 */
@@ -68,7 +113,6 @@ export function WorkspaceTuiqiaoPanel({
     entry?.getState ?? (() => EMPTY_STATE),
     entry?.getState ?? (() => EMPTY_STATE),
   );
-  const [config, setConfig] = React.useState<TuiqiaoConfig | null>(null);
   const settings = useSettingsStore(s => s.settings);
   const [choice, setChoice] = React.useState<ModelChoice>({});
   const [minimized, setMinimized] = React.useState(false);
@@ -91,7 +135,6 @@ export function WorkspaceTuiqiaoPanel({
       ...(local && newTask("tuiqiao", undefined, request.sourceVersion)),
     }));
     setOriginalExpanded(false);
-    if (!config) fetchTuiqiaoConfig().then(setConfig).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request]);
 
@@ -125,11 +168,6 @@ export function WorkspaceTuiqiaoPanel({
     if (entry) tuiqiaoCache.remove(entry);
     setEntry(null);
     onClose();
-  };
-
-  const saveConfig = (patch: Pick<TuiqiaoConfigPatch, "candidateCount" | "explanation">) => {
-    if (config) setConfig({ ...config, ...patch });
-    updateTuiqiaoConfig(patch).then(setConfig).catch(() => undefined);
   };
 
   const errorText = (code: string, message: string) => {
@@ -188,28 +226,7 @@ export function WorkspaceTuiqiaoPanel({
           {(cli || cliRole) && !loading && <Checkpoints kind="tuiqiao" onResume={id => rerun({}, undefined, id)} />}
           <SheetDescription className="sr-only">{t("tuiqiao.description")}</SheetDescription>
 
-          {showSettings ? (
-            <div className="flex flex-col gap-2 rounded-md border p-3 text-sm" data-testid="tuiqiao-settings">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="w-20 text-muted-foreground">{t("tuiqiao.count")}</span>
-                {[3, 4, 5].map(count => (
-                  <Button key={count} size="sm" variant={config?.candidateCount === count ? "default" : "outline"}
-                    onClick={() => saveConfig({ candidateCount: count })}>{count}</Button>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="w-20 text-muted-foreground">{t("tuiqiao.explanation")}</span>
-                {TUIQIAO_EXPLANATIONS.map(explanation => (
-                  <Button key={explanation} size="sm" variant={config?.explanation === explanation ? "default" : "outline"}
-                    onClick={() => saveConfig({ explanation })}>{t(`tuiqiao.explanations.${explanation}`)}</Button>
-                ))}
-              </div>
-              <p className="text-xs text-muted-foreground">{t("tuiqiao.settings_hint")}</p>
-              <Link to="/settings/tuiqiao" className="text-xs text-primary hover:underline" data-testid="tuiqiao-open-settings">
-                {t("tuiqiao.settings_all")}
-              </Link>
-            </div>
-          ) : null}
+          {showSettings && <TuiqiaoQuickSettings />}
 
           <ReadingSurface scene="edit" className="rw-writing flex min-h-0 flex-col rounded-md">
           <div className="flex min-h-0 flex-col gap-3 overflow-y-auto">

@@ -34,9 +34,16 @@ class CodexAccountRepository internal constructor(
 
     private val mutex = Mutex()
     private var state = initial.copy(accounts = initial.accounts.map { account ->
-        if (account.tokenStatus != CodexTokenStatus.INVALID && account.expiresAt <= System.currentTimeMillis()) {
+        val normalized = if (account.tokenStatus != CodexTokenStatus.INVALID && account.expiresAt <= System.currentTimeMillis()) {
             account.copy(tokenStatus = CodexTokenStatus.EXPIRED)
         } else account
+        if (normalized.planType == null &&
+            normalized.tokenStatus != CodexTokenStatus.INVALID &&
+            normalized.tokenStatus != CodexTokenStatus.EXPIRED
+        ) {
+            val hinted = parseCodexPlanType(normalized.accessToken, normalized.chatgptAccountId, json)
+            if (hinted != null) normalized.copy(planType = hinted) else normalized
+        } else normalized
     })
     private val _accounts = MutableStateFlow(state.accounts)
     val accounts: StateFlow<List<CodexAccount>> = _accounts.asStateFlow()
@@ -47,9 +54,9 @@ class CodexAccountRepository internal constructor(
 
     internal fun loginCandidate(tokenJson: String): CodexAccount {
         val token = json.parseToJsonElement(tokenJson).jsonObject
-        val identity = parseCodexIdentity(
-            token["id_token"]?.jsonPrimitive?.contentOrNull ?: error("Missing ID token"), json,
-        )
+        val idToken = token["id_token"]?.jsonPrimitive?.contentOrNull ?: error("Missing ID token")
+        val accessToken = token["access_token"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
+        val identity = parseCodexIdentity(idToken, json, accessToken)
         val existing = accounts.value.firstOrNull {
             it.chatgptAccountId == identity.accountId &&
                 if (it.userId.isNotBlank() && identity.userId.isNotBlank()) it.userId == identity.userId
@@ -61,12 +68,12 @@ class CodexAccountRepository internal constructor(
             name = identity.name,
             email = identity.email,
             chatgptAccountId = identity.accountId,
-            accessToken = token["access_token"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
-                ?: error("Missing access token"),
+            accessToken = accessToken ?: error("Missing access token"),
             refreshToken = token["refresh_token"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
                 ?: existing?.refreshToken ?: error("Missing refresh token"),
             expiresAt = token.expiry(),
             tokenStatus = CodexTokenStatus.AVAILABLE,
+            planType = identity.planType,
         )
     }
 
@@ -129,6 +136,7 @@ class CodexAccountRepository internal constructor(
         task: Boolean,
         preferred: String? = null,
         approvedTrial: String? = null,
+        approvedImageTrial: String? = null,
     ): CodexTurn = mutex.withLock {
         val accounts = state.accounts
         val candidates = accounts.filter { assigned == null || it.key == assigned }
@@ -140,12 +148,33 @@ class CodexAccountRepository internal constructor(
             throw CodexSelectionError(eligible.ifEmpty { candidates }.flatMap { reasons.getValue(it.key) }.distinct())
         }
         val start = if (task) state.taskIndex else state.nextAccountIndex
-        val preferredAccount = available.find { it.key == preferred }
-        val account = preferredAccount ?: run {
-            val index = selectCodexAccountIndex(accounts, start) { it in available }
+        val imageEligible = available.filter { required.imageGenerationReason(it) == null }
+        val pool = if (assigned == null && imageEligible.isNotEmpty()) imageEligible else available
+        val preferredAccount = pool.find { it.key == preferred }
+        val approvedAccount = if (preferredAccount == null && assigned == null &&
+            (!approvedTrial.isNullOrBlank() || !approvedImageTrial.isNullOrBlank())
+        ) {
+            pool.find { candidate ->
+                val img = if (task) null else required.imageTrial(candidate)
+                val inp = required.trial(candidate)
+                val imgMatches = img == null || img == approvedImageTrial
+                val inpMatches = inp == null || inp == approvedTrial
+                (img != null || inp != null) && imgMatches && inpMatches
+            } ?: pool.find { candidate ->
+                val img = if (task) null else required.imageTrial(candidate)
+                val inp = required.trial(candidate)
+                (img != null && img == approvedImageTrial) ||
+                    (inp != null && inp == approvedTrial)
+            }
+        } else null
+        val account = preferredAccount ?: approvedAccount ?: run {
+            val index = selectCodexAccountIndex(accounts, start) { it in pool }
                 ?: throw CodexSelectionError(listOf("account"))
             accounts[index]
         }
+        val imageTrial = if (task) null else required.imageTrial(account)
+        val imageApproved = imageTrial != null && imageTrial == approvedImageTrial
+        if (imageTrial != null && !imageApproved) throw CodexSelectionError(listOf("trial"), imageTrial)
         val trial = required.trial(account)
         if (trial != null && trial != approvedTrial) throw CodexSelectionError(listOf("trial"), trial)
         if (assigned == null && preferredAccount == null) {
@@ -155,8 +184,14 @@ class CodexAccountRepository internal constructor(
         val model = required.model
         val context = account.models.find { it.slug == model.modelId }?.context
         CodexTurn(
-            runId, account.key, model.modelId, assigned != null, required.fast,
-            model.codexWindow(context), modelUuid = model.id.toString(),
+            id = runId,
+            key = account.key,
+            model = model.modelId,
+            pinned = assigned != null,
+            fast = required.fast,
+            contextLength = model.codexWindow(context),
+            modelUuid = model.id.toString(),
+            approvedImageTrial = imageTrial.takeIf { imageApproved },
         )
     }
 
@@ -274,6 +309,8 @@ class CodexAccountRepository internal constructor(
         }
         val access = token["access_token"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
             ?: error("Missing refreshed access token")
+        val idToken = token["id_token"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
+        val planType = resolveCodexPlanType(idToken, access, account.chatgptAccountId, json)
         return mutex.withLock {
             replaceAccount(account.id) { latest ->
                 if (latest.accessToken != account.accessToken || latest.refreshToken != account.refreshToken) latest
@@ -283,6 +320,7 @@ class CodexAccountRepository internal constructor(
                         ?: account.refreshToken,
                     expiresAt = token.expiry(),
                     tokenStatus = CodexTokenStatus.AVAILABLE,
+                    planType = planType,
                 )
             }
             byKey(account.key)

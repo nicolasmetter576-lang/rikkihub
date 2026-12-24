@@ -58,7 +58,40 @@
     "generating": "Generating",
     "incomplete": "Incomplete",
     "detailError": "Could not load request details",
-    "stop": "Stop"
+    "stop": "Stop",
+    "freePlan": "Free",
+    "imageAutoEffort": "Auto reasoning effort for image generation",
+    "switchAccount": "Switch account",
+    "refreshAccounts": "Refresh accounts",
+    "imageGen": {
+      "label": "Image generation",
+      "followOn": "Follow model (On)",
+      "followOff": "Follow model (Off)",
+      "allow": "Allow",
+      "off": "Off",
+      "liteAuto": "Lite models use automatic reasoning effort when image generation is allowed.",
+      "liteSoft": "If the selected account runs this as a Lite model, automatic reasoning effort applies while image generation is allowed.",
+      "liteFollow": "For Lite models, choose Allow or set reasoning effort to Auto for image generation.",
+      "ineligible": "No eligible account for image generation. Switch accounts or turn off image generation.",
+      "disableAndContinue": "Turn off image generation and continue"
+    },
+    "imageTrial": {
+      "desc": "Sends once with your current setup for image generation without changing account defaults.",
+      "action": "Try once with current setup"
+    },
+    "conflict": {
+      "image_generation_plan": "This account is on the Free plan and is not confirmed for image generation.",
+      "image_generation_model": "This model is not listed as supporting image input required for image generation.",
+      "image": "The selected account or model does not support image input.",
+      "model": "This model is unavailable on the current account.",
+      "fast": "Fast mode is unavailable for this account or model.",
+      "search": "Built-in web search is unavailable for this account or model.",
+      "audio": "Audio input is unavailable for this account or model.",
+      "original": "Original image detail is unavailable for this account or model.",
+      "account": "No available Codex account.",
+      "relink": "The linked Codex account is missing. Please select another account.",
+      "unknown": "Account or model requirement not met ({{code}})."
+    }
   },
   "nav": {
     "models": "Default models",
@@ -91,6 +124,7 @@
     "conversation": "Chat & assistants"
   },
   "common": {
+    "text_too_long": "{{length}} / {{limit}} characters. Shorten the text first.",
     "save": "Save",
     "saving": "Saving...",
     "create": "Create",
@@ -268,6 +302,8 @@
       "migrate_empty_source": "This assistant has no private memory to copy.",
       "migrate_summary": "{{total}} file(s) total: {{added}} new, {{identical}} identical (skipped), {{conflicts}} conflict(s).",
       "migrate_conflicts_label": "These paths already exist in Global Memory with different content:",
+      "migrate_show_all": "View all {{count}} conflicts",
+      "migrate_show_less": "Collapse conflicts",
       "migrate_strategy_merge": "Merge conflicting files (recommended)",
       "migrate_strategy_merge_desc": "Keep content and aliases from both sides and skip exact duplicate lines",
       "migrate_strategy_skip": "Skip conflicting files",
@@ -475,6 +511,15 @@
     "actions": {
       "fill_reference_price": "Use reference price",
       "fill_capabilities": "Use detected capabilities"
+    },
+    "builtin_tools": {
+      "desc": "The provider runs these tools. Availability depends on the API, model and account.",
+      "search_desc": "Let the model search the web.",
+      "url_context_desc": "Let the model read linked pages.",
+      "image_generation_desc": "Let the model generate images in chat.",
+      "ignored": "This API ignores this switch.",
+      "google_image": "Select Image under output modalities.",
+      "antigravity": "Passed to the API; support depends on the model."
     },
     "spend_limit": {
       "title": "Spending limit",
@@ -783,6 +828,7 @@
     }
   },
   "tuiqiao": {
+    "role_changed": "The role \"{{name}}\" was changed elsewhere, so it was not deleted. Check its current content.",
     "title": "Refine",
     "description": "Refine in the workspace text editor: candidates, refine roles, the file types it works in, and default prompts. Same settings as the app's Settings → Refine.",
     "candidates": "Candidates",
@@ -893,6 +939,7 @@
     "quota_max": "Keep per reply",
     "quota_words": "Words",
     "quota_words_hint": "Separate with commas or spaces.",
+    "terms_limit": "Item {{index}} exceeds the limit. Use up to {{limit}} unique entries of at most {{chars}} characters each.",
     "merge": "Join choppy lines",
     "merge_hint": "Consecutive lines that each hold one very short sentence are joined into a single sentence.",
     "merge_max_chars": "Longest line that counts as short (characters)",
@@ -1073,6 +1120,7 @@
     "delete_failed": "Failed to delete statistics"
   },
   "compression": {
+    "template_changed": "This template was changed or deleted elsewhere, so nothing was written. Your text is still here; saving it creates a new template.",
     "title": "Context compression",
     "description": "Summarize earlier messages into a checkpoint when the context gets full. Percentages are of the input budget: the model's context window minus the output reserve and a small margin. Same settings as Settings → Context compression in the app.",
     "mode": "Auto compression",

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.rikkihub.service.ReadingSection.Board
 import me.rerere.rikkihub.utils.generateUnifiedDiff
 import kotlin.uuid.Uuid
@@ -283,17 +284,40 @@ internal suspend fun compareRequests(before: RecordedRequest, after: RecordedReq
         generateUnifiedDiff(before.text(), after.text(), "request").orEmpty()
     }
 
-private val secretField = Regex("(?i)(authorization|bearer|api[-_]?key|access[-_]?token|refresh[-_]?token|password|cookie|session[-_]?id|secret|signature|inlineData|image_url|base64)")
+private val secretField = Regex("(?i)(authorization|bearer|api[-_]?key|access[-_]?token|refresh[-_]?token|password|cookie|session[-_]?id|secret|signature|inlineData|image_url|base64|revised_prompt|partial_image_b64|b64_json|input_image_mask|file_data|chatgpt[-_]?account[-_]?id|codex_account)")
 private val secretText = Regex("""(?i)(?:Bearer\s+[\w~+./=-]+|(?:sk-|AIza)[\w-]{12,}|[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}|data:[^\s,]+;base64,[a-z0-9+/=]+|(?:token|api[_-]?key|secret|password)\s*[:=]\s*[^\s&]+)""")
+private val mediaTypes = setOf("audio", "image", "video", "input_image", "input_audio", "input_file", "image_generation_call")
 
 internal fun RecordedRequest.redactedExport(): String {
+    fun redactPlain(text: String): String = secretText.replace(text, "[…]")
     fun redact(value: JsonElement): JsonElement = when (value) {
         is JsonArray -> JsonArray(value.map { redact(it) })
-        is JsonObject -> JsonObject(value.mapValues { (key, v) -> if (secretField.containsMatchIn(key)) JsonPrimitive("[…]") else redact(v) })
-        is JsonPrimitive -> if (value.isString) JsonPrimitive(secretText.replace(value.content, "[…]")) else value
+        is JsonObject -> {
+            val itemType = (value["type"] as? JsonPrimitive)?.contentOrNull
+            if (itemType == "image_generation_call") {
+                JsonObject(
+                    value.filterKeys { it in TextRequestCapture.IMAGE_GENERATION_CALL_SAFE_FIELDS }
+                        .mapValues { (_, v) -> redact(v) }
+                )
+            } else {
+                val media = "mimeType" in value || "mime_type" in value || itemType in mediaTypes
+                JsonObject(value.mapValues { (key, v) ->
+                    if (secretField.containsMatchIn(key) || (media && (key == "data" || key == "mask"))) {
+                        JsonPrimitive("[…]")
+                    } else {
+                        redact(v)
+                    }
+                })
+            }
+        }
+        is JsonPrimitive -> if (value.isString) {
+            JsonPrimitive(TextRequestCapture.redactEmbeddedJsonText(value.content, ::redact, ::redactPlain))
+        } else {
+            value
+        }
     }
     val body = raw.ifBlank { parts.joinToString("\n") { it.body } }
     return runCatching { redact(Json.parseToJsonElement(body)).toString() }.getOrElse {
-        JsonPrimitive(secretText.replace(body, "[…]")).toString()
+        JsonPrimitive(TextRequestCapture.redactEmbeddedJsonText(body, ::redact, ::redactPlain)).toString()
     }
 }

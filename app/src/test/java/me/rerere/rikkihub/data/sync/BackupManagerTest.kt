@@ -8,6 +8,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import me.rerere.rikkihub.data.codex.CodexDialog
+import me.rerere.rikkihub.data.codex.CodexImagePolicy
+import me.rerere.rikkihub.data.codex.CodexTurn
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.AppDatabase
@@ -237,6 +243,54 @@ class BackupManagerTest {
         assertArrayEquals("original-db".toByteArray(), dbFile.readBytes())
         assertTrue("Rollback must restore stashed remote SSH secret", remoteSecretFile.isFile)
         assertArrayEquals(byteArrayOf(7, 8, 9), remoteSecretFile.readBytes())
+    }
+
+    @Test
+    fun `codex dialog restore cleanup preserves imageGeneration and strips transient turn and trial fields`() {
+        val original = CodexDialog(
+            account = "acc-key",
+            fast = setOf("model-1"),
+            search = "native",
+            turn = CodexTurn(
+                id = "run-1",
+                key = "acc-key",
+                model = "gpt-6-lite",
+                pinned = true,
+                fast = true,
+                contextLength = 32000,
+                paused = true,
+                awaitingApproval = true,
+                modelUuid = "model-1",
+                search = "native",
+                imageGeneration = CodexImagePolicy.PREFER,
+                approvedImageTrial = "acc-key/model-1/image_generation_plan",
+            ),
+            conflict = "trial",
+            normalOnce = true,
+            trial = "acc-key/model-1/image_generation_plan",
+            approvedTrial = "acc-key/model-1/audio",
+            imageGeneration = mapOf("model-1" to true, "model-2" to false),
+            approvedImageTrial = "acc-key/model-1/image_generation_plan",
+        )
+
+        assertTrue(BackupManager.CODEX_DIALOG_CLEANUP_SQL.contains("json_remove"))
+        for (key in listOf("turn", "conflict", "normalOnce", "trial", "approvedTrial", "approvedImageTrial")) {
+            assertTrue("Cleanup SQL must strip $key", BackupManager.CODEX_DIALOG_CLEANUP_SQL.contains("'$.$key'"))
+        }
+        assertFalse(BackupManager.CODEX_DIALOG_CLEANUP_SQL.contains("imageGeneration"))
+
+        val encoded = Json.parseToJsonElement(Json.encodeToString(original)).jsonObject
+        val cleaned = JsonObject(encoded - BackupManager.CODEX_DIALOG_TRANSIENT_KEYS.toSet())
+        val restored = Json { ignoreUnknownKeys = true }.decodeFromString<CodexDialog>(cleaned.toString())
+
+        assertEquals(original.inherited(), restored)
+        assertEquals(mapOf("model-1" to true, "model-2" to false), restored.imageGeneration)
+        assertNull(restored.turn)
+        assertNull(restored.conflict)
+        assertFalse(restored.normalOnce)
+        assertNull(restored.trial)
+        assertNull(restored.approvedTrial)
+        assertNull(restored.approvedImageTrial)
     }
 
     private class UnusedAppDatabase : AppDatabase() {

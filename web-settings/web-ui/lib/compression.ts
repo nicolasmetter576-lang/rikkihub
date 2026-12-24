@@ -26,6 +26,19 @@ export interface CompressionTemplate {
   prompt: string;
 }
 
+/** 只写回改过的字段；同一字段两边改成了不同内容时返回 null。 */
+export function mergeTemplate(
+  original: CompressionTemplate, saved: CompressionTemplate, current: CompressionTemplate,
+): CompressionTemplate | null {
+  const merged = { ...current };
+  for (const key of ["name", "prompt"] as const) {
+    if (saved[key] === original[key]) continue;
+    if (current[key] !== original[key] && current[key] !== saved[key]) return null;
+    merged[key] = saved[key];
+  }
+  return merged;
+}
+
 export interface CompressionConfig {
   mode: AutoCompressMode;
   triggerPercent: number;

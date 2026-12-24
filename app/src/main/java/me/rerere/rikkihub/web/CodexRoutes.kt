@@ -8,12 +8,15 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.codex.CodexOAuthManager
 import me.rerere.rikkihub.data.codex.CodexDialog
 import me.rerere.rikkihub.data.codex.CodexCapability
 import me.rerere.rikkihub.data.codex.CodexProvider
 import me.rerere.rikkihub.data.codex.isAvailable
+import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.web.routes.toUuid
@@ -21,6 +24,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.data.codex.CodexOAuthStatus
 import me.rerere.rikkihub.data.codex.CodexUsageSnapshot
 import me.rerere.rikkihub.data.codex.displayIdentity
+import me.rerere.rikkihub.data.codex.freePlan
 
 @Serializable
 private data class AccountView(
@@ -33,6 +37,7 @@ private data class AccountView(
     val models: List<CodexCapability>,
     val catalogAt: Long,
     val stale: Boolean,
+    val freePlan: Boolean? = null,
 )
 
 @Serializable
@@ -55,6 +60,7 @@ private data class AccountAction(
     val model: String? = null,
     val once: Boolean = false,
     val normal: Boolean = false,
+    val disableImageGen: Boolean = false,
 )
 
 @Serializable
@@ -78,8 +84,10 @@ internal fun Route.codexRoutes(
     chat: ChatService,
     conversations: ConversationRepository,
     providers: ProviderManager,
+    settingsStore: SettingsStore? = null,
 ) {
-    val sessions = checkNotNull((providers.getProvider("codex") as CodexProvider).sessions)
+    val codexProvider = providers.getProvider("codex") as CodexProvider
+    val sessions = checkNotNull(codexProvider.sessions)
     val repository = manager.repository
     route("/codex") {
         get("/dialog/{id}") {
@@ -95,7 +103,7 @@ internal fun Route.codexRoutes(
                 sessions.stop(id.toString(), change.attempt)
             } else if (change.action == "resume" || change.action == "trial") {
                 if (change.action == "trial") sessions.change(id.toString(), "trial", null, null, repository)
-                chat.resumeCodex(id, change.key, change.once, change.normal)
+                chat.resumeCodex(id, change.key, change.once, change.normal, change.disableImageGen)
             } else sessions.change(id.toString(), change.action, change.key, change.model, repository)
             call.respond(mapOf("ok" to true))
         }
@@ -124,7 +132,7 @@ internal fun Route.codexRoutes(
                 repository.accounts.value.map {
                     AccountView(it.key, it.displayIdentity(), it.enabled, it.tokenStatus.name, it.usage, it.isAvailable(),
                         it.models.filter { model -> model.listed && model.slug !in it.deniedModels },
-                        it.catalogAt, it.catalogFailed)
+                        it.catalogAt, it.catalogFailed, freePlan = it.freePlan())
                 },
                 manager.status.value, transport = options.transport,
                 informed = options.informed, fastInformed = options.fastInformed,
@@ -148,7 +156,7 @@ internal fun Route.codexRoutes(
                     when (command.action) {
                         "enable", "disable" -> repository.setEnabled(account.id, command.action == "enable")
                         "delete" -> repository.delete(account.id)
-                        "refresh" -> repository.refreshAccount(account.id)
+                        "refresh" -> refreshCodexAccountAndCatalog(codexProvider, account.id, settingsStore)
                         else -> throw BadRequestException("Unknown Codex operation")
                     }
                 }
@@ -156,4 +164,20 @@ internal fun Route.codexRoutes(
             call.respond(mapOf("ok" to true))
         }
     }
+}
+
+internal suspend fun refreshCodexAccountAndCatalog(
+    provider: CodexProvider,
+    accountId: String,
+    settingsStore: SettingsStore? = null,
+) {
+    provider.repository.refreshAccount(accountId)
+    val codexSetting = settingsStore?.settingsFlow?.value?.providers
+        ?.filterIsInstance<ProviderSetting.Codex>()
+        ?.let { configured -> configured.firstOrNull { it.enabled } ?: configured.firstOrNull() }
+        ?: ProviderSetting.Codex()
+    val catalogError = runCatching {
+        provider.refreshCatalog(codexSetting, forced = true, accountId = accountId)
+    }.exceptionOrNull()
+    if (catalogError is CancellationException) throw catalogError
 }

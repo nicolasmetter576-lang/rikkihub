@@ -48,6 +48,17 @@ export function SettingsField({
   );
 }
 
+/** 超出上限时的提示。输入框不设 maxLength：浏览器会不声不响地截掉粘贴内容的尾部。 */
+export function TextLimit({ length, limit }: { length: number; limit: number }) {
+  const { t } = useTranslation("settings");
+  if (length <= limit) return null;
+  return (
+    <span role="alert" className="text-xs text-destructive" data-testid="text-limit">
+      {t("common.text_too_long", { length, limit })}
+    </span>
+  );
+}
+
 export function SettingsSwitchRow({
   label,
   checked,

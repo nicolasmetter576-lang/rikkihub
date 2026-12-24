@@ -13,8 +13,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SheetValue
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.rememberDraftSheetState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -116,6 +118,7 @@ internal fun PromptSettingItem(
     onResetPrompt: () -> Unit,
     /** What the field shows after Reset. */
     defaultPrompt: String,
+    maxChars: Int = Int.MAX_VALUE,
     cliControls: (@Composable () -> Unit)? = null,
     reasoningLevel: ReasoningLevel? = null,
     onUpdateReasoningLevel: ((ReasoningLevel) -> Unit)? = null,
@@ -150,12 +153,16 @@ internal fun PromptSettingItem(
     }
 
     if (showEditor) {
-        // The field edits its own draft: every keystroke is saved, but the saved value comes back
-        // asynchronously, and a recomposition with the older value in between would clamp the cursor
-        // and send the next characters in front of the last one.
+        // Keep the editor independent of delayed settings updates and never persist a partial paste.
         var draft by remember { mutableStateOf(promptValue) }
+        val tooLong = draft.length > maxChars
         ModalBottomSheet(
             onDismissRequest = { showEditor = false },
+            sheetState = rememberDraftSheetState(
+                dirty = tooLong && draft != promptValue,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded),
+                onDiscard = { showEditor = false },
+            ),
         ) {
             Column(
                 modifier = Modifier
@@ -177,9 +184,13 @@ internal fun PromptSettingItem(
                     value = draft,
                     onValueChange = {
                         draft = it
-                        onPromptChange(it)
+                        if (it.length <= maxChars) onPromptChange(it)
                     },
                     modifier = Modifier.fillMaxWidth(),
+                    isError = tooLong,
+                    supportingText = if (tooLong) {
+                        { Text(stringResource(R.string.settings_text_too_long, draft.length, maxChars)) }
+                    } else null,
                     maxLines = 15,
                 )
                 TextButton(onClick = {

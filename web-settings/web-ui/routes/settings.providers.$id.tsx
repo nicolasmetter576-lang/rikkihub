@@ -45,6 +45,10 @@ import { getDisplayName, getModelDisplayName } from "~/lib/display";
 import {
   applyModelCapabilities,
   BUILTIN_TOOL_TYPES,
+  type BuiltInToolScope,
+  type BuiltInToolType,
+  type EffectiveProviderScope,
+  getBuiltInToolScope,
   getProviderType,
   hasBuiltInTool,
   isBuiltInProvider,
@@ -554,6 +558,7 @@ function ProviderDetail({ id }: { id?: string }) {
     return (
       <ProviderModelEditor
         codex={type === "codex"}
+        providerScope={{ type: draft.type, useResponseApi: draft.useResponseApi }}
         row={row}
         model={model ?? edit.model}
         edit={edit}
@@ -973,9 +978,10 @@ function parseJsonList(text: string) {
 }
 
 function ProviderModelEditor({
-  codex, row, model, edit, active, setEditors, onCancel, modelsDevPanel, updatedAt, onSave,
+  codex, providerScope, row, model, edit, active, setEditors, onCancel, modelsDevPanel, updatedAt, onSave,
 }: {
   codex: boolean;
+  providerScope: EffectiveProviderScope;
   row: string;
   model: ProviderModel;
   edit: ModelEdit;
@@ -1222,22 +1228,49 @@ function ProviderModelEditor({
           onValidityChange={pricingValidity}
         />
       ) : null}
-      <div role="group" aria-label={t("providers.fields.builtin_tools")} className="flex flex-wrap gap-3">
-        <p className="basis-full text-sm font-medium">{t("providers.fields.builtin_tools")}</p>
-        {BUILTIN_TOOL_TYPES.map((item) => (
-          <label key={item} className="flex items-center gap-2 text-sm">
-            <Checkbox
-              checked={hasBuiltInTool(modelDraft.tools, item)}
-              onCheckedChange={() =>
-                setModelDraft({
-                  ...modelDraft,
-                  tools: toggleBuiltInTool(modelDraft.tools, item),
-                })
-              }
-            />
-            {t(`tools.${item}`)}
-          </label>
-        ))}
+      <div role="group" aria-label={t("providers.fields.builtin_tools")} className="space-y-2">
+        <div className="space-y-0.5">
+          <p className="text-sm font-medium">{t("providers.fields.builtin_tools")}</p>
+          <p className="text-xs text-muted-foreground">{t("providers.builtin_tools.desc")}</p>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-3">
+          {BUILTIN_TOOL_TYPES.map((item: BuiltInToolType) => {
+            const scope: BuiltInToolScope = getBuiltInToolScope(item, modelDraft, providerScope);
+            const hintKey =
+              scope === "ignored"
+                ? "providers.builtin_tools.ignored"
+                : scope === "google_image"
+                  ? "providers.builtin_tools.google_image"
+                  : scope === "antigravity"
+                    ? "providers.builtin_tools.antigravity"
+                    : `providers.builtin_tools.${item}_desc`;
+            return (
+              <label
+                key={item}
+                className="flex items-start gap-2 rounded-md border border-border/60 p-2.5 text-sm"
+                data-builtin-tool={item}
+                data-builtin-scope={scope}
+              >
+                <Checkbox
+                  className="mt-0.5"
+                  checked={hasBuiltInTool(modelDraft.tools, item)}
+                  onCheckedChange={() =>
+                    setModelDraft({
+                      ...modelDraft,
+                      tools: toggleBuiltInTool(modelDraft.tools, item),
+                    })
+                  }
+                />
+                <span className="min-w-0 space-y-0.5">
+                  <span className="block font-medium leading-tight">{t(`tools.${item}`)}</span>
+                  <span className="block text-xs text-muted-foreground leading-snug">
+                    {t(hintKey)}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
       </div>
       <div className="grid gap-4 md:grid-cols-2">
         <div>

@@ -39,9 +39,11 @@ import {
   updateConversationCompression,
   type CompressionConfig,
 } from "@overlay/lib/compression";
+import { TextLimit } from "@overlay/components/settings/settings-ui";
 
 // Same bounds as the app dialog and the server (CompressRequest).
 export const COMPRESS_MAX_ADDITIONAL_PROMPT = 2_000;
+const CARRY_MAX_EDIT_CHARS = 32_000;
 export const COMPRESS_MAX_KEEP_RECENT = 100_000;
 export const COMPRESS_MIN_CARRY_COUNT = 1;
 export const COMPRESS_MAX_CARRY_COUNT = 50;
@@ -396,11 +398,11 @@ function CompressForm({
             </span>
             <Textarea
               value={additionalPrompt}
-              maxLength={COMPRESS_MAX_ADDITIONAL_PROMPT}
               onChange={(event) => setDraft({ additionalPrompt: event.target.value, keepRecent: keepRecentField })}
               placeholder={t("conversations.compress.additional_prompt_hint")}
               rows={3}
             />
+            <TextLimit length={additionalPrompt.length} limit={COMPRESS_MAX_ADDITIONAL_PROMPT} />
           </label>
 
           <div className="space-y-1.5">
@@ -691,7 +693,7 @@ function CompressForm({
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             {t("conversations.compress.cancel")}
           </Button>
-          <Button type="button" disabled={starting || nothingKey != null} onClick={() => void start()} data-testid="compress-start">
+          <Button type="button" disabled={starting || nothingKey != null || additionalPrompt.length > COMPRESS_MAX_ADDITIONAL_PROMPT} onClick={() => void start()} data-testid="compress-start">
             {starting ? t("conversations.compress.starting") : t("conversations.compress.start")}
           </Button>
         </DialogFooter>
@@ -717,12 +719,16 @@ function EditCarriedDialog({
   onClose,
 }: {
   item: CarriedOriginalPreviewDto;
-  onSave: (userText: string, replyText: string | null) => void;
+  onSave: (userText: string | null, replyText: string | null) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation("page");
   const [userText, setUserText] = React.useState(item.userText);
   const [replyText, setReplyText] = React.useState(item.replyText ?? "");
+  // 原文本身可能超过编辑上限：没改过的一侧交回 null，沿用原文。
+  const userEdit = userText === item.userText && userText.length > CARRY_MAX_EDIT_CHARS ? null : userText;
+  const replyEdit = item.replyText == null || (replyText === item.replyText && replyText.length > CARRY_MAX_EDIT_CHARS)
+    ? null : replyText;
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent className="max-w-lg">
@@ -734,11 +740,13 @@ function EditCarriedDialog({
           <label className="block space-y-1">
             <span className="text-xs font-medium">{t("conversations.compress.carry_user_label")}</span>
             <Textarea value={userText} onChange={(e) => setUserText(e.target.value)} rows={5} />
+            <TextLimit length={userEdit?.length ?? 0} limit={CARRY_MAX_EDIT_CHARS} />
           </label>
           {item.replyText != null ? (
             <label className="block space-y-1">
               <span className="text-xs font-medium">{t("conversations.compress.carry_reply_label")}</span>
               <Textarea value={replyText} onChange={(e) => setReplyText(e.target.value)} rows={4} />
+              <TextLimit length={replyEdit?.length ?? 0} limit={CARRY_MAX_EDIT_CHARS} />
             </label>
           ) : null}
         </div>
@@ -746,8 +754,9 @@ function EditCarriedDialog({
           <Button type="button" variant="outline" onClick={onClose}>{t("conversations.compress.cancel")}</Button>
           <Button
             type="button"
-            disabled={!userText.trim()}
-            onClick={() => onSave(userText, item.replyText != null ? replyText : null)}
+            disabled={!userText.trim() || (userEdit?.length ?? 0) > CARRY_MAX_EDIT_CHARS ||
+              (replyEdit?.length ?? 0) > CARRY_MAX_EDIT_CHARS}
+            onClick={() => onSave(userEdit, replyEdit)}
           >
             {t("conversations.compress.carry_edit_save")}
           </Button>

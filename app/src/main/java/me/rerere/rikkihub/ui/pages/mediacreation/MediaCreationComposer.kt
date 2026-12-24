@@ -136,6 +136,7 @@ import me.rerere.rikkihub.data.model.supportedBy
 import me.rerere.rikkihub.data.model.withRequired
 import me.rerere.rikkihub.ui.components.ai.PickerHeader
 import me.rerere.rikkihub.ui.components.ui.FormItem
+import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.components.ui.Tooltip
 import me.rerere.rikkihub.ui.components.sketch.SketchDialog
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
@@ -163,6 +164,7 @@ internal fun MediaCreationComposer(
 ) {
     var showModels by remember { mutableStateOf(false) }
     var showParams by remember { mutableStateOf(false) }
+    var clearing by remember(vm) { mutableStateOf<MediaCreationDraft?>(null) }
 
     // 正在为哪个角色挑选素材，非空时显示素材选择面板
     var pickingRole by rememberSaveable { mutableStateOf<ImageRole?>(null) }
@@ -333,7 +335,7 @@ internal fun MediaCreationComposer(
                     }
                 }
                 if (hasContent) {
-                    IconButton(onClick = vm::clearDraft) {
+                    IconButton(onClick = { clearing = draft.copy(prompt = vm.promptState.text.toString()) }) {
                         Icon(
                             imageVector = HugeIcons.Eraser,
                             contentDescription = stringResource(R.string.media_creation_page_clear_input),
@@ -342,6 +344,22 @@ internal fun MediaCreationComposer(
                 }
                 GenerateButton(enabled = canSubmit, onClick = vm::generate)
             }
+        }
+    }
+
+    clearing?.let { original ->
+        RikkaConfirmDialog(
+            show = true,
+            title = stringResource(R.string.media_creation_page_clear_input),
+            confirmText = stringResource(R.string.media_creation_page_clear_input),
+            dismissText = stringResource(R.string.cancel),
+            onConfirm = {
+                clearing = null
+                if (vm.draft.value?.copy(prompt = vm.promptState.text.toString()) == original) vm.clearDraft()
+            },
+            onDismiss = { clearing = null },
+        ) {
+            Text(stringResource(R.string.media_creation_clear_draft_confirm))
         }
     }
 

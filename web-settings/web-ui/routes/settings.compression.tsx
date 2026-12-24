@@ -28,10 +28,12 @@ import {
   SettingsSegmented,
   SettingsSelectField,
   SettingsSwitchRow,
+  TextLimit,
 } from "@overlay/components/settings/settings-ui";
 import {
   BUILT_IN_TEMPLATE_IDS,
   fetchCompressionConfig,
+  mergeTemplate,
   templateName,
   updateCompressionConfig,
   type CompressionConfig,
@@ -56,7 +58,9 @@ export default function SettingsCompressionPage() {
     maxRequests?: number;
   }>({});
   const [viewing, setViewing] = React.useState<string | null>(null);
-  const [editing, setEditing] = useSettingsDraft<CompressionTemplate | null>("compression-template", null);
+  // original 是打开时看到的模板；新建时没有。
+  const [editing, setEditing] = useSettingsDraft<{ template: CompressionTemplate; original?: CompressionTemplate } | null>(
+    "compression-template-edit", null);
 
   const apply = React.useCallback(
     (patch: CompressionConfigPatch) =>
@@ -108,6 +112,13 @@ export default function SettingsCompressionPage() {
       toast.error(extractErrorMessage(reason, t("common.save_failed")));
       return undefined;
     });
+
+  // 原模板已不是打开时的样子：不写回，草稿换个 ID，再存就是新模板。
+  const templateChanged = (base: CompressionConfig): never => {
+    setConfig(base);
+    setEditing(current => current === editing && current ? { template: { ...current.template, id: createId() } } : current);
+    throw new Error(t("compression.template_changed"));
+  };
 
   return (
     <div className="space-y-6">
@@ -257,7 +268,7 @@ export default function SettingsCompressionPage() {
               key={id}
               type="button"
               className="flex w-full items-center justify-between gap-3 rounded-md border px-3 py-2 text-left text-sm hover:bg-muted"
-              onClick={() => (custom ? setEditing(custom) : setViewing(id))}
+              onClick={() => (custom ? setEditing({ template: custom, original: custom }) : setViewing(id))}
               data-testid={`compression-template-${id}`}
             >
               <span>
@@ -272,7 +283,7 @@ export default function SettingsCompressionPage() {
         })}
         {config.customTemplates.length < config.maxCustomTemplates ? (
           <Button variant="outline" size="sm" data-testid="compression-template-add"
-            onClick={() => setEditing({ id: createId(), name: "", prompt: "" })}>
+            onClick={() => setEditing({ template: { id: createId(), name: "", prompt: "" } })}>
             {t("compression.template_add")}
           </Button>
         ) : null}
@@ -296,7 +307,7 @@ export default function SettingsCompressionPage() {
               <Button onClick={() => {
                 const prompt = config.builtInTemplates.find((item) => item.id === viewing)?.prompt ?? "";
                 setViewing(null);
-                setEditing({ id: createId(), name: "", prompt });
+                setEditing({ template: { id: createId(), name: "", prompt } });
               }}>{t("compression.template_copy")}</Button>
             </DialogFooter>
           </SettingsDialogContent>
@@ -305,16 +316,20 @@ export default function SettingsCompressionPage() {
 
       {editing ? (
         <TemplateEditor
-          template={editing}
-          isNew={!config.customTemplates.some((item) => item.id === editing.id)}
-          isDefault={config.templateId === editing.id}
+          template={editing.template}
+          isNew={!editing.original}
+          isDefault={config.templateId === editing.template.id}
           maxName={config.maxTemplateName}
           maxPrompt={config.maxTemplatePrompt}
-          onChange={setEditing}
+          onChange={template => setEditing({ ...editing, template })}
           onSave={(saved, makeDefault) => {
-            void updateTemplates(items => items.some(item => item.id === saved.id)
-              ? items.map(item => item.id === saved.id ? { ...item, ...saved } : item)
-              : [...items, saved], () => makeDefault ? saved.id : undefined)
+            void updateTemplates((items, base) => {
+              const current = items.find(item => item.id === saved.id);
+              if (!editing.original) return current ? items.map(item => item === current ? saved : item) : [...items, saved];
+              const merged = current && mergeTemplate(editing.original, saved, current);
+              if (!merged) return templateChanged(base);
+              return items.map(item => item === current ? merged : item);
+            }, () => makeDefault ? saved.id : undefined)
               .then(ok => { if (ok) setEditing(current => current === editing ? null : current); });
           }}
           onDelete={() => {
@@ -322,10 +337,11 @@ export default function SettingsCompressionPage() {
             let removed: CompressionTemplate | undefined;
             let wasDefault = false;
             void updateTemplates((items, base) => {
-              wasDefault = base.templateId === editing.id;
-              index = items.findIndex(item => item.id === editing.id);
+              wasDefault = base.templateId === editing.template.id;
+              index = items.findIndex(item => item.id === editing.template.id);
               removed = items[index];
-              return items.filter(item => item.id !== editing.id);
+              if (removed && (removed.name !== editing.original?.name || removed.prompt !== editing.original.prompt)) return templateChanged(base);
+              return items.filter(item => item !== removed);
             }).then(next => {
               if (!next || !removed) return;
               setEditing(current => current === editing ? null : current);
@@ -336,7 +352,7 @@ export default function SettingsCompressionPage() {
                   const restored = [...items];
                   restored.splice(index, 0, removed!);
                   return restored;
-                }, base => wasDefault && base.templateId === next.templateId ? editing.id : undefined),
+                }, base => wasDefault && base.templateId === next.templateId ? removed!.id : undefined),
               } });
             });
           }}
@@ -416,7 +432,8 @@ function TemplateEditor({
 }) {
   const { t } = useTranslation("settings");
   const { name, prompt } = template;
-  const valid = name.trim().length > 0 && prompt.trim().length > 0;
+  const valid = name.trim().length > 0 && name.trim().length <= maxName &&
+    prompt.trim().length > 0 && prompt.trim().length <= maxPrompt;
   const saved = () => ({ ...template, name: name.trim(), prompt: prompt.trim() });
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -425,11 +442,13 @@ function TemplateEditor({
           <DialogTitle className="truncate pr-7">{isNew ? t("compression.template_add") : template.name}</DialogTitle>
         </DialogHeader>
         <div className="min-h-0 space-y-3 overflow-y-auto px-1">
-          <Input aria-label={t("compression.template_name")} value={name} maxLength={maxName} placeholder={t("compression.template_name")}
+          <Input aria-label={t("compression.template_name")} value={name} placeholder={t("compression.template_name")}
             onChange={(event) => onChange({ ...template, name: event.target.value })} data-testid="compression-template-name" />
-          <Textarea aria-label={t("compression.template_prompt")} value={prompt} maxLength={maxPrompt} rows={12} className="font-mono text-xs"
+          <TextLimit length={name.trim().length} limit={maxName} />
+          <Textarea aria-label={t("compression.template_prompt")} value={prompt} rows={12} className="font-mono text-xs"
             placeholder={t("compression.template_prompt")}
             onChange={(event) => onChange({ ...template, prompt: event.target.value })} data-testid="compression-template-prompt" />
+          <TextLimit length={prompt.trim().length} limit={maxPrompt} />
           <p className="text-xs text-muted-foreground">{t("compression.template_prompt_hint")}</p>
         </div>
         <DialogFooter className="shrink-0 flex-row flex-wrap gap-2">

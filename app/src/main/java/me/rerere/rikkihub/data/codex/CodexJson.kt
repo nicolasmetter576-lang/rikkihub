@@ -18,16 +18,62 @@ internal data class CodexIdentity(
     val userId: String,
     val email: String,
     val name: String,
+    val planType: String? = null,
 )
 
-internal fun parseCodexIdentity(idToken: String, json: Json): CodexIdentity {
+private const val OPENAI_AUTH_CLAIM = "https://api.openai.com/auth"
+
+private fun parseCodexJwtClaims(token: String, json: Json): JsonObject? {
+    val parts = token.split('.')
+    if (parts.size != 3 || parts[1].isBlank()) return null
+    return runCatching {
+        val payload = Base64.getUrlDecoder().decode(parts[1])
+        json.parseToJsonElement(payload.decodeToString()).jsonObject
+    }.getOrNull()
+}
+
+private fun JsonObject.extractCodexPlanType(): String? {
+    val auth = get(OPENAI_AUTH_CLAIM) as? JsonObject ?: return null
+    return (auth["chatgpt_plan_type"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        ?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+}
+
+internal fun parseCodexPlanType(
+    token: String?,
+    expectedAccountId: String?,
+    json: Json,
+): String? {
+    if (token.isNullOrBlank()) return null
+    val claims = parseCodexJwtClaims(token, json) ?: return null
+    if (expectedAccountId != null) {
+        val auth = claims[OPENAI_AUTH_CLAIM] as? JsonObject ?: return null
+        val tokenAccountId = (auth["chatgpt_account_id"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        if (tokenAccountId != expectedAccountId) return null
+    }
+    return claims.extractCodexPlanType()
+}
+
+internal fun resolveCodexPlanType(
+    idToken: String?,
+    accessToken: String?,
+    expectedAccountId: String,
+    json: Json,
+): String? = parseCodexPlanType(idToken, expectedAccountId, json)
+    ?: parseCodexPlanType(accessToken, expectedAccountId, json)
+
+internal fun parseCodexIdentity(
+    idToken: String,
+    json: Json,
+    accessToken: String? = null,
+): CodexIdentity {
     val parts = idToken.split('.')
     require(parts.size == 3) { "Invalid ID token" }
     val payload = Base64.getUrlDecoder().decode(parts[1])
     val claims = json.parseToJsonElement(payload.decodeToString()).jsonObject
-    val auth = claims["https://api.openai.com/auth"]?.jsonObject ?: JsonObject(emptyMap())
+    val auth = claims[OPENAI_AUTH_CLAIM]?.jsonObject ?: JsonObject(emptyMap())
     val accountId = auth["chatgpt_account_id"]?.jsonPrimitive?.contentOrNull
         ?: error("Missing ChatGPT account ID")
+    val planType = claims.extractCodexPlanType() ?: parseCodexPlanType(accessToken, accountId, json)
     return CodexIdentity(
         accountId = accountId,
         userId = auth["chatgpt_user_id"]?.jsonPrimitive?.contentOrNull
@@ -36,6 +82,7 @@ internal fun parseCodexIdentity(idToken: String, json: Json): CodexIdentity {
         name = claims["name"]?.jsonPrimitive?.contentOrNull
             ?: claims["email"]?.jsonPrimitive?.contentOrNull
             ?: "OpenAI",
+        planType = planType,
     )
 }
 
@@ -102,6 +149,7 @@ internal fun parseCodexModels(root: JsonObject): List<CodexCapability> {
             search = flag("supports_web_search") ?: text("web_search_tool_type")?.let { it != "disabled" },
             listed = text("visibility") == "list",
             maxContext = text("max_context_window")?.toIntOrNull()?.takeIf { it > 0 },
+            useResponsesLite = flag("use_responses_lite"),
         )
     }.distinctBy { it.slug }
 }

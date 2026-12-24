@@ -113,6 +113,7 @@ data class MemoryMigrationConflictDto(
     val targetBytes: Int,
     val mergedBytes: Int,
     val mergeExceedsLimit: Boolean,
+    val mergeChanges: Boolean = true,
 )
 
 @Serializable
@@ -500,6 +501,7 @@ private fun MemoryMigrationConflict.toDto() = MemoryMigrationConflictDto(
     targetBytes = targetBytes,
     mergedBytes = mergedBytes,
     mergeExceedsLimit = mergeExceedsLimit,
+    mergeChanges = mergeChanges,
 )
 
 private fun MemoryMigrationResult.toDto() = MemoryMigrationResultDto(

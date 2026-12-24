@@ -253,6 +253,7 @@ export interface ProviderModel {
   contextLength?: number;
   codexManualContext?: boolean | null;
   pricing?: ModelPricing | null;
+  providerOverwrite?: ProviderProfile | Record<string, unknown> | null;
   [key: string]: unknown;
 }
 

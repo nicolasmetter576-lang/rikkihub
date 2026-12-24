@@ -38,8 +38,13 @@ class SearchToggleTest {
     fun builtInSupportFollowsProvider() {
         assertTrue(supportsBuiltInSearch(ProviderSetting.Google()))
         assertTrue(supportsBuiltInSearch(ProviderSetting.Claude()))
+        assertTrue(supportsBuiltInSearch(ProviderSetting.Codex()))
+        assertTrue(supportsBuiltInSearch(ProviderSetting.Siwc()))
+        assertTrue(supportsBuiltInSearch(ProviderSetting.Antigravity()))
         assertTrue(supportsBuiltInSearch(ProviderSetting.OpenAI(useResponseApi = true)))
         assertFalse(supportsBuiltInSearch(ProviderSetting.OpenAI(useResponseApi = false)))
+        assertFalse(supportsBuiltInSearch(ProviderSetting.Devin()))
+        assertFalse(supportsBuiltInSearch(ProviderSetting.AntigravityCli()))
         assertFalse(supportsBuiltInSearch(null))
     }
 }

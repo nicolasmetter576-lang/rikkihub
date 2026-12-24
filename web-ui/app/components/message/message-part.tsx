@@ -198,7 +198,7 @@ function renderContentPart(
     case "text":
       return <TextPart text={part.text} isAnimating={loading} onClickCitation={onClickCitation} />;
     case "image":
-      return <ImagePart url={part.url} />;
+      return <ImagePart url={part.url} metadata={part.metadata} />;
     case "video":
       return <VideoPart url={part.url} />;
     case "audio":

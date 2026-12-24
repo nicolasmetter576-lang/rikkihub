@@ -14,18 +14,22 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.isTemporaryImagePreview
+import me.rerere.ai.ui.withoutImageStageMetadata
 import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.common.android.Logging
 import me.rerere.rikkihub.AppScope
@@ -220,14 +224,39 @@ class FilesManager(
         mimeType: String,
         write: suspend (java.io.OutputStream) -> Unit,
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         val target = createTargetFile(FileFolders.UPLOAD, displayName, mimeType)
         try {
             target.outputStream().use { write(it) }
-            createManagedFileEntity(FileFolders.UPLOAD, target, displayName, mimeType)
         } catch (failure: Throwable) {
-            target.delete()
+            runCatching { target.delete() }
             throw failure
-        }.also { trackUploadLeaseIfNeeded(FileFolders.UPLOAD, it.relativePath) }
+        }
+        val callerContext = currentCoroutineContext()
+        if (!callerContext.isActive) {
+            runCatching { target.delete() }
+            callerContext.ensureActive()
+        }
+        var inserted: ManagedFileEntity? = null
+        try {
+            val entity = withContext(NonCancellable) {
+                val created = createManagedFileEntity(FileFolders.UPLOAD, target, displayName, mimeType)
+                inserted = created
+                trackUploadLeaseIfNeeded(FileFolders.UPLOAD, created.relativePath)
+                created
+            }
+            callerContext.ensureActive()
+            entity
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) {
+                inserted?.let { entity ->
+                    runCatching { attachmentLeases.release(entity.relativePath) }
+                    runCatching { repository.deleteById(entity.id) }
+                }
+                runCatching { target.delete() }
+            }
+            throw failure
+        }
     }
 
     suspend fun saveManagedFromBytes(
@@ -528,61 +557,135 @@ class FilesManager(
         return savedFiles
     }
 
-    suspend fun convertBase64ImagePartToLocalFile(message: UIMessage): UIMessage =
-        convertBase64ImagePartToLocalFile(message, ::transcodeNonStandardImageBytes)
+    suspend fun saveBase64ImagePart(part: UIMessagePart.Image): Result<UIMessagePart.Image> =
+        saveBase64ImagePart(
+            part = part,
+            validator = null,
+            fallbackTranscoder = ::transcodeNonStandardImageBytes,
+        )
 
     @OptIn(ExperimentalEncodingApi::class)
+    internal suspend fun saveBase64ImagePart(
+        part: UIMessagePart.Image,
+        validator: ((ByteArray) -> Boolean)? = null,
+        fallbackTranscoder: (ByteArray) -> Triple<ByteArray, String, String>? = ::transcodeNonStandardImageBytes,
+    ): Result<UIMessagePart.Image> = saveBase64ImagePartInternal(
+        part = part,
+        validator = validator,
+        fallbackTranscoder = fallbackTranscoder,
+        allowCompatFallback = false,
+    )
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun saveBase64ImagePartInternal(
+        part: UIMessagePart.Image,
+        validator: ((ByteArray) -> Boolean)?,
+        fallbackTranscoder: (ByteArray) -> Triple<ByteArray, String, String>?,
+        allowCompatFallback: Boolean,
+    ): Result<UIMessagePart.Image> = withContext(Dispatchers.IO) {
+        if (!part.url.startsWith("data:")) {
+            return@withContext Result.success(part.withoutImageStageMetadata())
+        }
+        if (!part.url.startsWith("data:image")) {
+            return@withContext Result.failure(IllegalArgumentException("Unsupported image data URI"))
+        }
+        val encoded = part.url.substringAfter("base64,", missingDelimiterValue = "")
+        if (encoded.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Empty base64 image payload"))
+        }
+        val sourceByteArray = runCatching {
+            Base64.Mime.decode(encoded.toByteArray())
+        }.getOrElse { e ->
+            Log.w(TAG, "saveBase64ImagePart: invalid base64 payload", e)
+            return@withContext Result.failure(IllegalArgumentException("Invalid base64 image payload", e))
+        }
+        val validated = FileUtils.validateImageBytes(sourceByteArray, platformDecoder = validator)
+        val (bytesToWrite, mime, ext) = if (validated != null) {
+            Triple(sourceByteArray, validated.first, validated.second)
+        } else if (allowCompatFallback) {
+            // 既有 Google / ChatCompletions 等链路无单图失败收口，先尝试转码，再回退原魔数嗅探以保持改前兼容，
+            // 避免把裸 data: 留在消息里撞上 ConversationRepository 的 hasBase64Part() 断言。
+            val transcoded = runCatching { fallbackTranscoder(sourceByteArray) }.getOrNull()
+            transcoded ?: FileUtils.sniffImageFormat(sourceByteArray)?.let {
+                Triple(sourceByteArray, it.first, it.second)
+            } ?: run {
+                Log.w(TAG, "convertBase64ImagePartToLocalFile: failed to decode image bytes")
+                return@withContext Result.failure(IllegalArgumentException("Invalid or corrupted image bytes"))
+            }
+        } else {
+            // 严格模式（Codex/Responses 流式落盘）：魔数命中标准格式但结构/解码校验失败说明数据截断或损坏，
+            // 拒绝回落转码以免落盘成坏图；非标准格式（如 BMP/HEIC）仍走既有 fallback 转码。
+            val transcoded = if (FileUtils.sniffImageFormat(sourceByteArray) == null) {
+                fallbackTranscoder(sourceByteArray)
+            } else {
+                null
+            }
+            transcoded ?: run {
+                Log.w(TAG, "saveBase64ImagePart: failed to validate or decode image bytes")
+                return@withContext Result.failure(IllegalArgumentException("Invalid or corrupted image bytes"))
+            }
+        }
+        try {
+            val entity = saveManagedUpload(
+                displayName = "image.$ext",
+                mimeType = mime,
+            ) { output ->
+                output.write(bytesToWrite)
+            }
+            val savedFile = File(context.filesDir, entity.relativePath)
+            val urlString = runCatching { savedFile.toUri().toString() }
+                .getOrElse { savedFile.toPath().toUri().toString() }
+            Result.success(part.withoutImageStageMetadata().copy(url = urlString))
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Throwable) {
+            Log.w(TAG, "saveBase64ImagePart: failed to persist image (${error.javaClass.simpleName})")
+            Result.failure(error)
+        }
+    }
+
+    suspend fun convertBase64ImagePartToLocalFile(message: UIMessage): UIMessage =
+        convertBase64ImagePartToLocalFile(
+            message = message,
+            validator = null,
+            fallbackTranscoder = ::transcodeNonStandardImageBytes,
+        )
+
     internal suspend fun convertBase64ImagePartToLocalFile(
         message: UIMessage,
         fallbackTranscoder: (ByteArray) -> Triple<ByteArray, String, String>?,
-    ): UIMessage =
-        withContext(Dispatchers.IO) {
-            message.copy(
-                parts = message.parts.map { part ->
-                    when (part) {
-                        is UIMessagePart.Image -> {
-                            if (part.url.startsWith("data:image")) {
-                                val encoded = part.url.substringAfter("base64,", missingDelimiterValue = "")
-                                if (encoded.isEmpty()) return@map part
-                                val sourceByteArray = runCatching {
-                                    Base64.Mime.decode(encoded.toByteArray())
-                                }.getOrElse { e ->
-                                    Log.w(TAG, "convertBase64ImagePartToLocalFile: invalid base64 payload", e)
-                                    return@map part
-                                }
-                                val sniffed = FileUtils.sniffImageFormat(sourceByteArray)
-                                val (bytesToWrite, mime, ext) = if (sniffed != null) {
-                                    Triple(sourceByteArray, sniffed.first, sniffed.second)
-                                } else {
-                                    fallbackTranscoder(sourceByteArray) ?: run {
-                                        Log.w(TAG, "convertBase64ImagePartToLocalFile: failed to decode image bytes")
-                                        return@map part
-                                    }
-                                }
-                                val savedFile = writeChatFilesByByteArrays(
-                                    byteArrays = listOf(bytesToWrite),
-                                    displayName = "image.$ext",
-                                    mimeType = mime,
-                                ).first()
-                                val urlString = runCatching { savedFile.toUri().toString() }
-                                    .getOrElse { savedFile.toPath().toUri().toString() }
-                                Log.i(
-                                    TAG,
-                                    "convertBase64ImagePartToLocalFile: convert base64 img to $urlString"
-                                )
-                                part.copy(
-                                    url = urlString,
-                                )
-                            } else {
-                                part
-                            }
-                        }
+    ): UIMessage = convertBase64ImagePartToLocalFile(
+        message = message,
+        validator = null,
+        fallbackTranscoder = fallbackTranscoder,
+    )
 
-                        else -> part
+    internal suspend fun convertBase64ImagePartToLocalFile(
+        message: UIMessage,
+        validator: ((ByteArray) -> Boolean)?,
+        fallbackTranscoder: (ByteArray) -> Triple<ByteArray, String, String>?,
+    ): UIMessage = withContext(Dispatchers.IO) {
+        message.copy(
+            parts = message.parts.map { part ->
+                when (part) {
+                    is UIMessagePart.Image -> {
+                        if (part.url.startsWith("data:image") && !part.isTemporaryImagePreview()) {
+                            saveBase64ImagePartInternal(
+                                part = part,
+                                validator = validator,
+                                fallbackTranscoder = fallbackTranscoder,
+                                allowCompatFallback = true,
+                            ).getOrDefault(part)
+                        } else {
+                            part
+                        }
                     }
+
+                    else -> part
                 }
-            )
-        }
+            }
+        )
+    }
 
     private fun transcodeNonStandardImageBytes(sourceByteArray: ByteArray): Triple<ByteArray, String, String>? {
         val bitmap = BitmapFactory.decodeByteArray(sourceByteArray, 0, sourceByteArray.size) ?: return null

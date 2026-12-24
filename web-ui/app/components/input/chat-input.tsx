@@ -126,7 +126,8 @@ export interface ChatInputProps {
   onStop?: () => Promise<void> | void;
   stopTree?: { key: string; preview?: () => void };
   onCancelEdit?: () => void;
-  onExportConversation?: (includeReasoning: boolean) => void;
+  onExportConversation?: (includeReasoning: boolean) => void | Promise<void>;
+  exportingConversation?: boolean;
   /** Opens the compress-history dialog; absent when not applicable. */
   onCompressConversation?: () => void;
   /** Opens the context-usage breakdown dialog; absent when not applicable. */
@@ -463,6 +464,7 @@ function ChatInputInner({
   stopTree,
   onCancelEdit,
   onExportConversation,
+  exportingConversation = false,
   onCompressConversation,
   onOpenContextBreakdown,
   adaptiveToolbar = false,
@@ -1668,10 +1670,10 @@ function ChatInputInner({
                     )}
                   </div>
                   {onExportConversation && (
-                    <Button variant="ghost" className="h-auto w-full justify-start whitespace-normal text-left"
+                    <Button variant="ghost" disabled={exportingConversation} className="h-auto w-full justify-start whitespace-normal text-left"
                       onClick={() => {
                         setUploadMenuOpen(false);
-                        onExportConversation(false);
+                        void onExportConversation(false);
                       }}
                     >
                       <FileDown className="size-4" />
@@ -1679,10 +1681,10 @@ function ChatInputInner({
                     </Button>
                   )}
                   {onExportConversation && (
-                    <Button variant="ghost" className="h-auto w-full justify-start whitespace-normal text-left"
+                    <Button variant="ghost" disabled={exportingConversation} className="h-auto w-full justify-start whitespace-normal text-left"
                       onClick={() => {
                         setUploadMenuOpen(false);
-                        onExportConversation(true);
+                        void onExportConversation(true);
                       }}
                     >
                       <FileDown className="size-4" />

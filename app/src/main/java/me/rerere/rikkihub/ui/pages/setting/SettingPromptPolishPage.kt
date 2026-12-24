@@ -170,9 +170,8 @@ fun SettingPromptPolishPage(vm: SettingVM = koinViewModel()) {
                         title = stringResource(R.string.prompt_polish_prompt),
                         promptDescription = stringResource(R.string.prompt_polish_prompt_vars),
                         promptValue = config.effectivePrompt,
-                        onPromptChange = { value ->
-                            vm.updatePromptPolish { it.copy(prompt = value.take(PromptPolishConfig.MAX_PROMPT_CHARS)) }
-                        },
+                        maxChars = PromptPolishConfig.MAX_PROMPT_CHARS,
+                        onPromptChange = { value -> vm.updatePromptPolish { it.copy(prompt = value) } },
                         onResetPrompt = { vm.updatePromptPolish { it.copy(prompt = null) } },
                         defaultPrompt = PromptPolish.DEFAULT_PROMPT,
                     )

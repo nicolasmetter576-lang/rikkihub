@@ -124,7 +124,7 @@ import {
   restartConversationCli,
   updateConversationCli,
 } from "~/lib/cli";
-import { convertConversationToMarkdown, downloadMarkdown } from "~/lib/export-markdown";
+import { downloadMarkdown, exportConversationToMarkdownAsync } from "~/lib/export-markdown";
 import { readSidebarOpen, writeSidebarOpen } from "~/lib/sidebar-state";
 import { fitPanelLayout, widenPanelLayout } from "~/lib/panel-layout";
 import { cn } from "~/lib/utils";
@@ -4248,15 +4248,26 @@ function ConversationsPageInner() {
     });
   };
 
+  const exportingConversationRef = React.useRef(false);
+  const [exportingConversation, setExportingConversation] = React.useState(false);
+
   const handleExportConversation = React.useCallback(
-    (includeReasoning: boolean) => {
-      if (!detail) return;
-      const content = convertConversationToMarkdown(detail, includeReasoning);
-      const filename = `${detail.title || "conversation"}.md`;
-      const snapshot = detail.isGenerating
-        ? i18n.t("input:chat.partial_export", { time: new Date().toLocaleString() }) + "\n\n"
-        : "";
-      downloadMarkdown(snapshot + content, filename);
+    async (includeReasoning: boolean) => {
+      if (!detail || exportingConversationRef.current) return;
+      exportingConversationRef.current = true;
+      setExportingConversation(true);
+      const snapshotDetail = detail;
+      try {
+        const content = await exportConversationToMarkdownAsync(snapshotDetail, includeReasoning);
+        const filename = `${snapshotDetail.title || "conversation"}.md`;
+        const snapshot = snapshotDetail.isGenerating
+          ? i18n.t("input:chat.partial_export", { time: new Date().toLocaleString() }) + "\n\n"
+          : "";
+        downloadMarkdown(snapshot + content, filename);
+      } finally {
+        exportingConversationRef.current = false;
+        setExportingConversation(false);
+      }
     },
     [detail],
   );
@@ -5059,6 +5070,7 @@ function ConversationsPageInner() {
           onExportConversation={
             detail && detail.messages.length > 0 ? handleExportConversation : undefined
           }
+          exportingConversation={exportingConversation}
           onCompressConversation={
             canCompress || canCompact
               ? openContextCompression

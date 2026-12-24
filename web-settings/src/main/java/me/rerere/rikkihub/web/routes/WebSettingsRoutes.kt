@@ -45,6 +45,7 @@ fun Route.installWebSettingsRoutes(
         workspaceExists = workspaceRepository?.let { repo -> { id -> repo.getById(id) != null } },
         availableSkillNames = skillManager?.let { manager -> { manager.listSkills().mapTo(HashSet()) { it.name } } },
         memoryScheduler = memoryScheduler,
+        boardRepository = chatService?.boardRepository,
     )
     assistantQuickConfigRoutes(settingsStore)
     if (fileManager != null) fileManagerRoutes(fileManager, filesManager)

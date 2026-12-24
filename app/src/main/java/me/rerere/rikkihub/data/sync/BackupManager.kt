@@ -420,6 +420,18 @@ class BackupManager(
     }
 
     companion object {
+        internal val CODEX_DIALOG_TRANSIENT_KEYS = listOf(
+            "turn",
+            "conflict",
+            "normalOnce",
+            "trial",
+            "approvedTrial",
+            "approvedImageTrial",
+        )
+
+        internal val CODEX_DIALOG_CLEANUP_SQL =
+            "UPDATE codex_dialog SET data = json_remove(data, ${CODEX_DIALOG_TRANSIENT_KEYS.joinToString(", ") { "'$.$it'" }}) WHERE json_valid(data)"
+
         private suspend fun prepareRestoredDatabase(room: AppDatabase, json: Json) {
             val db = room.openHelper.writableDatabase
             db.removeLegacyCreatorData()
@@ -467,10 +479,7 @@ class BackupManager(
                 """UPDATE work_attempt SET session_id = NULL, connection_id = NULL
                    WHERE session_id IS NOT NULL OR connection_id IS NOT NULL"""
             )
-            db.execSQL(
-                """UPDATE codex_dialog SET data = json_remove(data, '$.turn', '$.conflict', '$.normalOnce', '$.trial', '$.approvedTrial')
-                   WHERE json_valid(data)"""
-            )
+            db.execSQL(CODEX_DIALOG_CLEANUP_SQL)
             // Imported input may be recovered as a draft. It cannot dispatch under the destination's grants.
             db.execSQL(
                 """UPDATE operation_receipts SET phase = 'UNCONFIRMED', after_token = ''

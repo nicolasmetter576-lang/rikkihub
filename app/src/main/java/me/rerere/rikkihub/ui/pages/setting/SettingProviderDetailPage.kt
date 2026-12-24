@@ -20,6 +20,7 @@ import me.rerere.hugeicons.stroke.Tools
 import me.rerere.hugeicons.stroke.Share01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Cancel01
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -860,6 +861,8 @@ private fun ModelSettingsForm(
                     // 内置工具页面
                     BuiltInToolsSettings(
                         tools = model.tools,
+                        effectiveProvider = model.providerOverwrite ?: parentProvider,
+                        modelType = model.type,
                         onUpdateTools = { tools ->
                             onModelChange(model.copy(tools = tools))
                         }
@@ -1696,9 +1699,60 @@ private fun ModelCard(
     }
 }
 
+internal enum class BuiltInToolSupport {
+    SUPPORTED,
+    IGNORED,
+    GOOGLE_IMAGE,
+    ANTIGRAVITY,
+    NEUTRAL,
+}
+
+internal fun builtInToolSupport(
+    tool: BuiltInTools,
+    effectiveProvider: ProviderSetting?,
+    modelType: ModelType = ModelType.CHAT,
+): BuiltInToolSupport {
+    if (modelType != ModelType.CHAT) return BuiltInToolSupport.IGNORED
+    if (effectiveProvider == null) return BuiltInToolSupport.NEUTRAL
+    return when (effectiveProvider) {
+        is ProviderSetting.Google -> when (tool) {
+            BuiltInTools.Search, BuiltInTools.UrlContext -> BuiltInToolSupport.SUPPORTED
+            BuiltInTools.ImageGeneration -> BuiltInToolSupport.GOOGLE_IMAGE
+        }
+        is ProviderSetting.OpenAI -> when {
+            !effectiveProvider.useResponseApi -> BuiltInToolSupport.IGNORED
+            tool == BuiltInTools.UrlContext -> BuiltInToolSupport.IGNORED
+            else -> BuiltInToolSupport.SUPPORTED
+        }
+        is ProviderSetting.Codex -> when (tool) {
+            BuiltInTools.UrlContext -> BuiltInToolSupport.IGNORED
+            BuiltInTools.Search, BuiltInTools.ImageGeneration -> BuiltInToolSupport.SUPPORTED
+        }
+        is ProviderSetting.Siwc, is ProviderSetting.Claude -> when (tool) {
+            BuiltInTools.Search -> BuiltInToolSupport.SUPPORTED
+            BuiltInTools.UrlContext, BuiltInTools.ImageGeneration -> BuiltInToolSupport.IGNORED
+        }
+        is ProviderSetting.Antigravity -> when (tool) {
+            BuiltInTools.Search, BuiltInTools.UrlContext -> BuiltInToolSupport.ANTIGRAVITY
+            BuiltInTools.ImageGeneration -> BuiltInToolSupport.IGNORED
+        }
+        is ProviderSetting.Devin, is ProviderSetting.AntigravityCli -> BuiltInToolSupport.IGNORED
+    }
+}
+
+@StringRes
+internal fun BuiltInToolSupport.hintRes(): Int? = when (this) {
+    BuiltInToolSupport.IGNORED -> R.string.setting_builtin_ignored
+    BuiltInToolSupport.GOOGLE_IMAGE -> R.string.setting_builtin_google_image
+    BuiltInToolSupport.ANTIGRAVITY -> R.string.setting_builtin_antigravity
+    BuiltInToolSupport.SUPPORTED, BuiltInToolSupport.NEUTRAL -> null
+}
+
 @Composable
 private fun BuiltInToolsSettings(
     tools: Set<BuiltInTools>,
+    effectiveProvider: ProviderSetting?,
+    modelType: ModelType,
     onUpdateTools: (Set<BuiltInTools>) -> Unit
 ) {
     Column(
@@ -1706,7 +1760,7 @@ private fun BuiltInToolsSettings(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(AppSpacing.sm),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
             text = stringResource(R.string.setting_page_built_in_tools),
@@ -1736,6 +1790,8 @@ private fun BuiltInToolsSettings(
 
         availableTools.forEach { (tool, info) ->
             val (title, description) = info
+            val support = builtInToolSupport(tool, effectiveProvider, modelType)
+            val hint = support.hintRes()
             Card(
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -1759,6 +1815,17 @@ private fun BuiltInToolsSettings(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (hint != null) {
+                            Text(
+                                text = stringResource(hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (support == BuiltInToolSupport.GOOGLE_IMAGE) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
                     }
                     Switch(
                         checked = tool in tools,

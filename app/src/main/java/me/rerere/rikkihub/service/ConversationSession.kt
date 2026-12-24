@@ -19,6 +19,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
+import me.rerere.ai.ui.withoutTemporaryImagePreviews
 import me.rerere.rikkihub.data.ai.GenerationAttemptProtocolException
 import me.rerere.rikkihub.data.ai.restoreProtocolFailedAttempt
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
@@ -30,6 +31,7 @@ import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ChatSendStore
 import me.rerere.rikkihub.data.repository.ReplyPlan
+import me.rerere.rikkihub.data.siwc.SiwcPermit
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import me.rerere.rikkihub.data.cli.AgyDispatch
@@ -247,12 +249,30 @@ class ConversationSession(
     }
 
     /** Await final persistence even after cancellation, before the generation slot is released. */
-    internal suspend fun finishGeneration(save: suspend (Conversation) -> Unit): Conversation =
+    internal suspend fun finishGeneration(
+        failedAttempt: Boolean = false,
+        save: suspend (Conversation) -> Unit,
+    ): Conversation =
         withContext(NonCancellable) {
             withPersistence {
                 val finished = updateState { current ->
-                    var anyNodeChanged = false
-                    val updatedNodes = current.messageNodes.map { node ->
+                    val transientId = replyMessageId.value
+                    val preferredSelectId = replyPlan?.takeIf { transientId != null && transientId in it.attempts }
+                        ?.let { plan ->
+                            val remaining = plan.attempts - transientId!!
+                            if (remaining.isNotEmpty() && remaining.first() == plan.point.to) remaining.last()
+                            else plan.point.from
+                        }
+                    val cleaned = current.projectForPersistence(
+                        transientReplyId = transientId,
+                        preferredSelectId = preferredSelectId,
+                        dropEmptyTransientEvenIfFinished = failedAttempt,
+                    )
+                    if (transientId != null && cleaned.getMessageNodeByMessageId(transientId) == null) {
+                        replyMessageId.value = null
+                    }
+                    var anyNodeChanged = cleaned !== current
+                    val updatedNodes = cleaned.messageNodes.map { node ->
                         var nodeChanged = false
                         val updatedMessages = node.messages.map { message ->
                             val closed = message.finishReasoning()
@@ -266,8 +286,8 @@ class ConversationSession(
                             node
                         }
                     }
-                    current.copy(
-                        messageNodes = if (anyNodeChanged) updatedNodes else current.messageNodes,
+                    cleaned.copy(
+                        messageNodes = if (anyNodeChanged) updatedNodes else cleaned.messageNodes,
                         updateAt = Instant.now(),
                     )
                 }
@@ -302,6 +322,8 @@ class ConversationSession(
     @Volatile
     internal var codexTurn: me.rerere.rikkihub.data.codex.CodexTurn? = null
     internal var codexPreview: ChatService.PreviewTicket? = null
+    @Volatile
+    internal var pendingCodexRegenerate: PendingCodexRegenerate? = null
 
     @Volatile
     internal var activeMessageRun: MessageRun? = null
@@ -320,6 +342,7 @@ class ConversationSession(
 
     @Synchronized
     internal fun beginMessageRun(message: QueuedMessage) {
+        pendingCodexRegenerate = null
         activeMessageRun = MessageRun(message.runId, message.modelOverrideId, message.literalInput, message.postAction,
             message.cliEffort, message.cliRevision, message.recovery)
     }
@@ -383,15 +406,41 @@ class ConversationSession(
         if (expectedReply != null && visible != expectedReply) return false
         if (stoppedJob === owner) return true
         stoppedJob = owner
-        stoppedReply = visible?.let { id ->
+        val raw = visible?.let { id ->
             state.value.getMessageNodeByMessageId(id)?.currentMessage
-                ?.takeIf { it.id == id && it.role == MessageRole.ASSISTANT }?.freezeAgyStop()
+                ?.takeIf { it.id == id && it.role == MessageRole.ASSISTANT }
         }
-        val frozen = stoppedReply ?: return true
+        if (raw == null) {
+            stoppedReply = null
+            return true
+        }
+        val cleaned = raw.withoutTemporaryImagePreviews(trackPartIndexes = true)
+        if (cleaned.isEmptyAssistantDraft() && (cleaned !== raw || cleaned.finishedAt == null)) {
+            // 本轮仅有临时生图占位/预览或因单图保存失败已清空全部可见内容时，绝不冻结为空白 INCOMPLETE 幽灵气泡。
+            stoppedReply = null
+            if (replyMessageId.value == raw.id) replyMessageId.value = null
+            val plan = replyPlan
+            val preferredSelectId = if (plan != null && raw.id in plan.attempts) {
+                val remaining = plan.attempts - raw.id
+                if (remaining.isNotEmpty() && remaining.first() == plan.point.to) {
+                    replyPlan = plan.copy(attempts = remaining)
+                    remaining.last()
+                } else {
+                    // 无新尝试可保留时维持 ReplyPlan.attempts 非空约束，交由后续失败恢复逻辑收口，
+                    // 同时在内存状态中立即恢复原分支选择。
+                    plan.point.from
+                }
+            } else null
+            updateState { current -> current.withoutMessageId(raw.id, preferredSelectId = preferredSelectId) }
+            return true
+        }
+        val frozen = cleaned.freezeAgyStop()
+        stoppedReply = frozen
+        val visibleFrozen = if (frozen.partSourceIndexes != null) frozen.copy(partSourceIndexes = null) else frozen
         updateState { current ->
             current.copy(messageNodes = current.messageNodes.map { node ->
-                if (node.currentMessage.id != frozen.id) node else node.copy(
-                    messages = node.messages.toMutableList().apply { set(node.selectIndex, frozen) },
+                if (node.currentMessage.id != visibleFrozen.id) node else node.copy(
+                    messages = node.messages.toMutableList().apply { set(node.selectIndex, visibleFrozen) },
                 )
             })
         }
@@ -413,6 +462,15 @@ class ConversationSession(
     @Synchronized
     internal fun updateStoppedReply(job: Job?, message: UIMessage) {
         if (stopped(job) && stoppedReply?.id == message.id) stoppedReply = message
+    }
+
+    @Synchronized
+    internal fun adoptStoppedReply(job: Job?, message: UIMessage) {
+        if (stopped(job)) {
+            stoppedReply = message
+            publishedBy = job
+            replyMessageId.value = message.id
+        }
     }
 
     // 最近一次生成任务开始的时间，用来认出这一轮报的错。在任务启动前同步记下，任务里报的错不会早于它
@@ -634,6 +692,7 @@ class ConversationSession(
         messageQueue.cancelWait()
         commandAction?.cancel()
         cleanedUp = true
+        pendingCodexRegenerate = null
         tavernChat?.close()
         tavernChat = null
         if (lastPendingApproval) {
@@ -646,6 +705,31 @@ class ConversationSession(
         idleCheckJob?.cancel()
         idleCheckJob = null
         cacheWarmer?.close()
+    }
+}
+
+internal data class PendingCodexRegenerate(
+    val message: UIMessage,
+    val regenerateAssistantMsg: Boolean,
+    val modelUuid: String?,
+    val expectedGeneration: Long,
+    val expectedAssistantId: Uuid,
+    val expectedReplyEpoch: Long,
+    val expectedPathStamp: String,
+    val recovery: ChatRequestRecovery? = null,
+    val siwcPermit: SiwcPermit? = null,
+) {
+    internal fun isValidFor(
+        conversation: Conversation,
+        currentModelUuid: String?,
+    ): Boolean {
+        if (conversation.cliSession != null) return false
+        if (conversation.generation != expectedGeneration) return false
+        if (conversation.assistantId != expectedAssistantId) return false
+        if (conversation.replyEpoch != expectedReplyEpoch) return false
+        if (conversation.replyPathStamp != expectedPathStamp) return false
+        if (modelUuid.isNullOrBlank() || currentModelUuid != modelUuid) return false
+        return conversation.messageNodes.any { it.currentMessage.id == message.id }
     }
 }
 
@@ -677,7 +761,7 @@ internal suspend fun ConversationSession.finishGenerationAfterStream(
     save: suspend (Conversation) -> Unit,
     onSaveFailure: (Exception) -> Unit,
 ): Conversation = try {
-    finishGeneration { finished ->
+    finishGeneration(failedAttempt = cause != null) { finished ->
         if (cause !is GenerationAttemptProtocolException) save(finished)
     }
 } catch (saveError: Exception) {

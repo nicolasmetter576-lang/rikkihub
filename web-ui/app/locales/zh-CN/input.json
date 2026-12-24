@@ -125,6 +125,7 @@
     "description": "设置联网搜索并选择搜索服务",
     "builtin_title": "模型内置搜索",
     "builtin_desc": "使用模型自带的联网搜索能力",
+    "builtin_unsupported_hint": "此接口不使用此开关。",
     "web_title": "第三方搜索",
     "status_enabled": "已启用",
     "status_disabled": "已关闭",

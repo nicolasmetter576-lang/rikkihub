@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToStream
 import me.rerere.ai.util.ConcatenatedJsonObjects
 import me.rerere.ai.util.SensitiveBodyLogTag
@@ -91,25 +92,95 @@ class TextRequestCapture(
 
     /** Called only on explicitly tagged generation POSTs, after the regular request logger. */
     companion object : Interceptor {
-        fun codexToolText(text: String): String {
-            if ('\n' !in text || '{' !in text && '[' !in text) return text.projectToolText()
-            // Responses joins MCP results with newlines. A single result can itself span many lines.
-            return buildString {
-                var start = 0
-                while (start < text.length) {
-                    var first = start
-                    while (first < text.length && text[first] != '\n' && text[first].isWhitespace()) first++
-                    val boundary = when (text.getOrNull(first)) {
-                        '{', '[' -> ConcatenatedJsonObjects.findContainerEnd(text, first) ?: text.length
-                        else -> first
-                    }
-                    val end = text.indexOf('\n', boundary).let { if (it < 0) text.length else it }
-                    append(text.substring(start, end).projectToolText())
-                    if (end < text.length) append('\n')
-                    start = end + 1
+        val IMAGE_GENERATION_CALL_SAFE_FIELDS = setOf(
+            "type",
+            "status",
+            "output_format",
+            "size",
+            "quality",
+            "background",
+            "action",
+        )
+
+        /**
+         * 识别字符串中的纯 JSON 或带普通文字前缀/后缀的内嵌 JSON 片段并做递归脱敏，
+         * 保留普通正文与普通非媒体函数 result 的完整可读性。
+         */
+        fun redactEmbeddedJsonText(
+            text: String,
+            redactElement: (JsonElement) -> JsonElement,
+            redactPlainText: (String) -> String,
+        ): String {
+            if ('{' !in text && '[' !in text) return redactPlainText(text)
+            val firstNonBlank = text.firstOrNull { !it.isWhitespace() }
+            if (firstNonBlank == '{' || firstNonBlank == '[') {
+                val whole = runCatching { json.parseToJsonElement(text) }.getOrNull()
+                if (whole != null) {
+                    val filtered = redactElement(whole)
+                    return if (filtered == whole) text else filtered.toString()
                 }
             }
+            val lastClose = maxOf(text.lastIndexOf('}'), text.lastIndexOf(']'))
+            if (lastClose <= 0) return redactPlainText(text)
+            val out = StringBuilder(text.length)
+            var cursor = 0
+            var scan = 0
+            var attempts = 0
+            while (scan < lastClose && attempts < 128) {
+                val nextObj = text.indexOf('{', scan)
+                val nextArr = text.indexOf('[', scan)
+                val pos = when {
+                    nextObj < 0 -> nextArr
+                    nextArr < 0 -> nextObj
+                    else -> minOf(nextObj, nextArr)
+                }
+                if (pos < 0 || pos >= lastClose) break
+                val ch = text[pos]
+                // 快速预检：合法 JSON 对象 `{` 后首个非空白字符必为 `"` 或 `}`；
+                // 跳过代码/日志里的普通花括号避免无谓扫描。
+                if (ch == '{') {
+                    var peek = pos + 1
+                    while (peek < text.length && text[peek].isWhitespace()) peek++
+                    val nextChar = text.getOrNull(peek)
+                    if (nextChar != '"' && nextChar != '}') {
+                        scan = pos + 1
+                        continue
+                    }
+                }
+                attempts++
+                val end = ConcatenatedJsonObjects.findContainerEnd(text, pos)
+                if (end != null && end > pos) {
+                    val candidate = text.substring(pos, end + 1)
+                    val parsed = runCatching { json.parseToJsonElement(candidate) }.getOrNull()
+                    if (parsed != null) {
+                        if (pos > cursor) out.append(redactPlainText(text.substring(cursor, pos)))
+                        val filtered = redactElement(parsed)
+                        out.append(if (filtered == parsed) candidate else filtered.toString())
+                        cursor = end + 1
+                        scan = cursor
+                        continue
+                    }
+                }
+                scan = pos + 1
+            }
+            if (cursor == 0) return redactPlainText(text)
+            if (cursor < text.length) out.append(redactPlainText(text.substring(cursor)))
+            return out.toString()
         }
+
+        fun codexToolText(text: String): String =
+            redactEmbeddedJsonText(
+                text = text,
+                redactElement = { it.toolRecord() },
+                redactPlainText = { segment -> if (segment.sensitiveValue()) hidden.content else segment },
+            )
+
+        fun sanitizeErrorText(raw: String, maxLength: Int = 360): String =
+            redactEmbeddedJsonText(
+                text = raw,
+                redactElement = { it.errorRecord() },
+                redactPlainText = ::redactErrorPlainText,
+            ).trim().take(maxLength)
 
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
@@ -266,10 +337,95 @@ private val codexPrivateFields = setOf(
     "accountid", "chatgptaccountid", "codexaccount", "sessionid", "xsessionid", "threadid",
     "previousresponseid", "promptcachekey", "encryptedcontent",
     "filedata", "base64", "blob", "fileurl", "serverurl", "imageurl", "audiourl", "xamzsignature", "xgoogsignature",
+    "partialimageb64", "b64json", "revisedprompt", "inputimagemask",
 )
 
 private fun protectedCodexField(key: String): Boolean =
     credentialKey(key) || key.filter(Char::isLetterOrDigit).lowercase() in codexPrivateFields
+
+private const val MAX_ERROR_PLAIN_TEXT_SCAN_LENGTH = 16_384
+
+private val errorDataUrlRegex = Regex("""(?i)data:[^\s,;"'}\]]{0,150};base64,[A-Za-z0-9+/=_-]*""")
+private val errorRawBase64Regex = Regex(
+    """(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/]{80,}+|[A-Za-z0-9_-]{80,}+)={0,2}(?![A-Za-z0-9+/_=-])"""
+)
+private val errorCredentialRegex = Regex(
+    """(?i)\bbearer\s+\S+|(?:sk-|AIza)[\w-]{12,}|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}+@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b"""
+)
+private val errorSensitiveQuotedAssignmentRegex = Regex(
+    """(?i)\b(revised[_-]?prompt|chatgpt[_-]?account[_-]?id|account[_-]?id|codex[_-]?account|user[_-]?id|org[_-]?id|organization[_-]?id|workspace[_-]?id|email|b64[_-]?json|partial[_-]?image[_-]?b64|input[_-]?image[_-]?mask|encrypted[_-]?content|session[_-]?id|x[_-]?session[_-]?id|thread[_-]?id|previous[_-]?response[_-]?id|prompt[_-]?cache[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|authorization|cookie|password|secret)\b(\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+)
+private val errorSensitivePromptUnquotedAssignmentRegex = Regex(
+    """(?i)\b(revised[_-]?prompt)\b(\s*[:=]\s*)([^,;}\]\r\n]+)"""
+)
+private val errorSensitiveUnquotedAssignmentRegex = Regex(
+    """(?i)\b(chatgpt[_-]?account[_-]?id|account[_-]?id|codex[_-]?account|user[_-]?id|org[_-]?id|organization[_-]?id|workspace[_-]?id|email|b64[_-]?json|partial[_-]?image[_-]?b64|input[_-]?image[_-]?mask|encrypted[_-]?content|session[_-]?id|x[_-]?session[_-]?id|thread[_-]?id|previous[_-]?response[_-]?id|prompt[_-]?cache[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|authorization|cookie|password|secret)\b(\s*[:=]\s*)([^\s,;}\]"]+)"""
+)
+private val errorExtraSensitiveKeys = setOf(
+    "userid",
+    "email",
+    "inlinedata",
+    "orgid",
+    "organizationid",
+    "workspaceid",
+)
+
+private fun isSensitiveErrorKey(key: String): Boolean {
+    val normalized = key.filter(Char::isLetterOrDigit).lowercase()
+    return protectedCodexField(key) || normalized in errorExtraSensitiveKeys
+}
+
+private fun redactErrorPlainText(segment: String): String {
+    val bounded = if (segment.length > MAX_ERROR_PLAIN_TEXT_SCAN_LENGTH) {
+        segment.take(MAX_ERROR_PLAIN_TEXT_SCAN_LENGTH)
+    } else {
+        segment
+    }
+    return bounded
+        .replace(errorDataUrlRegex, "[redacted-media]")
+        .replace(errorRawBase64Regex, "[redacted-base64]")
+        .replace(errorSensitiveQuotedAssignmentRegex, "$1$2\"[redacted]\"")
+        .replace(errorSensitivePromptUnquotedAssignmentRegex, "$1$2[redacted]")
+        .replace(errorSensitiveUnquotedAssignmentRegex, "$1$2[redacted]")
+        .replace(errorCredentialRegex, "[redacted]")
+}
+
+private fun JsonElement.errorRecord(depth: Int = 0): JsonElement = when (this) {
+    is JsonArray -> if (depth >= 8) hidden else JsonArray(map { it.errorRecord(depth + 1) })
+    is JsonObject -> if (depth >= 8) hidden else {
+        val itemType = (get("type") as? JsonPrimitive)?.contentOrNull
+        if (itemType == "image_generation_call") {
+            JsonObject(
+                filterKeys { it in TextRequestCapture.IMAGE_GENERATION_CALL_SAFE_FIELDS }
+                    .mapValues { (_, value) -> value.errorRecord(depth + 1) }
+            )
+        } else {
+            val media = "mimeType" in this || "mime_type" in this || itemType in mediaTypes
+            JsonObject(mapValues { (key, value) ->
+                when {
+                    isSensitiveErrorKey(key) ||
+                        (media && (key == "data" || key == "mask" || key == "result" || key == "id")) -> hidden
+                    key == "value" && (protectedName("name") || protectedName("key")) -> hidden
+                    else -> value.errorRecord(depth + 1)
+                }
+            })
+        }
+    }
+    is JsonPrimitive -> if (isString) {
+        val next = if (depth < 6 && ('{' in content || '[' in content)) {
+            TextRequestCapture.redactEmbeddedJsonText(
+                text = content,
+                redactElement = { it.errorRecord(depth + 1) },
+                redactPlainText = ::redactErrorPlainText,
+            )
+        } else {
+            redactErrorPlainText(content)
+        }
+        JsonPrimitive(next)
+    } else {
+        this
+    }
+}
 
 private fun String.sensitiveValue(): Boolean =
     secretValue.containsMatchIn(this) || assignedField.findAll(this).any { protectedCodexField(it.groupValues[1]) }
@@ -277,32 +433,33 @@ private fun String.sensitiveValue(): Boolean =
 private fun JsonElement.toolRecord(): JsonElement = when (this) {
     is JsonArray -> JsonArray(map { it.toolRecord() })
     is JsonObject -> {
-        val media = "mimeType" in this || "mime_type" in this || (get("type") as? JsonPrimitive)?.content in mediaTypes
-        JsonObject(mapValues { (key, value) ->
-            when {
-                protectedCodexField(key) || media && key == "data" -> hidden
-                // CustomHeader and CustomBody carry the protected field name separately.
-                key == "value" && (protectedName("name") || protectedName("key")) -> hidden
-                else -> value.toolRecord()
-            }
-        })
+        val itemType = (get("type") as? JsonPrimitive)?.content
+        if (itemType == "image_generation_call") {
+            JsonObject(
+                filterKeys { it in TextRequestCapture.IMAGE_GENERATION_CALL_SAFE_FIELDS }
+                    .mapValues { (_, value) -> value.toolRecord() }
+            )
+        } else {
+            val media = "mimeType" in this || "mime_type" in this || itemType in mediaTypes
+            JsonObject(mapValues { (key, value) ->
+                when {
+                    protectedCodexField(key) ||
+                        (media && (key == "data" || key == "mask")) -> hidden
+                    // CustomHeader and CustomBody carry the protected field name separately.
+                    key == "value" && (protectedName("name") || protectedName("key")) -> hidden
+                    else -> value.toolRecord()
+                }
+            })
+        }
     }
     // A file read or an MCP error can wrap another JSON document in a string.
     is JsonPrimitive -> recordText()
 }
 
-private val mediaTypes = setOf("audio", "image", "video", "input_image", "input_audio", "input_file")
+private val mediaTypes = setOf("audio", "image", "video", "input_image", "input_audio", "input_file", "image_generation_call")
 
 private fun JsonObject.protectedName(key: String): Boolean =
     (get(key) as? JsonPrimitive)?.content?.let(::protectedCodexField) == true
-
-private fun String.projectToolText(): String {
-    val start = firstOrNull { !it.isWhitespace() }
-    val original = if (start == '{' || start == '[') runCatching { json.parseToJsonElement(this) }.getOrNull() else null
-    if (original == null) return if (sensitiveValue()) hidden.content else this
-    val filtered = original.toolRecord()
-    return if (filtered == original) this else filtered.toString()
-}
 
 private fun JsonElement.recordText(): JsonElement = when {
     this !is JsonPrimitive -> hidden
@@ -313,11 +470,17 @@ private fun JsonElement.recordText(): JsonElement = when {
 private fun JsonObject.recordFields(vararg names: String) =
     JsonObject(filterKeys { it in names }.mapValues { it.value.recordText() })
 
-// Only known textual parts are useful for the reader. In particular never copy opaque server items or URLs.
+// Only known textual parts and redacted media placeholders are useful for the reader.
 private fun JsonElement.codexContent(): JsonElement {
     if (this !is JsonArray) return recordText()
     return JsonArray(map { part ->
-        if (part is JsonObject && part["type"] in textParts) part.recordFields("type", "text") else hidden
+        if (part is JsonObject) {
+            when (part["type"]) {
+                in textParts -> part.recordFields("type", "text")
+                JsonPrimitive("input_image") -> part.recordFields("type")
+                else -> hidden
+            }
+        } else hidden
     })
 }
 

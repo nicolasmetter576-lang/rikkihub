@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.isTemporaryImagePreview
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
@@ -95,10 +96,25 @@ internal fun openMessageDocument(context: Context, url: String) {
     }
 }
 
+internal fun canOpenTabletAttachment(
+    loading: Boolean,
+    part: UIMessagePart,
+): Boolean {
+    if (loading) return false
+    if (part is UIMessagePart.Image && part.isTemporaryImagePreview()) return false
+    return true
+}
+
 @Composable
 internal fun tabletAttachmentAction(
-    chat: Uuid?, assistant: Uuid?, message: Uuid?, index: Int, part: UIMessagePart,
+    chat: Uuid?,
+    assistant: Uuid?,
+    message: Uuid?,
+    index: Int,
+    part: UIMessagePart,
+    loading: Boolean = false,
 ): (() -> Unit)? {
+    if (!canOpenTabletAttachment(loading, part)) return null
     val tablet = LocalTablet.current ?: return null
     if (!tablet.enabled || LocalExportContext.current || chat == null || assistant == null || message == null ||
         tablet.activeChatId != chat

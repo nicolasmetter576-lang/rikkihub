@@ -742,4 +742,165 @@ class StreamChunkHandlerTest {
         val closed = open.finishReasoning()
         assertNotNull((closed.parts.single() as UIMessagePart.Reasoning).finishedAt)
     }
+
+    @Test
+    fun `final image snapshot with null metadata clears temporary image_stage while keeping unrelated metadata`() {
+        var messages = listOf(UIMessage.user("draw"))
+        val handler = StreamChunkHandler(model)
+
+        messages = handler.handle(
+            messages,
+            StreamChunk.ImageStart(
+                id = "im-1",
+                metadata = buildJsonObject {
+                    put("image_stage", "pending")
+                    put("custom_tag", "keep-me")
+                },
+            ),
+        )
+        messages = handler.handle(
+            messages,
+            StreamChunk.ImageSnapshot(
+                id = "im-1",
+                data = "cHJldmlldw==",
+                metadata = buildJsonObject {
+                    put("image_stage", "preview")
+                    put("custom_tag", "keep-me")
+                },
+            ),
+        )
+        messages = handler.handle(
+            messages,
+            StreamChunk.ImageSnapshot(
+                id = "im-1",
+                data = "UklGRg==",
+                metadata = null,
+                mimeType = "image/webp",
+            ),
+        )
+        messages = handler.handle(messages, StreamChunk.ImageEnd("im-1"))
+
+        val image = messages.last().parts.single() as UIMessagePart.Image
+        assertEquals("data:image/webp;base64,UklGRg==", image.url)
+        assertNull(image.metadata?.get("image_stage"))
+        assertEquals("keep-me", image.metadata?.get("custom_tag")?.jsonPrimitive?.content)
+        assertFalse(image.isTemporaryImagePreview())
+    }
+
+    @Test
+    fun `replaceImagePart and removeImagePart keep all mixed part indexes aligned`() {
+        val base = listOf(UIMessage.user("mixed"))
+        val handler = StreamChunkHandler(model)
+
+        // Build [Text("t1"), ImageA("imA"), Tool1("call1"), ImageB("imB"), ServerTool("srv1"), Reasoning("r1")]
+        handler.ingest(base, StreamChunk.TextStart("t1"))
+        handler.ingest(base, StreamChunk.TextDelta("t1", "Hello"))
+        handler.ingest(base, StreamChunk.ImageStart("imA", metadata = imageStageMetadata(IMAGE_STAGE_PENDING)))
+        handler.ingest(base, StreamChunk.ImageSnapshot("imA", "cHJldmlld0E=", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)))
+        handler.ingest(base, StreamChunk.ToolCallStart(id = "s-call1", toolName = "search", toolCallId = "call1"))
+        handler.ingest(base, StreamChunk.ToolCallDelta(id = "s-call1", inputDelta = "{\"q\":"))
+        handler.ingest(base, StreamChunk.ImageStart("imB", metadata = imageStageMetadata(IMAGE_STAGE_PENDING)))
+        handler.ingest(base, StreamChunk.ImageSnapshot("imB", "cHJldmlld0I=", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)))
+        handler.ingest(base, StreamChunk.ServerToolStart(id = "srv1", toolName = "web_search"))
+        handler.ingest(base, StreamChunk.ReasoningStart("r1"))
+        handler.ingest(base, StreamChunk.ReasoningDelta("r1", "step 1"))
+        // Leave pending dirty slots on Text, Tool and Reasoning right before removing ImageA
+        handler.ingest(base, StreamChunk.TextDelta("t1", ", "))
+        handler.ingest(base, StreamChunk.ToolCallDelta(id = "s-call1", inputDelta = "\"kot"))
+        handler.ingest(base, StreamChunk.ReasoningDelta("r1", " -> "))
+
+        // Remove ImageA in place (simulating failed persist/validation)
+        assertTrue(handler.removeImagePart("imA"))
+        assertFalse(handler.removeImagePart("imA"))
+        assertFalse(handler.removeImagePart("unknown-img"))
+
+        // Continue receiving deltas on Text, Tool, ImageB, ServerTool, Reasoning
+        val afterRemove = handler.snapshot()
+        handler.ingest(afterRemove, StreamChunk.TextDelta("t1", "world"))
+        handler.ingest(afterRemove, StreamChunk.ToolCallDelta(id = "s-call1", inputDelta = "lin\"}"))
+        handler.ingest(afterRemove, StreamChunk.ToolCallEnd("s-call1"))
+        handler.ingest(afterRemove, StreamChunk.ImageSnapshot("imB", "UklGRg==", metadata = null, mimeType = "image/webp"))
+        handler.ingest(afterRemove, StreamChunk.ImageEnd("imB"))
+        handler.ingest(afterRemove, StreamChunk.ServerToolEnd(id = "srv1", status = ServerToolStatus.COMPLETED))
+        handler.ingest(afterRemove, StreamChunk.ReasoningDelta("r1", "step 2"))
+        handler.ingest(afterRemove, StreamChunk.ReasoningEnd("r1"))
+
+        // Replace ImageB AFTER ImageEnd has already been ingested, stripping any temporary stage metadata
+        val persisted = UIMessagePart.Image(
+            url = "file:///data/user/0/app/files/upload/final.webp",
+            metadata = buildJsonObject {
+                put(IMAGE_STAGE_METADATA_KEY, IMAGE_STAGE_PREVIEW)
+                put("kept", "yes")
+            },
+        )
+        assertTrue(handler.replaceImagePart("imB", persisted))
+
+        val finalMessages = handler.snapshot()
+        val parts = finalMessages.last().parts
+        assertEquals(5, parts.size)
+
+        val text = parts[0] as UIMessagePart.Text
+        assertEquals("Hello, world", text.text)
+
+        val tool = parts[1] as UIMessagePart.Tool
+        assertEquals("call1", tool.toolCallId)
+        assertEquals("search", tool.toolName)
+        assertEquals("{\"q\":\"kotlin\"}", tool.input)
+
+        val imageB = parts[2] as UIMessagePart.Image
+        assertEquals("file:///data/user/0/app/files/upload/final.webp", imageB.url)
+        assertNull(imageB.imageStage())
+        assertFalse(imageB.isTemporaryImagePreview())
+        assertEquals("yes", imageB.metadata?.get("kept")?.jsonPrimitive?.content)
+
+        val serverTool = parts[3] as UIMessagePart.ServerTool
+        assertEquals("srv1", serverTool.toolCallId)
+        assertEquals(ServerToolStatus.COMPLETED, serverTool.status)
+
+        val reasoning = parts[4] as UIMessagePart.Reasoning
+        assertEquals("step 1 -> step 2", reasoning.reasoning)
+        assertNotNull(reasoning.finishedAt)
+
+        // Finish clears ended image mapping
+        handler.ingest(finalMessages, StreamChunk.Finish(finishReason = "completed"))
+        assertFalse(handler.replaceImagePart("imB", persisted))
+        assertFalse(handler.removeImagePart("imB"))
+    }
+
+    @Test
+    fun `withoutTemporaryImagePreviews strips only pending and preview images and preserves unmarked data images`() {
+        val pending = UIMessagePart.Image(
+            url = "data:image/png;base64,",
+            metadata = imageStageMetadata(IMAGE_STAGE_PENDING),
+        )
+        val preview = UIMessagePart.Image(
+            url = "data:image/png;base64,cHJldmlldw==",
+            metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW),
+        )
+        val persistedFile = UIMessagePart.Image(url = "file:///tmp/final.png")
+        val legacyUnmarkedData = UIMessagePart.Image(url = "data:image/png;base64,QQ==")
+
+        assertTrue(pending.isTemporaryImagePreview())
+        assertTrue(preview.isTemporaryImagePreview())
+        assertFalse(persistedFile.isTemporaryImagePreview())
+        assertFalse(legacyUnmarkedData.isTemporaryImagePreview())
+        assertSame(persistedFile, persistedFile.withoutImageStageMetadata())
+        assertNull(preview.withoutImageStageMetadata().metadata)
+
+        val mixed = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("hi"), pending, persistedFile, preview, legacyUnmarkedData),
+        )
+        val cleaned = mixed.withoutTemporaryImagePreviews()
+        assertEquals(
+            listOf(UIMessagePart.Text("hi"), persistedFile, legacyUnmarkedData),
+            cleaned.parts,
+        )
+
+        val cleanMessage = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("hi"), persistedFile, legacyUnmarkedData),
+        )
+        assertSame(cleanMessage, cleanMessage.withoutTemporaryImagePreviews())
+    }
 }

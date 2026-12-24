@@ -12,7 +12,7 @@ import { usePickerPopover } from "~/hooks/use-picker-popover";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
-import type { BuiltInTool, ProviderModel, SearchServiceOption } from "~/types";
+import type { BuiltInTool, ProviderModel, ProviderProfile, SearchServiceOption } from "~/types";
 import { AIIcon } from "~/components/ui/ai-icon";
 import { Button } from "~/components/ui/button";
 import {
@@ -73,7 +73,7 @@ function getToolType(tool: BuiltInTool | string | null | undefined): string | nu
   return null;
 }
 
-function hasBuiltInSearch(tools: ProviderModel["tools"] | undefined): boolean {
+export function hasBuiltInSearch(tools: ProviderModel["tools"] | undefined): boolean {
   if (!tools || tools.length === 0) {
     return false;
   }
@@ -81,12 +81,39 @@ function hasBuiltInSearch(tools: ProviderModel["tools"] | undefined): boolean {
   return tools.some((tool) => getToolType(tool) === SEARCH_TOOL_NAME);
 }
 
-function isGeminiModel(model: ProviderModel | null): boolean {
-  if (!model) {
+export function supportsBuiltInSearch(
+  provider: (Pick<ProviderProfile, "type"> & { useResponseApi?: boolean }) | null | undefined,
+): boolean {
+  if (!provider) {
     return false;
   }
 
-  return model.modelId.toLowerCase().includes("gemini");
+  switch (provider.type) {
+    case "siwc":
+    case "codex":
+    case "google":
+    case "claude":
+    case "antigravity":
+      return true;
+    case "openai":
+      return provider.useResponseApi === true;
+    default:
+      return false;
+  }
+}
+
+export function shouldShowBuiltInSearch(
+  codex: unknown,
+  currentModel: ProviderModel | null | undefined,
+  effectiveProvider: (Pick<ProviderProfile, "type"> & { useResponseApi?: boolean }) | null | undefined,
+): boolean {
+  if (codex) {
+    return true;
+  }
+  if (!currentModel) {
+    return false;
+  }
+  return supportsBuiltInSearch(effectiveProvider) || hasBuiltInSearch(currentModel.tools);
 }
 
 function getServiceType(service: SearchServiceOption): string | null {
@@ -111,13 +138,16 @@ function getServiceLabel(service: SearchServiceOption, t: TFunction): string {
 export function SearchPickerButton({ codex, disabled = false, className }: SearchPickerButtonProps) {
   const { t } = useTranslation("input");
   const { settings, currentAssistant } = useCurrentAssistant();
-  const { currentModel } = useCurrentModel();
+  const { currentModel, effectiveProvider } = useCurrentModel();
 
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const { error, setError, popoverProps } = usePickerPopover(canUse);
 
   const override = codex?.dialog.search;
-  const builtInSearchEnabled = override ? override === "native" : hasBuiltInSearch(currentModel?.tools);
+  const modelHasBuiltInSearch = hasBuiltInSearch(currentModel?.tools);
+  const providerSupportsBuiltInSearch = supportsBuiltInSearch(effectiveProvider);
+  const showBuiltInSearch = shouldShowBuiltInSearch(codex, currentModel, effectiveProvider);
+  const builtInSearchEnabled = override ? override === "native" : modelHasBuiltInSearch;
   const searchEnabled = override ? override === "local" : currentAssistant?.enableWebSearch ?? false;
   const currentService = settings?.searchServices?.[settings.searchServiceSelected] ?? null;
   const checked = searchEnabled || builtInSearchEnabled;
@@ -203,14 +233,20 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
 
           {codex && override && <Button variant="ghost" size="sm"
             onClick={() => codex.change({action: "default"})}>{codex.t("codex.reset")}</Button>}
-          {codex || isGeminiModel(currentModel) ? (
+          {showBuiltInSearch ? (
             <label className="flex cursor-pointer items-center gap-3 py-1">
               <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
                 <Search className="size-4" />
               </div>
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium">{builtinName}</div>
-                <div className="text-muted-foreground text-xs">{codex ? "Codex" : t("search.builtin_desc")}</div>
+                <div className="text-muted-foreground text-xs">
+                  {codex
+                    ? "Codex"
+                    : !providerSupportsBuiltInSearch && modelHasBuiltInSearch
+                      ? t("search.builtin_unsupported_hint")
+                      : t("search.builtin_desc")}
+                </div>
               </div>
               <Switch
                 aria-label={builtinName}

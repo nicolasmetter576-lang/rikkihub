@@ -13,12 +13,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.CustomBody
 import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.ImageGenerationParams
@@ -29,8 +33,12 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.provider.providers.openai.CodexEvents
+import me.rerere.ai.provider.providers.openai.CodexExplicitFailureException
+import me.rerere.ai.provider.providers.openai.CodexExplicitFailureKind
+import me.rerere.ai.provider.providers.openai.IMAGE_GENERATION_FAILED_FINISH_REASON
 import me.rerere.ai.provider.providers.openai.ResponseAPI
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.ui.CodexReceipt
@@ -39,6 +47,7 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.withoutTemporaryImagePreviews
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.mergeCustomHeaders
@@ -93,11 +102,17 @@ class CodexProvider internal constructor(
             }
         }
 
-    internal suspend fun refreshCatalog(providerSetting: ProviderSetting.Codex, forced: Boolean = false) =
-        directoryLock.withLock {
-            val enabled = repository.accounts.value.filter { it.enabled && it.tokenStatus != CodexTokenStatus.INVALID }
+    internal suspend fun refreshCatalog(
+        providerSetting: ProviderSetting.Codex,
+        forced: Boolean = false,
+        accountId: String? = null,
+    ) = directoryLock.withLock {
+            val candidates = repository.accounts.value.filter {
+                it.tokenStatus != CodexTokenStatus.INVALID &&
+                    if (accountId != null) it.id == accountId else it.enabled
+            }
             var successes = 0
-            for (candidate in enabled) {
+            for (candidate in candidates) {
                 val started = System.currentTimeMillis()
                 if (!forced && started - candidate.catalogAt in 0 until 3_600_000L) continue
                 var account = candidate
@@ -143,29 +158,65 @@ class CodexProvider internal constructor(
         model: Model,
         parts: List<UIMessagePart>,
         resume: Boolean = false,
+        customBody: List<CustomBody> = model.customBodies,
+        toolsCleared: Boolean = false,
+        contextInputImage: Boolean? = null,
     ): CodexTurn {
         val dialog = sessions?.get(conversation) ?: CodexDialog()
-        val previous = dialog.turn?.takeIf { (resume || it.id == runId) && it.modelUuid == model.id.toString() }
+        val previous = dialog.turn?.takeIf { existing ->
+            resume && existing.modelUuid == model.id.toString()
+        }
         refreshCatalog(setting)
         val fast = !dialog.normalOnce && (previous?.fast ?: (model.id.toString() in dialog.fast))
-        val requested = (if (previous == null) dialog else dialog.copy(search = previous.search)).modelFor(model)
+        val effectiveSearch = if (previous == null) dialog.search else previous.search
+        val effectiveImage = previous?.imageGeneration ?: dialog.effectiveImagePolicy(model)
+        val effectiveImageDisabled = previous?.imageGenerationDisabled ?: dialog.isImageGenerationDisabled(model)
+        val requested = applyCodexModelTools(model, effectiveSearch, effectiveImage)
         val turn = try {
-            repository.select(CodexRequirements(requested, fast, parts), previous?.id ?: runId,
-                previous?.key ?: dialog.account, task = false, approvedTrial = dialog.approvedTrial)
-                .let { selected ->
-                    selected.copy(
-                        pinned = previous?.pinned ?: (dialog.account != null),
-                        search = if (previous == null) dialog.search else previous.search,
-                        contextLength = if (resume && previous != null) previous.contextLength else selected.contextLength,
-                    )
-                }
+            repository.select(
+                required = CodexRequirements(
+                    model = requested,
+                    fast = fast,
+                    parts = parts,
+                    customBody = customBody,
+                    toolsCleared = toolsCleared,
+                    contextInputImage = contextInputImage,
+                    imageGenerationDisabled = effectiveImageDisabled,
+                ),
+                runId = previous?.id ?: runId,
+                assigned = previous?.key ?: dialog.account,
+                task = false,
+                approvedTrial = dialog.approvedTrial,
+                approvedImageTrial = dialog.approvedImageTrial ?: previous?.approvedImageTrial,
+            ).let { selected ->
+                selected.copy(
+                    pinned = previous?.pinned ?: (dialog.account != null),
+                    search = effectiveSearch,
+                    imageGeneration = effectiveImage,
+                    imageGenerationDisabled = effectiveImageDisabled,
+                    toolsCleared = toolsCleared,
+                    contextLength = if (resume && previous != null) previous.contextLength else selected.contextLength,
+                )
+            }
         } catch (e: CodexSelectionError) {
             sessions?.edit(conversation) {
                 it.copy(conflict = e.reasons.joinToString(), turn = previous?.copy(paused = true), trial = e.trial)
             }
             throw e
         }
-        sessions?.edit(conversation) { it.copy(turn = turn, normalOnce = false, conflict = null, trial = null, approvedTrial = null) }
+        val usedNormalOnce = dialog.normalOnce && !turn.fast && model.id.toString() in dialog.fast
+        sessions?.edit(conversation) {
+            it.copy(
+                turn = turn,
+                normalOnce = false,
+                conflict = null,
+                trial = null,
+                approvedTrial = null,
+                approvedImageTrial = null,
+            )
+        }
+        if (usedNormalOnce) sessions?.markNormalOnceTurn(conversation, turn.id)
+        else sessions?.clearNormalOnceTurn(conversation)
         return turn
     }
 
@@ -183,12 +234,23 @@ class CodexProvider internal constructor(
             val main = dialog?.turn
             val key = main?.takeIf { it.pinned && (auxiliary || task?.source == UsageSource.SUBAGENT || task?.source == UsageSource.BOARD) }?.key
                 ?: dialog?.account
+            val isFreehand = params.workspaceToolPolicy?.let {
+                it.freehandCommandName != null || it.freehandToolNames != null
+            } == true
+            val toolsCleared = params.pureTextWithoutTools || isFreehand
             refreshCatalog(providerSetting)
             repository.select(
-                CodexRequirements(params.model, false, messages.lastOrNull()?.parts.orEmpty()),
+                CodexRequirements(
+                    model = params.model,
+                    fast = false,
+                    parts = messages.lastOrNull()?.parts.orEmpty(),
+                    customBody = params.customBody,
+                    toolsCleared = toolsCleared,
+                    contextInputImage = contextHasCodexInputImage(messages, params.model, applyOcr = false),
+                ),
                 task?.session ?: java.util.UUID.randomUUID().toString(), key, task = true,
                 preferred = if (auxiliary) main?.key else null,
-            ).also { selected ->
+            ).copy(toolsCleared = toolsCleared).also { selected ->
                 if (task != null) {
                     task.turn = selected
                     sessions?.track(task, selected)
@@ -217,7 +279,8 @@ class CodexProvider internal constructor(
         val terminal = checkNotNull(finish)
         return TextGenerationResult(
             id = terminal.responseId.orEmpty(), model = terminal.model ?: params.model.modelId,
-            message = handler.snapshot().last(), usage = handler.usage, hasCompleteUsage = handler.hasCompleteUsage,
+            message = handler.snapshot().last().withoutTemporaryImagePreviews(),
+            usage = handler.usage, hasCompleteUsage = handler.hasCompleteUsage,
             finishReason = terminal.finishReason, conversationTitle = terminal.conversationTitle,
         )
     }
@@ -262,10 +325,11 @@ class CodexProvider internal constructor(
         val task = currentCoroutineContext()[CodexTask] ?: slot?.codexTask
         var account = selectAccount(providerSetting, params, messages)
         val model = params.model.modelId
-        val capability = account.models.find { it.slug == model }
         val fast = task?.turn?.fast == true
-        val body = buildCodexBody(providerSetting, account, messages, params, fast)
-        val effort = ((body["reasoning"] as? JsonObject)?.get("effort") as? JsonPrimitive)?.contentOrNull
+        val imagePolicy = task?.turn?.effectiveImagePolicy(params.model)
+            ?: if (BuiltInTools.ImageGeneration in params.model.tools) CodexImagePolicy.MODEL else CodexImagePolicy.OFF
+        val imageGenerationDisabled = task?.turn?.imageGenerationDisabled == true
+        val toolsCleared = task?.turn?.toolsCleared == true
         val inputs = buildSet {
             messages.filter { it.role == MessageRole.USER }.forEach { message ->
                 message.parts.forEach { part ->
@@ -274,14 +338,39 @@ class CodexProvider internal constructor(
                 }
             }
         }
-        if ("audio" in inputs && capability?.audio != true || "original" in inputs && capability?.original != true) {
-            throw CodexSelectionError(inputs.toList())
-        }
         reportUsageAccount("codex:${account.id}")
         val headers = providerSetting.mergeCustomHeaders(params.customHeaders)
         val sessionId = params.resolvedSessionId(providerSetting)
         val capture = params.requestCapture?.takeUnless { params.sensitiveContent }
         for (attempt in 0..1) {
+            val capability = account.models.find { it.slug == model }
+            if ("audio" in inputs && capability?.audio != true || "original" in inputs && capability?.original != true) {
+                throw CodexSelectionError(inputs.toList())
+            }
+            val built = buildCodexRequest(
+                providerSetting = providerSetting,
+                account = account,
+                messages = messages,
+                params = params,
+                fast = fast,
+                imagePolicy = imagePolicy,
+                imageGenerationDisabled = imageGenerationDisabled,
+                toolsCleared = toolsCleared,
+            )
+            val body = built.body
+            val effort = built.effort
+            if (capability?.image == false && hasInputImage(body)) {
+                throw CodexSelectionError(listOf("image"))
+            }
+            if ((task == null || task.source == UsageSource.CHAT) && hasOptionalImageGenerationTool(body)) {
+                val imageReason = codexImageGenerationReason(account, capability)
+                if (imageReason != null) {
+                    val expectedToken = "${account.key}/${params.model.id}/$imageReason"
+                    if (task?.turn?.approvedImageTrial != expectedToken) {
+                        throw CodexSelectionError(listOf("trial"), trial = expectedToken)
+                    }
+                }
+            }
             val delivery = Delivery(account, slot)
             val request = Request.Builder()
                 .url("$CODEX_API_BASE/responses")
@@ -301,7 +390,14 @@ class CodexProvider internal constructor(
                 .post(json.streamingJsonObjectBody(body))
                 .build()
             val decoder = CodexEvents(account.key, ::FinalAnswerInterruptedException)
-            task?.receipt = CodexReceipt(account.key, model, effort, fast, "HTTP")
+            task?.receipt = CodexReceipt(
+                account = account.key,
+                model = model,
+                effort = effort,
+                fast = fast,
+                transport = "HTTP",
+                imageAutoEffort = built.imageAutoEffort,
+            )
             var received = false
             try {
                 suspend fun decode(raw: String): Boolean {
@@ -313,7 +409,17 @@ class CodexProvider internal constructor(
                         )
                     }
                     for (chunk in result.chunks) {
-                        if (chunk is StreamChunk.Finish && chunk.finishReason?.startsWith("incomplete") == true) {
+                        if (chunk is StreamChunk.Finish &&
+                            chunk.finishReason?.startsWith("incomplete") == true &&
+                            chunk.finishReason != IMAGE_GENERATION_FAILED_FINISH_REASON
+                        ) {
+                            if (chunk.finishReason.equals("incomplete:content_filter", ignoreCase = true)) {
+                                throw CodexExplicitFailureException(
+                                    kind = CodexExplicitFailureKind.CONTENT_REJECTED,
+                                    message = "Codex: ${chunk.finishReason}",
+                                    errorCode = "content_filter",
+                                )
+                            }
                             throw IllegalStateException("Codex: ${chunk.finishReason}")
                         }
                         emit(chunk)
@@ -349,8 +455,8 @@ class CodexProvider internal constructor(
                     repository.denied(account, model)
                 }
                 if (received || task?.executedTool == true || error.statusCode == 429 &&
-                    "usage_limit_reached" in error.message.orEmpty()
-                ) throw IllegalStateException(error.message)
+                    error.message.orEmpty().contains("usage_limit_reached", ignoreCase = true)
+                ) throw NonRetryableException(error.message, error)
                 throw error
             } catch (error: IOException) {
                 if (received || delivery.sent || task?.executedTool == true) {
@@ -376,20 +482,98 @@ class CodexProvider internal constructor(
     }
 
     private fun codexHttpError(response: okhttp3.Response): Throwable {
-        val payload = runCatching { json.parseToJsonElement(response.body.string()).jsonObject }.getOrNull()
+        val rawBody = runCatching { response.body.string() }.getOrNull().orEmpty()
+        val payload = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrNull()
         val error = payload?.get("error") as? JsonObject
-        val code = (error?.get("code") ?: error?.get("type")) as? JsonPrimitive
-        val message = (error?.get("message") ?: payload?.get("detail")) as? JsonPrimitive
-        val reason = if (response.code == 426) "Update RikkiHub to use a newer Codex client"
-            else listOfNotNull(code?.contentOrNull, message?.contentOrNull?.take(360)).joinToString(" · ")
-        return HttpException("Codex HTTP ${response.code} $reason", response.code,
-            parseRetryAfterMillis(response.header("Retry-After")))
+        val detailObj = payload?.get("detail") as? JsonObject
+        fun JsonObject.errorString(key: String): String? =
+            (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val type = (error?.errorString("type") ?: detailObj?.errorString("type") ?: payload?.errorString("type"))
+            ?.let(::sanitizeCodexErrorField)
+        val code = (error?.errorString("code") ?: detailObj?.errorString("code") ?: payload?.errorString("code"))
+            ?.let(::sanitizeCodexErrorField)
+        val param = (error?.errorString("param") ?: detailObj?.errorString("param") ?: payload?.errorString("param"))
+            ?.let(::sanitizeCodexErrorField)
+        val rawMessage = error?.errorString("message")
+            ?: error?.errorString("detail")
+            ?: detailObj?.errorString("message")
+            ?: detailObj?.errorString("detail")
+            ?: payload?.errorString("message")
+            ?: payload?.errorString("detail")
+            ?: (payload?.get("error") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            ?: rawBody.takeIf { payload == null && it.isNotBlank() }
+        val message = rawMessage?.let(::sanitizeCodexErrorText)?.takeIf { it.isNotEmpty() }
+        val reason = if (response.code == 426) {
+            "Update RikkiHub to use a newer Codex client"
+        } else {
+            listOfNotNull(
+                code,
+                type?.takeUnless { it == code },
+                param?.let { "param=$it" },
+                message,
+            ).joinToString(" · ")
+        }
+        val httpMessage = "Codex HTTP ${response.code}" + if (reason.isNotBlank()) " $reason" else ""
+        val explicitKind = classifyCodexHttpFailureKind(response.code, code, type, param)
+        val explicitCause = explicitKind?.let { kind ->
+            CodexExplicitFailureException(
+                kind = kind,
+                message = httpMessage,
+                errorCode = code ?: type,
+                param = param,
+            )
+        }
+        return HttpException(
+            message = httpMessage,
+            statusCode = response.code,
+            retryAfterMillis = parseRetryAfterMillis(response.header("Retry-After")),
+            cause = explicitCause,
+        )
     }
+
+    private fun classifyCodexHttpFailureKind(
+        statusCode: Int,
+        code: String?,
+        type: String?,
+        param: String?,
+    ): CodexExplicitFailureKind? {
+        val normalizedCode = code?.lowercase()
+        val normalizedType = type?.lowercase()
+        val normalizedParam = param?.lowercase()
+        return when {
+            normalizedCode in CODEX_HTTP_CONTENT_REJECTION_CODES ||
+                normalizedType in CODEX_HTTP_CONTENT_REJECTION_CODES -> CodexExplicitFailureKind.CONTENT_REJECTED
+            normalizedCode in CODEX_HTTP_IMAGE_REJECTION_CODES ||
+                normalizedType in CODEX_HTTP_IMAGE_REJECTION_CODES -> CodexExplicitFailureKind.IMAGE_GENERATION_FAILED
+            statusCode == 400 && (
+                normalizedParam == "complexity" ||
+                    normalizedCode in CODEX_HTTP_PARAM_REJECTION_CODES
+                ) -> CodexExplicitFailureKind.PARAMETER_REJECTED
+            else -> null
+        }
+    }
+
+    private fun sanitizeCodexErrorField(raw: String): String =
+        TextRequestCapture.sanitizeErrorText(raw, maxLength = 120)
+
+    private fun sanitizeCodexErrorText(raw: String): String =
+        TextRequestCapture.sanitizeErrorText(raw, maxLength = 360)
+
+    internal class NonRetryableException(
+        message: String?,
+        cause: Throwable? = null,
+    ) : IllegalStateException(message, cause)
 
     internal class DeliveryUncertain(
         cause: IOException? = null,
         message: String = "Codex delivery unconfirmed. Retrying may consume additional usage.",
     ) : IllegalStateException(message, cause)
+
+    internal data class BuiltCodexBody(
+        val body: JsonObject,
+        val effort: String?,
+        val imageAutoEffort: Boolean,
+    )
 
     internal fun buildCodexBody(
         providerSetting: ProviderSetting.Codex,
@@ -397,12 +581,54 @@ class CodexProvider internal constructor(
         messages: List<UIMessage>,
         params: TextGenerationParams,
         fast: Boolean,
-    ): JsonObject {
+        imagePolicy: CodexImagePolicy = CodexImagePolicy.MODEL,
+        imageGenerationDisabled: Boolean = false,
+        toolsCleared: Boolean = false,
+    ): JsonObject = buildCodexRequest(
+        providerSetting = providerSetting,
+        account = account,
+        messages = messages,
+        params = params,
+        fast = fast,
+        imagePolicy = imagePolicy,
+        imageGenerationDisabled = imageGenerationDisabled,
+        toolsCleared = toolsCleared,
+    ).body
+
+    internal fun buildCodexRequest(
+        providerSetting: ProviderSetting.Codex,
+        account: CodexAccount,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        fast: Boolean,
+        imagePolicy: CodexImagePolicy = CodexImagePolicy.MODEL,
+        imageGenerationDisabled: Boolean = false,
+        toolsCleared: Boolean = false,
+    ): BuiltCodexBody {
         val capability = account.models.find { it.slug == params.model.modelId }
         val synthetic = syntheticSetting(providerSetting, account)
+        val isFreehand = params.workspaceToolPolicy?.let {
+            it.freehandCommandName != null || it.freehandToolNames != null
+        } == true
+        val stripImageGen = imageGenerationDisabled || toolsCleared || isFreehand
+        val effectiveParams = if (params.pureTextWithoutTools) {
+            params.copy(
+                model = params.model.copy(tools = emptySet()),
+                tools = emptyList(),
+                workspaceToolPolicy = null,
+            )
+        } else {
+            params.copy(workspaceToolPolicy = null)
+        }
         val body = ResponseAPI(client, codexAccount = account.key).buildRequestBody(
-            providerSetting = synthetic, messages = withDefaultInstructions(messages), params = params, stream = true,
+            providerSetting = synthetic, messages = withDefaultInstructions(messages), params = effectiveParams, stream = true,
         ).toMutableMap()
+        if (params.pureTextWithoutTools) {
+            body.remove("tools")
+            body.remove("tool_choice")
+        } else if (stripImageGen) {
+            stripImageGenerationTool(body)
+        }
         body["model"] = JsonPrimitive(params.model.modelId)
         body["stream"] = JsonPrimitive(true)
         body["store"] = JsonPrimitive(false)
@@ -412,15 +638,111 @@ class CodexProvider internal constructor(
         else if ((body["service_tier"] as? JsonPrimitive)?.contentOrNull in setOf("fast", "priority")) {
             body.remove("service_tier")
         }
-        if (ModelAbility.REASONING in params.model.abilities || !capability?.efforts.isNullOrEmpty()) {
+        val (hasCustomReasoning, customReasoning) = extractCustomReasoning(params.customBody)
+        val customReasoningNonObject = hasCustomReasoning && customReasoning !is JsonObject
+        val customEffortPresent = customReasoningNonObject || (customReasoning is JsonObject && "effort" in customReasoning)
+        val shouldOmitAppEffortForImage =
+            capability?.useResponsesLite == true &&
+                imagePolicy == CodexImagePolicy.PREFER &&
+                hasOptionalImageGenerationTool(body) &&
+                !customEffortPresent
+        var imageAutoEffort = false
+        if (!customReasoningNonObject && (ModelAbility.REASONING in params.model.abilities || !capability?.efforts.isNullOrEmpty())) {
             val reasoning = (body["reasoning"] as? JsonObject).orEmpty().toMutableMap()
-            val effort = if (capability == null) codexReasoningEffort(params.reasoningLevel)
-                else capability.effort(params.reasoningLevel)
-            if (effort != null) reasoning["effort"] = JsonPrimitive(effort) else reasoning.remove("effort")
+            if (!customEffortPresent) {
+                val effort = if (capability == null) codexReasoningEffort(params.reasoningLevel)
+                    else capability.effort(params.reasoningLevel)
+                if (shouldOmitAppEffortForImage) {
+                    reasoning.remove("effort")
+                    imageAutoEffort = effort != null
+                } else if (effort != null) {
+                    reasoning["effort"] = JsonPrimitive(effort)
+                } else {
+                    reasoning.remove("effort")
+                }
+            }
             if (capability?.summary == false) reasoning.remove("summary")
             if (reasoning.isEmpty()) body.remove("reasoning") else body["reasoning"] = JsonObject(reasoning)
         }
-        return JsonObject(body).also { params.workspaceToolPolicy?.enforceResponsesApiBody(it) }
+        val finalBody = JsonObject(body).also { params.workspaceToolPolicy?.enforceResponsesApiBody(it) }
+        val finalEffort = ((finalBody["reasoning"] as? JsonObject)?.get("effort") as? JsonPrimitive)?.contentOrNull
+        return BuiltCodexBody(finalBody, finalEffort, imageAutoEffort)
+    }
+
+    private fun stripImageGenerationTool(body: MutableMap<String, JsonElement>) {
+        var removedImageTool = false
+        val tools = body["tools"] as? JsonArray
+        if (tools != null) {
+            val filtered = tools.filterNot { tool ->
+                val isImageGen = ((tool as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull == "image_generation"
+                if (isImageGen) removedImageTool = true
+                isImageGen
+            }
+            if (filtered.isEmpty()) body.remove("tools")
+            else if (removedImageTool) body["tools"] = JsonArray(filtered)
+        }
+        val choice = body["tool_choice"]
+        val choiceTargetsImageGen = when (choice) {
+            is JsonObject -> (choice["type"] as? JsonPrimitive)?.contentOrNull == "image_generation"
+            is JsonPrimitive -> choice.isString && choice.contentOrNull == "image_generation"
+            else -> false
+        }
+        val choiceRequiredWithNoTools = removedImageTool &&
+            "tools" !in body &&
+            (choice as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull.equals("required", ignoreCase = true)
+        if (choiceTargetsImageGen || choiceRequiredWithNoTools) {
+            body.remove("tool_choice")
+        } else if (choice is JsonObject &&
+            (choice["type"] as? JsonPrimitive)?.contentOrNull == "allowed_tools"
+        ) {
+            val allowed = choice["tools"] as? JsonArray
+            if (allowed != null) {
+                val filteredAllowed = allowed.filterNot { item ->
+                    when (item) {
+                        is JsonObject -> (item["type"] as? JsonPrimitive)?.contentOrNull == "image_generation"
+                        is JsonPrimitive -> item.isString && item.contentOrNull == "image_generation"
+                        else -> false
+                    }
+                }
+                if (filteredAllowed.size != allowed.size) {
+                    if (filteredAllowed.isEmpty()) body.remove("tool_choice")
+                    else body["tool_choice"] = JsonObject(choice + ("tools" to JsonArray(filteredAllowed)))
+                }
+            }
+        }
+    }
+
+    private fun extractCustomReasoning(customBody: List<CustomBody>): Pair<Boolean, JsonElement?> {
+        var hasOverride = false
+        var current: JsonElement? = null
+        for (entry in customBody) {
+            if (entry.key != "reasoning") continue
+            hasOverride = true
+            val next = entry.value
+            current = if (current is JsonObject && next is JsonObject) {
+                JsonObject(current.toMutableMap().apply { putAll(next) })
+            } else {
+                next
+            }
+        }
+        return hasOverride to current
+    }
+
+    private fun hasInputImage(body: JsonObject): Boolean {
+        val input = body["input"] as? JsonArray ?: return false
+        return input.any { item ->
+            val obj = item as? JsonObject ?: return@any false
+            if ((obj["type"] as? JsonPrimitive)?.contentOrNull == "input_image") return@any true
+            val content = obj["content"] as? JsonArray
+            if (content != null && content.any { part ->
+                    ((part as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull == "input_image"
+                }
+            ) return@any true
+            val output = obj["output"] as? JsonArray
+            output != null && output.any { part ->
+                ((part as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull == "input_image"
+            }
+        }
     }
 
     override suspend fun generateImage(
@@ -478,6 +800,23 @@ class CodexProvider internal constructor(
             "codex_cli_rs/$CLIENT_VERSION (Android ${Build.VERSION.RELEASE}; " +
                 "${Build.SUPPORTED_ABIS?.firstOrNull() ?: "arm64"})"
         const val DEFAULT_INSTRUCTIONS = "You are a helpful assistant."
+        private val CODEX_HTTP_CONTENT_REJECTION_CODES = setOf(
+            "content_policy_violation",
+            "content_filter",
+            "moderation_blocked",
+            "safety_system",
+            "image_safety",
+            "image_prohibited_content",
+        )
+        private val CODEX_HTTP_IMAGE_REJECTION_CODES = setOf(
+            "image_generation_user_error",
+            "image_generation_failed",
+        )
+        private val CODEX_HTTP_PARAM_REJECTION_CODES = setOf(
+            "invalid_value",
+            "unsupported_value",
+            "unsupported_parameter",
+        )
     }
 }
 

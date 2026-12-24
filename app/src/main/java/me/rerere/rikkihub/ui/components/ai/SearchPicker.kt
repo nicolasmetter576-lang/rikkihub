@@ -94,11 +94,14 @@ internal fun currentSearchMode(enableSearch: Boolean, model: Model?): SearchMode
     else -> SearchMode.OFF
 }
 
-/** Google、Claude 和使用 Responses API 的 OpenAI Provider 支持内置搜索 */
+/** Google、Claude、Codex、SIWC、账号版 Antigravity 和使用 Responses API 的 OpenAI Provider 支持内置搜索 */
 internal fun supportsBuiltInSearch(provider: ProviderSetting?): Boolean =
-    provider is ProviderSetting.Siwc || provider is ProviderSetting.Codex || provider is ProviderSetting.Google ||
+    provider is ProviderSetting.Siwc ||
+        provider is ProviderSetting.Codex ||
+        provider is ProviderSetting.Google ||
         provider is ProviderSetting.Claude ||
-        provider is ProviderSetting.OpenAI && provider.useResponseApi
+        provider is ProviderSetting.Antigravity ||
+        (provider is ProviderSetting.OpenAI && provider.useResponseApi)
 
 /**
  * 「网络搜索」按钮点一下的结果：开着（本地或模型内置）就关掉；关着就恢复上次用的方式，

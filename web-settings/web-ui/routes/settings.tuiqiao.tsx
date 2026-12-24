@@ -18,7 +18,7 @@ import { panelSession } from "~/hooks/use-panel-draft";
 import { createId } from "@overlay/lib/id";
 import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
 import { useSettingsRead } from "@overlay/hooks/use-settings-read";
-import { SettingsField, SettingsPageHeader, SettingsReadStatus } from "@overlay/components/settings/settings-ui";
+import { SettingsField, SettingsPageHeader, SettingsReadStatus, TextLimit } from "@overlay/components/settings/settings-ui";
 import {
   fetchTuiqiaoConfig,
   TUIQIAO_EXPLANATIONS,
@@ -48,6 +48,8 @@ function roleValue(role: RoleDraft, key: RoleField) {
 function roleField(role: RoleDraft, key: RoleField) {
   return key === "modelId" ? { modelId: role.modelId, cliEffort: role.cliEffort } : { [key]: role[key] };
 }
+
+const sameRole = (a: RoleDraft, b: RoleDraft) => roleFields.every(key => roleValue(a, key) === roleValue(b, key));
 
 function mergeRole(original: RoleDraft, draft: RoleDraft, current: TuiqiaoRole) {
   const merged = { ...current };
@@ -97,6 +99,8 @@ export default function SettingsTuiqiaoPage() {
   const conflicts = updated && editing?.original && !saving.includes(active!)
     ? mergeRole(editing.original, editing.draft, updated).conflicts : [];
   const conflictKey = conflicts.join(",");
+  const tooLong = !!config && !!editing && (editing.draft.name.trim().length > config.maxRoleNameChars ||
+    editing.draft.prompt.trim().length > config.maxRolePromptChars);
 
   React.useEffect(() => {
     if (conflictKey) {
@@ -220,10 +224,15 @@ export default function SettingsTuiqiaoPage() {
   const deleteRole = (role: TuiqiaoRole, index: number) => {
     const neighbor = roles[index + 1]?.id;
     void apply(items => {
-      if (!items.some(item => item.id === role.id)) return items;
-      return items.filter(item => item.id !== role.id);
+      const current = items.find(item => item.id === role.id);
+      if (!current || !sameRole(current, role)) return items;
+      return items.filter(item => item !== current);
     }).then(ok => {
-      if (!ok) return;
+      if (!ok) {
+        const current = latest()?.roles.find(item => item.id === role.id);
+        if (current && !sameRole(current, role)) toast.error(t("tuiqiao.role_changed", { name: current.name }));
+        return;
+      }
       toast.success(t("common.deleted"), { action: {
         label: t("common.undo"),
         onClick: () => void apply(items => {
@@ -385,13 +394,15 @@ export default function SettingsTuiqiaoPage() {
         {editing ? (
           <div className="space-y-3 rounded-md border bg-muted/30 p-3" data-testid="tuiqiao-role-editor">
             <SettingsField label={t("tuiqiao.role_name")}>
-              <Input value={editing.draft.name} maxLength={config.maxRoleNameChars} data-testid="tuiqiao-role-name"
+              <Input value={editing.draft.name} data-testid="tuiqiao-role-name"
                 onChange={event => setEditing({ ...editing, draft: { ...editing.draft, name: event.target.value } })} />
+              <TextLimit length={editing.draft.name.trim().length} limit={config.maxRoleNameChars} />
             </SettingsField>
             <SettingsField label={t("tuiqiao.role_prompt")}>
-              <Textarea value={editing.draft.prompt} maxLength={config.maxRolePromptChars} rows={4} data-testid="tuiqiao-role-prompt"
+              <Textarea value={editing.draft.prompt} rows={4} data-testid="tuiqiao-role-prompt"
                 placeholder={t("tuiqiao.role_prompt_hint")}
                 onChange={event => setEditing({ ...editing, draft: { ...editing.draft, prompt: event.target.value } })} />
+              <TextLimit length={editing.draft.prompt.trim().length} limit={config.maxRolePromptChars} />
             </SettingsField>
             <div className="space-y-1.5">
               <p className="text-sm font-medium">{t("tuiqiao.role_modes")}</p>
@@ -448,7 +459,7 @@ export default function SettingsTuiqiaoPage() {
             )}
             <div className="flex justify-end gap-2">
               <Button type="button" variant="ghost" size="sm" onClick={close}>{t("common.cancel")}</Button>
-              <Button ref={saveRef} type="button" size="sm" disabled={saving.includes(active!) || conflicts.length > 0} onClick={saveDraft} data-testid="tuiqiao-role-save">{t(removed ? "common.save_copy" : "common.save")}</Button>
+              <Button ref={saveRef} type="button" size="sm" disabled={saving.includes(active!) || conflicts.length > 0 || tooLong} onClick={saveDraft} data-testid="tuiqiao-role-save">{t(removed ? "common.save_copy" : "common.save")}</Button>
             </div>
           </div>
         ) : (

@@ -220,9 +220,8 @@ fun SettingMemoryDreamPage(
                         title = stringResource(R.string.setting_memory_dream_prompt),
                         promptDescription = stringResource(R.string.setting_memory_dream_prompt_vars),
                         promptValue = config.effectivePrompt,
-                        onPromptChange = { value ->
-                            vm.updateMemoryDream { it.copy(prompt = value.take(MemoryDreamConfig.MAX_PROMPT_CHARS)) }
-                        },
+                        maxChars = MemoryDreamConfig.MAX_PROMPT_CHARS,
+                        onPromptChange = { value -> vm.updateMemoryDream { it.copy(prompt = value) } },
                         onResetPrompt = { vm.updateMemoryDream { it.copy(prompt = null) } },
                         defaultPrompt = DEFAULT_MEMORY_DREAM_PROMPT,
                     )
@@ -234,11 +233,8 @@ fun SettingMemoryDreamPage(
                         title = stringResource(R.string.setting_memory_dream_full_review_prompt),
                         promptDescription = stringResource(R.string.setting_memory_dream_full_review_prompt_desc),
                         promptValue = config.effectiveFullReviewPrompt,
-                        onPromptChange = { value ->
-                            vm.updateMemoryDream {
-                                it.copy(fullReviewPrompt = value.take(MemoryDreamConfig.MAX_PROMPT_CHARS))
-                            }
-                        },
+                        maxChars = MemoryDreamConfig.MAX_PROMPT_CHARS,
+                        onPromptChange = { value -> vm.updateMemoryDream { it.copy(fullReviewPrompt = value) } },
                         onResetPrompt = { vm.updateMemoryDream { it.copy(fullReviewPrompt = null) } },
                         defaultPrompt = DEFAULT_MEMORY_FULL_REVIEW_PROMPT,
                     )

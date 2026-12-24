@@ -175,4 +175,24 @@ class UIMessageSerializationTest {
             assertNull("normal/unknown reason should stay null: $raw", classifyProviderFinishReason(raw))
         }
     }
+
+    @Test
+    fun `codex receipt imageAutoEffort round trips and defaults to false for legacy payloads`() {
+        val receipt = CodexReceipt(
+            account = "acc-1",
+            model = "gpt-6.3-astra",
+            effort = null,
+            fast = true,
+            transport = "HTTP",
+            confirmedTier = "priority",
+            confirmedModel = "gpt-6.3-astra",
+            imageAutoEffort = true,
+        )
+        val encoded = json.encodeToString(receipt)
+        assertEquals(receipt, json.decodeFromString<CodexReceipt>(encoded))
+
+        val legacy = """{"account":"acc-1","model":"gpt-5.4","effort":"high","fast":false,"transport":"HTTP"}"""
+        val decodedLegacy = json.decodeFromString<CodexReceipt>(legacy)
+        assertFalse(decodedLegacy.imageAutoEffort)
+    }
 }

@@ -278,6 +278,87 @@ export function hasBuiltInTool(tools: BuiltInTool[] | undefined, type: string): 
   return (tools ?? []).some((tool) => tool.type === type);
 }
 
+export type BuiltInToolType = (typeof BUILTIN_TOOL_TYPES)[number];
+export type BuiltInToolScope = "supported" | "ignored" | "google_image" | "antigravity" | "neutral";
+
+export interface EffectiveProviderScope {
+  type: ProviderType;
+  useResponseApi?: boolean;
+}
+
+const KNOWN_PROVIDER_TYPES = new Set<string>([
+  "openai",
+  "google",
+  "claude",
+  "codex",
+  "siwc",
+  "devin",
+  "antigravity",
+  "antigravity_cli",
+]);
+
+/**
+ * Resolve the effective provider protocol for a model.
+ * Returns `null` when `providerOverwrite` is present without recognizable protocol details,
+ * so callers show neutral guidance instead of guessing from model names.
+ */
+export function resolveEffectiveProviderScope(
+  model: Pick<ProviderModel, "providerOverwrite"> | null | undefined,
+  parentProvider: EffectiveProviderScope | null | undefined,
+): EffectiveProviderScope | null {
+  const overwrite = model?.providerOverwrite;
+  if (overwrite !== undefined && overwrite !== null) {
+    if (typeof overwrite !== "object") {
+      return null;
+    }
+    const rawType = (overwrite as { type?: unknown }).type;
+    if (typeof rawType !== "string" || !KNOWN_PROVIDER_TYPES.has(rawType)) {
+      return null;
+    }
+    return {
+      type: rawType as ProviderType,
+      useResponseApi: (overwrite as { useResponseApi?: unknown }).useResponseApi === true,
+    };
+  }
+  if (!parentProvider || !KNOWN_PROVIDER_TYPES.has(parentProvider.type)) {
+    return null;
+  }
+  return parentProvider;
+}
+
+export function getBuiltInToolScope(
+  tool: BuiltInToolType,
+  model: Pick<ProviderModel, "type" | "providerOverwrite">,
+  parentProvider: EffectiveProviderScope | null | undefined,
+): BuiltInToolScope {
+  if (model.type !== "CHAT") {
+    return "ignored";
+  }
+  const effective = resolveEffectiveProviderScope(model, parentProvider);
+  if (!effective) {
+    return "neutral";
+  }
+  switch (effective.type) {
+    case "google":
+      return tool === "image_generation" ? "google_image" : "supported";
+    case "openai":
+      if (effective.useResponseApi !== true) {
+        return "ignored";
+      }
+      return tool === "url_context" ? "ignored" : "supported";
+    case "codex":
+      return tool === "url_context" ? "ignored" : "supported";
+    case "siwc":
+    case "claude":
+      return tool === "search" ? "supported" : "ignored";
+    case "antigravity":
+      return tool === "image_generation" ? "ignored" : "antigravity";
+    case "devin":
+    case "antigravity_cli":
+      return "ignored";
+  }
+}
+
 export function parseOptionalNumber(value: string): number | null {
   const trimmed = value.trim();
   if (trimmed.length === 0) {

@@ -1,10 +1,13 @@
 package me.rerere.rikkihub.ui.pages.chat
 
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.IMAGE_STAGE_PENDING
+import me.rerere.ai.ui.IMAGE_STAGE_PREVIEW
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.imageStageMetadata
 import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.rikkihub.ui.components.message.MessagePartBlock
 import me.rerere.rikkihub.ui.components.message.ThinkingStep
@@ -139,5 +142,58 @@ class ConversationExportContentTest {
     @Test fun `reasoning data in plain text or opaque server metadata is not heuristically scrubbed`() {
         val output = markdown(UIMessagePart.Text("literal <think>public quote</think>"), options = hidden)
         assertTrue(output.contains("literal <think>public quote</think>"))
+    }
+
+    @Test fun `markdown export replaces temporary previews and failed images without leaking null or file paths`() {
+        val pending = UIMessagePart.Image("data:image/png;base64,", metadata = imageStageMetadata(IMAGE_STAGE_PENDING))
+        val preview = UIMessagePart.Image("data:image/png;base64,UA==", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW))
+        val missingFile = UIMessagePart.Image("file:///data/user/0/app/files/upload/missing.png")
+        val leakedFile = UIMessagePart.Image("file:///data/user/0/app/files/upload/leaked.png")
+        val validFinal = UIMessagePart.Image("file:///data/user/0/app/files/upload/final.png")
+        val toolWithImages = tool.copy(
+            output = listOf(
+                preview,
+                missingFile,
+                validFinal,
+            )
+        )
+        val output = buildConversationMarkdown(
+            title = "Title",
+            exportedAt = "Now",
+            messages = listOf(
+                UIMessage(
+                    role = MessageRole.ASSISTANT,
+                    parts = listOf(text, pending, preview, missingFile, leakedFile, validFinal, toolWithImages),
+                )
+            ),
+            options = hidden,
+            imageData = { part ->
+                when (part.url) {
+                    validFinal.url -> "data:image/png;base64,FINAL=="
+                    leakedFile.url -> part.url
+                    else -> null
+                }
+            },
+            incompleteImagePlaceholder = "[图片尚未完成]",
+            unavailableImagePlaceholder = "[未能导出图片]",
+        )
+        assertTrue(output.contains("answer"))
+        assertTrue(output.contains("[图片尚未完成]"))
+        assertTrue(output.contains("[未能导出图片]"))
+        assertTrue(output.contains("![Image](data:image/png;base64,FINAL==)"))
+        assertTrue(output.contains("![Tool Image](data:image/png;base64,FINAL==)"))
+        assertFalse(output.contains("![Image](null)"))
+        assertFalse(output.contains("![Tool Image](null)"))
+        assertFalse(output.contains("file:///data/"))
+        assertFalse(output.contains("UA=="))
+    }
+
+    @Test fun `long image export predicate excludes pending, preview, blank, and empty data images`() {
+        assertFalse(UIMessagePart.Image("", metadata = null).isExportableFinalImage())
+        assertFalse(UIMessagePart.Image("data:image/png;base64, ").isExportableFinalImage())
+        assertFalse(UIMessagePart.Image("data:image/png;base64,AA==", metadata = imageStageMetadata(IMAGE_STAGE_PENDING)).isExportableFinalImage())
+        assertFalse(UIMessagePart.Image("data:image/png;base64,AA==", metadata = imageStageMetadata(IMAGE_STAGE_PREVIEW)).isExportableFinalImage())
+        assertTrue(UIMessagePart.Image("file:///data/user/0/app/files/upload/final.png").isExportableFinalImage())
+        assertTrue(UIMessagePart.Image("data:image/png;base64,AA==").isExportableFinalImage())
     }
 }

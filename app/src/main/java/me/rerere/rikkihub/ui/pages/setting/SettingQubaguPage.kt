@@ -37,7 +37,7 @@ import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
-import androidx.compose.material3.rememberModalBottomSheetState
+import me.rerere.rikkihub.ui.components.ui.rememberDraftSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -343,7 +343,8 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
                         title = stringResource(R.string.qubagu_refine_prompt),
                         promptDescription = stringResource(R.string.qubagu_refine_prompt_desc),
                         promptValue = config.effectiveRefinePrompt,
-                        onPromptChange = { value -> vm.updateQubagu { it.copy(refinePrompt = value.take(QubaguConfig.MAX_REFINE_PROMPT_CHARS)) } },
+                        maxChars = QubaguConfig.MAX_REFINE_PROMPT_CHARS,
+                        onPromptChange = { value -> vm.updateQubagu { it.copy(refinePrompt = value) } },
                         onResetPrompt = { vm.updateQubagu { it.copy(refinePrompt = null) } },
                         defaultPrompt = QubaguRefine.DEFAULT_PROMPT,
                     )
@@ -613,6 +614,8 @@ private fun TestBox(engine: Qubagu, config: QubaguConfig) {
 private fun PackEditor(pack: QubaguRulePack, isNew: Boolean, onSave: (name: String, description: String) -> Unit, onDismiss: () -> Unit) {
     var name by remember(pack.id) { mutableStateOf(pack.name) }
     var description by remember(pack.id) { mutableStateOf(pack.description) }
+    val nameTooLong = tooLongText(name.trim(), QubaguRule.MAX_NAME_CHARS)
+    val descriptionTooLong = tooLongText(description.trim(), QubaguRulePack.MAX_DESCRIPTION_CHARS)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(if (isNew) R.string.qubagu_pack_new else R.string.qubagu_pack_edit)) },
@@ -620,14 +623,18 @@ private fun PackEditor(pack: QubaguRulePack, isNew: Boolean, onSave: (name: Stri
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it.take(QubaguRule.MAX_NAME_CHARS) },
+                    onValueChange = { name = it },
+                    isError = nameTooLong != null,
+                    supportingText = nameTooLong?.let { { Text(it) } },
                     label = { Text(stringResource(R.string.qubagu_pack_name)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("qubagu-pack-name"),
                 )
                 OutlinedTextField(
                     value = description,
-                    onValueChange = { description = it.take(QubaguRulePack.MAX_DESCRIPTION_CHARS) },
+                    onValueChange = { description = it },
+                    isError = descriptionTooLong != null,
+                    supportingText = descriptionTooLong?.let { { Text(it) } },
                     label = { Text(stringResource(R.string.qubagu_pack_description)) },
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
@@ -635,13 +642,21 @@ private fun PackEditor(pack: QubaguRulePack, isNew: Boolean, onSave: (name: Stri
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(name.trim(), description.trim()) }, enabled = name.isNotBlank(), modifier = Modifier.testTag("qubagu-pack-save")) {
+            TextButton(
+                onClick = { onSave(name.trim(), description.trim()) },
+                enabled = name.isNotBlank() && nameTooLong == null && descriptionTooLong == null,
+                modifier = Modifier.testTag("qubagu-pack-save"),
+            ) {
                 Text(stringResource(R.string.common_save))
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
 }
+
+@Composable
+private fun tooLongText(text: String, limit: Int): String? =
+    if (text.length > limit) stringResource(R.string.settings_text_too_long, text.length, limit) else null
 
 /** 导入的文件里有和已有规则包同 id 的包：逐个选覆盖、另存副本或跳过（默认覆盖）。 */
 @Composable
@@ -697,20 +712,44 @@ private fun RuleEditor(draft: RuleDraft, engine: Qubagu, onSave: (QubaguRule) ->
     var name by remember(rule.id) { mutableStateOf(rule.name) }
     var refinePrompt by remember(rule.id) { mutableStateOf(rule.refinePrompt) }
     var edited by remember(rule.id) { mutableStateOf(rule) }
-    var listText by remember(rule.id) {
-        mutableStateOf(
-            when (rule) {
-                is QubaguRule.Replace -> rule.replacements.joinToString(" / ")
-                is QubaguRule.Quota -> rule.words.joinToString("、")
-            }
-        )
+    val initialList = remember(rule.id) {
+        when (rule) {
+            is QubaguRule.Replace -> rule.replacements.joinToString(" / ")
+            is QubaguRule.Quota -> rule.words.joinToString("、")
+        }
     }
+    var listText by remember(rule.id) { mutableStateOf(initialList) }
+    val maxTerms = if (rule is QubaguRule.Replace) QubaguRule.MAX_REPLACEMENTS else QubaguRule.MAX_WORDS
+    val terms = remember(rule.id, listText) {
+        val items = when (rule) {
+            is QubaguRule.Replace -> listText.splitToSequence('/').map { it.trim() }
+            is QubaguRule.Quota -> listText.splitToSequence(WORD_SEPARATORS)
+        }
+        items.filter { it.isNotBlank() }.distinct().take(maxTerms + 1).toList()
+    }
+    val invalid = terms.indices.firstOrNull { it >= maxTerms || terms[it].length > QubaguRule.MAX_REPLACEMENT_CHARS }
+    val listError = invalid?.let {
+        stringResource(R.string.qubagu_terms_limit, it + 1, maxTerms, QubaguRule.MAX_REPLACEMENT_CHARS)
+    }
+    val nameTooLong = tooLongText(name.trim(), QubaguRule.MAX_NAME_CHARS)
+    val refinePromptTooLong = tooLongText(refinePrompt.trim(), QubaguRule.MAX_REFINE_PROMPT_CHARS)
+    val replace = edited as? QubaguRule.Replace
+    val findTooLong = replace?.let {
+        tooLongText(if (it.regex) it.find.trim() else it.find, QubaguRule.MAX_FIND_CHARS)
+    }
+    val sampleTooLong = replace?.let { tooLongText(it.sample, QubaguRule.MAX_SAMPLE_CHARS) }
     var error by remember(rule.id) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val findRequired = stringResource(R.string.qubagu_rule_find_required)
     val wordsRequired = stringResource(R.string.qubagu_rule_words_required)
     val regexInvalid = stringResource(R.string.qubagu_rule_regex_invalid)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberDraftSheetState(
+            dirty = edited != rule || name != rule.name || refinePrompt != rule.refinePrompt || listText != initialList,
+            onDiscard = onDismiss,
+        ),
+    ) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp).imePadding(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -718,7 +757,9 @@ private fun RuleEditor(draft: RuleDraft, engine: Qubagu, onSave: (QubaguRule) ->
             Text(stringResource(if (draft.isNew) R.string.qubagu_custom_add else R.string.qubagu_custom_edit), style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it.take(QubaguRule.MAX_NAME_CHARS) },
+                onValueChange = { name = it },
+                isError = nameTooLong != null,
+                supportingText = nameTooLong?.let { { Text(it) } },
                 label = { Text(stringResource(R.string.qubagu_pack_name)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("qubagu-rule-name"),
@@ -727,10 +768,10 @@ private fun RuleEditor(draft: RuleDraft, engine: Qubagu, onSave: (QubaguRule) ->
                 is QubaguRule.Replace -> {
                     OutlinedTextField(
                         value = current.find,
-                        onValueChange = { edited = current.copy(find = it.take(QubaguRule.MAX_FIND_CHARS)); error = null },
+                        onValueChange = { edited = current.copy(find = it); error = null },
                         label = { Text(stringResource(R.string.qubagu_rule_find)) },
-                        isError = error != null,
-                        supportingText = error?.let { { Text(it) } },
+                        isError = error != null || findTooLong != null,
+                        supportingText = (findTooLong ?: error)?.let { { Text(it) } },
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth().testTag("qubagu-rule-find"),
                     )
@@ -738,13 +779,16 @@ private fun RuleEditor(draft: RuleDraft, engine: Qubagu, onSave: (QubaguRule) ->
                         value = listText,
                         onValueChange = { listText = it },
                         label = { Text(stringResource(R.string.qubagu_rule_replacements)) },
-                        supportingText = { Text(stringResource(R.string.qubagu_rule_replacements_hint)) },
+                        isError = listError != null,
+                        supportingText = { Text(listError ?: stringResource(R.string.qubagu_rule_replacements_hint)) },
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth().testTag("qubagu-rule-replacements"),
                     )
                     OutlinedTextField(
                         value = current.sample,
-                        onValueChange = { edited = current.copy(sample = it.take(QubaguRule.MAX_SAMPLE_CHARS)) },
+                        onValueChange = { edited = current.copy(sample = it) },
+                        isError = sampleTooLong != null,
+                        supportingText = sampleTooLong?.let { { Text(it) } },
                         label = { Text(stringResource(R.string.qubagu_rule_sample)) },
                         maxLines = 2,
                         modifier = Modifier.fillMaxWidth(),
@@ -765,8 +809,8 @@ private fun RuleEditor(draft: RuleDraft, engine: Qubagu, onSave: (QubaguRule) ->
                         value = listText,
                         onValueChange = { listText = it; error = null },
                         label = { Text(stringResource(R.string.qubagu_quota_words)) },
-                        isError = error != null,
-                        supportingText = { Text(error ?: stringResource(R.string.qubagu_quota_words_hint)) },
+                        isError = error != null || listError != null,
+                        supportingText = { Text(listError ?: error ?: stringResource(R.string.qubagu_quota_words_hint)) },
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth().testTag("qubagu-rule-words"),
                     )
@@ -775,9 +819,10 @@ private fun RuleEditor(draft: RuleDraft, engine: Qubagu, onSave: (QubaguRule) ->
             }
             OutlinedTextField(
                 value = refinePrompt,
-                onValueChange = { refinePrompt = it.take(QubaguRule.MAX_REFINE_PROMPT_CHARS) },
+                onValueChange = { refinePrompt = it },
+                isError = refinePromptTooLong != null,
                 label = { Text(stringResource(R.string.qubagu_rule_refine_prompt)) },
-                supportingText = { Text(stringResource(R.string.qubagu_rule_refine_prompt_desc)) },
+                supportingText = { Text(refinePromptTooLong ?: stringResource(R.string.qubagu_rule_refine_prompt_desc)) },
                 minLines = 2,
                 maxLines = 6,
                 modifier = Modifier.fillMaxWidth().testTag("qubagu-rule-refine-prompt"),
@@ -791,19 +836,18 @@ private fun RuleEditor(draft: RuleDraft, engine: Qubagu, onSave: (QubaguRule) ->
                 Row(Modifier.weight(1f)) {}
                 TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
                 TextButton(
+                    enabled = listOf(listError, nameTooLong, findTooLong, sampleTooLong, refinePromptTooLong).all { it == null },
                     onClick = {
                         val cleaned = when (val current = edited) {
                             is QubaguRule.Replace -> current.copy(
                                 name = name.trim(),
                                 find = if (current.regex) current.find.trim() else current.find,
-                                replacements = listText.split("/").map { it.trim().take(QubaguRule.MAX_REPLACEMENT_CHARS) }
-                                    .filter { it.isNotEmpty() }.distinct().take(QubaguRule.MAX_REPLACEMENTS),
+                                replacements = terms,
                                 refinePrompt = refinePrompt.trim(),
                             )
                             is QubaguRule.Quota -> current.copy(
                                 name = name.trim(),
-                                words = listText.split(WORD_SEPARATORS).map { it.take(QubaguRule.MAX_REPLACEMENT_CHARS) }
-                                    .filter { it.isNotBlank() }.distinct().take(QubaguRule.MAX_WORDS),
+                                words = terms,
                                 refinePrompt = refinePrompt.trim(),
                             )
                         }

@@ -72,7 +72,10 @@ fun SettingCompressionPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val config = settings.compression.normalized()
     var viewing by remember { mutableStateOf<String?>(null) }
-    var editing by remember { mutableStateOf<CompressionTemplate?>(null) }
+    var editing by remember { mutableStateOf<SettingItemEdit<CompressionTemplate>?>(null) }
+    fun newTemplate(prompt: String) {
+        editing = SettingItemEdit(CompressionTemplate(Uuid.random().toString(), "", prompt), true, settings.readEpoch)
+    }
     Scaffold(
         topBar = {
             AppTopBar(
@@ -342,14 +345,14 @@ fun SettingCompressionPage(vm: SettingVM = koinViewModel()) {
                     }
                     config.customTemplates.forEach { template ->
                         item(
-                            onClick = { editing = template },
+                            onClick = { editing = SettingItemEdit(template, false, settings.readEpoch) },
                             headlineContent = { Text(template.name) },
                             trailingContent = { defaultLabel(template.id) },
                         )
                     }
                     if (config.customTemplates.size < CompressionConfig.MAX_CUSTOM_TEMPLATES) {
                         item(
-                            onClick = { editing = CompressionTemplate(Uuid.random().toString(), "", "") },
+                            onClick = { newTemplate("") },
                             headlineContent = {
                                 Text(
                                     stringResource(R.string.setting_compression_template_add),
@@ -373,40 +376,58 @@ fun SettingCompressionPage(vm: SettingVM = koinViewModel()) {
             onSetDefault = { vm.updateCompression { it.copy(templateId = id) } },
             onCopy = {
                 viewing = null
-                editing = CompressionTemplate(Uuid.random().toString(), "", builtInCompressStructure(id))
+                newTemplate(builtInCompressStructure(id))
             },
             onDismiss = { viewing = null },
         )
     }
-    editing?.let { template ->
-        val isNew = config.customTemplates.none { it.id == template.id }
+    editing?.let { edit ->
+        val template = edit.item
+        val saveCopy = edit.saveCopy
         CustomTemplateDialog(
-            template = template,
-            isNew = isNew,
+            edit = edit,
             isDefault = config.templateId == template.id,
             onSave = { saved, makeDefault ->
-                vm.updateCompression { latest ->
-                    val templates = if (isNew) latest.customTemplates + saved
-                    else latest.customTemplates.map { if (it.id == saved.id) saved else it }
-                    latest.copy(
-                        customTemplates = templates,
-                        templateId = if (makeDefault) saved.id else latest.templateId,
-                    )
+                val item = if (saveCopy) saved.copy(id = Uuid.random().toString()) else saved
+                val original = template.takeUnless { edit.isNew || saveCopy }
+                vm.commitItem(edit, { editing = null }) { latest ->
+                    latest.copy(compression = latest.compression.saveTemplate(original, item, makeDefault))
                 }
-                editing = null
             },
             onDelete = {
-                vm.updateCompression { latest ->
-                    latest.copy(
-                        customTemplates = latest.customTemplates.filterNot { it.id == template.id },
-                        templateId = if (latest.templateId == template.id) CompressionTemplates.GENERAL else latest.templateId,
-                    )
+                vm.commitItem(edit, { editing = null }) { latest ->
+                    val current = latest.compression
+                    if (template !in current.customTemplates) throw SettingItemEdit.Changed()
+                    latest.copy(compression = current.copy(
+                        customTemplates = current.customTemplates - template,
+                        templateId = if (current.templateId == template.id) CompressionTemplates.GENERAL else current.templateId,
+                    ))
                 }
-                editing = null
             },
             onDismiss = { editing = null },
         )
     }
+}
+
+private fun CompressionConfig.saveTemplate(
+    original: CompressionTemplate?,
+    saved: CompressionTemplate,
+    makeDefault: Boolean,
+): CompressionConfig {
+    val index = customTemplates.indexOfFirst { it.id == saved.id }
+    val templates = if (original == null) {
+        if (index >= 0) throw SettingItemEdit.Changed()
+        if (customTemplates.size >= CompressionConfig.MAX_CUSTOM_TEMPLATES) throw SettingItemEdit.Full()
+        customTemplates + saved
+    } else {
+        val current = customTemplates.getOrNull(index) ?: throw SettingItemEdit.Changed()
+        val merged = current.copy(
+            name = mergeSettingField(original.name, saved.name, current.name),
+            prompt = mergeSettingField(original.prompt, saved.prompt, current.prompt),
+        )
+        customTemplates.toMutableList().apply { set(index, merged) }
+    }
+    return copy(customTemplates = templates, templateId = if (makeDefault) saved.id else templateId)
 }
 
 @Composable
@@ -446,19 +467,21 @@ private fun BuiltInTemplateDialog(
 
 @Composable
 private fun CustomTemplateDialog(
-    template: CompressionTemplate,
-    isNew: Boolean,
+    edit: SettingItemEdit<CompressionTemplate>,
     isDefault: Boolean,
     onSave: (CompressionTemplate, makeDefault: Boolean) -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val template = edit.item
     var name by remember { mutableStateOf(template.name) }
     var prompt by remember { mutableStateOf(template.prompt) }
-    val valid = name.isNotBlank() && prompt.isNotBlank()
+    val nameTooLong = name.trim().length > CompressionConfig.MAX_TEMPLATE_NAME
+    val promptTooLong = prompt.trim().length > CompressionConfig.MAX_TEMPLATE_PROMPT
+    val valid = !edit.saving && !nameTooLong && !promptTooLong && name.isNotBlank() && prompt.isNotBlank()
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(if (isNew) R.string.setting_compression_template_add else R.string.edit)) },
+        onDismissRequest = { if (!edit.saving) onDismiss() },
+        title = { Text(stringResource(if (edit.isNew) R.string.setting_compression_template_add else R.string.edit)) },
         text = {
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -466,14 +489,24 @@ private fun CustomTemplateDialog(
             ) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it.take(CompressionConfig.MAX_TEMPLATE_NAME) },
+                    enabled = !edit.saving,
+                    onValueChange = { name = it },
+                    isError = nameTooLong,
+                    supportingText = if (nameTooLong) {
+                        { Text(stringResource(R.string.settings_text_too_long, name.trim().length, CompressionConfig.MAX_TEMPLATE_NAME)) }
+                    } else null,
                     label = { Text(stringResource(R.string.setting_compression_template_name)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("compression-template-name"),
                 )
                 OutlinedTextField(
                     value = prompt,
-                    onValueChange = { prompt = it.take(CompressionConfig.MAX_TEMPLATE_PROMPT) },
+                    enabled = !edit.saving,
+                    onValueChange = { prompt = it },
+                    isError = promptTooLong,
+                    supportingText = if (promptTooLong) {
+                        { Text(stringResource(R.string.settings_text_too_long, prompt.trim().length, CompressionConfig.MAX_TEMPLATE_PROMPT)) }
+                    } else null,
                     label = { Text(stringResource(R.string.setting_compression_template_prompt)) },
                     minLines = 6,
                     maxLines = 12,
@@ -485,13 +518,17 @@ private fun CustomTemplateDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                edit.error?.let {
+                    Text(stringResource(it, CompressionConfig.MAX_CUSTOM_TEMPLATES),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (!isNew) {
-                        TextButton(onClick = onDelete) {
+                    if (!edit.isNew && !edit.saveCopy) {
+                        TextButton(enabled = !edit.saving, onClick = onDelete) {
                             Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
                         }
                     }
-                    if (!isDefault) {
+                    if (!isDefault && !edit.saveCopy) {
                         TextButton(
                             onClick = { onSave(template.copy(name = name.trim(), prompt = prompt.trim()), true) },
                             enabled = valid,
@@ -505,10 +542,10 @@ private fun CustomTemplateDialog(
                 onClick = { onSave(template.copy(name = name.trim(), prompt = prompt.trim()), false) },
                 enabled = valid,
                 modifier = Modifier.testTag("compression-template-save"),
-            ) { Text(stringResource(R.string.confirm)) }
+            ) { Text(stringResource(if (edit.saveCopy) R.string.settings_save_copy else R.string.confirm)) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            TextButton(enabled = !edit.saving, onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         },
     )
 }

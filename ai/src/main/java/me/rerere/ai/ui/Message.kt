@@ -8,6 +8,9 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
@@ -85,7 +88,55 @@ data class CodexReceipt(
     val fallback: String? = null,
     val confirmedTier: String? = null,
     val confirmedModel: String? = null,
+    val imageAutoEffort: Boolean = false,
 )
+
+const val IMAGE_STAGE_METADATA_KEY = "image_stage"
+const val IMAGE_STAGE_PENDING = "pending"
+const val IMAGE_STAGE_PREVIEW = "preview"
+
+fun imageStageMetadata(stage: String): JsonObject =
+    JsonObject(mapOf(IMAGE_STAGE_METADATA_KEY to JsonPrimitive(stage)))
+
+fun JsonObject?.imageStage(): String? =
+    (this?.get(IMAGE_STAGE_METADATA_KEY) as? JsonPrimitive)?.contentOrNull
+
+fun JsonObject?.withoutImageStageMetadata(): JsonObject? {
+    if (this == null || IMAGE_STAGE_METADATA_KEY !in this) return this
+    val remaining = filterKeys { it != IMAGE_STAGE_METADATA_KEY }
+    return if (remaining.isEmpty()) null else JsonObject(remaining)
+}
+
+fun UIMessagePart.Image.imageStage(): String? = metadata.imageStage()
+
+fun UIMessagePart.Image.isTemporaryImagePreview(): Boolean =
+    imageStage().let { it == IMAGE_STAGE_PENDING || it == IMAGE_STAGE_PREVIEW }
+
+fun UIMessagePart.Image.withoutImageStageMetadata(): UIMessagePart.Image {
+    val cleaned = metadata.withoutImageStageMetadata()
+    return if (cleaned === metadata) this else copy(metadata = cleaned)
+}
+
+fun UIMessage.withoutTemporaryImagePreviews(trackPartIndexes: Boolean = false): UIMessage {
+    if (parts.none { it is UIMessagePart.Image && it.isTemporaryImagePreview() }) return this
+    val priorIndexes = partSourceIndexes?.takeIf { it.size == parts.size }
+    val priorSourceSlots = sourceSlots?.takeIf { it.size == parts.size }
+    val keptParts = ArrayList<UIMessagePart>(parts.size)
+    val keptIndexes = if (trackPartIndexes) ArrayList<Int>(parts.size) else null
+    val keptSourceSlots = if (priorSourceSlots != null) ArrayList<Int?>(parts.size) else null
+    for (i in parts.indices) {
+        val part = parts[i]
+        if (part is UIMessagePart.Image && part.isTemporaryImagePreview()) continue
+        keptParts.add(part)
+        keptIndexes?.add(priorIndexes?.get(i) ?: i)
+        keptSourceSlots?.add(priorSourceSlots!![i])
+    }
+    return copy(
+        parts = keptParts,
+        sourceSlots = keptSourceSlots ?: sourceSlots,
+        partSourceIndexes = keptIndexes,
+    )
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
@@ -136,6 +187,8 @@ data class UIMessage(
     // Indexed by projected part. A missing map keeps the original order, a null entry has no known source.
     @Transient val sourceSlots: List<Int?>? = null,
     @Transient val referenceSlots: Set<Int> = emptySet(),
+    // Original pre-strip part indices retained across stop freeze so CompletedTools merges by exact index.
+    @Transient val partSourceIndexes: List<Int>? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val stopped: Stopped? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)

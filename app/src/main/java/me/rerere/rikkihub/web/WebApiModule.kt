@@ -171,7 +171,7 @@ fun Application.configureWebApi(
                     currentConfig = currentAuthConfig,
                 )
                 if (codexOAuth != null) codexRoutes(
-                    codexOAuth, chatService, conversationRepo, providerManager,
+                    codexOAuth, chatService, conversationRepo, providerManager, settingsStore,
                 )
                 installApiRoutes(
                     chatService = chatService,

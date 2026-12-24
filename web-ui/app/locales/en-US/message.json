@@ -357,6 +357,17 @@
       "undo_unavailable": "Original version is no longer available to undo here."
     }
   },
+  "image": {
+    "failed_to_load": "Failed to load image",
+    "loading": "Loading image…",
+    "attachment_alt": "Message attachment",
+    "generating": "Generating image…",
+    "preview": "Preview",
+    "open_original": "Open original",
+    "download": "Download image",
+    "incomplete_export": "Image not completed",
+    "export_failed": "Failed to export image"
+  },
   "media_part": {
     "video_load_failed": "Failed to load video: {{url}}",
     "open_video_in_new_window": "Open video in new window",

@@ -67,6 +67,8 @@ class StreamChunkHandler(private val model: Model? = null) {
     private val textPartIndexes = mutableMapOf<String, Int>()
     private val reasoningPartIndexes = mutableMapOf<String, Int>()
     private val imagePartIndexes = mutableMapOf<String, Int>()
+    // ImageEnd 后保留本步内最近完成图片的索引映射直至 Reset/Finish，供流式落盘或失败移除按 id 定位。
+    private val endedImagePartIndexes = mutableMapOf<String, Int>()
     private val toolCallPartIndexes = mutableMapOf<String, Int>()
     private val serverToolPartIndexes = mutableMapOf<String, Int>()
 
@@ -158,6 +160,72 @@ class StreamChunkHandler(private val model: Model? = null) {
         return out
     }
 
+    /**
+     * 按流事件 [id] 原位替换当前步骤中的图片 part（例如流式落盘为 `file://` 后替换）。
+     * 即便对应 [StreamChunk.ImageEnd] 已到达，只要本步尚未 [StreamChunk.Reset]/[StreamChunk.Finish] 仍可定位。
+     * 替换时自动剥离临时图片阶段标记，返回是否成功替换。
+     */
+    fun replaceImagePart(id: String, part: UIMessagePart.Image): Boolean {
+        if (assistantBase == null) return false
+        materializeAllDirty()
+        val index = imagePartIndexes[id] ?: endedImagePartIndexes[id] ?: return false
+        if (workingParts.getOrNull(index) !is UIMessagePart.Image) return false
+        val cleaned = part.withoutImageStageMetadata()
+        workingParts[index] = cleaned
+        if (id in imagePartIndexes) {
+            imageBuffers[id] = StringBuilder(cleaned.url)
+        }
+        return true
+    }
+
+    /**
+     * 按流事件 [id] 原地移除当前步骤中的图片 part（例如单图校验或写盘失败时移除占位/预览），
+     * 并同步修正后续所有 part 的索引映射，避免文本/推理/工具/其他图片下标错位。
+     */
+    fun removeImagePart(id: String): Boolean {
+        if (assistantBase == null) return false
+        materializeAllDirty()
+        val index = imagePartIndexes[id] ?: endedImagePartIndexes[id] ?: return false
+        if (workingParts.getOrNull(index) !is UIMessagePart.Image) return false
+        imagePartIndexes.remove(id)
+        endedImagePartIndexes.remove(id)
+        imageBuffers.remove(id)
+        workingParts.removeAt(index)
+        if (index < basePartCount) basePartCount--
+        shiftPartIndexesAfterRemoval(index)
+        return true
+    }
+
+    private fun shiftPartIndexesAfterRemoval(removedIndex: Int) {
+        fun shift(map: MutableMap<String, Int>) {
+            val iterator = map.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                when {
+                    entry.value == removedIndex -> iterator.remove()
+                    entry.value > removedIndex -> entry.setValue(entry.value - 1)
+                }
+            }
+        }
+        shift(textPartIndexes)
+        shift(reasoningPartIndexes)
+        shift(imagePartIndexes)
+        shift(endedImagePartIndexes)
+        shift(toolCallPartIndexes)
+        shift(serverToolPartIndexes)
+        if (dirtySlotByPartIndex.isNotEmpty()) {
+            val shifted = HashMap<Int, DirtySlot>(dirtySlotByPartIndex.size)
+            for ((slotIndex, slot) in dirtySlotByPartIndex) {
+                when {
+                    slotIndex < removedIndex -> shifted[slotIndex] = slot
+                    slotIndex > removedIndex -> shifted[slotIndex - 1] = slot
+                }
+            }
+            dirtySlotByPartIndex.clear()
+            dirtySlotByPartIndex.putAll(shifted)
+        }
+    }
+
     private fun resyncIfNeeded(baseMessages: List<UIMessage>) {
         if (assistantBase != null && baseMessages === lastSnapshotList) return
         val firstSync = assistantBase == null
@@ -168,6 +236,7 @@ class StreamChunkHandler(private val model: Model? = null) {
             assistantBase = UIMessage(modelId = model?.id, role = MessageRole.ASSISTANT, parts = emptyList())
             workingParts.clear()
             workingAnnotations.clear()
+            endedImagePartIndexes.clear()
             if (firstSync) {
                 basePartCount = 0
                 baseAnnotationCount = 0
@@ -622,6 +691,7 @@ class StreamChunkHandler(private val model: Model? = null) {
             is StreamChunk.ImageStart -> {
                 materializeAllDirty()
                 if (chunk.id !in imagePartIndexes) {
+                    endedImagePartIndexes.remove(chunk.id)
                     val url = "data:${chunk.mimeType};base64,"
                     val newIndex = workingParts.size
                     workingParts.add(
@@ -639,6 +709,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                 val index = imagePartIndexes[chunk.id]
                 if (index == null || workingParts.getOrNull(index) !is UIMessagePart.Image) {
                     materializeAllDirty()
+                    endedImagePartIndexes.remove(chunk.id)
                     val newIndex = workingParts.size
                     workingParts.add(UIMessagePart.Image(chunk.data, chunk.metadata))
                     imagePartIndexes[chunk.id] = newIndex
@@ -657,6 +728,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                 materializeAllDirty()
                 val index = imagePartIndexes[chunk.id]
                 if (index == null || workingParts.getOrNull(index) !is UIMessagePart.Image) {
+                    endedImagePartIndexes.remove(chunk.id)
                     val url = "data:${chunk.mimeType ?: "image/png"};base64,${chunk.data}"
                     val newIndex = workingParts.size
                     workingParts.add(
@@ -678,15 +750,18 @@ class StreamChunkHandler(private val model: Model? = null) {
                     imageBuffers[chunk.id] = StringBuilder(url)
                     workingParts[index] = image.copy(
                         url = url,
-                        metadata = chunk.metadata ?: image.metadata,
+                        metadata = chunk.metadata ?: image.metadata.withoutImageStageMetadata(),
                     )
                 }
             }
 
             is StreamChunk.ImageEnd -> {
                 materializeAllDirty()
-                imagePartIndexes.remove(chunk.id)
+                val endedIndex = imagePartIndexes.remove(chunk.id)
                 imageBuffers.remove(chunk.id)
+                if (endedIndex != null) {
+                    endedImagePartIndexes[chunk.id] = endedIndex
+                }
             }
 
             is StreamChunk.Annotations -> {
@@ -713,6 +788,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                 textPartIndexes.clear()
                 reasoningPartIndexes.clear()
                 imagePartIndexes.clear()
+                endedImagePartIndexes.clear()
                 toolCallPartIndexes.clear()
                 serverToolPartIndexes.clear()
                 textBuffers.clear()
@@ -741,6 +817,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                 textPartIndexes.clear()
                 reasoningPartIndexes.clear()
                 imagePartIndexes.clear()
+                endedImagePartIndexes.clear()
                 toolCallPartIndexes.clear()
                 serverToolPartIndexes.clear()
                 textBuffers.clear()

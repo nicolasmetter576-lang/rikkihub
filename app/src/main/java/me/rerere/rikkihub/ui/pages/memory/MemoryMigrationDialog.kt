@@ -47,6 +47,7 @@ internal fun MemoryMigrationDialog(
 ) {
     var strategy by remember(preview) { mutableStateOf(MemoryConflictStrategy.MERGE) }
     var syncMarks by remember(preview) { mutableStateOf(showSyncMarksOption) }
+    var showAllConflicts by remember(preview) { mutableStateOf(false) }
 
     LaunchedEffect(strategy, preview) {
         if (preview != null && strategy == MemoryConflictStrategy.SKIP && preview.newPaths.isEmpty()) {
@@ -57,9 +58,14 @@ internal fun MemoryMigrationDialog(
     val oversizedOnMerge = remember(preview) {
         preview?.conflicts?.filter { it.mergeExceedsLimit }?.map { it.path }.orEmpty()
     }
+    val changesConflict = when (strategy) {
+        MemoryConflictStrategy.MERGE -> preview?.conflicts.orEmpty().any { it.mergeChanges }
+        MemoryConflictStrategy.OVERWRITE -> preview?.conflicts.orEmpty().isNotEmpty()
+        MemoryConflictStrategy.SKIP -> false
+    }
     val hasWork = preview != null && (
         preview.newPaths.isNotEmpty() ||
-            (preview.conflicts.isNotEmpty() && strategy != MemoryConflictStrategy.SKIP) ||
+            changesConflict ||
             (showSyncMarksOption && syncMarks && preview.sourceCount > 0)
         )
 
@@ -116,13 +122,21 @@ internal fun MemoryMigrationDialog(
                         )
 
                         if (preview.conflicts.isNotEmpty()) {
-                            val shownPaths = preview.conflicts.take(6).joinToString("\n") { "• ${it.path}" } +
-                                if (preview.conflicts.size > 6) "\n• +${preview.conflicts.size - 6}" else ""
+                            val shown = if (showAllConflicts) preview.conflicts else preview.conflicts.take(6)
+                            val shownPaths = shown.joinToString("\n") { "• ${it.path}" }
                             Text(
                                 text = stringResource(R.string.memory_migrate_conflicts_header, shownPaths),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (preview.conflicts.size > 6) {
+                                TextButton(onClick = { showAllConflicts = !showAllConflicts }) {
+                                    Text(
+                                        if (showAllConflicts) stringResource(R.string.memory_migrate_show_less)
+                                        else stringResource(R.string.memory_migrate_show_all, preview.conflicts.size)
+                                    )
+                                }
+                            }
 
                             ConflictOptionRow(
                                 selected = strategy == MemoryConflictStrategy.MERGE,

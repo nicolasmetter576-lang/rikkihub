@@ -193,6 +193,14 @@ internal fun MessageSearchContent(
             }
         }
 
+        if (vm.rebuildFailed) {
+            Text(
+                text = stringResource(R.string.search_page_rebuild_failed),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = 4.dp),
+            )
+        }
         Box(modifier = Modifier.weight(1f)) {
             if (vm.isLoading || vm.isRebuilding) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -226,6 +234,18 @@ internal fun MessageSearchContent(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+
+                vm.searchFailed -> {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(stringResource(R.string.search_page_query_failed))
+                        TextButton(onClick = vm::search) {
+                            Text(stringResource(R.string.chat_page_voice_retry))
+                        }
                     }
                 }
 

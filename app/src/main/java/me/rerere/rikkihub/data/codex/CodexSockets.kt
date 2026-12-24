@@ -118,19 +118,19 @@ internal class CodexSockets(
     }
 
     @Synchronized
-    private fun acquire(session: String, account: String, request: Request): Connection {
+    private fun acquire(session: String, account: String, request: Request): Pair<Connection, Boolean> {
         val heartbeat = request.tag(GenerationTrace::class.java)?.withoutPings == false
         val previous = idle.remove(session)
         previous?.timer?.cancel()
-        val connection = if (previous != null && previous.account == account && previous.headers == request.headers &&
+        val reused = previous != null && previous.account == account && previous.headers == request.headers &&
             previous.heartbeat == heartbeat && !previous.closed
-        ) previous else {
+        val connection = if (reused) previous else {
             previous?.dispose()
             val factory = if (heartbeat) heartbeatClient else client
             Connection(session, account, request.headers, heartbeat).apply { socket = factory.newWebSocket(request, this) }
         }
         active += connection
-        return connection
+        return connection to reused
     }
 
     @Synchronized
@@ -165,7 +165,7 @@ internal class CodexSockets(
             .removeHeader("Accept")
             .header("OpenAI-Beta", "responses_websockets=2026-02-06")
             .build()
-        val connection = acquire(session, account, upgrade)
+        val (connection, reused) = acquire(session, account, upgrade)
         var complete = false
         try {
             val status = withTimeoutOrNull(20_000) { connection.opened.await() } ?: 0
@@ -179,7 +179,7 @@ internal class CodexSockets(
                 coroutineScope {
                     // The connection outlives this attempt. Only the current accepted frame belongs in its journal.
                     if (capture != null) launch(start = CoroutineStart.UNDISPATCHED) {
-                        capture.webSocketFrame(create, reused = previous != null)
+                        capture.webSocketFrame(create, reused = reused)
                     }
                     while (true) {
                         val message = withTimeoutOrNull(600_000) { connection.incoming.receiveCatching() }
@@ -193,9 +193,16 @@ internal class CodexSockets(
                 throw CodexProvider.DeliveryUncertain(error)
             }
             val id = decoder.responseId
-            if (!id.isNullOrEmpty() && decoder.completedOutput.isNotEmpty()) {
-                connection.next = Continuation(body, decoder.completedOutput, id)
-                complete = true
+            if (!id.isNullOrEmpty() && !decoder.partialImageFailure) {
+                if (decoder.hasImageGeneration) {
+                    connection.next = null
+                    complete = true
+                } else if (decoder.completedOutput.isNotEmpty()) {
+                    connection.next = Continuation(body, decoder.completedOutput, id)
+                    complete = true
+                }
+            } else {
+                connection.next = null
             }
             return null
         } finally {

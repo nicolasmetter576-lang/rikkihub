@@ -318,6 +318,8 @@ private suspend fun exportToMarkdown(
             exportedAt = LocalDateTime.now().toLocalString(),
             messages = messages,
             options = options,
+            incompleteImagePlaceholder = "[${context.getString(R.string.export_image_incomplete)}]",
+            unavailableImagePlaceholder = "[${context.getString(R.string.export_image_unavailable)}]",
         )
         val file = context.appTempFolder.resolve(filename)
         FileOutputStream(file).use { it.write(content.toByteArray(Charsets.UTF_8)) }
@@ -572,17 +574,31 @@ private fun ExportedChatMessage(
                             }
 
                             is UIMessagePart.Image -> {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(part.url)
-                                        .allowHardware(false)
-                                        .crossfade(false)
-                                        .build(),
-                                    contentDescription = stringResource(R.string.setting_provider_page_image),
-                                    modifier = Modifier
-                                        .sizeIn(maxHeight = 300.dp)
-                                        .clip(RoundedCornerShape(12.dp)),
-                                )
+                                if (part.isExportableFinalImage()) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(part.url)
+                                            .allowHardware(false)
+                                            .crossfade(false)
+                                            .build(),
+                                        contentDescription = stringResource(R.string.setting_provider_page_image),
+                                        modifier = Modifier
+                                            .sizeIn(maxHeight = 300.dp)
+                                            .clip(RoundedCornerShape(12.dp)),
+                                    )
+                                } else {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    ) {
+                                        Text(
+                                            text = "[${stringResource(R.string.export_image_incomplete)}]",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
                             }
 
                             else -> {
