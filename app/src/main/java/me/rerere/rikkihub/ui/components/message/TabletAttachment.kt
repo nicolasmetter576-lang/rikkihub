@@ -32,7 +32,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.db.AppDatabase
@@ -49,7 +48,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.isReadableName
 import me.rerere.rikkihub.ui.pages.extensions.workspace.workspaceQuote
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.TitleGlyph
-import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
 import org.koin.compose.koinInject
 import java.io.DataInputStream
 import java.io.File
@@ -165,7 +164,7 @@ private suspend fun MaterialPage.Attachment.resolve(
             val rows = if (nodeId == null) dao.findNodesContaining(chat, message)
                 else listOfNotNull(dao.getNodeById(chat, nodeId))
             val node = rows.firstOrNull { row ->
-                val current = JsonInstant.decodeFromString<List<UIMessage>>(row.messages).getOrNull(row.selectIndex)
+                val current = decodeStoredMessages(row.messages).getOrNull(row.selectIndex)
                 if (current?.id?.toString() != message) return@firstOrNull false
                 val url = current.parts.getOrNull(index)?.previewUrl(image) ?: return@firstOrNull false
                 uploadName(files.uploadDir(), url) == file.name

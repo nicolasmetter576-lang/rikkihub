@@ -30,9 +30,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -101,6 +105,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
+import me.rerere.rikkihub.ui.pages.chat.LocalChatWait
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
 import androidx.compose.animation.expandVertically
@@ -124,9 +129,11 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.memoryId
+import me.rerere.rikkihub.service.agyBodyParts
 import me.rerere.rikkihub.ui.components.charts.ChartCard
 import me.rerere.rikkihub.ui.components.richtext.LocalFindHighlight
 import me.rerere.rikkihub.ui.components.richtext.ChatMessageBody
+import me.rerere.rikkihub.ui.components.richtext.LocalMessageTextLayout
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkihub.ui.components.webview.WebViewContentCache
@@ -193,6 +200,7 @@ private fun ReadingColors.bubbleGradient(top: Color, bottom: Color): Pair<Color,
     return best
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatMessage(
     node: MessageNode,
@@ -205,7 +213,7 @@ fun ChatMessage(
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
     onShare: () -> Unit,
-    onQuote: ((String) -> Boolean)? = null,
+    onQuote: ((String, UIMessage?) -> Boolean)? = null,
     onDelete: () -> Unit,
     onUpdate: (MessageNode) -> Unit,
     isFavorite: Boolean = false,
@@ -216,10 +224,19 @@ fun ChatMessage(
     onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
     onOpenContextBreakdown: (() -> Unit)? = null,
+    onInsertDraft: ((String) -> Boolean)? = null,
+    onEditUserMessage: ((UIMessage) -> Unit)? = null,
+    onOpenWorkTask: ((me.rerere.rikkihub.data.board.WorkTask) -> Unit)? = null,
+    turnNodes: List<MessageNode> = emptyList(),
     workspaceCwd: String? = null,
     workspaceCwdScoped: Boolean = false,
     isCliSession: Boolean = LocalIsCliSession.current,
     conversationId: kotlin.uuid.Uuid? = null,
+    attachedSend: me.rerere.rikkihub.service.AttachedSendState? = null,
+    onContinueAttachedSend: (() -> Unit)? = null,
+    onCancelAttachedSend: (() -> Unit)? = null,
+    onReconnectHistory: (() -> Unit)? = null,
+    workspaceConnected: Boolean = false,
 ) {
     val message = node.currentMessage
     if (message.isContextCheckpoint) {
@@ -238,7 +255,7 @@ fun ChatMessage(
         lineHeight = LocalTextStyle.current.lineHeight * settings.fontSizeRatio,
         fontFamily = chatFontFamily
     )
-    var showActionsSheet by remember { mutableStateOf(false) }
+    var menuActions by remember { mutableStateOf<Pair<() -> Unit, () -> Unit>?>(null) }
     var savingDocument by remember(message.id) { mutableStateOf(false) }
     var showSelectCopySheet by remember { mutableStateOf(false) }
     var showActivations by remember { mutableStateOf(false) }
@@ -255,12 +272,15 @@ fun ChatMessage(
     val navController = LocalNavController.current
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
+    val hasCliStatus = remember(message.role, message.cliHistoryStatus, message.cliInput, message.cliNotices, message.stopped) {
+        hasCliDeliveryStatus(message)
+    }
     Column(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (projectTurn == null && (!message.parts.isEmptyUIMessage() || message.stopReason != null || message.cliHistoryStatus != null)) {
+        if (projectTurn == null && (!message.parts.isEmptyUIMessage() || message.stopReason != null || message.cliHistoryStatus != null || hasCliStatus)) {
             CompositionLocalProvider(LocalContentColor provides (LocalReadingColors.current?.ink ?: LocalContentColor.current)) {
                 Row(
                     modifier = Modifier
@@ -300,6 +320,7 @@ fun ChatMessage(
                 isCliSession = isCliSession,
                 workspaceCwd = workspaceCwd,
                 conversationId = conversationId,
+                onInsertDraft = onInsertDraft,
                 messageId = message.id,
             )
 
@@ -311,45 +332,105 @@ fun ChatMessage(
             }
         }
 
-        if (!loading && message.role == MessageRole.ASSISTANT) {
-            val historyLabel = when (message.cliHistoryStatus) {
-                "restored" -> R.string.cli_history_status_restored
-                "partial" -> R.string.cli_history_status_partial
-                "disabled" -> R.string.cli_history_status_disabled
-                "lost" -> R.string.cli_history_status_lost
-                "lost_partial" -> R.string.cli_history_status_lost_partial
-                "lost_restored" -> R.string.cli_history_status_lost_restored
-                "uncertain" -> R.string.cli_history_status_uncertain
-                "compressed" -> R.string.cli_history_status_compressed
-                "input_partial" -> R.string.cli_history_status_input_partial
-                else -> null
-            }
-            if (historyLabel != null) {
-                val uncertain = message.cliHistoryStatus == "uncertain"
-                val details = stringResource(R.string.message_context_records)
-                Row(
-                    modifier = Modifier
-                        .testTag("cli_history_${message.cliHistoryStatus}")
-                        .then(if (onOpenContextBreakdown != null) Modifier.clickable(
-                            onClickLabel = details, onClick = onOpenContextBreakdown,
-                        ) else Modifier)
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        stringResource(historyLabel),
-                        modifier = Modifier.weight(1f, fill = false),
-                        color = if (uncertain) colorScheme.error else colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    if (onOpenContextBreakdown != null) {
-                        GlyphIcon(Glyphs.Forward, contentDescription = null, size = 14.dp)
-                    }
+        val matchingAttached = attachedSend?.takeIf { !loading && message.role == MessageRole.USER && it.messageId == message.id }
+        val waiting = LocalChatWait.current?.takeIf {
+            it.state.messageId == message.id && message.role == MessageRole.USER &&
+                it.state.reason != "write" && it.state.reason != "approval" && matchingAttached?.holdReason == null
+        }
+        if (waiting != null) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(waiting.label), style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f, fill = false))
+                waiting.cancel?.let { cancel ->
+                    TextButton(onClick = cancel) { Text(stringResource(R.string.cancel)) }
                 }
             }
+        } else if (matchingAttached != null) {
+            Column(
+                modifier = Modifier.padding(top = 2.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                FlowRow(
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (matchingAttached.holdReason == "WAITING_SOURCE") R.string.workspace_history_wait
+                            else R.string.agy_attached_send_unsent,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    if (matchingAttached.canContinueWithConfirm && matchingAttached.holdReason != "WAITING_SOURCE" &&
+                        onContinueAttachedSend != null
+                    ) {
+                        TextButton(
+                            onClick = onContinueAttachedSend,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 28.dp).testTag("attached_send_continue"),
+                        ) {
+                            Text(
+                                text = stringResource(when (matchingAttached.holdReason) {
+                                    "WORKSPACE_CHANGED", "IMPORTED" -> R.string.workspace_review_target
+                                    "HISTORY_CHOICE" -> R.string.workspace_history_choose
+                                    else -> R.string.agy_attached_send_continue
+                                }),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                    if (onCancelAttachedSend != null) {
+                        TextButton(
+                            onClick = onCancelAttachedSend,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 28.dp).testTag("attached_send_cancel"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.agy_attached_send_cancel),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                }
+                val detail = if (matchingAttached.holdReason == "HISTORY_CHOICE") {
+                    stringResource(R.string.workspace_history_missing)
+                } else matchingAttached.reason
+                detail?.let { reason ->
+                    Text(
+                        text = reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else if (!loading && message.role == MessageRole.USER && message.cliHistoryStatus == "cancelled") {
+            Text(
+                text = stringResource(R.string.agy_attached_send_cancelled),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+
+        if (!loading && (message.role == MessageRole.ASSISTANT || hasCliStatus)) {
+            if (hasCliStatus || workspaceConnected) {
+                CliDeliveryStatusSection(
+                    message = message,
+                    turnNodes = turnNodes,
+                    conversationId = conversationId,
+                    onInsertDraft = onInsertDraft,
+                    onQuote = onQuote,
+                    onEditUserMessage = onEditUserMessage,
+                    onOpenContextBreakdown = onOpenContextBreakdown,
+                    onOpenWorkTask = onOpenWorkTask,
+                    onReconnectHistory = onReconnectHistory,
+                    workspaceConnected = workspaceConnected,
+                )
+            }
             message.stopReason?.takeUnless {
-                it == MessageStopReason.INCOMPLETE && message.cliHistoryStatus == "uncertain"
+                it == MessageStopReason.INCOMPLETE && (message.cliHistoryStatus == "uncertain" || message.stopped != null ||
+                    message.cliNotices.any { notice -> notice.kind == "budget_error" || notice.kind == "no_answer_request" })
             }?.let { stopReason ->
                 MessageStopReasonNotice(stopReason = stopReason)
             }
@@ -371,7 +452,7 @@ fun ChatMessage(
         }
 
         val showActions = !loading && (
-            lastMessage || message.parts.isEmptyUIMessage().not() || message.stopReason != null || message.cliHistoryStatus != null
+            lastMessage || message.parts.isEmptyUIMessage().not() || message.stopReason != null || message.cliHistoryStatus != null || hasCliStatus
         )
 
         AnimatedVisibility(
@@ -384,12 +465,11 @@ fun ChatMessage(
             ) {
                 ChatMessageActionButtons(
                     message = message,
-                    confirmInChat = isCliSession,
                     onRegenerate = onRegenerate,
                     node = node,
                     onUpdate = onUpdate,
                     onOpenActionSheet = {
-                        showActionsSheet = true
+                        menuActions = onFork to onDelete
                     },
                     onTranslate = onTranslate,
                     onClearTranslation = onClearTranslation
@@ -427,7 +507,7 @@ fun ChatMessage(
     var selectingReply by remember(message.id, writable) { mutableStateOf(false) }
     if (selectingReply && tablet != null) ReplySelection(tablet, message, assistant) { selectingReply = false }
     val scope = rememberCoroutineScope()
-    if (showActionsSheet) {
+    menuActions?.let { (capturedFork, capturedDelete) ->
         val runtime = koinInject<TavernRuntime>()
         val depth = LocalMessageDepthFromEnd.current
         val character = LocalActiveCharacter.current
@@ -441,7 +521,7 @@ fun ChatMessage(
                         scripts.display(message.displayTextOf(part), message.role, depth, currentSettings, assistant, character = character)
                     }.filter { it.isNotBlank() }.joinToString("\n\n")
                     if (text.isBlank()) toaster.show(context.getString(R.string.no_text_content_to_copy))
-                    else onQuote(text)
+                    else onQuote(text, message.takeIf { it.stopped != null && it.agyBodyParts().joinToString("") == text })
                 }
             }) else null,
             onWriteSelection = if (writable) ({ selectingReply = true }) else null,
@@ -449,9 +529,9 @@ fun ChatMessage(
             message = message,
             onOpenContextRecords = onOpenContextBreakdown,
             onEdit = onEdit,
-            onDelete = onDelete,
+            onDelete = capturedDelete,
             onShare = onShare,
-            onFork = onFork,
+            onFork = capturedFork,
             model = model,
             onSelectAndCopy = {
                 showSelectCopySheet = true
@@ -485,7 +565,7 @@ fun ChatMessage(
                 { showTitleEditor = true }
             } else null,
             onDismissRequest = {
-                showActionsSheet = false
+                menuActions = null
             }
         )
     }
@@ -524,7 +604,15 @@ fun ChatMessage(
     if (showSelectCopySheet) {
         ChatMessageCopySheet(
             message = message,
-            onQuote = onQuote,
+            onQuote = onQuote?.let { quote ->
+                { text ->
+                    val source = message.takeIf {
+                        it.stopped != null && it.parts.count { part -> part is UIMessagePart.Text } == 1 &&
+                            it.agyBodyParts().singleOrNull() == text
+                    }
+                    quote(text, source)
+                }
+            },
             onDismissRequest = {
                 showSelectCopySheet = false
             }
@@ -591,7 +679,8 @@ private fun CollapsibleUserText(content: @Composable () -> Unit) {
                     } else Modifier
                 ),
         ) {
-            content()
+            val layout = LocalMessageTextLayout.current.takeIf { expanded || !overflowing }
+            CompositionLocalProvider(LocalMessageTextLayout provides layout, content = content)
         }
         if (overflowing || expanded) {
             Text(
@@ -746,6 +835,7 @@ internal fun MessagePartsBlock(
     conversationId: kotlin.uuid.Uuid? = null,
     messageId: kotlin.uuid.Uuid? = null,
     workspaceCwd: String? = null,
+    onInsertDraft: ((String) -> Boolean)? = null,
 ) {
     val context = LocalContext.current
     val contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
@@ -840,6 +930,9 @@ internal fun MessagePartsBlock(
                                 key(messageId, step.partIndex, step.tool.toolCallId, step.tool.toolName) {
                                     val target = messageId?.let { PendingToolRef(it, step.partIndex, step.tool) }
                                     ChatMessageToolStep(
+                                        messageId = messageId,
+                                        partIndex = step.partIndex,
+                                        onInsertDraft = onInsertDraft,
                                         tool = step.tool,
                                         loading = loading && !step.tool.isExecuted,
                                         onToolApproval = if (target != null && onToolApproval != null) {
@@ -919,6 +1012,7 @@ internal fun MessagePartsBlock(
                                         val body = @Composable {
                                             ChatMessageBody(
                                                 content = displayText,
+                                                readingPart = block.index,
                                                 onClickCitation = handleClickCitation
                                             )
                                         }
@@ -944,6 +1038,7 @@ internal fun MessagePartsBlock(
                                         Column(modifier = Modifier.padding(8.dp)) {
                                             ChatMessageBody(
                                                 content = displayText,
+                                                readingPart = block.index,
                                                 onClickCitation = handleClickCitation,
                                                 isStreaming = assistantStreaming,
                                             )
@@ -952,6 +1047,7 @@ internal fun MessagePartsBlock(
                                 } else {
                                     ChatMessageBody(
                                         content = displayText,
+                                        readingPart = block.index,
                                         onClickCitation = handleClickCitation,
                                         modifier = if (!loading) Modifier.animateContentSize() else Modifier,
                                         isStreaming = assistantStreaming,

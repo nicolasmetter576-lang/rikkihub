@@ -29,6 +29,7 @@ import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.dao.AttachmentRetentionDAO
 import me.rerere.rikkihub.data.db.dao.NoteDAO
 import me.rerere.rikkihub.data.db.dao.OperationReceiptDAO
+import me.rerere.rikkihub.data.db.dao.ReplyTailDAO
 import me.rerere.rikkihub.data.db.dao.SubagentPresetLibraryDAO
 import me.rerere.rikkihub.data.db.dao.TranslationHistoryDAO
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
@@ -37,6 +38,7 @@ import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDeviceMountDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
 import me.rerere.rikkihub.data.db.entity.CharacterEntity
+import me.rerere.rikkihub.data.db.entity.ChatSendInputEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.FavoriteEntity
 import me.rerere.rikkihub.data.db.entity.FolderEntity
@@ -64,6 +66,11 @@ import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.NoteEntity
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
+import me.rerere.rikkihub.data.db.entity.ReplyChoiceEntity
+import me.rerere.rikkihub.data.db.entity.ReplyContextPartEntity
+import me.rerere.rikkihub.data.db.entity.ReplyTailEntity
+import me.rerere.rikkihub.data.db.entity.ReplyTailNodeEntity
+import me.rerere.rikkihub.data.db.entity.ReplyTurnEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceDeviceMountEntity
 import me.rerere.rikkihub.data.db.entity.SubagentPresetLibraryEntity
 import me.rerere.rikkihub.data.db.entity.TranslationHistoryEntity
@@ -76,7 +83,7 @@ import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 61
+internal const val APP_DATABASE_VERSION = 63
 
 @Database(
     entities = [
@@ -85,6 +92,11 @@ internal const val APP_DATABASE_VERSION = 61
         MemoryFileEntity::class,
         GenMediaEntity::class,
         MessageNodeEntity::class,
+        ReplyTailEntity::class,
+        ReplyChoiceEntity::class,
+        ReplyTailNodeEntity::class,
+        ReplyTurnEntity::class,
+        ReplyContextPartEntity::class,
         ManagedFileEntity::class,
         FavoriteEntity::class,
         WorkspaceEntity::class,
@@ -93,6 +105,7 @@ internal const val APP_DATABASE_VERSION = 61
         SubagentPresetLibraryEntity::class,
         FolderEntity::class,
         OperationReceiptEntity::class,
+        ChatSendInputEntity::class,
         AttachmentRetentionEntity::class,
         TranslationHistoryEntity::class,
         MediaCreationSessionEntity::class,
@@ -178,6 +191,8 @@ internal const val APP_DATABASE_VERSION = 61
         AutoMigration(from = 57, to = 58),
         AutoMigration(from = 58, to = 59),
         AutoMigration(from = 59, to = 60),
+        AutoMigration(from = 61, to = 62),
+        AutoMigration(from = 62, to = 63),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
@@ -193,6 +208,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun genMediaDao(): GenMediaDAO
 
     abstract fun messageNodeDao(): MessageNodeDAO
+
+    fun replyTailDao(): ReplyTailDAO = messageNodeDao()
 
     abstract fun managedFileDao(): ManagedFileDAO
 

@@ -3,6 +3,8 @@ package me.rerere.rikkihub.ui.pages.chat
 
 import me.rerere.rikkihub.ui.components.message.LocalQubaguActions
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.components.richtext.LocalMessageTextLayout
+import me.rerere.rikkihub.ui.components.richtext.MessageTextLayout
 import me.rerere.rikkihub.ui.components.richtext.findMatches
 import me.rerere.rikkihub.ui.components.richtext.LocalFindHighlight
 import me.rerere.rikkihub.ui.components.richtext.FindHighlight
@@ -47,6 +49,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -60,12 +63,13 @@ import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -84,8 +88,11 @@ import me.rerere.rikkihub.ui.context.MaterialPage
 import me.rerere.rikkihub.ui.context.rememberSafeUriHandler
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -93,6 +100,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceAtLeast
 import androidx.compose.ui.zIndex
@@ -113,7 +121,6 @@ import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.service.ChatError
-import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.ui.components.message.ChatMessage
 import me.rerere.rikkihub.ui.components.message.LocalIsCliSession
 import me.rerere.rikkihub.ui.components.message.LocalMessageDepthFromEnd
@@ -121,11 +128,11 @@ import me.rerere.rikkihub.ui.components.message.MessageConfiguration
 import me.rerere.rikkihub.ui.components.message.WorkspacePreviewRequest
 import me.rerere.rikkihub.ui.components.message.configurationResults
 import me.rerere.rikkihub.ui.components.ui.ErrorCardsDisplay
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
 import me.rerere.rikkihub.ui.theme.ChatFontProvider
 import me.rerere.rikkihub.utils.plus
+import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 import androidx.compose.runtime.CompositionLocalProvider
 import me.rerere.rikkihub.data.workspace.workspaceImageContext
@@ -137,6 +144,153 @@ private const val TAG = "ChatList"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
 
+internal val LocalChatReadingPosition = compositionLocalOf<ChatReadingPosition?> { null }
+
+internal class ChatReadingPosition(private val state: LazyListState) {
+    val rows = mutableStateMapOf<Uuid, MessageTextLayout>()
+
+    private data class Target(val index: Int, val position: ChatDraft.Position, val offset: Int = position.offset)
+
+    private var timeline: Pair<Long, Int>? = null
+    private var last: Target? = null
+    private var pending by mutableStateOf<Target?>(null)
+
+    fun cancel() {
+        last = null
+        pending = null
+    }
+
+    fun restore(index: Int, position: ChatDraft.Position) {
+        last = null
+        pending = Target(index, position)
+    }
+
+    fun saved(position: ChatDraft.Position): ChatDraft.Position {
+        val target = pending ?: last ?: return position
+        val saved = target.position
+        if (position.node != saved.node || position.message != saved.message || state.isScrollInProgress) return position
+        // A temporary Markdown layout can clamp the restored offset before the real paragraph is measured.
+        if (target === pending && position.atBottom && position.offset <= target.offset) return saved
+        return if (!position.atBottom && position.offset == target.offset) saved else position
+    }
+
+    suspend fun observe(epoch: Long, density: () -> Density, nodes: () -> List<MessageNode>) {
+        val current = epoch to nodes().size
+        if (timeline != null && timeline != current) cancel()
+        timeline = current
+        snapshotFlow {
+            if (state.isScrollInProgress) null else {
+                val row = nodes().getOrNull(state.firstVisibleItemIndex)?.id?.let { rows[it] }
+                Triple(state.layoutInfo, row?.revision, pending)
+            }
+        }.collect { frame ->
+            if (frame == null || state.isScrollInProgress) cancel() else update(nodes(), density())
+        }
+    }
+
+    private fun update(nodes: List<MessageNode>, density: Density) {
+        val info = state.layoutInfo
+        val index = state.firstVisibleItemIndex
+        val offset = state.firstVisibleItemScrollOffset
+        val first = info.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+        // requestScrollToItem updates the requested offset before the corresponding measure pass.
+        if (first.offset != -offset) return
+        val width = info.viewportSize.width
+        val previous = pending ?: last
+        if (previous != null && restoreAfterReflow(previous, nodes, density, first)) return
+        cancel()
+        if (!state.canScrollForward) return
+        val node = nodes.getOrNull(index) ?: return
+        val row = rows[node.id] ?: return
+        if (node.id != first.key || node.currentMessage.id != row.message) return
+        val visibleTop = info.viewportStartOffset - first.offset
+        for (paragraph in row.paragraphs) {
+            val layout = paragraph.result ?: continue
+            val top = row.topOf(paragraph) ?: continue
+            val y = visibleTop - top
+            if (y < 0f || y >= layout.size.height) continue
+            val line = layout.getLineForVerticalPosition(y)
+            val start = layout.getLineStart(line)
+            val input = layout.layoutInput
+            if (start >= input.text.length) continue
+            val lineTop = layout.getLineTop(line)
+            val fraction = (y - lineTop) / (layout.getLineBottom(line) - lineTop).coerceAtLeast(1f)
+            val text = ChatDraft.TextAnchor(
+                paragraph.part, paragraph.start, paragraph.sourceHash, input.text.text.hashCode(), input.text.length,
+                start, fraction.coerceIn(0f, 1f), width, input.constraints.maxWidth, layout.size.height,
+                input.density.fontScale, input.density.density,
+            )
+            last = Target(index, ChatDraft.Position(node.id, row.message, offset, false, text))
+            break
+        }
+    }
+
+    // Return true while waiting for a real paragraph or for the requested list measurement.
+    private fun restoreAfterReflow(
+        previous: Target,
+        nodes: List<MessageNode>,
+        density: Density,
+        first: LazyListItemInfo,
+    ): Boolean {
+        val saved = previous.position
+        val anchor = saved.text ?: return false
+        val node = nodes.getOrNull(previous.index) ?: return false
+        if (node.id != saved.node || node.currentMessage.id != saved.message) return false
+        val info = state.layoutInfo
+        val resized = anchor.viewportWidth != info.viewportSize.width ||
+            anchor.fontScale != density.fontScale || anchor.density != density.density
+        if (first.key != saved.node) {
+            // A shorter item can be completely skipped by the old offset. Compose it once at its start.
+            if (!resized || previous.offset == 0) return false
+            pending = previous.copy(offset = 0)
+            state.requestScrollToItem(previous.index)
+            return true
+        }
+        val offset = state.firstVisibleItemScrollOffset
+        if (previous.offset != offset && (!resized || state.canScrollForward)) return false
+        val row = rows[saved.node] ?: return true
+        if (row.message != saved.message) return false
+        val paragraph = row.paragraphs.firstOrNull {
+            it.part == anchor.part && it.start == anchor.paragraph && it.sourceHash == anchor.sourceHash
+        }
+        val layout = paragraph?.result
+        val top = paragraph?.let { row.topOf(it) }
+        if (anchor.part in row.parsing || paragraph != null && (layout == null || top == null)) {
+            pending = previous
+            return true
+        }
+
+        val input = layout?.layoutInput
+        val target = if (layout != null && input != null && top != null &&
+            input.text.length == anchor.length && input.text.text.hashCode() == anchor.textHash &&
+            anchor.lineStart in 0 until anchor.length &&
+            (resized || anchor.width != input.constraints.maxWidth || anchor.height != layout.size.height)
+        ) {
+            val line = layout.getLineForOffset(anchor.lineStart)
+            val y = layout.getLineTop(line)
+            val next = (top + y + (layout.getLineBottom(line) - y) * anchor.fraction -
+                info.viewportStartOffset).roundToInt()
+            // animateContentSize can still be clipping the new paragraph to the old bubble.
+            if (next >= first.size) {
+                pending = previous
+                return true
+            }
+            next
+        } else if (previous.offset != saved.offset) saved.offset else return false
+
+        if (target == offset) return false
+        cancel()
+        state.requestScrollToItem(previous.index, target)
+        return true
+    }
+
+    private fun MessageTextLayout.topOf(paragraph: MessageTextLayout.Paragraph): Float? {
+        val parent = item?.takeIf { it.isAttached } ?: return null
+        val text = paragraph.coordinates?.takeIf { it.isAttached } ?: return null
+        return parent.localPositionOf(text, Offset.Zero).y
+    }
+}
+
 // A scrollable trailing spacer alone leaves earlier messages drawing beneath the composer.
 internal fun Modifier.chatViewport(padding: PaddingValues): Modifier =
     padding(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding()).clipToBounds()
@@ -144,6 +298,7 @@ internal fun Modifier.chatViewport(padding: PaddingValues): Modifier =
 @Composable
 internal fun ChatVolumePaging(state: LazyListState, settings: Settings, id: Uuid) {
     val display by rememberUpdatedState(settings.displaySetting)
+    val reading by rememberUpdatedState(LocalChatReadingPosition.current)
     val activity = LocalContext.current as? me.rerere.rikkihub.RouteActivity
     val window = LocalTablet.current
     val scope = rememberCoroutineScope()
@@ -151,6 +306,7 @@ internal fun ChatVolumePaging(state: LazyListState, settings: Settings, id: Uuid
         val listener: (Boolean) -> Boolean = { up ->
             if (display.enableVolumeKeyScroll && (window == null ||
                     window.chatVisible && !window.rightBack && window.activeChatId == id)) {
+                reading?.cancel()
                 val distance = state.layoutInfo.viewportSize.height * display.volumeKeyScrollRatio
                 scope.launch { state.scrollBy(if (up) -distance else distance) }
                 true
@@ -212,7 +368,8 @@ fun ChatList(
     onDelete: (UIMessage) -> Unit = {},
     onUpdateMessage: (MessageNode, MessageNode) -> Unit = { _, _ -> },
     onClickSuggestion: (String) -> Unit = {},
-    onQuote: ((String) -> Boolean)? = null,
+    onQuote: ((String, UIMessage?) -> Boolean)? = null,
+    onInsertDraft: ((String) -> Boolean)? = null,
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
     onJumpToMessage: (Int) -> Unit = {},
@@ -223,8 +380,14 @@ fun ChatList(
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
     onPreviewWorkspaceRequest: ((WorkspacePreviewRequest) -> Unit)? = null,
     onOpenContextBreakdown: ((Uuid) -> Unit)? = null,
+    onOpenWorkTask: ((me.rerere.rikkihub.data.board.WorkTask) -> Unit)? = null,
     onOpenCompanion: (() -> Unit)? = null,
     acceptsCompanionReport: ((String) -> Boolean)? = null,
+    attachedSend: me.rerere.rikkihub.service.AttachedSendState? = null,
+    onContinueAttachedSend: ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)? = null,
+    onCancelAttachedSend: ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)? = null,
+    onReconnectHistory: (() -> Unit)? = null,
+    workspaceConnectedReply: Uuid? = null,
 ) {
     // 消息里写成工作区路径的图片（/workspace/out.png）要到这个会话的工作区里去读
     val workspaceId = assistant?.workspaceId?.toString()
@@ -300,6 +463,7 @@ fun ChatList(
                     onUpdateMessage = onUpdateMessage,
                     onClickSuggestion = onClickSuggestion,
                     onQuote = onQuote,
+                    onInsertDraft = onInsertDraft,
                     onTranslate = onTranslate,
                     onClearTranslation = onClearTranslation,
                     animatedVisibilityScope = this@AnimatedContent,
@@ -310,8 +474,14 @@ fun ChatList(
                     onPreviewWorkspaceFile = onPreviewWorkspaceFile,
                     onPreviewWorkspaceRequest = onPreviewWorkspaceRequest,
                     onOpenContextBreakdown = onOpenContextBreakdown,
+                    onOpenWorkTask = onOpenWorkTask,
                     onOpenCompanion = onOpenCompanion,
                     acceptsCompanionReport = acceptsCompanionReport,
+                    attachedSend = attachedSend,
+                    onContinueAttachedSend = onContinueAttachedSend,
+                    onCancelAttachedSend = onCancelAttachedSend,
+                    onReconnectHistory = onReconnectHistory,
+                    workspaceConnectedReply = workspaceConnectedReply,
                     findQuery = findQuery,
                     findHits = findHits,
                     findIndex = findIndex.coerceIn(0, (findHits.size - 1).coerceAtLeast(0)),
@@ -361,7 +531,8 @@ private fun ChatListNormal(
     onDelete: (UIMessage) -> Unit,
     onUpdateMessage: (MessageNode, MessageNode) -> Unit,
     onClickSuggestion: (String) -> Unit,
-    onQuote: ((String) -> Boolean)?,
+    onQuote: ((String, UIMessage?) -> Boolean)?,
+    onInsertDraft: ((String) -> Boolean)? = null,
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)?,
     onClearTranslation: (UIMessage) -> Unit,
     animatedVisibilityScope: AnimatedVisibilityScope,
@@ -372,8 +543,14 @@ private fun ChatListNormal(
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
     onPreviewWorkspaceRequest: ((WorkspacePreviewRequest) -> Unit)? = null,
     onOpenContextBreakdown: ((Uuid) -> Unit)? = null,
+    onOpenWorkTask: ((me.rerere.rikkihub.data.board.WorkTask) -> Unit)? = null,
     onOpenCompanion: (() -> Unit)? = null,
     acceptsCompanionReport: ((String) -> Boolean)? = null,
+    attachedSend: me.rerere.rikkihub.service.AttachedSendState? = null,
+    onContinueAttachedSend: ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)? = null,
+    onCancelAttachedSend: ((me.rerere.rikkihub.service.AttachedSendState) -> Unit)? = null,
+    onReconnectHistory: (() -> Unit)? = null,
+    workspaceConnectedReply: Uuid? = null,
     findQuery: String? = null,
     findHits: List<FindHit> = emptyList(),
     findIndex: Int = 0,
@@ -384,6 +561,13 @@ private fun ChatListNormal(
     val progress = LocalQubaguActions.current?.progress
     // Keep the reader's latest position when the final edit changes the height of the reply.
     val refiningId = progress?.takeIf { it.active }?.messageId
+    val reading = LocalChatReadingPosition.current
+    val trackReading = !loading && refiningId == null && findQuery == null
+    val nodes by rememberUpdatedState(conversation.messageNodes)
+    val density by rememberUpdatedState(LocalDensity.current)
+    LaunchedEffect(reading, trackReading, conversation.replyEpoch, conversation.messageNodes.size) {
+        if (trackReading) reading?.observe(conversation.replyEpoch, { density }) { nodes } else reading?.cancel()
+    }
     DisposableEffect(state, refiningId) {
         onDispose {
             if (refiningId != null && !state.isScrollInProgress && state.canScrollForward) {
@@ -398,6 +582,7 @@ private fun ChatListNormal(
     // 跳到当前命中：先滚到那条消息，再按命中在消息里的相对位置往下挪，让它落在视口上部
     LaunchedEffect(conversation.id, state, findQuery, activeFindHit) {
         val hit = activeFindHit ?: return@LaunchedEffect
+        reading?.cancel()
         state.scrollToItem(hit.nodeIndex)
         withFrameNanos { }
         val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == hit.nodeIndex } ?: return@LaunchedEffect
@@ -457,35 +642,9 @@ private fun ChatListNormal(
     val lastMessageIndex = conversation.messageNodes.lastIndex
     val latestOnRegenerate by rememberUpdatedState(onRegenerate)
     val latestOnEdit by rememberUpdatedState(onEdit)
-    val latestOnForkMessage by rememberUpdatedState(onForkMessage)
     val latestOnDelete by rememberUpdatedState(onDelete)
-    var relatedDelete by remember(conversation.id) { mutableStateOf<UIMessage?>(null) }
-    relatedDelete?.let { message ->
-        AlertDialog(
-            onDismissRequest = { relatedDelete = null },
-            title = { Text(stringResource(R.string.message_context_delete_title)) },
-            text = {
-                Column {
-                    Text(stringResource(R.string.message_context_delete_notice))
-                    TextButton(onClick = {
-                        relatedDelete = null
-                        onOpenContextBreakdown?.invoke(message.id)
-                    }) {
-                        Text(stringResource(R.string.message_context_manage_records))
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    relatedDelete = null
-                    latestOnDelete(message)
-                }) { Text(stringResource(R.string.delete)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { relatedDelete = null }) { Text(stringResource(R.string.chat_page_cancel)) }
-            },
-        )
-    }
+    val latestOnContinueAttachedSend by rememberUpdatedState(onContinueAttachedSend)
+    val latestOnCancelAttachedSend by rememberUpdatedState(onCancelAttachedSend)
     val latestOnUpdateMessage by rememberUpdatedState(onUpdateMessage)
     val latestOnToggleFavorite by rememberUpdatedState(onToggleFavorite)
 
@@ -535,6 +694,14 @@ private fun ChatListNormal(
                 contentType = { _, _ -> "message" },
             ) { index, node ->
                 val nodeId = node.id
+                val layout = if (reading != null && !isMessageNodeLoading(loading, replyMessageId, node)) {
+                    val row = remember(nodeId, node.currentMessage.id) { MessageTextLayout(node.currentMessage.id) }
+                    DisposableEffect(reading, nodeId, row) {
+                        reading.rows[nodeId] = row
+                        onDispose { reading.rows.remove(nodeId) }
+                    }
+                    row
+                } else null
                 val handleSelectChange = remember(conversation.id, nodeId) {
                     { _: Any ->
                         if (!selectedItems.contains(nodeId)) {
@@ -590,7 +757,8 @@ private fun ChatListNormal(
                     },
                 )
                 CompositionLocalProvider(LocalUriHandler provides nodeUriHandler) {
-                Column(if (tablet?.permanentList == true && !roomy) Modifier.widthIn(max = 680.dp) else Modifier) {
+                val itemModifier = if (tablet?.permanentList == true && !roomy) Modifier.widthIn(max = 680.dp) else Modifier
+                Column(if (layout == null) itemModifier else itemModifier.onPlaced { layout.item = it }) {
                     ListSelectableItem(
                         key = nodeId,
                         onSelectChange = handleSelectChange,
@@ -603,18 +771,8 @@ private fun ChatListNormal(
                         val handleItemRegenerate = remember(node) { { latestOnRegenerate(node.currentMessage) } }
                         val handleItemUpdate = remember(node) { { updated: MessageNode -> latestOnUpdateMessage(node, updated) } }
                         val handleItemEdit = remember(node) { { latestOnEdit(node.currentMessage) } }
-                        val handleItemFork = remember(node) { { latestOnForkMessage(node.currentMessage) } }
-                        val handleItemDelete: () -> Unit = remember(node, conversation.id, onOpenContextBreakdown) {
-                            {
-                                val message = node.currentMessage
-                                scope.launch {
-                                    val related = onOpenContextBreakdown != null && !message.isContextCheckpoint &&
-                                        ContextJournal.hasRelated(conversation.id, message.id)
-                                    if (conversationUpdated.id != conversation.id) return@launch
-                                    if (related) relatedDelete = message else latestOnDelete(message)
-                                }
-                            }
-                        }
+                        val handleItemFork = remember(node, onForkMessage) { { onForkMessage(node.currentMessage) } }
+                        val handleItemDelete = remember(node) { { latestOnDelete(node.currentMessage) } }
                         val handleItemShare = remember(conversation.id, nodeId) {
                             {
                                 selecting = true
@@ -625,6 +783,7 @@ private fun ChatListNormal(
                         }
                         val handleItemToggleFavorite = remember(node) { { latestOnToggleFavorite?.invoke(node); Unit } }
                         CompositionLocalProvider(
+                            LocalMessageTextLayout provides layout,
                             LocalMessageDepthFromEnd provides (lastMessageIndex - index),
                             LocalIsCliSession provides isCliSession,
                             LocalFindHighlight provides findQuery?.takeIf { index in findNodes }?.let {
@@ -644,6 +803,12 @@ private fun ChatListNormal(
                                 onDelete = handleItemDelete,
                                 onShare = handleItemShare,
                                 onQuote = onQuote,
+                                onInsertDraft = onInsertDraft,
+                                onEditUserMessage = latestOnEdit,
+                                onOpenWorkTask = onOpenWorkTask,
+                                onReconnectHistory = onReconnectHistory,
+                                workspaceConnected = workspaceConnectedReply == node.currentMessage.id,
+                                turnNodes = conversation.messageNodes,
                                 onUpdate = handleItemUpdate,
                                 isFavorite = node.isFavorite,
                                 onToggleFavorite = handleItemToggleFavorite,
@@ -664,6 +829,13 @@ private fun ChatListNormal(
                                 workspaceCwdScoped = workspaceCwdScoped,
                                 isCliSession = isCliSession,
                                 lastMessage = index == lastMessageIndex,
+                                attachedSend = attachedSend,
+                                onContinueAttachedSend = attachedSend?.takeIf { it.messageId == node.currentMessage.id }?.let { state ->
+                                    { latestOnContinueAttachedSend?.invoke(state) }
+                                },
+                                onCancelAttachedSend = attachedSend?.takeIf { it.messageId == node.currentMessage.id }?.let { state ->
+                                    { latestOnCancelAttachedSend?.invoke(state) }
+                                },
                             )
                         }
                     }
@@ -856,6 +1028,8 @@ private fun ChatListNormal(
     }
 }
 
+private const val PREVIEW_CHARS = 512
+
 /**
  * 提取包含搜索词的文本片段，确保匹配词在开头可见
  */
@@ -864,16 +1038,16 @@ private fun extractMatchingSnippet(
     query: String
 ): String {
     if (query.isBlank()) {
-        return text
+        return text.take(PREVIEW_CHARS)
     }
 
     val matchIndex = text.indexOf(query, ignoreCase = true)
     if (matchIndex == -1) {
-        return text
+        return text.take(PREVIEW_CHARS)
     }
 
     // 直接从匹配词开始显示，确保匹配词在最前面
-    val snippet = text.substring(matchIndex)
+    val snippet = text.substring(matchIndex, minOf(matchIndex + PREVIEW_CHARS, text.length))
 
     // 只在前面有内容时添加省略号
     return if (matchIndex > 0) {
@@ -1064,7 +1238,7 @@ private fun ChatListPreview(
                                             title.contains(debouncedQuery, ignoreCase = true) ||
                                             !fullText.contains(debouncedQuery, ignoreCase = true))
                                     ) {
-                                        title
+                                        title.take(PREVIEW_CHARS)
                                     } else {
                                         extractMatchingSnippet(text = fullText, query = debouncedQuery)
                                     }
@@ -1178,6 +1352,7 @@ private fun BoxScope.MessageJumper(
     scope: CoroutineScope,
     state: LazyListState
 ) {
+    val reading = LocalChatReadingPosition.current
     AnimatedVisibility(
         visible = show,
         modifier = Modifier.align(if (onLeft) Alignment.CenterStart else Alignment.CenterEnd),
@@ -1200,6 +1375,7 @@ private fun BoxScope.MessageJumper(
         ) {
             Surface(
                 onClick = {
+                    reading?.cancel()
                     scope.launch {
                         state.scrollToItem(0)
                     }
@@ -1218,6 +1394,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    reading?.cancel()
                     scope.launch {
                         state.animateScrollToItem(
                             (state.firstVisibleItemIndex - 1).fastCoerceAtLeast(
@@ -1240,6 +1417,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    reading?.cancel()
                     scope.launch {
                         state.animateScrollToItem(state.firstVisibleItemIndex + 1)
                     }
@@ -1257,6 +1435,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    reading?.cancel()
                     scope.launch {
                         state.scrollToItem(state.layoutInfo.totalItemsCount - 1)
                     }

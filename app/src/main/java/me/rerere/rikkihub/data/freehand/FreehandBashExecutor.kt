@@ -190,20 +190,32 @@ internal class FreehandBashExecutor private constructor(
         }
     }
 
-    suspend fun project(messages: List<UIMessage>, name: String?, readOnly: Boolean = false): List<UIMessage> =
+    suspend fun project(
+        messages: List<UIMessage>,
+        name: String?,
+        readOnly: Boolean = false,
+        trackReferences: Boolean = false,
+    ): List<UIMessage> =
         withContext(Dispatchers.IO) {
             val history = messages.limitContext(limit)
             val projected = if (name == null) history else store.project(history, readOnly)
             val prepared = projected.map { message ->
-                if (message.parts.none { it is UIMessagePart.Tool || it is UIMessagePart.Document || it is UIMessagePart.Image }) message
-                else message.copy(parts = message.parts.map { part ->
+                if (message.parts.none { it is UIMessagePart.Tool || it is UIMessagePart.Document || it is UIMessagePart.Image }) {
+                    return@map message
+                }
+                val references = if (trackReferences) message.referenceSlots.toMutableSet() else null
+                val parts = message.parts.mapIndexed { index, part ->
+                    fun reference(text: String): UIMessagePart.Text {
+                        references?.add(index)
+                        return UIMessagePart.Text(text)
+                    }
                     when {
                         part is UIMessagePart.Tool && part.issuedWorkspaceIdentity?.mode == WorkspaceToolMode.FREEHAND ->
                             replay(part, name ?: part.toolName, readOnly)
                         (part is UIMessagePart.Image || part is UIMessagePart.Document) && part.workspacePath != null &&
                             resolveCliGuestPath(part, mounts.filesScope, exposeUpload = false) == null ->
-                            UIMessagePart.Text("[附件不在当前工作区授权范围内，未读取。]")
-                        part is UIMessagePart.Image && !vision -> UIMessagePart.Text("[当前模型不支持图片输入]")
+                            reference("[附件不在当前工作区授权范围内，未读取。]")
+                        part is UIMessagePart.Image && !vision -> reference("[当前模型不支持图片输入]")
                         part is UIMessagePart.Document -> {
                             val guest = resolveCliGuestPath(part, mounts.filesScope, exposeUpload = false) ?: files?.let { root ->
                                 val selected = resolveSafeLocalFile(part.url, listOf(root)) ?: return@let null
@@ -222,19 +234,20 @@ internal class FreehandBashExecutor private constructor(
                                     null
                                 }
                                 if (info?.isFile != true && !(readOnly && remote != null)) {
-                                    UIMessagePart.Text("[附件 ${part.fileName} 路径不可用，未读取。]")
+                                    reference("[附件 ${part.fileName} 路径不可用，未读取。]")
                                 } else {
                                     val size = (info?.sizeBytes ?: file?.length())?.let { " · $it 字节" }.orEmpty()
-                                    UIMessagePart.Text("[文件 ${part.fileName} · ${part.mime}$size · $path]")
+                                    reference("[文件 ${part.fileName} · ${part.mime}$size · $path]")
                                 }
                             } else if (file != null) {
                                 UIMessagePart.Text("[文件 ${part.fileName}]\n" +
-                                    DocumentAsPromptTransformer.readDocumentContent(part, file = file))
-                            } else UIMessagePart.Text("[附件 ${part.fileName} 已失效或超出授权范围，请重新选择该文件。]")
+                                    DocumentAsPromptTransformer.readDocumentContent(part, file = file) { references?.add(index) })
+                            } else reference("[附件 ${part.fileName} 已失效或超出授权范围，请重新选择该文件。]")
                         }
                         else -> part
                     }
-                })
+                }
+                message.copy(parts = parts, referenceSlots = references ?: message.referenceSlots)
             }
             source = history
             val delivered = prepared.map { item ->

@@ -31,7 +31,11 @@ import me.rerere.rikkihub.data.board.internalRecord
 import me.rerere.rikkihub.data.board.workErrorCode
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.service.DeliveryByteRange
 import me.rerere.rikkihub.service.WorkCoordinator
+import me.rerere.rikkihub.service.WorkDeliveryItem
+import me.rerere.rikkihub.service.WorkDeliveryProjection
+import me.rerere.rikkihub.service.WorkSupplementDestination
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
@@ -121,6 +125,75 @@ private data class WebWorkBrief(
 )
 
 @Serializable
+private data class WebDeliveryItem(
+    val key: String,
+    val eventId: String? = null,
+    val versionId: String,
+    val label: String,
+    val attempt: Int,
+    val kind: String,
+    val incoming: Boolean,
+    val senderId: String? = null,
+    val targetId: String,
+    val submitted: String,
+    val delivered: String,
+    val executed: String,
+    val retainedBytes: Long? = null,
+    val totalBytes: Long,
+    val missingStartBytes: Long? = null,
+    val missingRanges: List<DeliveryByteRange> = emptyList(),
+    val hasEvidence: Boolean,
+    val discarded: Boolean = false,
+)
+
+@Serializable
+private data class WebSupplementTarget(
+    val mode: String,
+    val conversationId: String? = null,
+    val conversationTitle: String? = null,
+)
+
+@Serializable
+private data class WebTurnWorkDelivery(
+    val matched: Boolean,
+    val taskId: String? = null,
+    val attempt: Int? = null,
+    val items: List<WebDeliveryItem> = emptyList(),
+    val supplement: WebSupplementTarget? = null,
+    val matchedInputIndices: List<Int> = emptyList(),
+)
+
+private fun WorkDeliveryItem.toWeb(): WebDeliveryItem = WebDeliveryItem(
+    key = key,
+    eventId = eventId,
+    versionId = versionId,
+    label = label,
+    attempt = attempt,
+    kind = kind,
+    incoming = incoming,
+    senderId = senderId,
+    targetId = targetId,
+    submitted = submitted,
+    delivered = delivered,
+    executed = executed,
+    retainedBytes = retainedBytes,
+    totalBytes = totalBytes,
+    missingStartBytes = missingStartBytes,
+    missingRanges = missingRanges,
+    hasEvidence = hasEvidence,
+    discarded = discarded,
+)
+
+private fun WorkSupplementDestination.toWeb(): WebSupplementTarget = when (this) {
+    is WorkSupplementDestination.MainChatDraft -> WebSupplementTarget(
+        mode = mode,
+        conversationId = conversationId,
+        conversationTitle = conversationTitle,
+    )
+    else -> WebSupplementTarget(mode = mode)
+}
+
+@Serializable
 private data class WebWorkDetail(
     val attempts: List<WebAttempt>,
     val operations: List<WebOperation>,
@@ -128,6 +201,8 @@ private data class WebWorkDetail(
     val files: List<WorkVersion>,
     val diagnosis: WorkDiagnosis?,
     val review: WorkLedger.Review?,
+    val deliveryItems: List<WebDeliveryItem> = emptyList(),
+    val supplement: WebSupplementTarget? = null,
 )
 
 @Serializable
@@ -233,19 +308,67 @@ internal fun Route.workRoutes(
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
             call.respond(work.webWorkSummaries(ledger.pendingRecovery()))
         }
+        get("/turn-delivery") {
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
+            val conversationUuid = call.request.queryParameters["conversationId"].toUuid("conversation id")
+            val messageUuid = call.request.queryParameters["messageId"].toUuid("message id")
+            if (!conversations.existsConversationById(conversationUuid)) {
+                call.respond(WebTurnWorkDelivery(matched = false))
+                return@get
+            }
+            val conversation = conversations.getConversationById(conversationUuid, seedBaseline = false)
+            val message = conversation?.messageNodes?.firstNotNullOfOrNull { node ->
+                if (node.currentMessage.id == messageUuid) node.currentMessage
+                else node.messages.firstOrNull { it.id == messageUuid }
+            }
+            if (message == null || message.cliInput.isEmpty()) {
+                call.respond(WebTurnWorkDelivery(matched = false))
+                return@get
+            }
+            val inputs = message.cliInput
+            val workIndices = inputs.indices.filter { index ->
+                val input = inputs[index]
+                input.kind == "work" || input.kind == "reference" && input.messageId == null && input.role == null
+            }
+            val projected = WorkDeliveryProjection.projectTurnWorkDelivery(
+                work = work,
+                conversationId = conversationUuid.toString(),
+                cliInputs = workIndices.map(inputs::get),
+            ) { cid ->
+                conversations.getActiveConversationSummaries(listOf(cid))[cid]?.title
+            }
+            if (projected == null) {
+                call.respond(WebTurnWorkDelivery(matched = false))
+                return@get
+            }
+            call.respond(
+                WebTurnWorkDelivery(
+                    matched = true,
+                    taskId = projected.task.id,
+                    attempt = projected.attempt,
+                    items = projected.items.map { it.toWeb() },
+                    supplement = projected.destination.toWeb(),
+                    matchedInputIndices = workIndices.filter { inputs[it].attempt == projected.request },
+                ),
+            )
+        }
         route("/tasks/{task}") {
             get {
                 val task = call.task()
                 val rawOperations = ledger.operations(task.id)
                 val rawDeliveries = ledger.deliveries(task.id)
-                val attempts = ledger.attempts(task.id).map {
+                val rawAttempts = ledger.attempts(task.id)
+                val evidence = ledger.deliveryEvidence(task)
+                val attempts = rawAttempts.map {
                     WebAttempt(it.attempt, it.status, it.startedAt, it.finishedAt, it.waitIds, it.steps, it.tokens, it.cost, it.error.workErrorCode())
                 }
-                val operations = rawOperations.map {
-                    WebOperation(it.attempt, it.name, it.stage, it.createdAt, it.updatedAt,
-                        it.scope.takeIf { _ -> it.internalRecord && it.name in setOf("CONTEXT", "SUBAGENT_LOG", "CONTINUATION") }.orEmpty(),
-                        it.error.workErrorCode())
-                }
+                val operations = rawOperations
+                    .filterNot(WorkDeliveryProjection::isInternalDeliveryRecord)
+                    .map {
+                        WebOperation(it.attempt, it.name, it.stage, it.createdAt, it.updatedAt,
+                            it.scope.takeIf { _ -> it.internalRecord && it.name in setOf("CONTEXT", "SUBAGENT_LOG", "CONTINUATION") }.orEmpty(),
+                            it.error.workErrorCode())
+                    }
                 val deliveries = rawDeliveries.map {
                     WebDelivery(
                         it.id, it.senderId, it.targetId, it.kind, it.stage, it.versionId, it.questionId,
@@ -253,10 +376,22 @@ internal fun Route.workRoutes(
                         it.updatedAt, it.sentAt, it.receivedAt, it.awakenedAt, it.processedAt,
                     )
                 }
+                val diagnosis = task.diagnose(rawDeliveries, rawOperations)
+                val review = if (task.status in setOf(WorkStatus.UNKNOWN, WorkStatus.INTERRUPTED) || rawOperations.any { it.isReview })
+                    work.review(task).takeIf { !it.recordOnly || it.issues.isNotEmpty() } else null
+                val isAgy = task.backend.startsWith("AGY") ||
+                    rawOperations.any(WorkDeliveryProjection::isInternalDeliveryRecord)
+                val deliveryItems = WorkDeliveryProjection.projectItems(
+                    task, rawDeliveries, evidence, rawAttempts, isAgy, ledger::version,
+                ).map { it.toWeb() }
+                val activeChat = conversations.getActiveConversationSummaries(listOf(task.conversationId))[task.conversationId]
+                val destination = WorkDeliveryProjection.projectSupplementDestination(
+                    task, rawOperations, diagnosis, review, activeChat?.title,
+                )
+                val supplement = destination.toWeb()
                 call.respond(WebWorkDetail(
-                    attempts, operations, deliveries, ledger.files(task.id), task.diagnose(rawDeliveries, rawOperations),
-                    if (task.status in setOf(WorkStatus.UNKNOWN, WorkStatus.INTERRUPTED) || rawOperations.any { it.isReview })
-                        work.review(task).takeIf { !it.recordOnly || it.issues.isNotEmpty() } else null,
+                    attempts, operations, deliveries, ledger.files(task.id), diagnosis, review,
+                    deliveryItems, supplement,
                 ))
             }
             get("/brief") {

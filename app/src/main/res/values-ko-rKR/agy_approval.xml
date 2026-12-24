@@ -1,0 +1,31 @@
+<resources>
+    <string name="agy_approval_expired">승인이 만료되었거나 권한이 변경되어 작업이 실행되지 않았습니다.</string>
+    <string name="agy_approval_no_once">일회성 승인을 사용할 수 없어 작업이 실행되지 않았습니다.</string>
+    <string name="agy_approval_timeout">승인 대기 시간이 초과되어 작업이 실행되지 않았습니다.</string>
+    <string name="agy_approval_allow_once">이번만 허용</string>
+    <string name="agy_approval_target_changed">대기하는 동안 대상이 변경되었습니다. 업데이트된 내용을 확인한 후 다시 승인하세요.</string>
+    <string name="agy_approval_recipient">대상: %1$s</string>
+    <string name="agy_approval_path">경로: %1$s</string>
+    <string name="agy_approval_scope_once">허용 범위: 이번 호출만</string>
+    <string name="agy_approval_scope_dir">디렉터리 범위: %1$s</string>
+    <string name="agy_approval_title_edit_count">%1$s 수정 · %2$d곳</string>
+    <string name="agy_approval_title_edit_search">찾아 바꾸기 · %1$s</string>
+    <string name="agy_approval_title_create">%1$s 만들기</string>
+    <string name="agy_approval_title_write">%1$s 덮어쓰기</string>
+    <string name="agy_approval_title_append">%1$s에 추가</string>
+    <string name="agy_approval_title_read">%1$s 읽기</string>
+    <string name="agy_approval_title_mcp">MCP · %1$s</string>
+    <string name="agy_approval_diff_excerpt">변경 부분 주변만 표시합니다</string>
+    <string name="agy_approval_edit_unlocated">일치 위치를 아직 찾지 못했습니다. 실행 시 원본에서 찾아 바꿉니다.</string>
+    <string name="agy_approval_verified">변경 확인됨</string>
+    <string name="agy_approval_unverified">도구 응답은 받았지만 최종 파일 상태는 확인되지 않았습니다.</string>
+    <string name="agy_approval_undo">변경 되돌리기</string>
+    <string name="agy_approval_undone">되돌렸습니다. 원본 파일이 복원되었습니다.</string>
+    <string name="agy_approval_external_changed">편집 후 파일이 변경되어 현재 내용을 유지했습니다.</string>
+    <string name="agy_approval_view_diff">원본과 차이 비교</string>
+    <string name="agy_approval_hide_diff">차이 숨기기</string>
+    <string name="agy_approval_save_copy">원본을 사본으로 저장</string>
+    <string name="agy_approval_copied">원본을 %1$s에 저장했습니다</string>
+    <string name="agy_approval_change_unknown">결과를 확인하지 못했습니다. 다시 시도하기 전에 파일을 확인하세요.</string>
+    <string name="agy_approval_undo_unavailable">여기서는 원본으로 되돌릴 수 없습니다.</string>
+</resources>

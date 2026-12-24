@@ -84,7 +84,8 @@ import {
   isCodemodeToolPart,
   parseCodemodeMetadata,
 } from "~/lib/codemode-log";
-import type { TextPart as UITextPart, ToolPart as UIToolPart, UIMessagePart } from "~/types";
+import type { TextPart as UITextPart, ToolPart as UIToolPart, UIMessagePart, WorkspaceTarget } from "~/types";
+import { ToolResultPanel } from "./tool-result-panel";
 
 import { ControlledChainOfThoughtStep } from "../chain-of-thought";
 import { AudioPart as AudioPartRenderer } from "./audio-part";
@@ -104,8 +105,11 @@ interface ToolPartProps {
   messageId?: string;
   partIndex?: number;
   tool: UIToolPart;
+  expectedWorkspace?: WorkspaceTarget;
+  onInsertDraft?: (text: string) => boolean;
   loading?: boolean;
   onToolApproval?: ToolApprovalHandler;
+  waitReason?: string;
   isFirst?: boolean;
   isLast?: boolean;
 }
@@ -314,6 +318,191 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
 
 const FILE_SUMMARY_MAX_LINES = 10;
 const ACP_SUMMARY_MAX_LINES = 8;
+const WRITING_OPERATIONS: ReadonlySet<string> = new Set(["write", "create", "edit", "append"]);
+
+interface ToolReviewMeta {
+  operation: string;
+  recipient?: string;
+  tool?: string;
+  path?: string;
+  scope?: string;
+  count?: number;
+  diff?: string;
+  excerpt: boolean;
+  decisionId?: string;
+  refreshed: boolean;
+  verified: boolean;
+  changeId?: string;
+}
+
+interface ToolChangeResult {
+  status: string;
+  diff?: string | null;
+  path?: string | null;
+}
+
+function parseToolReview(tool: UIToolPart): ToolReviewMeta | null {
+  if (!isRecord(tool.metadata)) return null;
+  const raw = tool.metadata.agy_approval;
+  if (!isRecord(raw) || typeof raw.operation !== "string" || !raw.operation) return null;
+  return {
+    operation: raw.operation,
+    recipient: typeof raw.recipient === "string" && raw.recipient ? raw.recipient : undefined,
+    tool: typeof raw.tool === "string" && raw.tool ? raw.tool : undefined,
+    path: typeof raw.path === "string" && raw.path ? raw.path : undefined,
+    scope: typeof raw.scope === "string" && raw.scope ? raw.scope : undefined,
+    count: typeof raw.count === "number" ? raw.count : undefined,
+    diff: typeof raw.diff === "string" && raw.diff.trim() ? raw.diff : undefined,
+    excerpt: raw.excerpt === true,
+    decisionId: typeof raw.decisionId === "string" && raw.decisionId ? raw.decisionId : undefined,
+    refreshed: raw.refreshed === true,
+    verified: raw.verified === true,
+    changeId: typeof raw.changeId === "string" && raw.changeId ? raw.changeId : undefined,
+  };
+}
+
+function toolReviewTitle(review: ToolReviewMeta, t: TFunction): string | null {
+  const file = review.path?.replace(/\/+$/, "").split("/").pop() || review.path;
+  switch (review.operation) {
+    case "edit":
+      if (!file) return null;
+      return review.count != null && review.count > 0
+        ? t("tool_part.agy_approval.title_edit_count", { file, count: review.count })
+        : t("tool_part.agy_approval.title_edit_search", { file });
+    case "create":
+      return file ? t("tool_part.agy_approval.title_create", { file }) : null;
+    case "write":
+      return file ? t("tool_part.agy_approval.title_write", { file }) : null;
+    case "append":
+      return file ? t("tool_part.agy_approval.title_append", { file }) : null;
+    case "read":
+      return file ? t("tool_part.agy_approval.title_read", { file }) : null;
+    case "mcp":
+      return review.tool ? t("tool_part.agy_approval.title_mcp", { tool: review.tool }) : null;
+    default:
+      return null;
+  }
+}
+
+function ToolReviewMetaBlock({
+  review,
+  isPending,
+  showPath = true,
+}: {
+  review: ToolReviewMeta;
+  isPending: boolean;
+  showPath?: boolean;
+}) {
+  const { t } = useTranslation("message");
+  return (
+    <div className="space-y-0.5 text-xs select-text wrap-anywhere">
+      {isPending && review.refreshed && (
+        <div className="font-medium text-destructive">
+          {t("tool_part.agy_approval.target_changed")}
+        </div>
+      )}
+      {review.recipient && (
+        <div className="text-muted-foreground">
+          {t("tool_part.agy_approval.recipient", { recipient: review.recipient })}
+        </div>
+      )}
+      {showPath && review.path && (
+        <div className="font-mono text-muted-foreground">
+          {t("tool_part.agy_approval.path", { path: review.path })}
+        </div>
+      )}
+      {review.scope && (
+        <div className="text-muted-foreground">
+          {t("tool_part.agy_approval.scope_dir", { scope: review.scope })}
+        </div>
+      )}
+      {isPending && (
+        <div className="text-primary">
+          {t("tool_part.agy_approval.scope_once")}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolReviewChangeSection({
+  review,
+  result,
+  busy,
+  attempted,
+  showExternalDiff,
+  onToggleExternalDiff,
+  onUndo,
+  onSaveCopy,
+  full,
+}: {
+  review: ToolReviewMeta;
+  result: ToolChangeResult | null;
+  busy: boolean;
+  attempted: boolean;
+  showExternalDiff: boolean;
+  onToggleExternalDiff: () => void;
+  onUndo: () => void;
+  onSaveCopy: () => void;
+  full: boolean;
+}) {
+  const { t } = useTranslation("message");
+  return (
+    <div className="space-y-1.5 pt-0.5 text-xs" onClick={(e) => e.stopPropagation()}>
+      <div className={review.verified ? "text-primary" : "text-muted-foreground"}>
+        {review.verified
+          ? t("tool_part.agy_approval.verified")
+          : t("tool_part.agy_approval.unverified")}
+      </div>
+      {result?.status === "ready" && (
+        <div>
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onUndo}>
+            {t("tool_part.agy_approval.undo")}
+          </Button>
+        </div>
+      )}
+      {result?.status === "changed" && (
+        <div className="space-y-1.5">
+          <div className="text-destructive">
+            {t("tool_part.agy_approval.external_changed")}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {result.diff ? (
+              <Button type="button" size="sm" variant="ghost" onClick={onToggleExternalDiff}>
+                {showExternalDiff
+                  ? t("tool_part.agy_approval.hide_diff")
+                  : t("tool_part.agy_approval.view_diff")}
+              </Button>
+            ) : null}
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onSaveCopy}>
+              {t("tool_part.agy_approval.save_copy")}
+            </Button>
+          </div>
+          {showExternalDiff && result.diff ? (
+            <AcpDiffView
+              diffs={[{ path: review.path ?? "", diff: result.diff }]}
+              maxLines={full ? undefined : 12}
+            />
+          ) : null}
+        </div>
+      )}
+      {result?.status === "undone" && (
+        <div className="text-primary">{t("tool_part.agy_approval.undone")}</div>
+      )}
+      {result?.status === "copied" && (
+        <div className="text-primary select-text wrap-anywhere">
+          {t("tool_part.agy_approval.copied", { path: result.path ?? "" })}
+        </div>
+      )}
+      {result?.status === "unknown" && (
+        <div className="text-destructive">{t("tool_part.agy_approval.change_unknown")}</div>
+      )}
+      {result?.status === "unavailable" && attempted && (
+        <div className="text-muted-foreground">{t("tool_part.agy_approval.undo_unavailable")}</div>
+      )}
+    </div>
+  );
+}
 
 function AcpDiffView({ diffs, maxLines }: { diffs: ParsedAcpDiff[]; maxLines?: number }) {
   const { t } = useTranslation("message");
@@ -1284,6 +1473,9 @@ export function ToolPart({
   conversationId,
   messageId,
   partIndex,
+  expectedWorkspace,
+  onInsertDraft,
+  waitReason,
   tool,
   loading = false,
   onToolApproval,
@@ -1296,8 +1488,13 @@ export function ToolPart({
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [codemodeTab, setCodemodeTab] = React.useState<CodemodeDrawerTab>("steps");
   const [submittingApproval, setSubmittingApproval] = React.useState(false);
+  const [submittedDecision, setSubmittedDecision] = React.useState<string>();
   const [inlineDenyOpen, setInlineDenyOpen] = React.useState(false);
   const [inlineDenyReason, setInlineDenyReason] = React.useState("");
+  const [changeResult, setChangeResult] = React.useState<ToolChangeResult | null>(null);
+  const [changeBusy, setChangeBusy] = React.useState(false);
+  const [changeAttempted, setChangeAttempted] = React.useState(false);
+  const [showExternalDiff, setShowExternalDiff] = React.useState(false);
 
   const isExecuted = tool.output.length > 0;
   const isCodemode = React.useMemo(() => isCodemodeToolPart(tool), [tool]);
@@ -1355,11 +1552,17 @@ export function ToolPart({
     task.conversationId === work.conversationId && task.questionId === outputText.trim().replace(/^"|"$/g, "")) : null;
   const memoryAction = getStringField(args, "action");
   const acpMeta = React.useMemo(() => parseAcpMetadata(tool), [tool]);
+  const toolReview = React.useMemo(() => parseToolReview(tool), [tool]);
+  const isReviewWriting = toolReview !== null && WRITING_OPERATIONS.has(toolReview.operation);
   const isAcp = isAcpToolPart(tool);
   const isBash = tool.localBinding?.identity.implementationId === "freehand_bash" || tool.toolName === "freehand_bash";
-  const isCommand = isBash || tool.toolName === "acp_run_command" || acpMeta?.name === "run_command";
+  const result = tool.metadata?.tool_result;
+  const receipt = isRecord(result) && result.v === 1 && typeof result.receiptId === "string" ? result : null;
+  const isCommand = isBash || tool.toolName === "acp_run_command" || acpMeta?.name === "run_command" || receipt?.kind === "command";
   const command = isCommand && (getStringField(args, "CommandLine") ?? getStringField(args, "command"));
   const commandStatus = isCommand ? (acpMeta?.status ?? getStringField(outputContent, "status")) : undefined;
+  const readFailed = acpMeta?.status === "failed" &&
+    (acpMeta.name === "read_file" || acpMeta.name === "view_file" || tool.toolName === "acp_read_file" || tool.toolName === "acp_view_file");
   const uncertain = commandStatus === "interrupted_unconfirmed" || commandStatus === "outcome_unknown";
   const background = commandStatus === "background";
   const taskId = acpMeta?.backgroundTaskId ?? acpMeta?.taskId;
@@ -1373,6 +1576,10 @@ export function ToolPart({
   const title = React.useMemo(() => {
     if (contact) return workLabel("contact." + contact.action);
     if (isCommand) return command || acpMeta?.title || t("tool_part.command");
+    if (toolReview) {
+      const reviewedTitle = toolReviewTitle(toolReview, t);
+      if (reviewedTitle) return reviewedTitle;
+    }
     if (!isAcp) return getToolTitle(tool.toolName, args, t);
     if (tool.toolName === "acp_call_mcp_tool" || tool.toolName === "call_mcp_tool") {
       const server = getStringField(args, "ServerName") ?? getStringField(args, "serverName") ?? getStringField(args, "server_name");
@@ -1399,11 +1606,81 @@ export function ToolPart({
     if (tool.toolName === TOOL_NAMES.ACP_PLAN) return t("tool_part.acp_plan");
     if (tool.toolName === TOOL_NAMES.ACP_ASK_QUESTION) return t("tool_part.acp_ask_question");
     return getAcpToolTitle(tool, acpMeta);
-  }, [acpMeta, args, command, isAcp, isCommand, t, tool, contact, workLabel]);
-  const isPending = !uncertain && !background && tool.output.length === 0 && tool.approvalState.type === "pending";
+  }, [acpMeta, args, command, isAcp, isCommand, t, tool, toolReview, contact, workLabel]);
+  const approvalDecisionId = toolReview?.decisionId || tool.toolCallId;
+  const received = !isExecuted && submittedDecision === approvalDecisionId &&
+    (tool.approvalState.type === "pending" || (loading && tool.approvalState.type === "approved"));
+  const isPending = !received && !uncertain && !background && !isExecuted && tool.approvalState.type === "pending";
   const isDenied = tool.approvalState.type === "denied";
+  const isNormallyExecuted = isExecuted && !isDenied;
+  const nonCommandReview = !isCommand ? toolReview : null;
+  const reviewControlsAcpDiff =
+    isAcp &&
+    !isNormallyExecuted &&
+    nonCommandReview !== null &&
+    (Boolean(nonCommandReview.diff) || nonCommandReview.refreshed);
+  const effectiveAcpDiffs = reviewControlsAcpDiff ? [] : acpDiffs;
+  const showReviewDiff = Boolean(
+    nonCommandReview?.diff && !(isAcp && effectiveAcpDiffs.length > 0),
+  );
+  const showReviewEditUnlocated = Boolean(
+    nonCommandReview &&
+      isPending &&
+      nonCommandReview.operation === "edit" &&
+      !nonCommandReview.diff &&
+      !(isAcp && effectiveAcpDiffs.length > 0),
+  );
   const readRequest = tool.toolName === "creator_read_object";
   const configurationRequest = isPending && (readRequest || tool.toolName === "creator_test_provider");
+  const reviewProvidesPendingActions =
+    isPending && toolReview !== null && !configurationRequest && !isCodemode && !isCommand && Boolean(onToolApproval);
+  const acpChangeReady = !isAcp || (acpMeta?.status === "completed" && acpDiffs.length > 0);
+  const inspectableChangeId =
+    conversationId && isReviewWriting && toolReview?.verified && toolReview.changeId && isExecuted && !isDenied && acpChangeReady
+      ? toolReview.changeId
+      : null;
+
+  React.useEffect(() => {
+    if (!conversationId || !inspectableChangeId) {
+      setChangeResult(null);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .post<ToolChangeResult>(`conversations/${conversationId}/tool-change`, {
+        changeId: inspectableChangeId,
+        action: "inspect",
+      })
+      .then((res) => {
+        if (!cancelled) setChangeResult(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, inspectableChangeId]);
+
+  const handleToolChangeAction = React.useCallback(
+    async (action: "undo" | "copy") => {
+      const changeId = toolReview?.changeId;
+      if (!conversationId || !changeId || changeBusy) return;
+      setChangeBusy(true);
+      setChangeAttempted(true);
+      try {
+        const res = await api.post<ToolChangeResult>(`conversations/${conversationId}/tool-change`, {
+          changeId,
+          action,
+        });
+        setChangeResult(res);
+        if (res.status === "changed") setShowExternalDiff(true);
+      } catch {
+        setChangeResult({ status: "unknown" });
+      } finally {
+        setChangeBusy(false);
+      }
+    },
+    [conversationId, toolReview?.changeId, changeBusy],
+  );
   const deniedReason =
     tool.approvalState.type === "denied" ? (tool.approvalState.reason ?? "") : "";
   const commandResult = isCommand && (
@@ -1415,8 +1692,9 @@ export function ToolPart({
         </span> : typeof exitCode === "number" ? <span className="block text-xs text-muted-foreground">
           {t("tool_part.command_exit", { code: exitCode })}
         </span> : null}
-      {acpMeta?.previewOnly === true && !isDenied && <span className="block text-xs text-muted-foreground">
-        {t("tool_part.command_preview")}
+      {!isDenied && (acpMeta?.previewOnly === true || receipt?.preview === "ends" || receipt?.preview === "prefix") && <span className="block text-xs text-muted-foreground">
+        {t(receipt?.verified !== true ? "tool_part.command_preview" :
+          receipt?.preview === "ends" ? "tool_result.ends" : receipt?.preview === "prefix" ? "tool_result.prefix" : "tool_part.command_preview")}
       </span>}
     </>
   );
@@ -1457,6 +1735,7 @@ export function ToolPart({
   }, [isSubagent, subagentMeta, args, title, t]);
 
   const hasExtraContent =
+    !!waitReason || received || readFailed ||
     !!contact?.text || !!contact?.error ||
     (tool.toolName === TOOL_NAMES.MEMORY &&
       (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
@@ -1466,7 +1745,8 @@ export function ToolPart({
         getArrayField(outputContent, "items").length > 0)) ||
     (tool.toolName === TOOL_NAMES.SCRAPE_WEB && Boolean(getStringField(args, "url"))) ||
     fileText !== undefined ||
-    (isAcp && (acpDiffs.length > 0 || acpVisibleOutput.length > 0)) ||
+    toolReview !== null ||
+    (isAcp && (effectiveAcpDiffs.length > 0 || acpVisibleOutput.length > 0)) ||
     isCodemode ||
     isSubagent ||
     isDenied ||
@@ -1475,7 +1755,7 @@ export function ToolPart({
     hasMediaOutput;
 
   // Running subagents and Codemode cards expose live progress / script review.
-  const canOpenDrawer = isCommand || isPending || isExecuted || isSubagent || isCodemode || nativeAgent || (isAcp && acpDiffs.length > 0);
+  const canOpenDrawer = receipt !== null || isCommand || isPending || isExecuted || isSubagent || isCodemode || nativeAgent || toolReview !== null || (isAcp && effectiveAcpDiffs.length > 0);
   const Icon = isCodemode || isCommand
     ? Terminal
     : isAcp
@@ -1497,14 +1777,16 @@ export function ToolPart({
       if (!onToolApproval || submittingApproval) return;
       setSubmittingApproval(true);
       try {
-        await onToolApproval(tool.toolCallId, approved, reason, undefined, approvalTargetOptions);
+        if (await onToolApproval(approvalDecisionId, approved, reason, undefined, approvalTargetOptions)) {
+          setSubmittedDecision(approvalDecisionId);
+        }
         setInlineDenyOpen(false);
         setInlineDenyReason("");
       } finally {
         setSubmittingApproval(false);
       }
     },
-    [onToolApproval, submittingApproval, tool.toolCallId, approvalTargetOptions],
+    [onToolApproval, submittingApproval, approvalDecisionId, approvalTargetOptions],
   );
 
   const handleApprove = async (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -1563,12 +1845,12 @@ export function ToolPart({
           )
         }
         extra={
-          isPending && !configurationRequest && !isCodemode && !isCommand && onToolApproval ? (
+          isPending && !configurationRequest && !isCodemode && !isCommand && !(reviewProvidesPendingActions && expanded) && onToolApproval ? (
             <div className="flex items-center gap-1">
-              <Button onClick={handleDenyClick} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
+              <Button aria-label={t("tool_part.codemode_deny")} onClick={handleDenyClick} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
                 <X className="h-3.5 w-3.5" />
               </Button>
-              <Button onClick={handleApprove} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
+              <Button aria-label={t("tool_part.agy_approval.allow_once")} onClick={handleApprove} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
                 <Check className="h-3.5 w-3.5" />
               </Button>
             </div>
@@ -1587,8 +1869,32 @@ export function ToolPart({
       >
         {hasExtraContent && (
           <div className="space-y-1">
+            {readFailed && !isDenied && <p role="status" className="text-xs text-destructive">{t("tool_result.read_failed")}</p>}
+            {(waitReason || received) && <p role="status" className="text-xs text-muted-foreground">
+              {t(waitReason === "write" ? "page:queue_panel.wait.write"
+                : received || tool.approvalState.type === "approved" ? "tool_part.decision_received"
+                : "page:queue_panel.wait.approval")}
+            </p>}
             {configurationRequest && onToolApproval && (
               <ConfigurationRequest read={readRequest} args={args} pending={submittingApproval} submit={submitApproval} />
+            )}
+            {toolReview && (
+              <ToolReviewMetaBlock review={toolReview} isPending={isPending} showPath={!isCommand} />
+            )}
+            {showReviewDiff && nonCommandReview?.diff && (
+              <div className="space-y-1">
+                <AcpDiffView diffs={[{ path: nonCommandReview.path ?? "", diff: nonCommandReview.diff }]} maxLines={10} />
+                {nonCommandReview.excerpt && (
+                  <div className="text-muted-foreground text-xs">
+                    {t("tool_part.agy_approval.diff_excerpt")}
+                  </div>
+                )}
+              </div>
+            )}
+            {showReviewEditUnlocated && (
+              <div className="text-muted-foreground text-xs">
+                {t("tool_part.agy_approval.edit_unlocated")}
+              </div>
             )}
             {isCommand && isPending && (
               <>
@@ -1641,15 +1947,15 @@ export function ToolPart({
               </div>
             )}
 
-            {fileText !== undefined && (
+            {fileText !== undefined && !(toolReview?.diff && !isExecuted) && (
               <FileContentSummary text={fileText} streaming={streamingArgs} />
             )}
 
-            {isAcp && acpDiffs.length > 0 && (
-              <AcpDiffView diffs={acpDiffs} maxLines={ACP_SUMMARY_MAX_LINES} />
+            {isAcp && effectiveAcpDiffs.length > 0 && (
+              <AcpDiffView diffs={effectiveAcpDiffs} maxLines={ACP_SUMMARY_MAX_LINES} />
             )}
 
-            {!contact && isAcp && acpDiffs.length === 0 && acpVisibleOutput.length > 0 && (
+            {!contact && isAcp && effectiveAcpDiffs.length === 0 && acpVisibleOutput.length > 0 && (
               <pre
                 data-acp-output
                 className="max-h-40 overflow-hidden whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-2 font-mono text-xs"
@@ -1673,6 +1979,20 @@ export function ToolPart({
                 }}
                 submitting={submittingApproval}
               />
+            )}
+
+            {reviewProvidesPendingActions && (
+              <div
+                className="flex flex-wrap justify-end gap-2 pt-1"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <Button onClick={handleDenyClick} size="sm" type="button" variant="outline" disabled={submittingApproval}>
+                  {t("tool_part.codemode_deny")}
+                </Button>
+                <Button onClick={handleApprove} size="sm" type="button" disabled={submittingApproval}>
+                  {t("tool_part.agy_approval.allow_once")}
+                </Button>
+              </div>
             )}
 
             {isPending && !isCodemode && inlineDenyOpen && onToolApproval && (
@@ -1718,6 +2038,20 @@ export function ToolPart({
 
             {isSubagent && (
               <SubagentSummary args={args} meta={subagentMeta} running={subagentRunning} />
+            )}
+
+            {toolReview && isReviewWriting && isExecuted && !isDenied && (
+              <ToolReviewChangeSection
+                review={toolReview}
+                result={changeResult}
+                busy={changeBusy}
+                attempted={changeAttempted}
+                showExternalDiff={showExternalDiff}
+                onToggleExternalDiff={() => setShowExternalDiff((prev) => !prev)}
+                onUndo={() => void handleToolChangeAction("undo")}
+                onSaveCopy={() => void handleToolChangeAction("copy")}
+                full={false}
+              />
             )}
 
             {isDenied && (!isCommand || deniedReason) && (
@@ -1789,6 +2123,50 @@ export function ToolPart({
           </DrawerHeader>
 
           <div className="flex-1 min-h-0 space-y-4 overflow-y-auto px-4 pb-6">
+            {drawerOpen && receipt && typeof receipt.receiptId === "string" && !isDenied && !isPending &&
+              (receipt.kind === "read" || receipt.kind === "write" || receipt.kind === "command") &&
+              conversationId && messageId && partIndex != null && expectedWorkspace && (
+                <ToolResultPanel key={JSON.stringify([receipt.receiptId, expectedWorkspace])}
+                  conversationId={conversationId} messageId={messageId} partIndex={partIndex}
+                  toolCallId={tool.toolCallId} expectedWorkspace={expectedWorkspace}
+                  receiptId={receipt.receiptId} kind={receipt.kind} verified={receipt.verified === true}
+                  firstLine={typeof receipt.firstLine === "number" ? receipt.firstLine : undefined}
+                  lastLine={typeof receipt.lastLine === "number" ? receipt.lastLine : undefined}
+                  onInsertDraft={onInsertDraft} />
+              )}
+            {toolReview && (
+              <div className="space-y-3">
+                <ToolReviewMetaBlock review={toolReview} isPending={isPending} showPath={!isCommand} />
+                {showReviewDiff && nonCommandReview?.diff && (
+                  <div className="space-y-1">
+                    <AcpDiffView diffs={[{ path: nonCommandReview.path ?? "", diff: nonCommandReview.diff }]} />
+                    {nonCommandReview.excerpt && (
+                      <div className="text-muted-foreground text-xs">
+                        {t("tool_part.agy_approval.diff_excerpt")}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {showReviewEditUnlocated && (
+                  <div className="text-muted-foreground text-xs">
+                    {t("tool_part.agy_approval.edit_unlocated")}
+                  </div>
+                )}
+                {isReviewWriting && isExecuted && !isDenied && (
+                  <ToolReviewChangeSection
+                    review={toolReview}
+                    result={changeResult}
+                    busy={changeBusy}
+                    attempted={changeAttempted}
+                    showExternalDiff={showExternalDiff}
+                    onToggleExternalDiff={() => setShowExternalDiff((prev) => !prev)}
+                    onUndo={() => void handleToolChangeAction("undo")}
+                    onSaveCopy={() => void handleToolChangeAction("copy")}
+                    full
+                  />
+                )}
+              </div>
+            )}
             {isCommand && (
               <div className="space-y-2">
                 <pre className="select-text whitespace-pre-wrap rounded-md border bg-muted/30 p-3 text-xs wrap-anywhere">
@@ -1825,16 +2203,16 @@ export function ToolPart({
                 running={subagentRunning}
                 outputContent={outputContent}
               />
-            ) : isAcp && !nativeAgent && (acpDiffs.length > 0 || acpVisibleOutput.length > 0) ? (
+            ) : isAcp && !nativeAgent && (effectiveAcpDiffs.length > 0 || acpVisibleOutput.length > 0) ? (
               <div className="space-y-3">
-                {acpDiffs.length > 0 ? <AcpDiffView diffs={acpDiffs} /> : null}
+                {effectiveAcpDiffs.length > 0 ? <AcpDiffView diffs={effectiveAcpDiffs} /> : null}
                 {acpVisibleOutput.length > 0 ? (
                   <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 font-mono text-xs">
                     {acpVisibleOutput}
                   </pre>
                 ) : null}
               </div>
-            ) : (
+            ) : isAcp && !nativeAgent && showReviewDiff && !hasMediaOutput ? null : (
               <div className="space-y-3">
                 {!isCommand && <div>
                   {fileText !== undefined ? (
@@ -1907,6 +2285,34 @@ export function ToolPart({
                 submitting={submittingApproval}
                 compact
               />
+            </div>
+          ) : reviewProvidesPendingActions ? (
+            <div className="shrink-0 border-t bg-background px-4 py-3">
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={submittingApproval}
+                  onClick={async () => {
+                    await submitApproval(false, "");
+                    setDrawerOpen(false);
+                  }}
+                >
+                  {t("tool_part.codemode_deny")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={submittingApproval}
+                  onClick={async () => {
+                    await submitApproval(true, "");
+                    setDrawerOpen(false);
+                  }}
+                >
+                  {t("tool_part.agy_approval.allow_once")}
+                </Button>
+              </div>
             </div>
           ) : null}
         </DrawerContent>

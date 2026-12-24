@@ -114,14 +114,14 @@ internal class WorkArchive(private val db: AppDatabase) {
     }
 
     /** Runs inside the message deletion transaction. A direct inbox item can share the chat anchor. */
-    suspend fun forgetMessages(conversationId: String, deleted: Set<Uuid>): Set<WorkTask> {
+    suspend fun forgetMessages(conversationId: String, deleted: Set<Uuid>, retain: Boolean = false): Set<WorkTask> {
         val tasks = dao.list(conversationId).associateBy { it.id }
         if (tasks.isEmpty()) return emptySet()
         val anchors = deleted.mapTo(hashSetOf()) { it.toString() }
         val children = tasks.values.groupBy { it.parentId }
         val anchored = children[null].orEmpty().filter { it.role == "main" && it.anchor in anchors }
         val retained = anchored.filterTo(mutableSetOf()) {
-            it.backend.startsWith("AGY") && (it.draftId != null || it.waitIds.isNotEmpty() ||
+            retain || it.backend.startsWith("AGY") && (it.draftId != null || it.waitIds.isNotEmpty() ||
                 it.questionId != null || dao.pending(it.id).isNotEmpty() ||
                 dao.operations(it.id).any { record -> record.name == "REDIRECT" && record.stage == WorkStage.PROCESSED } ||
                 dao.inbox(it.id, it.attempt).any { event -> event.receivedAt == null && event.stage != WorkStage.PROCESSED })
@@ -136,6 +136,14 @@ internal class WorkArchive(private val db: AppDatabase) {
         for (id in removed) dao.deleteTask(id)
 
         val invalidated = retained
+        for (task in tasks.values) {
+            if (task.id in removed || task in retained || task.status in setOf(WorkStatus.COMPLETED, WorkStatus.STOPPED)) continue
+            val dependent = retain && task.controlParentId != null && task.anchor in anchors
+            val boundReply = task.role == "main" && dao.operations(task.id).any {
+                it.internalRecord && it.name in setOf("WAIT", "APPROVAL", "REPLY") && it.scope in anchors
+            }
+            if (dependent || boundReply) invalidated += task
+        }
         val ids = anchors.map { "\"id\":\"$it\"" }
         for (version in dao.ownedVersions(conversationId)) {
             if (version.kind == "DOCUMENT") continue
@@ -155,12 +163,13 @@ internal class WorkArchive(private val db: AppDatabase) {
                 if (!found) continue
                 val owner = tasks[version.taskId]
                 if (owner != null) {
+                    invalidated += owner
+                    if (retain) continue
                     for (attempt in dao.attempts(owner.id)) {
                         if (attempt.historyId == version.id) dao.update(attempt.copy(historyId = null))
                     }
-                    invalidated += owner
                 }
-                discard(version)
+                if (!retain) discard(version)
             }
         }
         return invalidated

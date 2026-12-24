@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.db.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Ignore
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -76,4 +77,12 @@ data class ConversationEntity(
      */
     @ColumnInfo("deleted_at")
     val deletedAt: Long? = null,
-)
+    @ColumnInfo("reply_epoch", defaultValue = "0")
+    val replyEpoch: Long = 0,
+) {
+    @Ignore
+    var hasReplyTails: Boolean = false
+
+    @Ignore
+    var hasInputs: Boolean = false
+}

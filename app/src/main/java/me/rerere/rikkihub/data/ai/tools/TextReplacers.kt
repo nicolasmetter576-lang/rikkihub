@@ -39,6 +39,7 @@ fun replaceText(
     newText: String,
     replaceAll: Boolean,
     replacers: List<TextReplacer> = WorkspaceEditReplacers,
+    onMatch: ((Int, Int) -> Unit)? = null,
 ): ReplaceTextResult {
     require(oldText.isNotEmpty()) { "old_text must not be empty" }
     for (replacer in replacers) {
@@ -54,6 +55,7 @@ fun replaceText(
         val builder = StringBuilder(content.length)
         var cursor = 0
         for (match in applied) {
+            onMatch?.invoke(match.start, match.endExclusive)
             builder.append(content, cursor, match.start)
             builder.append(match.replacement)
             cursor = match.endExclusive

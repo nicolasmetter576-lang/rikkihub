@@ -14,6 +14,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.utils.JsonInstant
@@ -75,8 +76,6 @@ internal fun createMessageFtsTables(db: SupportSQLiteDatabase) {
     }
 }
 
-private class IndexedMessage(val rowid: Long, val nodeId: String, val text: String)
-
 internal class PersistedFtsEntry(
     val rowid: Long,
     val textSha256: ByteArray,
@@ -100,60 +99,44 @@ class MessageFtsManager(private val database: AppDatabase) {
      * 在已持有的 Room withTransaction 内调用：必须跑在事务线程上，
      * 才能并入外层事务，避免每行自动提交。
      */
-    internal fun indexConversationSync(conversation: Conversation): Map<String, Map<String, PersistedFtsEntry>> {
+    internal suspend fun indexConversationSync(conversation: Conversation): Map<String, Map<String, PersistedFtsEntry>> {
         val conversationId = conversation.id.toString()
-        val indexed = HashMap<String, IndexedMessage>()
         val stale = mutableListOf<Long>()
-        db.query(
-            """
-            SELECT f.rowid, f.node_id, f.message_id, f.text
-            FROM message_fts_rowid AS r JOIN message_fts AS f ON f.rowid = r.fts_rowid
-            WHERE r.conversation_id = ?
-            """.trimIndent(),
-            arrayOf(conversationId)
-        ).use {
-            while (it.moveToNext()) {
-                val row = IndexedMessage(it.getLong(0), it.getString(1), it.getString(3))
-                if (indexed.putIfAbsent(it.getString(2), row) != null) stale.add(row.rowid)
+        val indexed = loadFtsBaselineFromDb(conversationId, null, stale)
+        val unseen = indexed.keys.toMutableSet()
+        val pending = mutableListOf<PendingFtsInsert>()
+
+        fun index(nodeId: String, messages: List<UIMessage>) {
+            unseen.remove(nodeId)
+            indexNode(nodeId, messages, indexed, pending, stale)
+            if (pending.size >= 64) {
+                executeBatchInserts(conversationId, pending, indexed, stale)
+                pending.clear()
             }
         }
 
-        val nextFtsByNode = HashMap<String, Map<String, PersistedFtsEntry>>(conversation.messageNodes.size * 2)
-        val pendingInserts = mutableListOf<PendingFtsInsert>()
-
-        conversation.messageNodes.forEach { node ->
-            val nodeId = node.id.toString()
-            val nodeEntries = HashMap<String, PersistedFtsEntry>(node.messages.size * 2)
-            node.messages.forEach { message ->
-                val messageId = message.id.toString()
-                val text = message.extractFtsText()
-                val existing = indexed.remove(messageId)
-                if (existing != null && existing.nodeId == nodeId && existing.text == text) {
-                    if (text.isNotBlank()) {
-                        nodeEntries.put(messageId, PersistedFtsEntry(existing.rowid, sha256FtsText(text)))
-                            ?.let { stale.add(it.rowid) }
-                    } else {
-                        stale.add(existing.rowid)
-                    }
-                    return@forEach
-                }
-                existing?.let { stale.add(it.rowid) }
-                if (text.isNotBlank()) {
-                    pendingInserts.add(PendingFtsInsert(nodeId, messageId, text, sha256FtsText(text), nodeEntries))
-                }
-            }
-            if (nodeEntries.isNotEmpty()) {
-                nextFtsByNode[nodeId] = nodeEntries
+        for (node in conversation.messageNodes) index(node.id.toString(), node.messages)
+        // Recovery and rebuild may supply only the visible list, without transient anchor IDs.
+        val parked = db.query(
+            "SELECT tail_id, parked_count FROM reply_tail " +
+                "WHERE conversation_id=? AND undo_token IS NULL AND parked_count > 0",
+            arrayOf(conversationId),
+        ).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getInt(1)) }
+        }
+        for ((tailId, count) in parked) {
+            var offset = 0
+            while (offset < count) {
+                val page = database.messageNodeDao().getTailNodesPaged(conversationId, tailId, 16, offset)
+                check(page.isNotEmpty() && offset + page.size <= count) { "Incomplete reply tail" }
+                for (row in page) index(row.id, decodeStoredMessages(row.messages))
+                offset += page.size
             }
         }
-
-        if (pendingInserts.isNotEmpty()) {
-            executeBatchInserts(conversationId, pendingInserts, nextFtsByNode, stale)
-        }
-
-        indexed.values.forEach { stale.add(it.rowid) }
+        for (nodeId in unseen) indexed.remove(nodeId)?.values?.forEach { stale.add(it.rowid) }
+        if (pending.isNotEmpty()) executeBatchInserts(conversationId, pending, indexed, stale)
         deleteStaleRowIds(stale)
-        return nextFtsByNode
+        return indexed
     }
 
     /**
@@ -221,33 +204,7 @@ class MessageFtsManager(private val database: AppDatabase) {
 
         val pendingInserts = mutableListOf<PendingFtsInsert>()
         for (node in changedNodes) {
-            val nodeId = node.id.toString()
-            val prevNodeEntries = workingByNode[nodeId]?.let { HashMap(it) } ?: HashMap()
-            val nextNodeEntries = HashMap<String, PersistedFtsEntry>(node.messages.size * 2)
-
-            for (message in node.messages) {
-                val messageId = message.id.toString()
-                val prevEntry = prevNodeEntries.remove(messageId)
-                val text = message.extractFtsText()
-                if (text.isBlank()) {
-                    prevEntry?.let { stale.add(it.rowid) }
-                    continue
-                }
-                val hash = sha256FtsText(text)
-                if (prevEntry != null && prevEntry.textSha256.contentEquals(hash)) {
-                    nextNodeEntries.put(messageId, prevEntry)?.let { stale.add(it.rowid) }
-                } else {
-                    prevEntry?.let { stale.add(it.rowid) }
-                    pendingInserts.add(PendingFtsInsert(nodeId, messageId, text, hash, nextNodeEntries))
-                }
-            }
-
-            prevNodeEntries.values.forEach { stale.add(it.rowid) }
-            if (nextNodeEntries.isEmpty()) {
-                workingByNode.remove(nodeId)
-            } else {
-                workingByNode[nodeId] = nextNodeEntries
-            }
+            indexNode(node.id.toString(), node.messages, workingByNode, pendingInserts, stale)
         }
 
         if (pendingInserts.isNotEmpty()) {
@@ -257,18 +214,55 @@ class MessageFtsManager(private val database: AppDatabase) {
         return workingByNode
     }
 
+    private fun indexNode(
+        nodeId: String,
+        messages: List<UIMessage>,
+        workingByNode: MutableMap<String, Map<String, PersistedFtsEntry>>,
+        pendingInserts: MutableList<PendingFtsInsert>,
+        stale: MutableList<Long>,
+    ) {
+        val prevNodeEntries = workingByNode[nodeId]?.let { HashMap(it) } ?: HashMap()
+        val nextNodeEntries = HashMap<String, PersistedFtsEntry>(messages.size * 2)
+
+        for (message in messages) {
+            val messageId = message.id.toString()
+            val prevEntry = prevNodeEntries.remove(messageId)
+            val text = message.extractFtsText()
+            if (text.isBlank()) {
+                prevEntry?.let { stale.add(it.rowid) }
+                continue
+            }
+            val hash = sha256FtsText(text)
+            if (prevEntry != null && prevEntry.textSha256.contentEquals(hash)) {
+                nextNodeEntries.put(messageId, prevEntry)?.let { stale.add(it.rowid) }
+            } else {
+                prevEntry?.let { stale.add(it.rowid) }
+                pendingInserts.add(PendingFtsInsert(nodeId, messageId, text, hash, nextNodeEntries))
+            }
+        }
+
+        prevNodeEntries.values.forEach { stale.add(it.rowid) }
+        if (nextNodeEntries.isEmpty()) {
+            workingByNode.remove(nodeId)
+        } else {
+            workingByNode[nodeId] = nextNodeEntries
+        }
+    }
+
     private fun loadFtsBaselineFromDb(
         conversationId: String,
         validNodeIds: Set<String>?,
         stale: MutableList<Long>,
     ): HashMap<String, Map<String, PersistedFtsEntry>> {
         val mutableByNode = HashMap<String, HashMap<String, PersistedFtsEntry>>()
-        val seenMessageIds = HashSet<String>()
+        // validNodeIds describes the active list. Only a full pass reconciles parked rows.
+        val scope = if (validNodeIds == null) "" else
+            "AND NOT EXISTS (SELECT 1 FROM reply_tail_node t WHERE t.conversation_id=r.conversation_id AND t.node_id=f.node_id)"
         db.query(
             """
             SELECT f.rowid, f.node_id, f.message_id, f.text
             FROM message_fts_rowid AS r JOIN message_fts AS f ON f.rowid = r.fts_rowid
-            WHERE r.conversation_id = ?
+            WHERE r.conversation_id = ? $scope
             """.trimIndent(),
             arrayOf(conversationId)
         ).use { cursor ->
@@ -281,13 +275,14 @@ class MessageFtsManager(private val database: AppDatabase) {
                     stale.add(rowid)
                     continue
                 }
-                if (!seenMessageIds.add(messageId) || text.isBlank()) {
+                if (text.isBlank()) {
                     stale.add(rowid)
                     continue
                 }
                 val nodeMap = mutableByNode.getOrPut(nodeId) { HashMap() }
-                nodeMap.put(messageId, PersistedFtsEntry(rowid, sha256FtsText(text)))
-                    ?.let { stale.add(it.rowid) }
+                if (nodeMap.putIfAbsent(messageId, PersistedFtsEntry(rowid, sha256FtsText(text))) != null) {
+                    stale.add(rowid)
+                }
             }
         }
         val result = HashMap<String, Map<String, PersistedFtsEntry>>(mutableByNode.size * 2)
@@ -388,7 +383,11 @@ class MessageFtsManager(private val database: AppDatabase) {
                    simple_snippet(message_fts, 0, '[', ']', '...', 30) AS snippet
             FROM message_fts
             JOIN conversationentity AS conversation ON conversation.id = message_fts.conversation_id
+            JOIN message_node mn ON mn.id=message_fts.node_id AND mn.conversation_id=conversation.id
+            LEFT JOIN reply_tail_node t ON t.conversation_id=mn.conversation_id AND t.node_id=mn.id
+            LEFT JOIN reply_tail p ON p.conversation_id=t.conversation_id AND p.tail_id=t.tail_id
             WHERE message_fts.text MATCH jieba_query(?)
+            AND conversation.deleted_at IS NULL AND p.undo_token IS NULL
             AND NOT EXISTS (SELECT 1 FROM operation_receipts r
                 WHERE r.operation_id='agy-search:' || conversation.id AND r.phase='PENDING')
             $assistantFilter

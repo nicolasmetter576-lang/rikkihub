@@ -1,19 +1,28 @@
 package me.rerere.rikkihub.data.cli
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.dice.DiceRecord
 import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.MemoryToolNames
 import me.rerere.rikkihub.data.ai.tools.escapeSkillXmlText
 import me.rerere.rikkihub.data.ai.tools.formatAvailableSkillsXml
 import me.rerere.rikkihub.data.ai.tools.formatEffectiveSkillsXml
 import me.rerere.rikkihub.data.board.BoardRecord
 import me.rerere.rikkihub.data.board.StewardRecord
+import me.rerere.rikkihub.data.cli.AcpLocalBridge.Companion.definition
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.files.SkillFrontmatterParser
 import me.rerere.rikkihub.data.files.SkillMetadata
+import me.rerere.rikkihub.data.files.SkillPaths
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.LibraryEntryMeta
@@ -25,6 +34,7 @@ import me.rerere.rikkihub.data.workspace.deviceDirectoryPromptLines
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
 import me.rerere.rikkihub.data.workspace.workspacePath
+import me.rerere.rikkihub.service.FileReadCoverage
 import me.rerere.rikkihub.utils.toLocalDateTime
 import me.rerere.tavern.macro.LegacyPlaceholderMigration
 import me.rerere.tavern.prompt.InjectionPosition
@@ -33,6 +43,9 @@ import me.rerere.workspace.WorkspaceFilesScope
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.time.ZoneId
 import java.time.format.TextStyle
@@ -156,6 +169,102 @@ object CliPrompts {
             else -> SkillDelivery.Via.FOLDER
         }
         return SkillDelivery(via, entries)
+    }
+
+    /** The receiving profile's read permissions, scoped to the unpublished history copy. */
+    internal class HistoryAccess(
+        private val skillDelivery: SkillDelivery?,
+        private val tools: Map<String, BridgeTool>,
+        guard: AgyGuardEvalContext?,
+        memoryFiles: List<MemoryFile>,
+        val cwd: String = guard?.cwd ?: "/workspace",
+    ) {
+        val server = guard?.mcpServerName ?: AcpLocalBridge.SERVER_NAME
+        private val guard = guard?.copy(onDenied = null)
+        private val allowedTools = guard?.allowedMcpToolNames ?: tools.keys
+        private val memories = memoryFiles.associateBy { it.path }
+        private val skillFolders = buildMap<String, File> {
+            val delivery = skillDelivery ?: return@buildMap
+            for ((skill, dir) in delivery.entries) {
+                when (delivery.via) {
+                    SkillDelivery.Via.TOOL -> Unit
+                    SkillDelivery.Via.NATIVE -> guard?.skillRoot?.let { put("${CliSkills.NATIVE_GUEST_DIR}/$dir", it.resolve(dir)) }
+                    SkillDelivery.Via.FOLDER -> put("${CliSkills.GUEST_DIR}/$dir", skill.skillDir)
+                    SkillDelivery.Via.MOUNTS -> {
+                        val root = if (skill.isBuiltin) "/builtin_skills" else "/skills"
+                        put("$root/${skill.skillDir.name}", skill.skillDir)
+                    }
+                }
+            }
+        }
+
+        fun expiredBridgeRead(wire: String, args: JsonObject?, output: () -> String?): Boolean {
+            val tool = tools[wire]
+            if (wire.startsWith(AcpLocalBridge.EXTERNAL_PREFIX)) {
+                return wire !in allowedTools || tool !is BridgeTool.ExternalMcp || !tool.isCurrent()
+            }
+            if (!wire.startsWith(AcpLocalBridge.NATIVE_PREFIX)) return false
+            val raw = wire.removePrefix(AcpLocalBridge.NATIVE_PREFIX)
+            val allowed = wire in allowedTools && (tool as? BridgeTool.Native)?.rawName == raw
+            return when (raw) {
+                BuiltinToolIds.USE_SKILL -> !allowed || args == null || !matchesSkill(args, output())
+                MemoryToolNames.READ, MemoryToolNames.LIST -> !allowed || !matchesMemory(output(), raw == MemoryToolNames.READ)
+                "history_read" -> !allowed
+                "tool_info" -> {
+                    val name = args?.str("name") ?: return true
+                    val current = tools[name] ?: return true
+                    val definition = output() ?: return true
+                    !allowed || name !in allowedTools ||
+                        runCatching { Json.parseToJsonElement(definition) }.getOrNull() != current.definition(name)
+                }
+                else -> false
+            }
+        }
+
+        private fun matchesSkill(args: JsonObject, output: String?): Boolean {
+            if (skillDelivery?.via != SkillDelivery.Via.TOOL || output == null) return false
+            val name = args.str("name") ?: return false
+            val skill = skillDelivery.entries.singleOrNull { it.skill.name == name }?.skill ?: return false
+            val path = args.str("path")?.takeIf { it.isNotBlank() }
+            val bytes = skillBytes(skill.skillDir, path ?: "SKILL.md") ?: return false
+            val text = bytes.decodeToString()
+            return output == if (path == null) SkillFrontmatterParser.extractBody(text) else text
+        }
+
+        private fun matchesMemory(output: String?, read: Boolean): Boolean {
+            if (output == null) return false
+            val result = runCatching { Json.parseToJsonElement(output) as? JsonObject }.getOrNull() ?: return false
+            val files = result["files"] as? JsonArray ?: return false
+            return files.all { item ->
+                val row = item as? JsonObject ?: return false
+                val file = memories[row.str("path")] ?: return false
+                !read || row.str("version") == file.version && row.str("content") == file.promptContent
+            }
+        }
+
+        fun expiredFileRead(path: String, args: JsonObject?, output: () -> String?): Boolean {
+            if (guard != null) {
+                val payload = buildJsonObject {
+                    put("hookEventName", "PreToolUse")
+                    put("toolName", "read_file")
+                    put("toolInput", buildJsonObject { put("Path", path) })
+                }
+                if (AgyGuardEvaluator.evaluate(payload, guard).str("decision") != "allow") return true
+            }
+            val mount = skillMounts.firstOrNull { AgyGuardEvaluator.isGuestSubpath(path, it) } ?: return false
+            val relative = path.removePrefix("$mount/")
+            val root = skillFolders["$mount/${relative.substringBefore('/')}"] ?: return true
+            val page = FileReadCoverage.page(args ?: return true, output() ?: return true) ?: return true
+            val bytes = skillBytes(root, relative.substringAfter('/', "")) ?: return true
+            return FileReadCoverage.Source(bytes).match(page) == null
+        }
+
+        private fun skillBytes(root: File, relative: String): ByteArray? {
+            if (root.canonicalFile != root.absoluteFile.normalize()) return null
+            val file = SkillPaths.resolveSkillFile(root, relative) ?: return null
+            if (file != root.resolve(relative).absoluteFile.normalize() || !file.isFile) return null
+            return Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { it.readBytes() }
+        }
     }
 
     /** Named section captured during [rikkihubAppendixDetailed] / [CliTavernAdapter.buildStablePromptDetailed] without changing output bytes. */
@@ -434,8 +543,13 @@ object CliPrompts {
         val createdAt: LocalDateTime,
         val body: String,
         val messageId: Uuid? = null,
+        val unfinished: Boolean = false,
     )
 
+    internal fun stoppedEntry(message: UIMessage, number: Int, fragments: List<String>) =
+        TranscriptEntry(number, "Assistant", message.createdAt, fragments.joinToString(""), message.id, unfinished = true)
+
+    private val skillMounts = listOf(CliSkills.NATIVE_GUEST_DIR, CliSkills.GUEST_DIR, "/skills", "/builtin_skills")
     private val workspaceTools = setOf("read_file", "write_file", "edit_file")
     private val privateOutput = Regex(
         """(?i)(?:\b(?:authorization|cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token)["']?\s*[:=]|\bbearer\s+\S+|(?:sk-|AIza)[\w-]{12,}|-----BEGIN [\w ]*PRIVATE KEY|/\.antihistory/|/\.rikkihub-agy/|rk__history_read|<earlier_conversation>)""",
@@ -457,7 +571,7 @@ object CliPrompts {
         val paths = buildSet {
             (part.inputAsJson() as? JsonObject)?.let(AgyGuardEvaluator::argPath)?.let(::add)
             for (location in locations) (location as? JsonObject)?.str("path")?.let(::add)
-        }.map { AgyGuardEvaluator.normalizeGuestPath(it, "/workspace") }
+        }.map { AgyGuardEvaluator.normalizeGuestPath(it.removePrefix("file://"), "/workspace") }
         if (title?.let(privateOutput::containsMatchIn) == true) return outcome
         for (path in paths) {
             if (privateOutput.containsMatchIn(path)) return outcome
@@ -472,7 +586,9 @@ object CliPrompts {
             if (part.approvalState is ToolApprovalState.Denied || AcpParts.hasPlaceholderOutput(part)) return@buildString
             for (result in part.output) {
                 if (result !is UIMessagePart.Text || result.text.isBlank()) continue
-                if (privateOutput.containsMatchIn(result.text) || CliHistory.GENERATED_HEADER in result.text) continue
+                if (privateOutput.containsMatchIn(result.text) || CliHistory.GENERATED_HEADER in result.text ||
+                    "/run/rikkihub/results/" in result.text || "/.system_generated/steps/" in result.text
+                ) continue
                 append("\n[Recorded result]\n").append(result.text)
             }
         }
@@ -489,6 +605,7 @@ object CliPrompts {
         includeToolResults: Boolean = false,
         toolScope: String? = null,
         allowedBuiltinTools: Set<String>? = null,
+        canReadForkResult: ((UIMessage, Int) -> Boolean)? = null,
     ): List<TranscriptEntry> {
         val entries = mutableListOf<TranscriptEntry>()
         val workspaceRoot = filesScope?.let(WorkspaceFilesScope::guestPath) ?: "/workspace"
@@ -499,7 +616,7 @@ object CliPrompts {
                 MessageRole.ASSISTANT -> "Assistant"
                 else -> continue
             }
-            val body = message.parts.mapNotNull { part ->
+            val body = message.parts.mapIndexedNotNull { slot, part ->
                 when (part) {
                     is UIMessagePart.Text -> part.text.takeIf { it.isNotBlank() }
                     is UIMessagePart.Tool -> {
@@ -507,12 +624,20 @@ object CliPrompts {
                         // The agent's title is what the call did (the command, the file); the name alone is only its kind.
                         val title = part.metadata?.obj(AcpParts.META_KEY)?.str("title")
                             ?.replace('\n', ' ')?.trim()?.take(TOOL_TITLE_CHARS)?.takeIf { it.isNotEmpty() }
-                        val status = if (part.approvalState is ToolApprovalState.Denied) "denied"
-                            else AcpParts.status(part) ?: if (part.isExecuted) "completed" else "not run"
+                        val status = when {
+                            part.approvalState is ToolApprovalState.Denied -> "denied"
+                            part.approvalState is ToolApprovalState.Pending -> "not run"
+                            AcpParts.unconfirmedWorkspace(part) != null ||
+                                AcpParts.hasPlaceholderOutput(part) && AcpParts.status(part) != "failed" -> "unconfirmed"
+                            else -> AcpParts.status(part) ?: if (part.isExecuted) "completed" else "not run"
+                        }
+                        val readable = includeToolResults && status in setOf("completed", "failed") &&
+                            (canReadForkResult?.invoke(message, slot) ?: (toolScope == null || toolScope == message.cliToolScope))
                         when {
-                            includeToolResults && (toolScope == null || toolScope == message.cliToolScope) ->
+                            readable ->
                                 toolReceipt(part, name, title, status, workspaceRoot, exposeUpload, allowedBuiltinTools)
-                            allowedBuiltinTools != null || toolScope != null -> "[Tool $name: $status]"
+                            includeToolResults || allowedBuiltinTools != null || toolScope != null ||
+                                canReadForkResult != null -> "[Tool $name: $status]"
                             else -> "[Tool $name${title?.let { " `$it`" }.orEmpty()}: $status]"
                         }
                     }
@@ -531,7 +656,9 @@ object CliPrompts {
                     else -> null
                 }
             }.joinToString("\n")
-            if (body.isNotBlank()) entries += TranscriptEntry(entries.size + 1, role, message.createdAt, body, message.id)
+            if (body.isNotBlank()) entries += TranscriptEntry(
+                entries.size + 1, role, message.createdAt, body, message.id, unfinished = message.stopped != null,
+            )
         }
         return entries
     }

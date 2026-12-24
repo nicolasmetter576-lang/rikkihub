@@ -86,6 +86,8 @@ object EditFileToolUI : ToolUIRenderer {
         if (context.tool.isExecuted) {
             return context.tool.output.firstOrNull()?.metadataAs<DiffMetadata>()?.diff
         }
+        val review = context.tool.reviewInfo()
+        if (review != null) return review.diff
         val path = context.arguments.getStringContent("path") ?: return null
         val oldText = context.arguments.getStringContent("old_text") ?: return null
         val newText = context.arguments.getStringContent("new_text") ?: return null
@@ -116,6 +118,15 @@ object EditFileToolUI : ToolUIRenderer {
                 style = MaterialTheme.typography.labelSmall,
                 color = DiffRemovedColor,
             )
+            if (!context.tool.isExecuted && context.tool.reviewInfo()?.excerpt == true) {
+                Text(
+                    text = stringResource(R.string.agy_approval_diff_excerpt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         DiffView(
             diff = diff,
@@ -229,11 +240,13 @@ object WriteFileToolUI : ToolUIRenderer {
     private fun textOf(context: ToolUIContext): String? =
         context.arguments.getStringContent("text")
 
-    override fun hasSummary(context: ToolUIContext): Boolean = textOf(context) != null
+    override fun hasSummary(context: ToolUIContext): Boolean =
+        textOf(context) != null && !(context.tool.reviewInfo()?.diff != null && !context.tool.isExecuted)
 
     @Composable
     override fun Summary(context: ToolUIContext) {
         if (lockedByBook(context)) BookLockBadge(stringResource(R.string.tool_ui_book_locked))
+        if (context.tool.reviewInfo()?.diff != null && !context.tool.isExecuted) return
         val text = remember(context) { textOf(context) } ?: return
         FileContentSummary(
             text = text,
@@ -401,6 +414,7 @@ internal object CommandToolUI : ToolUIRenderer {
         val cwd = context.arguments.getStringContent("Cwd") ?: context.arguments.getStringContent("cwd")
         val denied = tool.approvalState as? ToolApprovalState.Denied
         val pending = tool.isPending
+        val review = remember(tool.metadata) { tool.reviewInfo() }
         val output = when {
             denied != null -> denied.reason
             AcpParts.hasPlaceholderOutput(tool) -> ""
@@ -409,10 +423,13 @@ internal object CommandToolUI : ToolUIRenderer {
             else -> listOf("stdout", "stderr", "error").mapNotNull { context.content.getStringContent(it) }
                 .filter(String::isNotBlank).joinToString("\n")
         }
+        if (review != null) {
+            ToolReviewMetaBlock(review = review, isPending = pending, showPath = false)
+        }
         SelectionContainer {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (pending || cwd != null) {
-                    val directory = cwd ?: pendingDirectory(context)
+                    val directory = cwd ?: review?.path ?: pendingDirectory(context)
                     Text(stringResource(R.string.freehand_directory, directory), style = MaterialTheme.typography.labelMedium)
                 }
                 Text(

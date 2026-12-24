@@ -8,6 +8,7 @@ import android.content.Context
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolConcurrency
@@ -29,6 +30,7 @@ import me.rerere.rikkihub.data.ai.qubagu.Qubagu
 import me.rerere.rikkihub.data.ai.mcp.LiveMcpToolPolicy
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.mcp.byWireName
+import me.rerere.rikkihub.data.ai.mcp.mcpRecipient
 import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.ai.tools.local.LocalTools
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
@@ -489,6 +491,11 @@ class ChatToolFactory(
                 description = tool.description.orEmpty(),
                 parameters = { tool.inputSchema },
                 needsApproval = { tool.needsApproval },
+                prepareApprovalMetadata = {
+                    buildJsonObject {
+                        put(TOOL_REVIEW, externalReview(settings.mcpRecipient(issued.serverId, issued.serverName), tool.name))
+                    }
+                },
                 execute = { mcpManager.callTool(assistant.id, issued, it.jsonObject) },
                 concurrency = if (tool.isParallel) ToolConcurrency.Parallel else ToolConcurrency.Exclusive,
             )

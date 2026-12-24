@@ -53,7 +53,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                         val before = acc.operations.size
                         planOne(ctx, snapshot, simulated, resolved, label, acc)
                         acc.operations.drop(before).filter { it.store == StoreKind.SETTINGS_DATASTORE }
-                            .forEach { simulated = SettingsCollectionInterpreter.apply(simulated, it) }
+                            .forEach { simulated = SettingsCollectionInterpreter.apply(simulated, it, workspaceBaseline = snapshot.settings) }
                     } catch (e: Exception) {
                         throw SettingsBatchStepException(label, e)
                     }
@@ -67,7 +67,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
             "This change needs ${settingsOps.size} Settings edits (limit $MAX_TRANSACTION_OPS); split it into smaller proposals")
         // Final dry run of the whole transaction on the real snapshot (same code the gateway commits with).
         var simulated = snapshot.settings
-        settingsOps.forEach { simulated = SettingsCollectionInterpreter.apply(simulated, it) }
+        settingsOps.forEach { simulated = SettingsCollectionInterpreter.apply(simulated, it, workspaceBaseline = snapshot.settings) }
         val steps = listOf(SettingsTransactionOp(settingsOps.map(StoreOperationCodec::encode),
             settingsOps.flatMap { it.objectRefs }.distinct(), "settings-transaction")) +
             acc.operations.filter { it.store != StoreKind.SETTINGS_DATASTORE }

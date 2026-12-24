@@ -9,6 +9,7 @@ import type {
   CustomCliAgentConfig,
   MessageDto,
   ToolPart,
+  WorkspaceTarget,
 } from "~/types";
 
 export const EVENT_CLI_RUNTIME = "cli_runtime";
@@ -72,6 +73,15 @@ export function isAgyLocalCommand(message: MessageDto & { literalInput?: boolean
 export function agyEditableBody(message: MessageDto): string | null {
   if (message.isContextCheckpoint || message.isSynthetic || message.companionRevision?.complete === false ||
       (message.role !== "USER" && message.role !== "ASSISTANT")) return null;
+  if (message.editableTextSlots) {
+    if (message.editableTextSlots.length) return message.editableTextSlots.map(index => {
+      const part = message.parts[index];
+      return part.type === "text" ? part.text : "";
+    }).join("");
+    return message.role === "USER" && message.parts.some(part =>
+      part.type === "image" || part.type === "video" || part.type === "audio" || part.type === "document"
+    ) ? "" : null;
+  }
   let body = "";
   let hasAttachment = false;
   for (const part of message.parts) {
@@ -138,6 +148,7 @@ export interface CliRuntimeSnapshot {
   busy: boolean;
   runtime?: CliRuntimeInfo | null;
   catalog?: CliRuntimeInfo | null;
+  selected?: Pick<ConversationCliSession, "modelId" | "modeId" | "configValues"> | null;
   revision?: number;
   effectiveProfileMode?: AgyProfileMode | null;
   compactSupported?: boolean;
@@ -149,22 +160,36 @@ export interface CliRuntimeSnapshot {
 export interface CliOptionGroup extends CliOption {
   kind: "config" | "model" | "mode";
   section: CliPanelSection | null;
+  savedValue?: string;
+  appliedValue?: string;
 }
 
 export function cliOptionGroups(snapshot: CliRuntimeSnapshot): CliOptionGroup[] {
   const info = snapshot.catalog ?? snapshot.runtime;
-  if (!info) return [];
-  const groups: CliOptionGroup[] = info.configOptions.map((option) => {
+  const selected = snapshot.agentId === "builtin:agy" ? snapshot.selected : undefined;
+  const active = snapshot.active ? snapshot.runtime : null;
+  const options = [...(info?.configOptions ?? [])];
+  for (const id of Object.keys(selected?.configValues ?? {})) {
+    if (!options.some(option => option.id === id)) options.push({ id, name: id, currentValue: "", options: [] });
+  }
+  const groups: CliOptionGroup[] = options.map((option) => {
     const key = option.category ?? option.id;
     const section = key === "model" || key === "mode" ? key
       : ["thought_level", "effort", "thinking", "reasoning_effort"].includes(key) ? "effort" : null;
-    return { ...option, section, kind: "config" };
+    const savedValue = selected?.configValues?.[option.id] ??
+      (section === "model" ? selected?.modelId : section === "mode" ? selected?.modeId : undefined) ?? undefined;
+    const appliedValue = active?.configOptions.find(item => item.id === option.id)?.currentValue || undefined;
+    return { ...option, section, kind: "config", savedValue, appliedValue,
+      currentValue: selected ? savedValue ?? appliedValue ?? "" : option.currentValue };
   });
   for (const key of ["model", "mode"] as const) {
-    const options = key === "model" ? info.models : info.modes;
-    const currentValue = key === "model" ? info.currentModelId : info.currentModeId;
-    if (options.length && !groups.some((item) => item.section === key)) {
-      groups.push({ kind: key, section: key, id: key, options, name: "", currentValue: currentValue ?? "" });
+    const choices = (key === "model" ? info?.models : info?.modes) ?? [];
+    const currentValue = key === "model" ? info?.currentModelId : info?.currentModeId;
+    const savedValue = (key === "model" ? selected?.modelId : selected?.modeId) ?? undefined;
+    const appliedValue = (key === "model" ? active?.currentModelId : active?.currentModeId) || undefined;
+    if ((choices.length || savedValue) && !groups.some((item) => item.section === key)) {
+      groups.push({ kind: key, section: key, id: key, options: choices, name: "", savedValue, appliedValue,
+        currentValue: selected ? savedValue ?? appliedValue ?? "" : currentValue ?? "" });
     }
   }
   return groups;
@@ -258,6 +283,7 @@ export function fetchCliChoices(
 export interface CliCompactRequest {
   operationId: string;
   expectedRevision: number;
+  expectedWorkspace?: WorkspaceTarget;
   useAppSummary: boolean;
   followUp: string;
   fileIds: number[];
@@ -550,8 +576,11 @@ export async function restartConversationCli(conversationId: string): Promise<vo
 export async function runConversationCliShell(
   conversationId: string,
   command: string,
+  expectedWorkspace?: WorkspaceTarget,
 ): Promise<void> {
-  await api.post(`conversations/${conversationId}/cli/shell`, { command });
+  await api.post(`conversations/${conversationId}/cli/shell`, {
+    command, ...(expectedWorkspace && { expectedWorkspace }),
+  }, { retry: 0 });
 }
 
 export interface CliSessionDisplayState {

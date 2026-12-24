@@ -13,6 +13,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.service.isCancelledUnsent
 import me.rerere.rikkihub.utils.JsonInstant
 import java.security.MessageDigest
 
@@ -44,17 +45,18 @@ object StewardFeed {
     class Feed(val chunks: List<String>, val fedPath: List<FedMessage>, val sources: List<Set<String>>)
 
     /**
-     * The feed that brings the steward from [fedPath] (null before the first feed) to [path], the conversation's current
+     * The feed that brings the steward from [fedPath] (null before the first feed) to [messages], the conversation's current
      * path without a reply still being generated. [notices] (board changes) come first. On the first feed only the
      * part after the last compression point is sent, at most [FIRST_FEED_MESSAGES] messages, fewer while the text does
      * not pass [firstFeedFits] (never fewer than one).
      */
     fun feed(
-        path: List<UIMessage>,
+        messages: List<UIMessage>,
         fedPath: List<FedMessage>?,
         notices: List<String> = emptyList(),
         firstFeedFits: (String) -> Boolean = { true },
     ): Feed {
+        val path = messages.withoutCancelled()
         val bodies = renderPath(path)
         val digest = MessageDigest.getInstance("SHA-256")
         val nowPath = path.mapIndexed { index, message -> FedMessage(message.id.toString(), digest.fingerprint(message, bodies[index])) }
@@ -164,9 +166,10 @@ object StewardFeed {
     }
 
     /**
-     * Fingerprinted path for [path], matching what [feed] stores in `board_steward.fed_path`.
+     * Fingerprinted path for [messages], matching what [feed] stores in `board_steward.fed_path`.
      */
-    fun fedPathOf(path: List<UIMessage>): List<FedMessage> {
+    fun fedPathOf(messages: List<UIMessage>): List<FedMessage> {
+        val path = messages.withoutCancelled()
         val digest = MessageDigest.getInstance("SHA-256")
         val rendered = renderPath(path)
         return path.mapIndexed { index, message ->
@@ -175,10 +178,11 @@ object StewardFeed {
     }
 
     /**
-     * Whether [fedPath] already covers [path] with identical message ids and rendered fingerprints.
+     * Whether [fedPath] already covers [messages] with identical message ids and rendered fingerprints.
      * Edits or branch rewrites that keep the last message id change the fingerprint and return false.
      */
-    fun isPathFed(fedPath: List<FedMessage>?, path: List<UIMessage>): Boolean {
+    fun isPathFed(fedPath: List<FedMessage>?, messages: List<UIMessage>): Boolean {
+        val path = messages.withoutCancelled()
         if (fedPath == null || path.isEmpty() || fedPath.size < path.size) return false
         val digest = MessageDigest.getInstance("SHA-256")
         val rendered = renderPath(path)
@@ -188,6 +192,9 @@ object StewardFeed {
             fed.id == message.id.toString() && fed.hash == digest.fingerprint(message, rendered[index])
         }
     }
+
+    /** A question whose send was cancelled never reached the main model, so the steward does not see it either. */
+    private fun List<UIMessage>.withoutCancelled() = filterNot { it.isCancelledUnsent }
 
     /** Whether the last message of [path] carries any content visible to the steward (respecting synthetic & `!command` filters). */
     fun hasVisibleTail(path: List<UIMessage>): Boolean = path.lastOrNull()?.let { render(it, null).isNotEmpty() } == true

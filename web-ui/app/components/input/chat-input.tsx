@@ -1,14 +1,15 @@
 import { v4 as uuidv4 } from "uuid";
 import { PreviousDrafts } from "~/components/previous-drafts";
 import { isCliModel } from "~/lib/cli-models";
-import { newTask, discardTask, type LongProgress } from "@overlay/lib/translator";
-import { LongProgressView } from "@overlay/components/workspace/long-progress";
+import { newTask, discardTask, type LongInputDelivery, type LongProgress } from "@overlay/lib/translator";
+import { InputDeliveryNotice, LongProgressView } from "@overlay/components/workspace/long-progress";
 import { AppearanceIcon, type IconSlot } from "~/components/appearance-icon";
 import * as React from "react";
 import { useMutation } from "@tanstack/react-query";
 
 import {
   ArrowUp,
+  Check,
   File,
   FileDown,
   Image,
@@ -40,6 +41,7 @@ import { McpPickerButton } from "~/components/input/mcp-picker";
 import { QuickMessageButton } from "~/components/input/quick-message-button";
 import { ExtensionPickerButton } from "~/components/input/extension-picker";
 import { WorkspacePickerButton, WorkspaceTerminalButton } from "~/components/input/workspace-picker";
+import { useWorkspaceBinding } from "~/lib/workspace-binding";
 import { TavernButtons } from "@overlay/components/tavern/tavern-scripts";
 import { TavernPickerButton } from "~/components/input/tavern-picker";
 import { useChatInputStore, useSettingsStore } from "~/stores";
@@ -54,6 +56,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "~/components/ui/popover
 import { Textarea } from "~/components/ui/textarea";
 import { resolveFileUrl } from "~/lib/files";
 import { cn } from "~/lib/utils";
+import type { DraftEntry, InsertDraft, StoppedQuote } from "~/lib/draft-insertion";
 import { createLongPress } from "@overlay/lib/long-press";
 import { useStopPress } from "~/hooks/use-work";
 import { FileManagerPickDialog } from "@overlay/components/file-manager/file-manager-pick-dialog";
@@ -91,6 +94,7 @@ export { isUnsupportedWebCliInput, parseCliInput };
 
 export interface ChatInputProps {
   quoteRef?: React.Ref<(text: string) => void>;
+  insertDraftRef?: React.Ref<InsertDraft>;
   value: string;
   attachments: UIMessagePart[];
   suggestions?: string[];
@@ -427,6 +431,7 @@ export function scrollFocusedItemIntoMenu<T extends ScrollMenuItemTarget>(
 
 function ChatInputInner({
   quoteRef,
+  insertDraftRef,
   value,
   attachments,
   suggestions = [],
@@ -499,19 +504,22 @@ function ChatInputInner({
   const rememberPosition = (input: HTMLTextAreaElement) => {
     if (!draftKey || document.activeElement !== input) return;
     const { selectionStart: start, selectionEnd: end, scrollTop: offset } = input;
+    const direction = start === end ? undefined : input.selectionDirection;
     useChatInputStore.setState(state => {
       if (!state.drafts[draftKey]) return state;
       const previous = state.draftPositions[draftKey];
-      if (previous && previous.start === start && previous.end === end && previous.offset === offset) return state;
-      return { draftPositions: { ...state.draftPositions, [draftKey]: { start, end, offset } } };
+      if (previous && previous.start === start && previous.end === end &&
+          previous.direction === direction && previous.offset === offset) return state;
+      return { draftPositions: { ...state.draftPositions, [draftKey]: { start, end, offset, ...(direction && { direction }) } } };
     });
   };
   const draftPosition = useChatInputStore(state => draftKey ? state.draftPositions[draftKey] : undefined);
   React.useLayoutEffect(() => {
     const input = textareaRef.current;
     if (!input || !draftPosition) return;
-    const { start, end, offset } = draftPosition;
-    if (input.selectionStart !== start || input.selectionEnd !== end) input.setSelectionRange(start, end);
+    const { start, end, direction, offset } = draftPosition;
+    if (input.selectionStart !== start || input.selectionEnd !== end ||
+        (direction && input.selectionDirection !== direction)) input.setSelectionRange(start, end, direction);
     if (input.scrollTop !== offset) input.scrollTop = offset;
   }, [draftKey, draftPosition]);
   const [submitting, setSubmitting] = React.useState(false);
@@ -555,9 +563,10 @@ function ChatInputInner({
   const polishModel = resolvePromptPolishModel(settings, currentAssistant?.chatModelId ?? null);
   const cliPolish = isCliModel(settings, polishModel?.id);
   const [polishProgress, setPolishProgress] = React.useState<LongProgress>();
+  const [polishDelivery, setPolishDelivery] = React.useState<LongInputDelivery | null>(null);
   const polishResume = React.useRef<string | undefined>(undefined);
   const polishSource = React.useRef("");
-  React.useEffect(() => { setPolishProgress(undefined); polishResume.current = undefined; }, [draftKey]);
+  React.useEffect(() => { setPolishProgress(undefined); setPolishDelivery(null); polishResume.current = undefined; }, [draftKey]);
   const [polishState, setPolishState] = React.useState<PromptPolishState>({ phase: "idle" });
   const polishing = polishState.phase === "running";
   const busy = submitting || uploading || !!removingPart || polishing;
@@ -579,7 +588,10 @@ function ChatInputInner({
           const resume = polishResume.current;
           polishResume.current = undefined;
           polishSource.current = text;
-          if (!resume) setPolishProgress(undefined);
+          if (!resume) {
+            setPolishProgress(undefined);
+            setPolishDelivery(null);
+          }
           const task = polishLatest.current.cliPolish ? newTask("polish", resume) : undefined;
           return streamPromptPolish({ text, conversationId: polishLatest.current.conversationId, ...task }, event => {
             if (signal.aborted) return;
@@ -589,7 +601,14 @@ function ChatInputInner({
               discardTask(resume);
             }
             onEvent(event);
-          }, { signal, onProgress: next => { if (!signal.aborted) setPolishProgress(next); } });
+          }, {
+            signal,
+            onProgress: next => {
+              if (signal.aborted) return;
+              setPolishProgress(next);
+              if (next.inputDelivery) setPolishDelivery(next.inputDelivery);
+            },
+          });
         },
         onError: (code, message) => {
           const tr = polishLatest.current.t;
@@ -670,21 +689,31 @@ function ChatInputInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在 value 更新后应用一次
   }, [value]);
 
-  React.useImperativeHandle(quoteRef, () => (text: string) => {
+  const insertAtSelection = React.useCallback((entry: DraftEntry, stoppedQuotes?: StoppedQuote[]) => {
     const textarea = textareaRef.current;
-    if (!textarea || textarea.readOnly) {
+    if (!draftKey || !entry || !textarea || textarea.readOnly) {
       toast.info(t("message:configuration.input_busy"));
-      return;
+      return false;
     }
-    const offset = textarea.selectionEnd;
-    const before = value.slice(0, offset);
-    const after = value.slice(offset);
-    const quote = text.split(/\r\n?|\n/).map((line) => `> ${line}`).join("\n");
-    const inserted = `${before && !before.endsWith("\n") ? "\n" : ""}${quote}\n\n`;
-    const next = before + inserted + after;
-    pendingCaretRef.current = before.length + inserted.length;
-    onValueChange(next);
-  }, [onValueChange, t, value]);
+    const ok = useChatInputStore.getState().insertIntoDraft(draftKey, entry, {
+      start: textarea.selectionStart,
+      end: textarea.selectionEnd,
+      direction: textarea.selectionDirection ?? "none",
+    }, stoppedQuotes);
+    if (ok) {
+      if (typeof entry === "string") {
+        textarea.focus();
+        setError(null);
+      } else {
+        pendingCaretRef.current = useChatInputStore.getState().draftPositions[draftKey].end;
+      }
+    }
+    return ok;
+  }, [draftKey, t]);
+  React.useImperativeHandle(quoteRef, () => (quote: string) => {
+    insertAtSelection({ quote });
+  }, [insertAtSelection]);
+  React.useImperativeHandle(insertDraftRef, () => insertAtSelection, [insertAtSelection]);
 
   const isEmpty = value.trim().length === 0 && attachments.length === 0 && !hasOtherEditText;
 
@@ -700,7 +729,9 @@ function ChatInputInner({
     mutationFn: async () => { await onStop?.(); },
     onError: () => toast.error(t("chat.stop_failed")),
   });
-  const actionDisabled = unsupportedCompact || stop.isPending || submitting || uploading || polishing || (!canStop && !canSend);
+  const binding = useWorkspaceBinding(conversation?.assistantId ?? currentAssistant?.id);
+  const waitingCommand = !!binding && !isEditing && isCliSession && (parseCliInput(value).kind !== "prompt" || compact === "");
+  const actionDisabled = waitingCommand || unsupportedCompact || stop.isPending || submitting || uploading || polishing || (!canStop && !canSend);
   const secondaryDisabled = submitting || uploading || polishing || !canSend;
   const canPolish = ready && !disabled && value.trim().length > 0;
 
@@ -841,7 +872,7 @@ function ChatInputInner({
     setError(null);
     try {
       if (parsed.kind === "shell") {
-        await runConversationCliShell(conversation.id, parsed.command);
+        await runConversationCliShell(conversation.id, parsed.command, conversation.workspaceTarget ?? undefined);
       } else if (parsed.kind === "local") {
         await restartConversationCli(conversation.id);
         toast.success(t("chat.cli_restarted"));
@@ -862,12 +893,14 @@ function ChatInputInner({
       } else onValueChange("");
     } catch (submitError) {
       const message = submitError instanceof Error ? submitError.message : t("chat.send_failed");
-      setError(message);
+      const code = submitError instanceof Error && "errorCode" in submitError ? submitError.errorCode : null;
+      setError(code === "WORKSPACE_CHANGED" ? t("workspace.changed") :
+        code === "WORKSPACE_CWD_CHANGED" ? t("workspace.cwd_changed") : message);
     } finally {
       setSubmitting(false);
     }
     return true;
-  }, [conversation?.id, isCliSession, isEditing, isGenerating, onValueChange, t, value, attachments, draftKey,
+  }, [conversation?.id, conversation?.workspaceTarget, isCliSession, isEditing, isGenerating, onValueChange, t, value, attachments, draftKey,
     staleCommand, compact, onOpenCliSection, onCliCompact, cliSnapshot]);
 
   const handlePrimaryAction = React.useCallback(async () => {
@@ -951,6 +984,15 @@ function ChatInputInner({
     },
     [completion, error, onValueChange, pickedCommand],
   );
+
+  const insertUndoCount = useChatInputStore(state => (draftKey ? state.drafts[draftKey]?.insertUndos?.length ?? 0 : 0));
+  const handleUndoDraftInsert = React.useCallback(() => {
+    if (!draftKey) return;
+    if (useChatInputStore.getState().undoDraftInsert(draftKey)) {
+      textareaRef.current?.focus();
+      toast.info(t("chat.insert_undone"));
+    }
+  }, [draftKey, t]);
 
   const suggestionUndo = useChatInputStore(state => draftKey ? state.drafts[draftKey]?.suggestionUndo : undefined);
   function handleSuggestionSelect(suggestion: string) {
@@ -1122,7 +1164,7 @@ function ChatInputInner({
     [canUpload, uploadFiles],
   );
 
-  const sendHint = sendOnEnter == null ? t("chat.send")
+  const sendHint = isEditing ? t("chat.save_edit") : sendOnEnter == null ? t("chat.send")
     : sendOnEnter ? t("chat.send_hint_enter") : t("chat.send_hint_newline");
   let placeholder: string;
   if (!ready) {
@@ -1207,12 +1249,13 @@ function ChatInputInner({
           {unsupportedCompact && <p role="status" className="px-1 text-xs text-muted-foreground">
             {t("page:context.freehand.no_compact")}
           </p>}
+          {waitingCommand && <p role="status" className="px-1 text-xs">{t("workspace.wait_preview")}</p>}
           {compact !== null && cliSnapshot?.compactSupported && (
             <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-muted-foreground">
               <span>{t(freehandAgy || cliSnapshot.effectiveProfileMode === "raw_agy" ? "chat.cli_native" : "chat.cli_summary")}</span>
               {appFollowUp && (
                 <>
-                  <Button type="button" size="xs" disabled={actionDisabled} onClick={() => void handleWebCliInput(true)}>
+                  <Button type="button" size="xs" disabled={actionDisabled || !!binding} onClick={() => void handleWebCliInput(true)}>
                     {t("chat.cli_continue")}
                   </Button>
                   <Button type="button" size="xs" variant="outline" disabled={actionDisabled} onClick={() => void handlePrimaryAction()}>
@@ -1241,8 +1284,25 @@ function ChatInputInner({
               setPolishProgress(undefined);
             }}>{t("cli:discard")}</button>}
           </div>}
-          {suggestions.length > 0 || suggestionUndo ? (
+          {!polishProgress && polishDelivery && (
+            <div className="px-1">
+              <InputDeliveryNotice delivery={polishDelivery} onDismiss={() => setPolishDelivery(null)} />
+            </div>
+          )}
+          {suggestions.length > 0 || suggestionUndo || insertUndoCount > 0 ? (
             <div className="flex gap-2 overflow-x-auto rounded-lg px-1 py-1">
+              {insertUndoCount > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  data-testid="chat-input-undo-insert"
+                  disabled={!canUseQuickMessage}
+                  onClick={handleUndoDraftInsert}
+                >
+                  <Undo2 />{t("chat.undo_insert")}
+                </Button>
+              )}
               {suggestionUndo && <Button type="button" variant="outline" size="xs" disabled={!canUseQuickMessage}
                 onClick={undoSuggestion}><Undo2 />{t("chat.undo_suggestion")}</Button>}
               {suggestions.map((suggestion, index) => (
@@ -1389,7 +1449,9 @@ function ChatInputInner({
               if (error) setError(null);
             }}
           />
+          {/* A cancelled edit must not leave its native selection in the main draft. */}
           <Textarea
+            key={isEditing ? "edit" : "draft"}
             ref={textareaRef}
             value={value}
             readOnly={polishing || (isEditing && submitting)}
@@ -1658,7 +1720,9 @@ function ChatInputInner({
               <TavernPickerButton conversationId={conversation?.id ?? null} disabled={!canSwitchModel} />
               <WorkspacePickerButton
                 conversation={conversation}
-                disabled={!canSwitchModel}
+                disabled={conversation?.workspaceTarget
+                  ? !ready || disabled || uploading || submitting
+                  : !canSwitchModel}
                 labelClassName={adaptiveToolbar ? "@2xl/composer:inline" : undefined}
               />
             </div>
@@ -1730,7 +1794,7 @@ function ChatInputInner({
               <Button
                 key={canStop ? stopTree?.key ?? "stop" : "send"}
                 data-rk-send
-                aria-label={canStop ? t("chat.stop_generating") : t("chat.send")}
+                aria-label={canStop ? t("chat.stop_generating") : t(isEditing ? "chat.save_edit" : "chat.send")}
                 title={canStop ? t("chat.stop_generating") : sendHint}
                 {...primaryPress}
                 disabled={actionDisabled}
@@ -1746,6 +1810,8 @@ function ChatInputInner({
                   <LoaderCircle className="size-4 animate-spin" />
                 ) : canStop ? (
                   <Square className="size-4" />
+                ) : isEditing ? (
+                  <Check className="size-4" />
                 ) : (
                   <AppearanceIcon slot="action/arrow_up" fallback={ArrowUp} className="size-4" />
                 )}

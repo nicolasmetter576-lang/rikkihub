@@ -13,6 +13,7 @@ import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.util.InstantSerializer
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.projects.summaryMessage
@@ -22,11 +23,26 @@ import kotlin.uuid.Uuid
 
 // Appending a reply, streaming its contents or adding alternatives to the original
 // selection must not change the destination of a draft already being written.
-private fun List<MessageNode>.selectedAlternatives() = buildString {
+private fun List<MessageNode>.selectedAlternatives(anchors: Set<Uuid> = emptySet()) = buildString {
     for (node in this@selectedAlternatives) {
-        if (node.selectIndex != 0) append(node.id).append('/').append(node.currentMessage.id).append(';')
+        if (node.selectIndex != 0 || node.id in anchors) {
+            append(node.id).append('/').append(node.currentMessage.id).append(';')
+        }
     }
 }
+
+internal data class ReplyPoint(
+    val chatId: Uuid,
+    val generation: Long,
+    val epoch: Long,
+    val assistantId: Uuid,
+    val questionNode: Uuid?,
+    val question: Uuid?,
+    val anchor: Uuid,
+    val from: Uuid,
+    val to: Uuid,
+    val stamp: String,
+)
 
 @Serializable
 data class Conversation(
@@ -74,6 +90,8 @@ data class Conversation(
     /** 软删除 tombstone 时间戳（epoch millis）；null = 活跃。 */
     @Transient
     val deletedAt: Long? = null,
+    @Transient val replyEpoch: Long = 0,
+    @Transient val replyAnchorIds: Set<Uuid> = emptySet(),
 ) {
     @Transient
     private var pendingApprovalCache: Byte = 0
@@ -129,6 +147,18 @@ data class Conversation(
         get() = (messageNodes as? ReplyNodes)?.branch ?: branchCache
             ?: messageNodes.selectedAlternatives().also { branchCache = it }
 
+    @Transient private var pathKeyCache: String? = null
+    @Transient private var pathStampCache: String? = null
+
+    // A sibling can become index zero after a deletion. Drafts follow the selected IDs.
+    internal val replyPathKey: String
+        get() = if (replyAnchorIds.isEmpty()) selectedBranch else pathKeyCache
+            ?: messageNodes.selectedAlternatives(replyAnchorIds).also { pathKeyCache = it }
+
+    internal val replyPathStamp: String
+        get() = pathStampCache ?: CliPrompts.hash(messageNodes.joinToString(";") { "${it.id}/${it.currentMessage.id}" })
+            .also { pathStampCache = it }
+
     internal val replyHistory: List<MessageNode>? get() = (messageNodes as? ReplyNodes)?.history
 
     /** Share only this turn's flat history, never the previous frame. */
@@ -137,7 +167,10 @@ data class Conversation(
         if (nodes is ReplyNodes && nodes.history === history && nodes.tail.currentMessage.id == reply.id) {
             if (nodes.tail.currentMessage === reply) return this
             val tail = nodes.tail.copy(messages = listOf(reply))
-            return copy(messageNodes = ReplyNodes(history, tail, nodes.historyPending, nodes.branch))
+            return copy(messageNodes = ReplyNodes(history, tail, nodes.historyPending, nodes.branch)).also {
+                it.pathKeyCache = pathKeyCache
+                it.pathStampCache = pathStampCache
+            }
         }
 
         // A different task may have appended a question since this reply began.
@@ -278,6 +311,9 @@ data class MessageNode(
     val selectIndex: Int = 0,
     @Transient
     val isFavorite: Boolean = false,
+    // Only populated by the database decoder. Never accept local extension fields from a client.
+    @Transient
+    internal val storedExtensions: Map<Uuid, JsonObject> = emptyMap(),
 ) {
     @Transient
     internal val hasPendingApproval: Boolean =

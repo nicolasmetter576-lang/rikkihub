@@ -6,21 +6,43 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.displayTextOf
 
-internal enum class AgyDelivery { ANSWER, WAITING, EMPTY, INTERNAL_ERROR, INCOMPLETE }
+internal enum class AgyDelivery { ANSWER, WAITING, DENIED, EMPTY, INTERNAL_ERROR, INCOMPLETE }
 
 internal const val AGY_EXECUTOR_ERROR = "⚠ agent executor error:"
 private const val AGY_CONSTRUCTION_ERROR = "⚠ failed to construct executor:"
+private const val NO_INPUT_FITS = "$AGY_EXECUTOR_ERROR generating and executing: serializing trajectory: no messages fit within the context token budget"
+
+internal fun String.isAgyInputBudgetError(): Boolean = trim() == NO_INPUT_FITS
+
+internal fun UIMessage.withAgyFacts(
+    input: List<UIMessage.CliInput>,
+    notices: List<UIMessage.CliNotice>,
+): UIMessage {
+    if (input.isEmpty() && notices.isEmpty()) return this
+    // A completed attempt can reach both the stream and its failure/stop handler.
+    // Identical slots within a single attempt still belong to separate occurrences.
+    val receipts = when {
+        input.isEmpty() -> cliInput
+        cliInput.isEmpty() -> input
+        else -> (cliInput.groupBy { it.attempt } + input.groupBy { it.attempt }).values.flatten()
+    }
+    val merged = UIMessage.CliNotice.merge(cliNotices, notices)
+    val status = when {
+        cliHistoryStatus == "uncertain" -> cliHistoryStatus
+        receipts.any { it.call == "initial" && it.partial } -> "input_partial"
+        cliHistoryStatus == null && merged.any { it.kind == "compacted" } -> "compressed"
+        else -> cliHistoryStatus
+    }
+    return copy(cliInput = receipts, cliNotices = merged, cliHistoryStatus = status)
+}
 
 internal fun String.hasAgyExecutorError(): Boolean {
-    var found = false
-    for (raw in lineSequence()) {
-        val line = raw.trim()
-        if (line.isEmpty()) continue
-        if (!line.startsWith(AGY_EXECUTOR_ERROR) && !line.startsWith(AGY_CONSTRUCTION_ERROR)) return false
-        found = true
-    }
-    return found
+    val first = lineSequence().map(String::trim).firstOrNull(String::isNotEmpty) ?: return false
+    return first.startsWith(AGY_EXECUTOR_ERROR) || first.startsWith(AGY_CONSTRUCTION_ERROR)
 }
+
+internal fun String.isAgyOutputLimitError(): Boolean =
+    hasAgyExecutorError() && contains("exceeded the output token limit", ignoreCase = true)
 
 // An ACP message can split an executor warning across text chunks, even inside the marker.
 internal fun String.endingAgyErrorPrefix(): String {
@@ -56,26 +78,41 @@ private fun UIMessage.finalAgyText(): String {
     return parts.subList(boundary + 1, parts.size).filterIsInstance<UIMessagePart.Text>().joinToString("\n") { displayTextOf(it) }
 }
 
-internal fun UIMessage.agyDelivery(result: AcpPromptResult, verifiedModelText: Boolean = false): AgyDelivery {
+internal fun UIMessage.agyDelivery(
+    result: AcpPromptResult,
+    verifiedModelText: Boolean = false,
+    userRefusals: Set<String> = emptySet(),
+): AgyDelivery {
     if (role != MessageRole.ASSISTANT || !result.hasExplicitStopReason || result.stopReason != "end_turn" ||
-        result.handoffUncertain || stopReason != null
+        result.handoffUncertain || stopReason != null || stopped != null
     ) return AgyDelivery.INCOMPLETE
-    if (!verifiedModelText && (toRawText().hasAgyExecutorError() || finalAgyText().hasAgyExecutorError())) {
+    if (!verifiedModelText && (result.cliNotices.any { it.kind == "budget_error" } ||
+        toRawText().hasAgyExecutorError() || finalAgyText().hasAgyExecutorError())
+    ) {
         return AgyDelivery.INTERNAL_ERROR
     }
-    if (result.parked || getTools().any {
+    val tools = getTools()
+    if (result.parked || tools.any {
         it.isPending || AcpParts.status(it) == "background" && !finalAgyText().hasVisibleAgyText() ||
             it.toolName == AcpParts.ASK_QUESTION &&
             it.approvalState !is ToolApprovalState.Denied &&
             (!it.isExecuted || AcpParts.status(it) == "pending")
     }) return AgyDelivery.WAITING
-    return if (finalAgyText().hasVisibleAgyText()) AgyDelivery.ANSWER else AgyDelivery.EMPTY
+    if (finalAgyText().hasVisibleAgyText()) return AgyDelivery.ANSWER
+    if (userRefusals.isNotEmpty() && tools.size == userRefusals.size &&
+        tools.mapTo(hashSetOf()) { it.toolCallId } == userRefusals &&
+        parts.none { it is UIMessagePart.ServerTool } && tools.all {
+            it.approvalState is ToolApprovalState.Denied &&
+                it.isExecuted && AcpParts.status(it) == "denied"
+        }
+    ) return AgyDelivery.DENIED
+    return AgyDelivery.EMPTY
 }
 
 private val agyGrapheme = Regex("""\X""")
 
 internal fun UIMessage.agyNotificationPreview(verifiedModelText: Boolean = false): String? {
-    if (role != MessageRole.ASSISTANT || stopReason != null || cliHistoryStatus == "uncertain") return null
+    if (role != MessageRole.ASSISTANT || stopReason != null || stopped != null || cliHistoryStatus == "uncertain") return null
     val text = finalAgyText()
     if (!verifiedModelText && text.hasAgyExecutorError()) return null
     return agyGrapheme.findAll(text)

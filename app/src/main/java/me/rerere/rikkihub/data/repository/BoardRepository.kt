@@ -45,6 +45,8 @@ import me.rerere.rikkihub.data.db.entity.BoardEntity
 import me.rerere.rikkihub.data.db.entity.BoardRevisionEntity
 import me.rerere.rikkihub.data.db.entity.BoardSessionEntity
 import me.rerere.rikkihub.data.files.runAtomicFileReplace
+import me.rerere.rikkihub.data.mutation.MutationConflictException
+import me.rerere.rikkihub.service.attachmentDigest
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
 import java.io.IOException
@@ -89,6 +91,7 @@ data class BoardAwarenessSnapshot(
 /** Board images live in [assetRoot]`/<boardId>/<name>`, referenced from panels as `asset:<name>`. */
 class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
     private val writeLock = Mutex()
+    private val preparingBoards = mutableSetOf<String>()
     private var lastRevisionTimestampMs: Long = 0L
 
     // In-memory awareness mirror for synchronous cache-warm revalidation without DB I/O.
@@ -227,15 +230,22 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         pathMessageIds: List<String>,
     ): BoardRevisionEntity? {
         ensureSession(boardId, conversationId)
+        return resolvedRevisionId(boardId, conversationId, pathMessageIds)?.let { dao.getRevision(it) }
+    }
+
+    private suspend fun resolvedRevisionId(
+        boardId: String,
+        conversationId: String,
+        pathMessageIds: List<String>,
+    ): String? {
         val session = dao.getSession(boardId, conversationId)
         val refs = dao.getRevisionRefs(boardId, conversationId)
-        val id = resolveBoardRevision(
+        return resolveBoardRevision(
             revisions = refs.map { BoardRevisionRef(it.id, it.conversationId, it.anchorMessageId, it.createdAt) },
             conversationId = conversationId,
             pathMessageIds = pathMessageIds,
             baseRevisionId = if (session != null) session.baseRevisionId else dao.getBoard(boardId)?.headRevisionId,
         )
-        return id?.let { dao.getRevision(it) }
     }
 
     /**
@@ -722,44 +732,98 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         assistantId: String,
         pathMessageIds: List<String>,
     ) {
-        val boardId = effectiveBoardId(sourceConversationId, assistantId) ?: return
-        val board = dao.getBoard(boardId) ?: return
-        val atFork = resolve(boardId, sourceConversationId, pathMessageIds)
-        val boundToSource = dao.getConversationBinding(sourceConversationId)?.boardId == boardId
-        if (board.boardKind == BoardKind.PERSISTENT) {
-            if (boundToSource) dao.upsertConversationBinding(BoardConversationBindingEntity(forkConversationId, boardId))
-            dao.insertSessionIfAbsent(BoardSessionEntity(boardId, forkConversationId, atFork?.id, board.headRevisionId))
-            return
+        val prepared = prepareFork(sourceConversationId, forkConversationId, assistantId, pathMessageIds)
+        try {
+            prepared.write()
+        } finally {
+            prepared.discard()
         }
-        val now = System.currentTimeMillis()
-        val copy = board.copy(
-            id = Uuid.random().toString(),
-            ownerConversationId = forkConversationId,
-            headRevisionId = null,
-            createdAt = now,
-            updatedAt = now,
-        )
-        dao.insertBoard(copy)
-        dao.upsertConversationBinding(BoardConversationBindingEntity(forkConversationId, copy.id))
-        withContext(Dispatchers.IO) {
-            val assets = listAssets(boardId)
-            if (assets.isNotEmpty()) {
-                val target = assetDir(copy.id).apply { mkdirs() }
-                assets.forEach { it.copyTo(File(target, it.name)) }
+    }
+
+    internal inner class PreparedFork(
+        private val stagedId: String?,
+        val write: suspend () -> Unit,
+    ) {
+        // Room may have committed before cancellation reached the caller.
+        suspend fun discard() {
+            val id = stagedId ?: return
+            withContext(NonCancellable + Dispatchers.IO) {
+                writeLock.withLock {
+                    preparingBoards.remove(id)
+                    // A failed lookup leaves the directory for the next orphan sweep.
+                    if (runCatching { dao.getBoard(id) == null }.getOrDefault(false)) {
+                        assetDir(id).deleteRecursively()
+                    }
+                }
             }
         }
-        if (atFork == null) return
-        val revision = atFork.copy(
-            id = Uuid.random().toString(),
-            boardId = copy.id,
-            parentRevisionId = null,
-            conversationId = forkConversationId,
-            anchorMessageId = null,
-            createdAt = now,
-        )
-        val blobs = loadBlobs(boardId, atFork.toSnapshot().panels).map { (hash, content) -> BoardBlobEntity(copy.id, hash, content) }
-        dao.commitRevision(revision, blobs, now)
-        dao.insertSessionIfAbsent(BoardSessionEntity(copy.id, forkConversationId, revision.id, revision.id))
+    }
+
+    internal suspend fun prepareFork(
+        sourceConversationId: String,
+        forkConversationId: String,
+        assistantId: String,
+        pathMessageIds: List<String>,
+    ): PreparedFork {
+        val own = dao.getConversationBinding(sourceConversationId)?.boardId
+        val boardId = own ?: dao.getAssistantBinding(assistantId)?.boardId
+        val board = boardId?.let { dao.getBoard(it) ?: throw SourceChanged() }
+        val atFork = boardId?.let { resolvedRevisionId(it, sourceConversationId, pathMessageIds) }
+        suspend fun verifySource(): BoardEntity? {
+            val binding = dao.getConversationBinding(sourceConversationId)?.boardId
+            val current = binding ?: dao.getAssistantBinding(assistantId)?.boardId
+            if (binding != own || current != boardId) throw MutationConflictException("FORK_PREFIX_CHANGED")
+            if (board == null) return null
+            val latest = dao.getBoard(board.id)
+            if (latest == null || latest.kind != board.kind || latest.ownerConversationId != board.ownerConversationId ||
+                resolvedRevisionId(board.id, sourceConversationId, pathMessageIds) != atFork
+            ) throw MutationConflictException("FORK_PREFIX_CHANGED")
+            return latest
+        }
+        if (board == null || board.boardKind == BoardKind.PERSISTENT) return PreparedFork(null) {
+            val latest = verifySource() ?: return@PreparedFork
+            if (own != null) dao.upsertConversationBinding(BoardConversationBindingEntity(forkConversationId, latest.id))
+            dao.insertSessionIfAbsent(BoardSessionEntity(latest.id, forkConversationId, atFork, latest.headRevisionId))
+        }
+
+        val now = System.currentTimeMillis()
+        val id = Uuid.random().toString()
+        val revision = atFork?.let {
+            val source = dao.getRevision(it)?.takeIf { row -> row.boardId == board.id } ?: throw SourceChanged()
+            source.copy(
+                id = Uuid.random().toString(), boardId = id, parentRevisionId = null,
+                conversationId = forkConversationId, anchorMessageId = null, createdAt = now,
+            )
+        }
+        val panels = revision?.toSnapshot()?.panels.orEmpty()
+        val contents = loadBlobs(board.id, panels)
+        val blobs = panels.flatMap { listOfNotNull(it.contentHash, it.dockHash) }.distinct().map { hash ->
+            val content = contents[hash]?.takeIf { boardContentHash(it) == hash } ?: throw SourceChanged()
+            BoardBlobEntity(id, hash, content)
+        }
+        val prepared = PreparedFork(id) {
+            val latest = verifySource() ?: throw MutationConflictException("FORK_PREFIX_CHANGED")
+            dao.publishConversationBoard(
+                latest.copy(id = id, ownerConversationId = forkConversationId, headRevisionId = null, createdAt = now, updatedAt = now),
+                revision, blobs, BoardConversationBindingEntity(forkConversationId, id),
+                BoardSessionEntity(id, forkConversationId, revision?.id, revision?.id), now,
+            )
+        }
+        try {
+            writeLock.withLock { preparingBoards.add(id) }
+            withContext(Dispatchers.IO) {
+                for (source in listAssets(board.id)) {
+                    currentCoroutineContext().ensureActive()
+                    val target = File(assetDir(id), source.name)
+                    source.copyTo(target)
+                    if (target.attachmentDigest() != source.attachmentDigest()) throw SourceChanged()
+                }
+            }
+            return prepared
+        } catch (e: Throwable) {
+            prepared.discard()
+            throw e
+        }
     }
 
     fun observePersistentBoards() = dao.observePersistentBoards()
@@ -1034,7 +1098,7 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
 
     /** Folders whose board is gone (deleted along with its conversation by the database). */
     suspend fun sweepOrphanAssets(): Unit = writeLock.withLock {
-        val ids = dao.getBoardIds().toSet()
+        val ids = dao.getBoardIds().toSet() + preparingBoards
         withContext(Dispatchers.IO) {
             assetRoot.listFiles().orEmpty().filter { it.isDirectory && it.name !in ids }.forEach { it.deleteRecursively() }
         }

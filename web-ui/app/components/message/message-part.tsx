@@ -1,13 +1,14 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
-import type { ChartDto, ChartSpecDto, ReasoningPart, ToolPart, UIMessagePart } from "~/types";
+import type { ChartDto, ChartSpecDto, ReasoningPart, ToolPart, UIMessagePart, WorkspaceTarget } from "~/types";
 
 import { applyDisplay } from "@overlay/lib/tavern";
 import { stripTitleFromParts } from "~/lib/message-title";
 import { isCompactSummarySegment, normalizeReasoningSegment } from "~/lib/utils";
 
 import { ChainOfThought } from "./chain-of-thought";
+import type { ToolApprovalHandler } from "./parts/codemode-tool-part";
 import { AudioPart } from "./parts/audio-part";
 import { ChartPart } from "./parts/chart-part";
 import { DocumentPart } from "./parts/document-part";
@@ -170,6 +171,8 @@ interface MessagePartsProps {
   tavernView?: boolean;
   conversationId?: string;
   messageId?: string;
+  expectedWorkspace?: WorkspaceTarget;
+  onInsertDraft?: (text: string) => boolean;
   parts: UIMessagePart[];
   /** Text to show instead of the stored one, by part index (MessageDto.display). */
   display?: Record<string, string> | null;
@@ -180,13 +183,8 @@ interface MessagePartsProps {
   isCliSession?: boolean;
   /** Role of the message: assistant text hides its per-turn title tag. */
   role?: string;
-  onToolApproval?: (
-    toolCallId: string,
-    approved: boolean,
-    reason: string,
-    answer?: string,
-    options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
-  ) => void | Promise<void>;
+  onToolApproval?: ToolApprovalHandler;
+  toolWait?: { index: number; reason: string };
   onClickCitation?: (id: string) => void;
 }
 
@@ -223,6 +221,8 @@ export const MessageParts = React.memo(
   ({
     conversationId,
     messageId,
+    expectedWorkspace,
+    onInsertDraft,
     parts,
     display,
     charts,
@@ -230,6 +230,7 @@ export const MessageParts = React.memo(
     tavernView = false,
     role,
     onToolApproval,
+    toolWait,
     onClickCitation,
   }: MessagePartsProps) => {
     const { t } = useTranslation("message");
@@ -254,7 +255,7 @@ export const MessageParts = React.memo(
               (step) =>
                 step.type === "tool" &&
                 step.tool.output.length === 0 &&
-                step.tool.approvalState.type === "pending",
+                (step.tool.approvalState.type === "pending" || step.partIndex === toolWait?.index),
             );
             const collapsedVisibleCount =
               firstPendingIndex === -1 ? 2 : Math.max(2, block.steps.length - firstPendingIndex);
@@ -314,6 +315,9 @@ export const MessageParts = React.memo(
                   return (
                     <ToolStepPart
                       key={stepKey}
+                      expectedWorkspace={expectedWorkspace}
+                      onInsertDraft={onInsertDraft}
+                      waitReason={step.partIndex === toolWait?.index ? toolWait.reason : undefined}
                       conversationId={conversationId}
                       messageId={messageId}
                       partIndex={step.partIndex}

@@ -18,9 +18,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextInputDelivery
 import me.rerere.rikkihub.data.ai.TranslationHandler
 import me.rerere.rikkihub.data.ai.prompts.MARKDOWN_TRANSLATION_RULE
 import me.rerere.rikkihub.data.ai.translationModel
@@ -54,7 +58,7 @@ import kotlin.uuid.Uuid
  *   独立页翻译成功后写入与 App 共用的翻译历史。工作区选区不写历史，Markdown 还会校验标记。
  * - POST + SSE：Ktor `sse{}` 只注册 GET，所以这里用 SSEServerContent 手动响应；
  *   所有校验都在 respond() 之前完成，400 走 StatusPages 返回 JSON。
- * - 断连探知：15s 心跳（写失败会取消 call job -> 取消上游生成），120s 总超时。
+ * - 普通流随连接结束；带任务号的 CLI 流断订阅后保留 15 秒，独立页主动停止另行取消。
  */
 
 internal const val TRANSLATOR_MAX_TEXT_BYTES = 32 * 1024
@@ -82,11 +86,22 @@ data class TranslatorTranslateRequest(
 @Serializable
 data class TranslatorTextEvent(val text: String)
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
-data class TranslatorDoneEvent(val text: String)
+data class TranslatorDoneEvent(
+    val text: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputDelivery: LongTextInputDelivery? = null,
+)
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
-private data class TranslatorMarkdownDoneEvent(val text: String, val keepsMarkup: Boolean)
+private data class TranslatorMarkdownDoneEvent(
+    val text: String,
+    val keepsMarkup: Boolean,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputDelivery: LongTextInputDelivery? = null,
+)
 
 @Serializable
 data class TranslatorErrorEvent(val message: String)
@@ -262,6 +277,11 @@ fun Route.translatorRoutes(
             }
         }
 
+        delete("/translate/{id}") {
+            call.longStreams.stopTranslation(call.longOwner, call.parameters["id"].orEmpty())
+            call.respond(HttpStatusCode.NoContent)
+        }
+
         // POST /api/translator/translate -> text/event-stream
         post("/translate") {
             val request = try {
@@ -329,8 +349,6 @@ private suspend fun ServerSSESession.serveTranslatorStream(
     editorFormat: TuiqiaoFormat?,
     onDone: suspend (String) -> Unit,
 ) {
-    // 心跳注释帧：客户端断连后下一次心跳/数据写出失败，取消 call job ->
-    // 取消 translateText 的上游收集（不只是在浏览器侧停止显示）。
     heartbeat {
         period = TRANSLATOR_HEARTBEAT_PERIOD
         event = ServerSentEvent(comments = "hb")
@@ -338,7 +356,14 @@ private suspend fun ServerSSESession.serveTranslatorStream(
 
     val signature = longTextKey(request, settings.translateModeId, settings.translateCliEffort,
         settings.translatePrompt, settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
-    longTextStream(cli, request.taskId, request.resumeFromTaskId, signature, request.sourceVersion) { task, write ->
+    val streams = if (cli && request.taskId != null && editorFormat == null) call.longStreams else null
+    longTextStream(cli, request.taskId, request.resumeFromTaskId, signature, request.sourceVersion,
+        standaloneTranslation = streams != null) { task, write ->
+        var latestDelivery: LongTextInputDelivery? = null
+        val trackedTask = if (cli) task.copy(onProgress = { progress ->
+            latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
+            task.onProgress(progress)
+        }) else task
         runTranslatorStreamCollect(
             textFlow = translationHandler.translateText(
                 settings = if (editorFormat == TuiqiaoFormat.MARKDOWN) {
@@ -348,12 +373,17 @@ private suspend fun ServerSSESession.serveTranslatorStream(
                 targetLanguage = targetLocale,
                 sensitiveContent = editorFormat != null && !cli,
                 requireComplete = editorFormat != null,
-                task = task,
+                task = trackedTask,
+                allowGlobalArchive = true,
             ),
             sendEvent = write,
             streamTimeout = if (cli) Duration.INFINITE else TRANSLATOR_STREAM_TIMEOUT,
             markdownSource = sourceText.takeIf { editorFormat == TuiqiaoFormat.MARKDOWN },
-            onDone = onDone,
+            inputDelivery = { latestDelivery },
+            onDone = { translated ->
+                streams?.ensureTranslationOwner(task)
+                onDone(translated)
+            },
         )
     }
 }
@@ -370,6 +400,7 @@ internal suspend fun runTranslatorStreamCollect(
     sendEvent: suspend (eventName: String, jsonData: String) -> Unit,
     streamTimeout: Duration = TRANSLATOR_STREAM_TIMEOUT,
     markdownSource: String? = null,
+    inputDelivery: () -> LongTextInputDelivery? = { null },
     onDone: suspend (String) -> Unit = {},
 ) {
     var lastText = ""
@@ -399,10 +430,11 @@ internal suspend fun runTranslatorStreamCollect(
             throw e
         } catch (_: Exception) {
         }
+        val delivery = inputDelivery()
         val done = if (markdownSource != null) {
-            JsonInstant.encodeToString(TranslatorMarkdownDoneEvent(lastText, Tuiqiao.keepsMarkup(markdownSource, lastText)))
+            JsonInstant.encodeToString(TranslatorMarkdownDoneEvent(lastText, Tuiqiao.keepsMarkup(markdownSource, lastText), delivery))
         } else {
-            JsonInstant.encodeToString(TranslatorDoneEvent(lastText))
+            JsonInstant.encodeToString(TranslatorDoneEvent(lastText, delivery))
         }
         guardedSend("done", done)
     } catch (e: TimeoutCancellationException) {

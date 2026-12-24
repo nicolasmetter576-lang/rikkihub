@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
+import { continueWorkspaceKey, WorkspaceDestination } from "~/components/workspace-send";
 import {
   Dialog,
   DialogContent,
@@ -17,11 +18,13 @@ import {
 import { Textarea } from "~/components/ui/textarea";
 import { panelSession, setPanelDraft, usePanelDraft } from "~/hooks/use-panel-draft";
 import { cn } from "~/lib/utils";
+import { cancelWaitingSend } from "~/lib/workspace-send";
 import { useChatInputStore } from "~/stores";
+import { draftWrite } from "~/stores/app-store";
 import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
 import { useAttachmentDraftLeases } from "@overlay/hooks/use-attachment-draft-leases";
 import api, { ApiError } from "~/services/api";
-import type { MessageQueueDto, QueuedMessageDto, UIMessagePart } from "~/types";
+import type { MessageQueueDto, QueuedMessageDto, UIMessagePart, WorkspaceTarget } from "~/types";
 
 type BeginEditQueueResponse = MessageQueueDto & {
   acquiredEditToken?: string | null;
@@ -312,12 +315,98 @@ function QueueEditDialog({ draftKey, conversationId, message, editToken, onClose
   );
 }
 
+export function SendWait({ conversationId, wait, disabled, onCancel }: {
+  conversationId: string;
+  wait: NonNullable<MessageQueueDto["wait"]>;
+  disabled?: boolean;
+  onCancel?: () => void;
+}) {
+  const { t } = useTranslation("page");
+  const [busy, setBusy] = React.useState(false);
+  const [failure, setFailure] = React.useState<string>();
+  const { reason, operationId, runId } = wait;
+  const cancel = async () => {
+    if (!operationId || !runId) return;
+    setBusy(true);
+    setFailure(undefined);
+    try {
+      if (!await cancelWaitingSend(conversationId, operationId, runId)) {
+        setFailure(t("input:workspace.cancel_unconfirmed"));
+      }
+    } catch (error) {
+      setFailure(t(error instanceof ApiError && error.code === 409
+        ? "input:workspace.queue_changed" : "input:workspace.cancel_unconfirmed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <div role="status" className="flex w-full flex-wrap items-center gap-1 py-1 text-xs text-muted-foreground">
+    <span className="min-w-36 flex-1">{t(`queue_panel.wait.${reason}`, { defaultValue: t("queue_panel.wait.other") })}</span>
+    {operationId && runId && <Button size="xs" variant="outline" disabled={disabled || busy}
+      onClick={onCancel ?? (() => void cancel())}>{t("input:workspace.cancel")}</Button>}
+    {failure && <span role="alert" className="w-full text-destructive">{failure}</span>}
+  </div>;
+}
+
+export function useQueueWithdrawal(
+  conversationId: string,
+  draftKey: string | undefined,
+  queue: MessageQueueDto | null,
+  disabled: boolean,
+) {
+  const { t } = useTranslation("page");
+  const handleRemove = React.useCallback(
+    async (queuedId: string, snapshot = queue?.messages.find(item => item.id === queuedId)) => {
+      if (disabled) return false;
+      try {
+        const retain = (item: QueuedMessageDto, kind: "withdrawn" | "unknown") => {
+          if (draftKey) useChatInputStore.getState().keepPrevious(draftKey, item.id, {
+            text: item.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("\n"),
+            parts: item.parts.filter(part => part.type !== "text"),
+          }, kind);
+        };
+        // A connection can close after the phone has already removed the item.
+        if (snapshot) retain(snapshot, "unknown");
+        if (snapshot?.runId && draftKey && !await draftWrite("previous:" + queuedId)) {
+          toast.error(t("companion.storageFailed"));
+          return false;
+        }
+        if (snapshot?.operationId && snapshot.runId && queue?.wait?.operationId === snapshot.operationId &&
+            queue.wait.runId === snapshot.runId) {
+          if (!await cancelWaitingSend(conversationId, snapshot.operationId, snapshot.runId)) {
+            toast.error(t("input:workspace.cancel_unconfirmed"));
+            return false;
+          }
+          retain(snapshot, "withdrawn");
+          return true;
+        }
+        const withdrawn = await api.delete<QueuedMessageDto>(`conversations/${conversationId}/queue/${queuedId}`,
+          draftKey ? {searchParams: {recover: true, ...(snapshot?.runId && { expectedRunId: snapshot.runId })}, retry: 0} : undefined);
+        if (withdrawn.id === queuedId && draftKey &&
+            (!snapshot || useChatInputStore.getState().drafts["previous:" + queuedId])) retain(withdrawn, "withdrawn");
+        return withdrawn.id === queuedId || !draftKey;
+      } catch (removeError) {
+        toast.error(
+          removeError instanceof ApiError && removeError.code === 409
+            ? t(removeError.errorCode === "WORKSPACE_CWD_CHANGED" ? "input:workspace.cwd_changed" : "input:workspace.queue_changed")
+            : t("input:workspace.cancel_unconfirmed"),
+        );
+        return false;
+      }
+    },
+    [conversationId, draftKey, queue, disabled, t],
+  );
+  return handleRemove;
+}
+
 export interface ConversationQueuePanelProps {
   conversationId: string;
   draftKey?: string;
   queue: MessageQueueDto | null;
   queueSize: number;
   queuePaused: boolean;
+  target?: WorkspaceTarget;
+  onContinue?: (message: QueuedMessageDto) => Promise<void>;
   disabled?: boolean;
   className?: string;
 }
@@ -328,11 +417,13 @@ export function ConversationQueuePanel({
   queue,
   queueSize,
   queuePaused,
+  target,
+  onContinue,
   disabled = false,
   className,
 }: ConversationQueuePanelProps) {
   const { t } = useTranslation("page");
-  const [expanded, setExpanded] = React.useState(false);
+  const [open, setOpen] = React.useState<boolean>();
   const [editingSession, setEditingSession] = React.useState<{
     message: QueuedMessageDto;
     editToken: string | null;
@@ -367,6 +458,11 @@ export function ConversationQueuePanel({
   );
 
   const messages = queue?.messages ?? [];
+  const held = messages.filter(item => item.holdReason && item.runId);
+  const wait = queue?.wait;
+  const waiting = wait?.operationId && wait.runId
+    ? messages.find(item => item.operationId === wait.operationId && item.runId === wait.runId) : undefined;
+  const expanded = open ?? (held.length > 0 || !!waiting);
   const displayCount = queue ? queue.messages.length : queueSize;
   const paused = queue?.paused ?? queuePaused;
 
@@ -393,34 +489,16 @@ export function ConversationQueuePanel({
     });
   }, [conversationId, pendingLocks, queue]);
 
-  const handleRemove = React.useCallback(
-    async (queuedId: string) => {
-      if (disabled || pendingAction) return;
-      setPendingAction(`remove:${queuedId}`);
-      try {
-        const snapshot = queue?.messages.find(item => item.id === queuedId);
-        const retain = (item: QueuedMessageDto, kind: "withdrawn" | "unknown") => {
-          if (draftKey) useChatInputStore.getState().keepPrevious(draftKey, item.id, {
-            text: item.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("\n"),
-            parts: item.parts.filter(part => part.type !== "text"),
-          }, kind);
-        };
-        // A connection can close after the phone has already removed the item.
-        if (snapshot) retain(snapshot, "unknown");
-        const withdrawn = await api.delete<QueuedMessageDto>(`conversations/${conversationId}/queue/${queuedId}`,
-          draftKey ? {searchParams: {recover: true}, retry: 0} : undefined);
-        if (withdrawn.id === queuedId && draftKey &&
-            (!snapshot || useChatInputStore.getState().drafts["previous:" + queuedId])) retain(withdrawn, "withdrawn");
-      } catch (removeError) {
-        toast.error(
-          removeError instanceof Error ? removeError.message : t("queue_panel.update_failed"),
-        );
-      } finally {
-        setPendingAction(null);
-      }
-    },
-    [conversationId, draftKey, queue, disabled, pendingAction, t],
-  );
+  const withdraw = useQueueWithdrawal(conversationId, draftKey, queue, disabled);
+  const remove = async (queuedId: string) => {
+    if (pendingAction) return;
+    setPendingAction(`remove:${queuedId}`);
+    try {
+      await withdraw(queuedId);
+    } finally {
+      setPendingAction(null);
+    }
+  };
 
   const handleBeginEdit = React.useCallback(
     async (queuedId: string) => {
@@ -604,6 +682,7 @@ export function ConversationQueuePanel({
             {paused
               ? t("queue_panel.paused_count", { count: displayCount })
               : t("queue_panel.pending_count", { count: displayCount })}
+            {!expanded && !!held.length && ` · ${t("input:workspace.held_count", { count: held.length })}`}
           </span>
           {paused ? (
             <Button
@@ -625,12 +704,14 @@ export function ConversationQueuePanel({
             className="size-6"
             aria-label={expanded ? t("queue_panel.collapse") : t("queue_panel.expand")}
             title={expanded ? t("queue_panel.collapse") : t("queue_panel.expand")}
-            onClick={() => setExpanded((value) => !value)}
+            onClick={() => setOpen(!expanded)}
           >
             {expanded ? <ChevronDown className="size-3.5" /> : <ChevronUp className="size-3.5" />}
           </Button>
         </div>
 
+        {!expanded && waiting && wait && <SendWait conversationId={conversationId} wait={wait}
+          disabled={disabled || !!pendingAction || waiting.isEditing} onCancel={() => void remove(waiting.id)} />}
         {unconfirmedReleases.length > 0 ? (
           <div className="mt-1.5 space-y-1.5 border-t border-border/50 pt-1.5">
             {unconfirmedReleases.map(({ index, record }) => (
@@ -693,9 +774,10 @@ export function ConversationQueuePanel({
         {expanded ? (
           <ul className="max-h-44 divide-y divide-border/50 overflow-y-auto">
             {messages.map((queuedMessage, index) => (
-              <li key={queuedMessage.id} className="flex items-center gap-1 py-1.5">
+              <li key={queuedMessage.id} className="flex flex-wrap items-center gap-1 py-1.5">
                 <span className="min-w-0 flex-1 truncate text-xs">
                   {index + 1}.{" "}
+                  {!queuedMessage.answer && <span className="font-medium">{t("input:workspace.send_only")} · </span>}
                   {getQueuedMessagePreview(queuedMessage, t) || t("queue_panel.empty_message")}
                   {queuedMessage.isEditing ? (
                     <span className="ml-1 text-muted-foreground">{t("queue_panel.editing")}</span>
@@ -713,6 +795,41 @@ export function ConversationQueuePanel({
                 >
                   <Pencil className="size-3" />
                 </Button>
+                {queuedMessage === waiting && wait ? (
+                  <SendWait conversationId={conversationId} wait={wait} disabled={disabled || !!pendingAction || queuedMessage.isEditing}
+                    onCancel={() => void remove(queuedMessage.id)} />
+                ) : queuedMessage.holdReason && queuedMessage.runId ? (
+                  <div className="flex w-full flex-wrap items-center gap-1.5 text-xs">
+                    {queuedMessage.holdReason === "WAITING_SOURCE" ? (
+                      <span className="min-w-36 flex-1">{t("input:workspace.history.WAITING_SOURCE")}</span>
+                    ) : (
+                      <>
+                        {target && <div className="min-w-36 flex-1">
+                          <WorkspaceDestination before={queuedMessage.workspace ?? null} target={target} />
+                        </div>}
+                        <Button size="sm" variant="outline"
+                          disabled={disabled || !onContinue || !target || !!pendingAction || queuedMessage.isEditing}
+                          onClick={async () => {
+                            setPendingAction("continue:" + queuedMessage.id);
+                            try {
+                              await onContinue!(queuedMessage);
+                            } catch (error) {
+                              toast.error(error instanceof Error ? error.message : t("queue_panel.update_failed"));
+                            } finally {
+                              setPendingAction(null);
+                            }
+                          }}>
+                          {t(!queuedMessage.answer ? "input:workspace.keep_material"
+                            : queuedMessage.holdReason === "HISTORY_CHOICE" ? "input:workspace.reconnect"
+                            : continueWorkspaceKey(queuedMessage.workspace, target))}
+                        </Button>
+                      </>
+                    )}
+                    <Button type="button" size="sm" variant="outline"
+                      disabled={disabled || !!pendingAction || queuedMessage.isEditing}
+                      onClick={() => void remove(queuedMessage.id)}>{t("input:workspace.cancel")}</Button>
+                  </div>
+                ) : (
                 <Button
                   type="button"
                   size="icon-xs"
@@ -721,10 +838,11 @@ export function ConversationQueuePanel({
                   aria-label={t("queue_panel.remove")}
                   title={t("queue_panel.remove")}
                   disabled={disabled || pendingAction !== null || queuedMessage.isEditing}
-                  onClick={() => void handleRemove(queuedMessage.id)}
+                  onClick={() => void remove(queuedMessage.id)}
                 >
                   <X className="size-3.5" />
                 </Button>
+                )}
               </li>
             ))}
             {messages.length === 0 ? (

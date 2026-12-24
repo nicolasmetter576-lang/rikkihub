@@ -51,6 +51,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.ai.AssistantCardConfigDialog
@@ -86,7 +87,8 @@ fun AssistantBasicPage(id: String) {
             parametersOf(id)
         }
     )
-    val assistant by vm.assistant.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val assistant = settings.getAssistantById(Uuid.parse(id)) ?: return
     val providers by vm.providers.collectAsStateWithLifecycle()
     val tags by vm.tags.collectAsStateWithLifecycle()
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
@@ -110,7 +112,8 @@ fun AssistantBasicPage(id: String) {
             providers = providers,
             tags = tags,
             workspaces = workspaces,
-            onUpdate = { vm.update(it) },
+            onUpdate = { vm.update(it, assistant) },
+            bindingId = settings.workspaceBinding(assistant.id),
             vm = vm
         )
     }
@@ -124,7 +127,8 @@ internal fun AssistantBasicContent(
     tags: List<DataTag>,
     workspaces: List<WorkspaceEntity>,
     onUpdate: (Assistant) -> Unit,
-    vm: AssistantDetailVM
+    vm: AssistantDetailVM,
+    bindingId: String,
 ) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val activeId = assistant.chatModelId ?: settings.chatModelId
@@ -237,9 +241,7 @@ internal fun AssistantBasicContent(
                     options = listOf<WorkspaceEntity?>(null) + workspaces,
                     selectedOption = selectedWorkspace,
                     onOptionSelected = { workspace ->
-                        onUpdate(
-                            assistant.withWorkspace(workspace?.id?.let { Uuid.parse(it) })
-                        )
+                        vm.changeWorkspace(assistant, bindingId, workspace?.id?.let(Uuid::parse))
                     },
                     modifier = Modifier.fillMaxWidth(),
                     optionToString = { workspace ->

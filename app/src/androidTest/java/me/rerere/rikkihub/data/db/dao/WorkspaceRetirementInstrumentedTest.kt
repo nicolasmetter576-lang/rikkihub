@@ -122,7 +122,7 @@ class WorkspaceRetirementInstrumentedTest {
                 assertEquals(true, rows.getValue("free").toolApprovalOverrides()["bash"])
                 assertFalse(rows.getValue("conflict").isToolEnabled("workspace_shell"))
                 val db = room.openHelper.writableDatabase
-                assertEquals(61, db.version)
+                assertEquals(AppDatabase.VERSION, db.version)
                 db.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
                 val checks = listOf(
                     "workspace_device_mounts WHERE workspace_id='dsh' AND id='mount' AND source_relative_path='folder/docs'",
@@ -166,7 +166,7 @@ class WorkspaceRetirementInstrumentedTest {
         assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
         RandomAccessFile(database, "r").use { file ->
             file.seek(60)
-            assertEquals("The committed SQLite header must already be upgraded", 61, file.readInt())
+            assertEquals("The committed SQLite header must already be upgraded", AppDatabase.VERSION, file.readInt())
         }
         assertFalse(BackupManager.applyPendingRestore(context, JsonInstant))
         verifyTwice()

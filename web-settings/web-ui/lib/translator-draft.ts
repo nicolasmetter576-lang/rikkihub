@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { onWebAuthRequired, WEB_LOGOUT_EVENT, WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 import type { ModelChoice } from "@overlay/types/settings";
 import { createId } from "./id";
-import type { LongProgress } from "./translator";
+import type { LongInputDelivery, LongProgress } from "./translator";
 
 const DRAFT_KEY = "rikkihub:translator-draft";
 const LOGIN_KEY = "rikkihub:translator-login";
@@ -15,6 +15,7 @@ export type TranslationResult = {
   text: string;
   partial: boolean;
   previous?: boolean;
+  inputDelivery?: LongInputDelivery | null;
 };
 
 export type TranslationDraft = {

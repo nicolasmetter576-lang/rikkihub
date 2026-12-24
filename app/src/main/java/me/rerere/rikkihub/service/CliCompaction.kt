@@ -17,24 +17,24 @@ internal fun List<MessageNode>.withoutLocalCommands(): List<MessageNode> =
 
 internal fun Conversation.cliHistoryMessages(): List<UIMessage> =
     when {
-        cliSession?.agentId != CliAgent.AGY -> currentMessages
+        cliSession?.agentId != CliAgent.AGY -> currentMessages.filterNot { it.isCancelledUnsent }
         else -> copy(messageNodes = messageNodes.withoutLocalCommands()).activeHistory()
     }
 
 /** The last complete exchange stays verbatim. Local terminal cards do not count as an agy turn. */
 internal fun Conversation.cliSummaryRange(): List<MessageNode> {
-    val first = messageNodes.indexOfLast { it.currentMessage.activeCheckpoint } + 1
+    val history = summaryNodes()
+    val first = history.indexOfLast { it.currentMessage.activeCheckpoint } + 1
     var start = -1
     var lastComplete = -1
     var priorComplete = -1
-    for (i in first until messageNodes.size) {
-        val message = messageNodes[i].currentMessage
+    for (i in first until history.size) {
+        val message = history[i].currentMessage
+        if (message.isContextCheckpoint || message.isSynthetic || message.isCancelledUnsent) continue
         when (message.role) {
             MessageRole.USER -> if (start < 0) start = i
             MessageRole.ASSISTANT -> {
-                if (message.parts.isNotEmpty() && message.parts.all(AcpParts::isLocalCommand)) {
-                    if (start == i - 1) start = -1
-                } else if (start >= 0 && message.hasCompleteAgyReply()) {
+                if (start >= 0 && message.stopped == null && message.hasCompleteAgyReply()) {
                     priorComplete = lastComplete
                     lastComplete = start
                     start = -1
@@ -47,9 +47,9 @@ internal fun Conversation.cliSummaryRange(): List<MessageNode> {
     val end = when {
         priorComplete >= 0 -> lastComplete
         start >= 0 -> start
-        else -> messageNodes.size
+        else -> history.size
     }
-    return messageNodes.subList(first, end)
+    return history.subList(first, end)
 }
 
 internal fun ConversationCliSession.withLiveChoices(runtime: AcpRuntimeInfo?): ConversationCliSession {
@@ -73,12 +73,14 @@ internal data class CliCompaction(
     val followUpId: kotlin.uuid.Uuid?,
     val projected: Conversation = original,
 ) {
-    val previous = projected.messageNodes.lastOrNull { it.currentMessage.activeCheckpoint }
+    private val policy = ContextJournal.policy(original.id)
+    val previous = projected.summaryNodes().lastOrNull { it.currentMessage.activeCheckpoint }
     val priorSummary = previous?.currentMessage?.takeUnless { it.isClearContextCheckpoint }?.toText()
     val input = projected.copy(cliSession = target.cli)
 
     fun matches(current: Conversation): Boolean =
         current.id == original.id && current.revision == original.revision && current.generation == original.generation &&
+            current.replyEpoch == original.replyEpoch && ContextJournal.policy(current.id) == policy &&
             current.assistantId == original.assistantId && current.cliSession == original.cliSession &&
             current.workspaceCwd == original.workspaceCwd && current.workspaceCwdScoped == original.workspaceCwdScoped &&
             current.messageNodes.size == original.messageNodes.size &&
@@ -86,6 +88,9 @@ internal data class CliCompaction(
                 val old = original.messageNodes[index]
                 val now = current.messageNodes[index]
                 old.id == now.id && old.selectIndex == now.selectIndex &&
-                    old.currentMessage.id == now.currentMessage.id && old.currentMessage.parts == now.currentMessage.parts
+                    old.currentMessage.id == now.currentMessage.id && old.currentMessage.parts == now.currentMessage.parts &&
+                    old.currentMessage.stopped == now.currentMessage.stopped &&
+                    old.currentMessage.cliHistoryStatus == now.currentMessage.cliHistoryStatus &&
+                    old.currentMessage.checkpointMeta == now.currentMessage.checkpointMeta
             }
 }

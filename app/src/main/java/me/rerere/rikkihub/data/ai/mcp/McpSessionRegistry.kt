@@ -17,6 +17,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.McpException
 import io.modelcontextprotocol.kotlin.sdk.types.RPCError
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,7 +40,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import me.rerere.rikkihub.data.ai.tools.isParallel
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.service.WorkCoordinator
+import me.rerere.rikkihub.service.WorkRun
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.seconds
@@ -112,6 +118,7 @@ internal class McpSessionRegistry(
 ) {
     private val sessions = ConcurrentHashMap<Uuid, McpSession>()
     private val activeToolCalls = AtomicInteger(0)
+    private val writers = mutableMapOf<String, LinkedHashSet<CompletableDeferred<Unit>>>()
     private val suspendScheduleLock = Any()
 
     @Volatile
@@ -263,6 +270,34 @@ internal class McpSessionRegistry(
         }
     }
 
+    /** MCP has no general write-path contract. Use the actual endpoint across aliases and reconnects. */
+    private suspend fun exclusiveCall(config: McpServerConfig, send: suspend () -> CallToolResult): CallToolResult {
+        val endpoint = McpOAuthDiscoveryClient.canonicalResource(config.serverUrl).ifBlank { config.id.toString() }
+        val key = CliPrompts.hash(endpoint)
+        val ticket = CompletableDeferred<Unit>()
+        val first = synchronized(writers) {
+            val queue = writers.getOrPut(key) { linkedSetOf() }
+            queue.add(ticket)
+            queue.first() === ticket
+        }
+        try {
+            if (!first) {
+                val slot = currentCoroutineContext()[WorkCoordinator.Slot]
+                if (slot == null) ticket.await() else slot.awaitDecision("write") { ticket.await() }
+            }
+            return send()
+        } finally {
+            val next = synchronized(writers) {
+                val queue = writers.getValue(key)
+                val head = queue.first() === ticket
+                queue.remove(ticket)
+                if (queue.isEmpty()) writers.remove(key)
+                if (head) queue.firstOrNull() else null
+            }
+            next?.complete(Unit)
+        }
+    }
+
     suspend fun callTool(
         serverId: Uuid,
         toolName: String,
@@ -283,38 +318,52 @@ internal class McpSessionRegistry(
             val sdkClient = session.client
                 ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
             val config = session.connectedConfig ?: session.config
-            val issued = authorization ?: settingsStore.settingsFlow.value.mcpAuthorization(serverId, assistantId)
+            val snapshot = settingsStore.settingsFlow.value
+            val issued = authorization ?: snapshot.mcpAuthorization(serverId, assistantId)
+            val tool = snapshot.mcpServers.singleOrNull { it.id == serverId }?.commonOptions?.tools?.firstOrNull { it.name == toolName }
             fun authorized(): Boolean {
                 val settings = settingsStore.settingsFlow.value
                 val server = settings.mcpServers.singleOrNull { it.id == serverId } ?: return false
-                return server.commonOptions.enable && settings.mcpAuthorization(serverId, assistantId) == issued &&
+                return server.commonOptions.enable && tool?.enable != false &&
+                    server.commonOptions.tools.firstOrNull { it.name == toolName } == tool &&
+                    settings.mcpAuthorization(serverId, assistantId) == issued &&
                     hasSameConnectionParameters(server, config) && sessions[serverId] === session && session.client === sdkClient
             }
             if (!authorized()) throw McpClientUnavailableException(MCP_STALE_GRANT)
-            Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
-            return try {
-                sdkClient.callTool(
-                    request = CallToolRequest(
-                        params = CallToolRequestParams(name = toolName, arguments = args),
-                    ),
-                    options = RequestOptions(timeout = 120.seconds),
-                ).also {
+            val context = currentCoroutineContext()
+            val work = context[WorkRun]
+            suspend fun send(): CallToolResult {
+                if (work?.approvalCurrent() == false) throw McpClientUnavailableException(MCP_STALE_GRANT)
+                currentCoroutineContext().ensureActive()
+                if (!authorized()) throw McpClientUnavailableException(MCP_STALE_GRANT)
+                Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
+                return try {
+                    sdkClient.callTool(
+                        request = CallToolRequest(
+                            params = CallToolRequestParams(name = toolName, arguments = args),
+                        ),
+                        options = RequestOptions(timeout = 120.seconds),
+                    ).also {
+                        if (!authorized()) throw McpClientUnavailableException(MCP_REVOKED_RESULT)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     if (!authorized()) throw McpClientUnavailableException(MCP_REVOKED_RESULT)
+                    if (e is java.net.SocketTimeoutException || e is McpException &&
+                        e.code in setOf(RPCError.ErrorCode.REQUEST_TIMEOUT, RPCError.ErrorCode.CONNECTION_CLOSED)
+                    ) {
+                        throw McpClientUnavailableException("MCP transport ended without a receipt. Outcome unknown. Verify before retrying.")
+                    }
+                    if (oauthCoordinator.needsAuthorization(config, e)) {
+                        statusStore.update(config.id, McpStatus.NeedsAuthorization)
+                    }
+                    throw e
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!authorized()) throw McpClientUnavailableException(MCP_REVOKED_RESULT)
-                if (e is java.net.SocketTimeoutException || e is McpException &&
-                    e.code in setOf(RPCError.ErrorCode.REQUEST_TIMEOUT, RPCError.ErrorCode.CONNECTION_CLOSED)
-                ) {
-                    throw McpClientUnavailableException("MCP transport ended without a receipt. Outcome unknown. Verify before retrying.")
-                }
-                if (oauthCoordinator.needsAuthorization(config, e)) {
-                    statusStore.update(config.id, McpStatus.NeedsAuthorization)
-                }
-                throw e
             }
+            suspend fun dispatch() = if (tool?.isParallel == true) send() else exclusiveCall(config, ::send)
+            val slot = context[WorkCoordinator.Slot]
+            return if (slot == null || work?.slot === slot) dispatch() else slot.branch { dispatch() }
         } finally {
             if (activeToolCalls.decrementAndGet() == 0 && !inForeground) {
                 synchronized(suspendScheduleLock) {

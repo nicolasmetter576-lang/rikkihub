@@ -61,6 +61,7 @@ import me.rerere.rikkihub.ui.components.richtext.HighlightCodeBlock
 import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.ui.pages.extensions.workspace.specialistCapabilitiesText
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.JsonInstantPretty
@@ -718,7 +719,7 @@ private fun SubagentReadableText(text: String, markdown: Boolean = false) {
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
-                Text(text = displayed, style = MaterialTheme.typography.bodySmall)
+                Text(text = rememberLongLineText(displayed), style = MaterialTheme.typography.bodySmall)
             }
         }
         if (text.length > SUBAGENT_TEXT_DISPLAY_LIMIT) {

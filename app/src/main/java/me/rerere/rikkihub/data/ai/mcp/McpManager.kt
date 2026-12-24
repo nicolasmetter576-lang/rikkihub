@@ -38,6 +38,7 @@ import me.rerere.rikkihub.data.files.saveUploadFromBytes
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -53,6 +54,16 @@ data class LiveMcpToolPolicy(
     val needsApproval: Boolean,
     val authorization: String,
 )
+
+internal fun Settings.mcpRecipient(serverId: Uuid, name: String): String {
+    val address = mcpServers.firstOrNull { it.id == serverId }?.serverUrl?.toHttpUrlOrNull()
+    val host = address?.let { "${it.host}:${it.port}" }
+    val id = serverId.toString()
+    val prefix = generateSequence(8) { it + 4 }.first { length ->
+        mcpServers.none { it.id != serverId && it.id.toString().take(length) == id.take(length) }
+    }
+    return listOfNotNull(name, host, "#${id.take(prefix)}").joinToString(" · ")
+}
 
 internal fun LiveMcpToolPolicy.workAction(assistant: Uuid) = WorkLedger.ExternalAction(
     assistant, serverId, tool.name, CliPrompts.hash(authorization + "\u0000" + JsonInstant.encodeToString(tool)),

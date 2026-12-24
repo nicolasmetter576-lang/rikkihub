@@ -56,6 +56,7 @@ data class AgyGuardEvalContext(
     val nativeDispatchAllowed: (() -> Boolean)? = null,
     val namedSubagentsOnly: Boolean = false,
     val freehand: Boolean = false,
+    val fileOnly: Boolean = false,
 )
 
 /**
@@ -69,6 +70,9 @@ data class AgyGuardEvalContext(
 object AgyGuardEvaluator {
     internal const val MAX_LOCK_PREVIEW_BYTES = 16L * 1024 * 1024
     internal const val AGY_PROFILE_GUEST_DIR = "/.rikkihub-agy"
+    internal const val HOOK_EXCHANGE = "/run/rikkihub/agy-hook"
+    private const val RESULTS_DIR = "/run/rikkihub/results"
+    private val commandResult = Regex("""$RESULTS_DIR/result-[A-Za-z0-9-]+\.txt(?=$|[\s'"|;&<>()])""")
 
     private val WRITE_ONLY_TOOLS = setOf("write_file", "write_to_file")
     private val EDIT_ONLY_TOOLS = setOf("edit_file", "replace_file_content", "multi_replace_file_content")
@@ -186,6 +190,36 @@ object AgyGuardEvaluator {
             }
         }
 
+        if (nameLower in READ_TOOLS || nameLower in SEARCH_OR_LIST_TOOLS || nameLower in WRITE_TOOLS) {
+            val path = argPath(args) ?: argString(args, "DirectoryPath", "SearchDirectory", "SearchPath",
+                "directoryPath", "searchDirectory", "searchPath")
+            if (path != null) {
+                val target = normalizeGuestPath(path, effectiveCwd)
+                if (isGuestSubpath(target, HOOK_EXCHANGE) || isGuestSubpath(target, RESULTS_DIR)) {
+                    return deny("不能访问本机工具的私有目录。")
+                }
+                if (target.startsWith("$AGY_PROFILE_GUEST_DIR/result-")) {
+                    return if (nameLower == "read_file" && !ctx.freehand && !ctx.fileOnly &&
+                        path == target && path in ctx.readablePaths && (ctx.usesSharedWorkspace || "read_file" in ctx.allowedBuiltinTools)
+                    ) allowJson() else deny("当前会话没有可用的输出副本。")
+                }
+            }
+        }
+        if (nameLower == "run_command") {
+            val command = argString(args, "CommandLine", "commandLine", "command", "Command").orEmpty()
+            val cwd = argString(args, "Cwd", "cwd", "WorkingDirectory") ?: effectiveCwd
+            val location = normalizeGuestPath(cwd, effectiveCwd)
+            if (HOOK_EXCHANGE in command || isGuestSubpath(location, HOOK_EXCHANGE) || isGuestSubpath(location, RESULTS_DIR)) {
+                return deny("不能通过命令访问本机审批回调目录。")
+            }
+            if (RESULTS_DIR in command && (!ctx.freehand || resultPath(args) !in ctx.readablePaths)) {
+                return deny("当前命令没有可用的输出副本。")
+            }
+        }
+        if (ctx.fileOnly && (nameLower in READ_TOOLS || nameLower in SEARCH_OR_LIST_TOOLS ||
+                nameLower == "run_command" || nameLower in WRITE_TOOLS && nameLower !in setOf("write_file", "edit_file"))
+        ) return deny("当前环境无法核实此工具的执行许可。", toolName)
+
         if (ctx.freehand) {
             val issued = ctx.config.enabled && !ctx.usesSharedWorkspace && eventName == "PreToolUse"
             if (issued && nameLower in MCP_CALL_TOOLS && isAuthorizedRikkihubMcpCall(args, ctx)) return allowJson()
@@ -206,10 +240,6 @@ object AgyGuardEvaluator {
                 }
             }
         }
-
-        if (nameLower == "read_file" && argPath(args) in ctx.readablePaths &&
-            argPath(args)?.startsWith("$AGY_PROFILE_GUEST_DIR/result-") == true
-        ) return allowJson()
 
         // A shared main chat can opt into the three non-filesystem built-ins. Background sessions
         // have their own server name and may only use their authorized bridge and readable paths.
@@ -263,7 +293,7 @@ object AgyGuardEvaluator {
         if (required != null && required !in ctx.allowedBuiltinTools) {
             return deny("当前角色没有启用工具 `$toolName`。", toolName)
         }
-        if (!ctx.config.enabled) return allowJson()
+        if (!ctx.config.enabled && !ctx.fileOnly) return allowJson()
         if (ctx.config.customAllowedTools.none { it.trim().equals(nameLower, ignoreCase = true) }) {
             checkToolAllowed(nameLower, toolName, ctx)?.let { return deny(it, toolName) }
         }
@@ -497,7 +527,7 @@ object AgyGuardEvaluator {
         val normCmd = cmd.replace('\\', '/')
 
         // Unconditional protection of runtime.env / agy-profiles.
-        if (normCmd.contains(AGY_PROFILE_GUEST_DIR) || normCmd.contains("agy-profiles/")) {
+        if (normCmd.contains(AGY_PROFILE_GUEST_DIR) || normCmd.contains("agy-profiles/") || normCmd.contains(HOOK_EXCHANGE)) {
             return "守卫禁止通过终端命令访问 RikkiHub 内部运行时目录（$AGY_PROFILE_GUEST_DIR）。"
         }
 
@@ -560,7 +590,11 @@ object AgyGuardEvaluator {
      * Follows `edit_file` semantics strictly: all `Edits` targets are located against the original text,
      * every occurrence of a target is replaced, and any empty target or overlapping span fails closed on locked files.
      */
-    internal fun simulateEditFile(currentText: String, args: JsonObject): EditSimulation {
+    internal fun simulateEditFile(
+        currentText: String,
+        args: JsonObject,
+        onMatch: ((Int, Int) -> Unit)? = null,
+    ): EditSimulation {
         val editsArray = (args["Edits"] ?: args["edits"] ?: args["ReplacementChunks"]) as? JsonArray
         val pairs: List<Pair<String, String>> = if (editsArray != null) {
             if (editsArray.isEmpty()) return EditSimulation.Ambiguous("Edits array is empty")
@@ -611,6 +645,7 @@ object AgyGuardEvaluator {
         val out = StringBuilder(currentText.length)
         var cursor = 0
         for (span in spans) {
+            onMatch?.invoke(span.start, span.end)
             out.append(currentText, cursor, span.start)
             out.append(span.replacement)
             cursor = span.end
@@ -829,7 +864,8 @@ object AgyGuardEvaluator {
 
     private fun isProtectedRuntimePath(path: String): Boolean {
         val norm = path.replace('\\', '/')
-        return isGuestSubpath(norm, AGY_PROFILE_GUEST_DIR) ||
+        return isGuestSubpath(norm, HOOK_EXCHANGE) || isGuestSubpath(norm, RESULTS_DIR) ||
+            isGuestSubpath(norm, AGY_PROFILE_GUEST_DIR) ||
             norm.contains("$AGY_PROFILE_GUEST_DIR/") ||
             norm.contains("/agy-profiles/") ||
             norm.endsWith("/agy-profiles")
@@ -902,6 +938,12 @@ object AgyGuardEvaluator {
 
     internal fun argPath(args: JsonObject): String? =
         argString(args, "Path", "TargetFile", "AbsolutePath", "path", "file_path", "targetFile", "absolutePath")
+
+    internal fun resultPath(args: JsonObject): String? {
+        val command = argString(args, "CommandLine", "commandLine", "command", "Command") ?: return null
+        if (RESULTS_DIR !in command || RESULTS_DIR in commandResult.replace(command, "")) return null
+        return commandResult.findAll(command).map { it.value }.distinct().singleOrNull()
+    }
 
     private fun argString(args: JsonObject, vararg keys: String): String? {
         for (key in keys) {

@@ -10,12 +10,19 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.cli.AgyDispatch
+import me.rerere.rikkihub.data.cli.AgyProviderAttempt
+import me.rerere.rikkihub.data.cli.AntigravityCliInput
 import me.rerere.rikkihub.data.cli.CliSourceException
 import me.rerere.rikkihub.data.cli.CliInputTooLargeException
 import me.rerere.rikkihub.data.cli.AntigravityCliProvider
+import me.rerere.rikkihub.data.cli.cliRequestModel
+import me.rerere.rikkihub.data.cli.obj
+import me.rerere.rikkihub.data.cli.withAgyFacts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +42,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -74,7 +82,9 @@ import me.rerere.ai.provider.stream.ToolStreamProtocolException
 import me.rerere.ai.util.CredentialSwitchObserver
 import me.rerere.ai.util.isContextLengthError
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
+import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextRun
+import me.rerere.rikkihub.service.ReplyAttempt
 import me.rerere.rikkihub.service.inspectionText
 import me.rerere.rikkihub.service.prepareChunkingInputs
 import me.rerere.ai.ui.ModelSnapshot
@@ -99,8 +109,15 @@ import me.rerere.rikkihub.data.ai.transformers.transforms
 import me.rerere.rikkihub.data.ai.transformers.visualTransforms
 import me.rerere.rikkihub.data.ai.transformers.transformThinkTags
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.TOOL_REVIEW
+import me.rerere.rikkihub.data.ai.tools.ToolReview
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
+import me.rerere.rikkihub.data.ai.tools.matchesApprovalTarget
+import me.rerere.rikkihub.data.ai.tools.refreshedReview
+import me.rerere.rikkihub.data.ai.tools.review
 import me.rerere.rikkihub.data.ai.tools.subagentString
+import me.rerere.rikkihub.service.ToolChanges
+import me.rerere.rikkihub.service.withToolResult
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeScriptReach
 import me.rerere.rikkihub.data.mutation.MutationDomain
 import me.rerere.rikkihub.data.mutation.MutationRuntime
@@ -409,6 +426,8 @@ internal data class GenerationStepOutcome(
      */
     val toolSnapshot: ChatToolSnapshot? = null,
     val conversationTitle: String? = null,
+    val agyDelivery: WorkLedger.AgyDelivery? = null,
+    val agyHistoryOnlyClipped: Boolean = false,
 )
 
 /**
@@ -421,6 +440,7 @@ private data class ProviderAttemptRequest(
     val internalMessages: List<UIMessage>,
     val params: TextGenerationParams,
     val projectDelivery: ProjectDelivery? = null,
+    val origins: AntigravityCliInput.Origins? = null,
 ) {
     fun checkProjectScope() {
         if (snapshot.projectAccess?.current() == false || projectDelivery?.current() == false) {
@@ -474,6 +494,29 @@ class GenerationLoop(
     private val json: Json,
     private val usageRecorder: UsageRecorder? = null,
 ) {
+    // The collector may already be cancelled when an in-flight tool returns.
+    internal class CompletedTools {
+        private val completed = mutableMapOf<Pair<Uuid, Int>, UIMessagePart.Tool>()
+
+        @Synchronized
+        fun record(messageId: Uuid, index: Int, tool: UIMessagePart.Tool) {
+            if (tool.finishedAt != null && tool.isExecuted) completed[messageId to index] = tool
+        }
+
+        @Synchronized
+        fun merge(frozen: UIMessage): UIMessage {
+            if (completed.isEmpty()) return frozen
+            return frozen.copy(parts = frozen.parts.mapIndexed { index, part ->
+                if (part !is UIMessagePart.Tool || part.isExecuted || part.isPending) return@mapIndexed part
+                val result = completed[frozen.id to index] ?: return@mapIndexed part
+                if (part.toolCallId != result.toolCallId || part.toolName != result.toolName ||
+                    part.input != result.input || part.approvalState != result.approvalState ||
+                    part.startedAt != null && part.startedAt != result.startedAt
+                ) part else result.mergeToolResult(part.metadata)
+            })
+        }
+    }
+
     // Attach only at dispatch. The observer used for cache replays must retain untagged params.
     private suspend fun providerFor(provider: ProviderSetting, tag: UsageTag): Provider<ProviderSetting> {
         val impl = usageRecorder.wrapOrSelf(providerManager.getProviderByType(provider), tag)
@@ -676,6 +719,11 @@ class GenerationLoop(
         /** 可选同步检查点持久化回调：工具在关键状态转换（如 Codemode 启动前）写库，失败必须直接上抛。 */
         persistToolCheckpoint: (suspend (List<UIMessage>) -> Unit)? = null,
         cliChat: CliChatOptions? = null,
+        toolChanges: ToolChanges? = null,
+        agyDispatch: AgyDispatch? = null,
+        // 协作请求的会话号是派生的。缺少归属的后台请求不能借用该号取得记录权限。
+        archiveConversationId: Uuid? = if (usageTag == null) conversationId else usageTag.conversationId,
+        completedTools: CompletedTools? = null,
         refineLocal: (suspend (UIMessage, Int, suspend () -> Unit) -> UIMessage)? = null,
     ): Flow<GenerationChunk> = channelFlowDeliveringFailure {
         // channelFlow 而非 flow{}：工具执行经 gate 会切到带 WorkspaceOpElement 的
@@ -683,6 +731,7 @@ class GenerationLoop(
         // 等值检查会抛 invariant violation；channelFlow 的 send 只走通道，跨上下文
         // 调用合法。send 挂起交付，生产仍单线程顺序，不改变 emit 语义与顺序。
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
+        val requestModel = if (provider is ProviderSetting.AntigravityCli) model.cliRequestModel() else model
         val providerImpl = providerFor(
             provider,
             usageTag ?: UsageTag(UsageSource.CHAT, assistantId = assistant.id, conversationId = conversationId),
@@ -697,6 +746,9 @@ class GenerationLoop(
             }
         }
         val contextRun = currentCoroutineContext()[ContextRun]?.takeUnless { usageTag?.source == UsageSource.MEMORY }
+        val archiveEpoch = if (provider is ProviderSetting.AntigravityCli) {
+            archiveConversationId?.let(ContextJournal::archiveEpoch)
+        } else null
         // Once per collected run (not per tool step, retry, or snapshot rebuild).
         // A real conversation keeps its original identity/priority; standalone manual
         // session headers remain untouched instead of being overwritten by a new UUID.
@@ -747,6 +799,7 @@ class GenerationLoop(
 
         // 单个调用完成即回写并发送：先完成的先出结果；停止生成时已完成的调用保留真实结果。
         suspend fun publishToolResult(executed: ToolPartRef) {
+            completedTools?.record(messages[executed.messageIndex].id, executed.partIndex, executed.tool)
             contextRun?.recordTool(messages[executed.messageIndex], executed.partIndex, executed.tool, includeInput = false)
             messagesLock.withLock {
                 messages = applyToolResultAt(messages, executed)
@@ -895,7 +948,29 @@ class GenerationLoop(
                             hasPendingApproval = true
                             ref
                         }
-                        // 已批准/拒绝/已回答：结果由执行阶段写入
+                        // 已批准：复核目标是否在等待期间变化；变化则刷新差异与新的 decisionId 并退回待审批
+                        tool.approvalState is ToolApprovalState.Approved -> {
+                            val previous = tool.review
+                            val inspect = approvalSnapshot?.bindings?.get(tool.toolName)?.prepareApprovalMetadata
+                            if (previous != null && inspect != null) {
+                                val latest = inspect(tool.inputAsJson())?.obj(TOOL_REVIEW)
+                                if (previous.matchesApprovalTarget(latest)) {
+                                    ref
+                                } else if (latest != null) {
+                                    hasPendingApproval = true
+                                    val mergedMeta = replaceToolProgressMetadata(
+                                        tool.metadata,
+                                        JsonObject(mapOf(TOOL_REVIEW to latest.refreshedReview())),
+                                    )
+                                    ref.copy(tool = tool.copy(approvalState = ToolApprovalState.Pending, metadata = mergedMeta))
+                                } else {
+                                    ref.unavailable(approvalSnapshot)
+                                }
+                            } else {
+                                ref
+                            }
+                        }
+                        // 已拒绝/已回答：结果由执行阶段写入
                         tool.approvalState !is ToolApprovalState.Auto -> ref
                         // 本次快照取不到：明确受限，不回落旧表复活已关能力
                         approvalSnapshotFailure.isFailure -> ref.copy(
@@ -959,6 +1034,19 @@ class GenerationLoop(
                 continuation = null
                 val received = generateInternal(
                     continuation = continuing,
+                    answerId = currentCoroutineContext()[ReplyAttempt]?.takeIf {
+                        it.conversationId == conversationId && (usageTag == null || usageTag.source == UsageSource.CHAT) &&
+                            stepIndex == consumedSteps && messages.lastOrNull()?.role != MessageRole.ASSISTANT
+                    }?.answerId,
+                    agy = if (provider is ProviderSetting.AntigravityCli) {
+                        AgyProviderAttempt(
+                            dispatch = agyDispatch,
+                            work = work.takeIf { continuing == null },
+                            queueOwner = work,
+                            conversationId = archiveConversationId,
+                            archiveEpoch = archiveEpoch,
+                        )
+                    } else null,
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
@@ -993,7 +1081,7 @@ class GenerationLoop(
                         }
                     },
                     transformers = inputTransformers,
-                    model = model,
+                    model = requestModel,
                     providerImpl = providerImpl,
                     provider = provider,
                     memories = memories ?: emptyList(),
@@ -1202,7 +1290,11 @@ class GenerationLoop(
                     titleStillNeeded = false
                 }
                 if (work != null) {
-                    work.acknowledged()
+                    if (provider is ProviderSetting.AntigravityCli) {
+                        work.settleAgyDelivery(stepOutcome.agyDelivery, stepOutcome.agyHistoryOnlyClipped)
+                    } else {
+                        work.acknowledged()
+                    }
                     work.ledger.recordSteps(work.task, stepIndex - consumedSteps + 1)
                     work.usage(stepOutcome.usage?.totalTokens)
                 }
@@ -1443,7 +1535,7 @@ class GenerationLoop(
                             )
                             return
                         }
-                        val ownerMessageId = messages.getOrNull(ref.messageIndex)?.id?.toString()
+                        val ownerMessageId = messages[ref.messageIndex].id
                         val toolExecutionContext = ToolExecutionContext(
                             toolCallId = tool.toolCallId,
                             publishMetadataCallback = { metadata ->
@@ -1487,7 +1579,7 @@ class GenerationLoop(
                                     progressDirty = false
                                 }
                             },
-                            messageId = ownerMessageId,
+                            messageId = ownerMessageId.toString(),
                             partIndex = ref.partIndex,
                         )
                         // 先把开始时间写进消息，界面才能在执行期间实时显示耗时
@@ -1506,13 +1598,35 @@ class GenerationLoop(
                             messagesLock.withLock { persistToolCheckpoint(messages) }
                             currentCoroutineContext()[CodexTask]?.executedTool = true
                         }
+                        val stable = toolDef.workspaceIdentity?.stableId ?:
+                            executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)
+                        val approvedReview = when {
+                            tool.approvalState is ToolApprovalState.Approved -> tool.review
+                            tool.approvalState is ToolApprovalState.Auto &&
+                                stable in setOf(BuiltinToolIds.WORKSPACE_WRITE_FILE, BuiltinToolIds.WORKSPACE_EDIT_FILE) ->
+                                toolDef.prepareApprovalMetadata?.invoke(args)?.obj(TOOL_REVIEW)
+                            else -> null
+                        }
+                        val ownerJob = currentCoroutineContext().job
+                        val workspaceIdentity = toolDef.workspaceIdentity
+                        val reviewExecution = if (approvedReview != null && workspaceIdentity != null) {
+                            val capabilities = executionSnapshot.workspaceCapabilities
+                            ToolReview.Execution(approvedReview, verify = { target ->
+                                if (conversationId == null) null else toolChanges?.verify(
+                                    conversationId, ownerMessageId, tool.toolCallId,
+                                    capabilities?.workspaceId ?: workspaceIdentity.workspaceId, capabilities?.filesScope, target,
+                                )
+                            }) {
+                                ownerJob.isActive && executionSnapshot.isCurrent()
+                            }
+                        } else null
                         runningTools.incrementAndGet()
                         val result = try {
                             run {
-                                suspend fun execute() = toolDef.executeWithContext?.invoke(args, toolExecutionContext)
-                                    ?: toolDef.execute(args)
-                                val stable = toolDef.workspaceIdentity?.stableId ?:
-                                    executionSnapshot.builtinToolId(tool.toolName, settings.toolOverrides)
+                                suspend fun execute() = withContext(reviewExecution ?: EmptyCoroutineContext) {
+                                    toolDef.executeWithContext?.invoke(args, toolExecutionContext)
+                                        ?: toolDef.execute(args)
+                                }
                                 if (work == null || args !is JsonObject) execute() else {
                                     val operation = "${work.task.attempt}:$ownerMessageId:${ref.partIndex}:${tool.toolCallId}"
                                     work.operation(operation, tool.toolName, args, stable) {
@@ -1600,12 +1714,32 @@ class GenerationLoop(
                         } finally {
                             runningTools.decrementAndGet()
                         }
+                        val verifiedReview = if (reviewExecution != null && reviewExecution.written) {
+                            reviewExecution.verified ?: reviewExecution.target?.display ?: approvedReview
+                        } else if (tool.review?.let { "refreshed" in it || "decisionId" in it } == true) {
+                            JsonObject(tool.review.orEmpty() - "refreshed" - "decisionId")
+                        } else null
                         if (command) {
                             val latest = messages[ref.messageIndex].parts[ref.partIndex] as UIMessagePart.Tool
-                            executedTools += ref.copy(tool = latest.timedSince(latest.startedAt).copy(output = result))
+                            val updatedMeta = if (verifiedReview != null) {
+                                JsonObject(latest.metadata.orEmpty() + (TOOL_REVIEW to verifiedReview))
+                            } else latest.metadata
+                            val finished = latest.timedSince(latest.startedAt).copy(
+                                output = result,
+                                metadata = updatedMeta,
+                            )
+                            val recorded = toolChanges?.results?.freehandOutput(
+                                conversationId, ownerMessageId, ref.partIndex, finished,
+                                executionSnapshot.workspaceCapabilities,
+                            )
+                            executedTools += ref.copy(tool = recorded ?: finished)
                             return
                         }
-                        val timedTool = tool.timedSince(startedAt)
+                        val timedTool = tool.timedSince(startedAt).let { base ->
+                            if (verifiedReview != null) {
+                                base.copy(metadata = JsonObject(base.metadata.orEmpty() + (TOOL_REVIEW to verifiedReview)))
+                            } else base
+                        }
                         // 旧 hasShellAccess 口径仅作 capabilities==null（固定 caller）
                         // 的 fallback；快照 caller 由 planToolOutputTruncation 按
                         // 真实能力判定，不再用 Override 反查。截断提示渲染前再取一次
@@ -1635,6 +1769,16 @@ class GenerationLoop(
                                     } ?: result,
                                     capabilities = outputSnapshot.workspaceCapabilities,
                                     fallbackCanSave = fallbackCanSave,
+                                    saved = { name, text, partial ->
+                                        if (stable == BuiltinToolIds.WORKSPACE_SHELL && conversationId != null &&
+                                            outputSnapshot.isCurrent() && executionSnapshot.isCurrent()
+                                        ) {
+                                            toolChanges?.results?.apiOutput(
+                                                conversationId, ownerMessageId, ref.partIndex, tool,
+                                                outputSnapshot.workspaceCapabilities, name, text, partial,
+                                            )
+                                        } else null
+                                    },
                                 ).ifEmpty { listOf(UIMessagePart.Text(executionSnapshot.texts.text("result.f09"))) }
                             )
                         )
@@ -1762,7 +1906,7 @@ class GenerationLoop(
             val updatedParts = lastMessage.parts.mapIndexed { index, part ->
                 executedByIndex[index]
                     ?.takeIf { part is UIMessagePart.Tool && part.toolCallId == it.toolCallId }
-                    ?.let { it.copy(metadata = (part as UIMessagePart.Tool).metadata ?: it.metadata) }
+                    ?.let { it.mergeToolResult((part as UIMessagePart.Tool).metadata) }
                     ?: part
             }
             messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
@@ -1855,7 +1999,9 @@ class GenerationLoop(
             workspaceCwd = workspaceCwd,
             exposeUpload = exposeUpload,
         )
+        val agy = if (provider is ProviderSetting.AntigravityCli) AgyProviderAttempt(conversationId = conversationId) else null
         val reply = executeProviderRequestWithRetry(
+            agy = agy,
             provider = provider,
             processingStatus = inputs.processingStatus,
             network = settings.networkSetting,
@@ -1864,15 +2010,18 @@ class GenerationLoop(
             var switched = false
             val result = withOptionalTimeout(timeoutSeconds) {
                 withProviderObservers(
+                    agy = agy,
                     trace = trace,
                     processingStatus = inputs.processingStatus,
                     onSwitched = { switched = true },
                 ) {
                     attempt.checkProjectScope()
+                    // 压缩指令不经过输入转换器（模板转换器会把其中的花括号当成模板语法）
+                    val instruction = UIMessage.user(compressPrompt)
+                    agy?.origins = attempt.origins?.apply { compression = instruction.id }
                     providerImpl.generateText(
                         providerSetting = provider,
-                        // 压缩指令不经过输入转换器（模板转换器会把其中的花括号当成模板语法）
-                        messages = attempt.internalMessages + UIMessage.user(compressPrompt),
+                        messages = attempt.internalMessages + instruction,
                         // 助手的输出上限是给聊天回复定的，结构化摘要写不完会被截断；max_tokens 不属于请求前缀
                         params = attempt.params.copy(maxTokens = null),
                     )
@@ -1887,7 +2036,7 @@ class GenerationLoop(
             } ?: result
         }
         val summary = reply.message.compressionSummaryOrNull() ?: throw CompressionToolCallException()
-        validateCompressionFinishReason(reply.finishReason)
+        validateCompressionFinishReason(reply.finishReason, agy?.input)
         val text = summary.ifBlank { error("The model returned an empty summary") }
         return CompressionRunResult(
             summary = text,
@@ -1965,8 +2114,10 @@ class GenerationLoop(
             val estimatedTotal = maxOf(totalChunks, completedChunks + if (segment.isFinal) 1 else 2)
             onProgress(completedChunks, estimatedTotal, attempts + 1)
             attempts++
+            val agy = if (provider is ProviderSetting.AntigravityCli) AgyProviderAttempt(conversationId = conversationId) else null
             try {
                 val result = executeProviderRequestWithRetry(
+                    agy = agy,
                     provider = provider,
                     processingStatus = processingStatus,
                     network = settings.networkSetting,
@@ -1974,6 +2125,7 @@ class GenerationLoop(
                     var switched = false
                     withOptionalTimeout(timeoutSeconds) {
                         withProviderObservers(
+                            agy = agy,
                             trace = trace,
                             processingStatus = processingStatus,
                             onSwitched = { switched = true },
@@ -1990,7 +2142,7 @@ class GenerationLoop(
                 }
                 totalUsage = totalUsage.sum(result.usage)
                 val summary = result.message.compressionSummaryOrNull() ?: throw CompressionToolCallException()
-                validateCompressionFinishReason(result.finishReason)
+                validateCompressionFinishReason(result.finishReason, agy?.input)
                 if (summary.isBlank()) error("The model returned an empty summary")
                 runningSummary = summary
                 index = segment.nextIndex
@@ -2002,7 +2154,7 @@ class GenerationLoop(
                     completedChunks + if (pendingPreviousOnly || index < preparedMaterials.size) 1 else 0,
                 )
             } catch (error: Throwable) {
-                if (error is CancellationException || error is CompressionSummaryTruncatedException ||
+                if (agy?.attempted == true || error is CancellationException || error is CompressionSummaryTruncatedException ||
                     error !is CliInputTooLargeException && !error.isContextLengthError()
                 ) throw error
                 val currentSeg = segmentCap ?: segment.segmentTokens
@@ -2064,6 +2216,8 @@ class GenerationLoop(
 
     private suspend fun generateInternal(
         continuation: TextContinuation?,
+        answerId: Uuid?,
+        agy: AgyProviderAttempt?,
         cliChat: CliChatOptions?,
         cliBackground: Boolean,
         assistant: Assistant,
@@ -2091,6 +2245,7 @@ class GenerationLoop(
 
         var messages: List<UIMessage> = messages
         val codexTask = currentCoroutineContext()[CodexTask].takeIf { provider is ProviderSetting.Codex }
+        fun UIMessage.withCliInput() = if (agy == null) this else withAgyFacts(agy.input, agy.cliNotices)
         fun UIMessage.withRequestTiming(base: UIMessage?, elapsedMs: Long?): UIMessage {
             if (provider !is ProviderSetting.Codex && base?.hasCodexData != true) return this
             val current = codexTask?.receipt
@@ -2154,7 +2309,9 @@ class GenerationLoop(
         suspend fun buildCurrentAttempt(allowStreamedToolArguments: Boolean = true): ProviderAttemptRequest {
             val request = buildCurrentProviderRequest(requestInputs, messages, allowStreamedToolArguments)
             if (continuation == null) {
-                currentCoroutineContext()[WorkRun]?.beforeSend(request.internalMessages)
+                val run = currentCoroutineContext()[WorkRun]
+                if (provider is ProviderSetting.AntigravityCli) run?.validateDelivery(request.internalMessages)
+                else run?.beforeSend(request.internalMessages)
                 return request
             }
             check(currentCoroutineContext()[WorkRun]?.mayContinueText() != false) {
@@ -2197,6 +2354,7 @@ class GenerationLoop(
                     )
                 } else {
                     UIMessage(
+                        id = answerId ?: Uuid.random(),
                         role = MessageRole.ASSISTANT,
                         parts = emptyList(),
                         modelId = model.id,
@@ -2213,7 +2371,7 @@ class GenerationLoop(
                         stepTimeMillis = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
                         hasCompleteUsage = hasCompleteUsage,
                         stepFinished = requestMillis != null,
-                    ).withRequestTiming(stepBase, requestMillis).withModelSnapshot(model)
+                    ).withRequestTiming(stepBase, requestMillis).withModelSnapshot(model).withCliInput()
                 )
                 var retryCount = 0
                 var rateLimitRetries = 0
@@ -2285,11 +2443,13 @@ class GenerationLoop(
                         attempt.projectDelivery?.record(currentCoroutineContext()[ContextRun])
                         notifyRequestObserver(requestObserver, provider, internalMessages, params, messages)
                         val requestMillis = withProviderObservers(
+                            agy = agy,
                             trace = trace,
                             processingStatus = processingStatus,
                             onSwitched = { credentialSwitched = true },
                         ) {
                             attempt.checkProjectScope()
+                            agy?.origins = attempt.origins
                             codexTask?.receipt = null
                             val started = generationTimeSource.markNow()
                             providerImpl.streamText(
@@ -2310,10 +2470,12 @@ class GenerationLoop(
                                             attemptConversationTitle = chunk.conversationTitle
                                         }
                                         streamChunkHandler.ingest(attemptMessages, chunk)
+                                        val isVisibleDelta = chunk.hasNonEmptyDelta()
+                                        // A usage-only CLI failure belongs to the question, not an empty reply.
+                                        if (agy != null && !hasIngested && !isVisibleDelta) return@withLock
                                         hasIngested = true
                                         dirty = true
 
-                                        val isVisibleDelta = chunk.hasNonEmptyDelta()
                                         val shouldFlushNow = lastFlushMark == null ||
                                             (!hasFlushedVisibleDelta && isVisibleDelta) ||
                                             chunk.isImmediatePreviewBarrier() ||
@@ -2360,7 +2522,7 @@ class GenerationLoop(
                             }
                             dirty = false
                         }
-                        if (attemptFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
+                        if (agy?.attempted != true && attemptFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
                             malformedToolCallRetries++
                             transientMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
                             Log.w(TAG, "generateInternal: Gemini/AI Studio MALFORMED_FUNCTION_CALL on stream; retrying once with formatting hint")
@@ -2392,12 +2554,12 @@ class GenerationLoop(
                         // baseMessage (flowOn 的在途事件可能已丢, 不能靠 emit 恢复)。
                         // 有界 cause 链遍历: StreamChunkHandlingException 只包装一层,
                         // 但不排除未来回调再套壳, 按链分类避免漏识别。
-                        if (!hasIngested && freehand?.store?.rollback(effectiveError) == true) continue
+                        if (agy?.attempted != true && !hasIngested && freehand?.store?.rollback(effectiveError) == true) continue
                         val protocolError = generateSequence<Throwable>(effectiveError) { it.cause }
                             .take(8)
                             .filterIsInstance<ToolStreamProtocolException>()
                             .firstOrNull()
-                        if (protocolError != null) {
+                        if (protocolError != null && agy?.attempted != true) {
                             // Vertex MALFORMED_FUNCTION_CALL 单次轻量重试（不留中断分支、不进网络重试额度）
                             if (continuation == null && protocolError.rawFinishReason == "MALFORMED_FUNCTION_CALL" && malformedToolCallRetries < 1) {
                                 malformedToolCallRetries++
@@ -2451,6 +2613,7 @@ class GenerationLoop(
                             }
                         }
                         dirty = false
+                        if (agy?.attempted == true) throw effectiveError
                         if (
                             awaitRateLimitRetry(
                                 error = effectiveError,
@@ -2493,6 +2656,7 @@ class GenerationLoop(
                 var result: me.rerere.ai.provider.TextGenerationResult
                 while (true) {
                     result = executeProviderRequestWithRetry(
+                        agy = agy,
                         rollback = { freehand?.store?.rollback(it) == true },
                         provider = provider,
                         processingStatus = processingStatus,
@@ -2519,11 +2683,13 @@ class GenerationLoop(
                         requestMark = generationTimeSource.markNow()
                         var switched = false
                         withProviderObservers(
+                            agy = agy,
                             trace = trace,
                             processingStatus = processingStatus,
                             onSwitched = { switched = true },
                         ) {
                             attempt.checkProjectScope()
+                            agy?.origins = attempt.origins
                             codexTask?.receipt = null
                             val started = generationTimeSource.markNow()
                             providerImpl.generateText(
@@ -2536,7 +2702,9 @@ class GenerationLoop(
                             attempt.projectDelivery?.received()
                         }
                     }
-                    if (continuation == null && result.finishReason == "MALFORMED_FUNCTION_CALL" && nonStreamMalformedRetries < 1) {
+                    if (agy?.attempted != true && continuation == null &&
+                        result.finishReason == "MALFORMED_FUNCTION_CALL" && nonStreamMalformedRetries < 1
+                    ) {
                         nonStreamMalformedRetries++
                         nonStreamMalformedHint = MALFORMED_TOOL_CALL_RETRY_HINT
                         Log.w(TAG, "generateInternal: non-stream MALFORMED_FUNCTION_CALL; retrying once with formatting hint")
@@ -2559,7 +2727,7 @@ class GenerationLoop(
                 // 多步工具调用共用同一条助手消息：本步的文字/思考单独成段，不拼进上一步末尾
                 messages = stepStart.handleTextGenerationResult(result = result, model = model, newStep = true)
                 messages = messages.dropLast(1) + messages.last()
-                    .copy(usage = result.usage)
+                    .copy(id = answerId ?: messages.last().id, usage = result.usage)
                     .withStepStats(
                         stepBase, requestMillis,
                         hasCompleteUsage = result.hasCompleteUsage == true,
@@ -2567,6 +2735,7 @@ class GenerationLoop(
                     )
                     .withRequestTiming(stepBase, codexMillis)
                     .withModelSnapshot(model)
+                    .withCliInput()
                 stepSnapshot?.let { onUpdateMessages(messages, it, VisualPass.PREVIEW) }
                 stepUsage = result.usage
                 stepFinishReason = result.finishReason
@@ -2581,6 +2750,8 @@ class GenerationLoop(
             finishReason = stepFinishReason,
             toolSnapshot = stepSnapshot,
             conversationTitle = stepConversationTitle,
+            agyDelivery = agy?.delivery,
+            agyHistoryOnlyClipped = agy?.historyOnlyClipped == true,
         )
     }
 
@@ -2641,7 +2812,7 @@ class GenerationLoop(
             workspaceCapabilities = snapshot.workspaceCapabilities,
         )
         val (preTransformers, postTransformers) = transformers.partition { it is PreAssemblyTransformer }
-        val chat = freehand?.project(history, wireName)
+        val chat = freehand?.project(history, wireName, trackReferences = provider is ProviderSetting.AntigravityCli)
             ?: history.limitContext(assistant.contextMessageLimit).runTransformers(preTransformers)
         val assembled = if (turn != null) {
             // 酒馆组装：系统块、世界书、库条目、深度注入按预设布局落位，聊天消息原样保留。
@@ -2658,7 +2829,16 @@ class GenerationLoop(
                 "Tavern prompt assembly dropped the context checkpoint. Check the chat history entry and context budget."
             }
         }
-        val internalMessages = PseudoIo.toWire(assembled.runTransformers(postTransformers), snapshot.pseudoIoFor(model))
+        val origins = if (provider is ProviderSetting.AntigravityCli) {
+            AntigravityCliInput.Origins(chat, currentCoroutineContext()[WorkRun])
+        } else null
+        val transformed = if (origins == null) assembled.runTransformers(postTransformers) else {
+            val tagged = withContext(origins) { assembled.runTransformers(postTransformers) }
+            origins.detach(tagged)
+        }
+        val pseudo = snapshot.pseudoIoFor(model)
+        val internalMessages = PseudoIo.toWire(transformed, pseudo)
+        origins?.bind(transformed, internalMessages, pseudo != null)
         freehand?.recordOutbound(internalMessages)
         val params = TextGenerationParams(
             model = if (freehand != null) model.copy(tools = emptySet()) else model,
@@ -2715,7 +2895,7 @@ class GenerationLoop(
         val outgoing = scripted?.messages ?: internalMessages
         ProviderAttemptRequest(snapshot, outgoing, scripted?.params ?: params, boardDelivery?.takeIf { delivery ->
             outgoing.any { message -> message.parts.any { it is UIMessagePart.Text && delivery.text in it.text } }
-        })
+        }, origins)
     }
 
     // 请求构建完成后、notifyRequestObserver/streamText 之前复查快照时效：
@@ -2749,6 +2929,7 @@ class GenerationLoop(
 
 
     private suspend fun <T> executeProviderRequestWithRetry(
+        agy: AgyProviderAttempt?,
         provider: ProviderSetting,
         processingStatus: MutableStateFlow<String?>,
         network: NetworkSetting,
@@ -2763,6 +2944,14 @@ class GenerationLoop(
                 return block(diagnostics.begin())
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
+                if (agy?.attempted == true) {
+                    // 单次压缩已起写，不能让上层按普通上下文错误再分段投递。
+                    if (agy.origins?.compression != null && error.isContextLengthError()) {
+                        throw CompressionSummaryTruncatedException(MessageStopReason.INCOMPLETE, "context_length")
+                            .apply { initCause(error) }
+                    }
+                    throw error
+                }
                 if (rollback(error)) continue
                 if (awaitRateLimitRetry(error, rateLimitRetries, network.enableRateLimitRetry, processingStatus)) {
                     rateLimitRetries++
@@ -2780,6 +2969,7 @@ class GenerationLoop(
     }
 
     private suspend inline fun <T> withProviderObservers(
+        agy: AgyProviderAttempt?,
         trace: GenerationTrace,
         processingStatus: MutableStateFlow<String?>,
         crossinline onSwitched: () -> Unit = {},
@@ -2797,7 +2987,7 @@ class GenerationLoop(
                 event.total,
             )
         }
-        return withContext(observer + trace) {
+        return withContext(observer + trace + (agy ?: EmptyCoroutineContext)) {
             block()
         }
     }
@@ -2897,6 +3087,7 @@ class GenerationLoop(
         output: List<UIMessagePart>,
         capabilities: WorkspaceRequestCapabilities?,
         fallbackCanSave: Boolean,
+        saved: (suspend (fileName: String?, fullText: String, partial: Boolean) -> JsonObject?)? = null,
     ): List<UIMessagePart> {
         // 免截断的工具（搜索）：截断后不再是 JSON，结果列表显示为空、引用跳转失效
         if (exempt) return output
@@ -2961,10 +3152,11 @@ class GenerationLoop(
             Log.i(TAG, "maybeTruncateToolOutput: truncating tool $toolCallId output ($totalChars chars, no readback)")
         }
 
+        val receipt = saved?.invoke(fileName, fullText, capture != null)
         return listOf(
             UIMessagePart.Text(
                 plan.renderNotice(fileName, preview, persistError),
-                metadata = metadata,
+                metadata = if (receipt == null) metadata else JsonObject(metadata.orEmpty() + ("tool_result" to receipt)),
             )
         ) + nonTextParts
     }
@@ -3019,13 +3211,21 @@ class GenerationLoop(
  * 把一次调用的结果写回它自己的 part（按下标定位并核对 toolCallId，不按 id 查找）。
  * metadata 以 messages 里最新的为准：执行期间发布的实时进度不被执行前的快照覆盖。
  */
+private fun UIMessagePart.Tool.mergeToolResult(current: JsonObject?): UIMessagePart.Tool {
+    val merged = if (current == null || current === metadata) this else {
+        val result = metadata.orEmpty().filterKeys { it == TOOL_REVIEW || it == "tool_result" }
+        copy(metadata = if (result.isEmpty()) current else JsonObject(current + result))
+    }
+    return merged.withToolResult()
+}
+
 private fun applyToolResultAt(messages: List<UIMessage>, executed: ToolPartRef): List<UIMessage> {
     val target = messages.getOrNull(executed.messageIndex) ?: return messages
     val part = target.parts.getOrNull(executed.partIndex) as? UIMessagePart.Tool ?: return messages
     if (part.toolCallId != executed.tool.toolCallId) return messages
     val updated = target.copy(
         parts = target.parts.toMutableList().apply {
-            set(executed.partIndex, executed.tool.copy(metadata = part.metadata ?: executed.tool.metadata))
+            set(executed.partIndex, executed.tool.mergeToolResult(part.metadata))
         }
     )
     return messages.toMutableList().apply { set(executed.messageIndex, updated) }
@@ -3084,6 +3284,7 @@ private fun StreamChunk.hasNonEmptyDelta(): Boolean = when (this) {
 }
 
 private fun StreamChunk.isImmediatePreviewBarrier(): Boolean = when (this) {
+    is StreamChunk.Reset,
     is StreamChunk.ReasoningEnd,
     is StreamChunk.ToolCallIdAssigned,
     is StreamChunk.ToolCallEnd,
@@ -3152,11 +3353,18 @@ class CompressionSummaryTruncatedException(
 private val NON_SUCCESS_COMPRESSION_FINISH_REASONS =
     setOf("failed", "cancelled", "aborted", "in_progress", "queued", "requires_action")
 
-internal fun validateCompressionFinishReason(finishReason: String?) {
+internal fun validateCompressionFinishReason(finishReason: String?, input: List<UIMessage.CliInput>? = null) {
     val stopReason = classifyProviderFinishReason(finishReason) ?: MessageStopReason.INCOMPLETE.takeIf {
         finishReason?.trim()?.lowercase()?.let { it in NON_SUCCESS_COMPRESSION_FINISH_REASONS } == true
     }
     if (stopReason != null) throw CompressionSummaryTruncatedException(stopReason, finishReason)
+    validateCompressionInput(input)
+}
+
+internal fun validateCompressionInput(input: List<UIMessage.CliInput>?) {
+    if (input?.any { it.call == "initial" && it.partial } == true) {
+        throw CliSourceException("压缩时只有部分内容送达，已保留原文。请缩小本次压缩范围后再试。")
+    }
 }
 
 /** 单次压缩请求超过用户设定的超时秒数。 */
@@ -3287,6 +3495,7 @@ private const val MALFORMED_TOOL_CALL_RETRY_HINT =
 private val PROVIDER_TOOL_METADATA_KEYS = setOf(
     "thoughtSignature",
     "interactions_signature", "interactions_step_index", "interactions_content_index", "interactions_exchange_key",
+    CLI_SOURCE,
     TOOL_STEP_START_KEY,
     "codemode_approval_grant",
     COLLABORATION_GRANT,

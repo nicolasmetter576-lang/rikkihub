@@ -24,7 +24,6 @@ import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.applyBuiltinConcurrency
 import me.rerere.rikkihub.data.ai.tools.buildMemoryTools
 import me.rerere.rikkihub.data.ai.tools.createMemoryConversationTools
-import me.rerere.rikkihub.data.ai.tools.dialogueMessages
 import me.rerere.rikkihub.data.ai.tools.acpMemoryWrite
 import me.rerere.rikkihub.data.ai.tools.memoryWritePath
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
@@ -41,6 +40,7 @@ import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.data.repository.memoryId
+import me.rerere.rikkihub.service.effectiveHistory
 import kotlin.uuid.Uuid
 
 private const val TAG = "MemoryConsolidator"
@@ -263,14 +263,11 @@ class MemoryConsolidator(
     }
 
     override suspend fun markConsolidated(conversation: Conversation) {
-        withContext(Dispatchers.IO) {
-            ensureLegacyReconciled()
-            val mark = maxOf(System.currentTimeMillis(), conversation.updateAt.toEpochMilli())
-            // 分叉对话复制来的前缀同时在私有库与全局库记标：无论后续是否切换全局记忆，
-            // 原会话负责整理旧前缀，分叉会话只整理分叉之后的新轮次，避免双倍整理。
-            advance(conversation.id, conversation.assistantId.toString(), mark)
-            advance(conversation.id, MemoryRepository.GLOBAL_MEMORY_ID, mark)
-        }
+        // 在创建分支的事务内只标记复制来的前缀。重试时不能用当前时间越过后来的新问题。
+        val id = conversation.id.toString()
+        val mark = conversation.updateAt.toEpochMilli()
+        consolidationDao.upsertMax(id, conversation.assistantId.toString(), mark)
+        consolidationDao.upsertMax(id, MemoryRepository.GLOBAL_MEMORY_ID, mark)
     }
 
     override suspend fun consolidate(
@@ -310,7 +307,7 @@ class MemoryConsolidator(
                 .mapNotNull { id ->
                     val conversation = conversationRepo.getConversationById(id, seedBaseline = false)
                         ?.takeIf { it.assistantId in assistantIds } ?: return@mapNotNull null
-                    val dialogue = conversation.dialogueMessages()
+                    val dialogue = conversation.memoryDialogue()
                     val pending = loadPendingTurns(conversation, memoryId, dialogue)
                     if (pending.turns.isEmpty()) null else Batch(conversation, dialogue, pending, settings.toolOverrides)
                 }
@@ -378,10 +375,13 @@ class MemoryConsolidator(
         )
     }
 
+    private fun Conversation.memoryDialogue(): List<UIMessage> =
+        effectiveHistory().filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+
     private suspend fun loadPendingTurns(
         conversation: Conversation,
         memoryId: String,
-        messages: List<UIMessage> = conversation.dialogueMessages(),
+        messages: List<UIMessage> = conversation.memoryDialogue(),
     ): PendingMemoryTurns {
         val consolidatedAt = consolidationDao.getConsolidatedAt(conversation.id.toString(), memoryId)
             // 第一次见到这个对话在该记忆库下的记录：定下从哪里开始整理并记下来，这之后的轮次一轮都不会被跳过

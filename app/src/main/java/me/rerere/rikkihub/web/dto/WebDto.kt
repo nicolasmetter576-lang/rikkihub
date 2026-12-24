@@ -1,7 +1,12 @@
 package me.rerere.rikkihub.web.dto
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
+import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.ui.ContextCheckpointMetadata
@@ -11,8 +16,17 @@ import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.service.HistoryChoice
+import me.rerere.rikkihub.service.HistoryRef
+import me.rerere.rikkihub.service.WorkspaceTarget
+import me.rerere.rikkihub.service.agyEditableTextSlots
+import me.rerere.rikkihub.service.forkPrefixStamps
+import me.rerere.rikkihub.utils.JsonInstant
+import kotlin.uuid.Uuid
 
 // ========== Request DTOs ==========
 
@@ -33,6 +47,23 @@ data class SendMessageRequest(
     /** Absent for older clients, empty for ordinary chat, otherwise the selected CLI agent. */
     val expectedCliAgentId: String? = null,
     val expectedBranch: String? = null,
+    val skipAttachedMessageId: String? = null,
+    val expectedRunId: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val expectedWorkspace: WorkspaceTarget? = null,
+    val historyChoice: HistoryChoice? = null,
+)
+
+@Serializable
+data class ContinueAttachedSendRequest(
+    val confirmChanged: Boolean = false,
+    val operationId: String? = null,
+    val expectedRunId: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val expectedWorkspace: WorkspaceTarget? = null,
+    val historyChoice: HistoryChoice? = null,
 )
 
 @Serializable
@@ -43,6 +74,17 @@ data class RegenerateRequest(
     val includeOnce: Boolean = false,
     val confirmedFollowing: List<String>? = null,
     val replacementFiles: Map<Int, Long> = emptyMap(),
+    /** The client's view ended with this question, so it asked for a first answer, not another version. */
+    val unanswered: Boolean = false,
+    val expectedRunId: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val expectedWorkspace: WorkspaceTarget? = null,
+    val historyChoice: HistoryChoice? = null,
+    val expectedReplyEpoch: Long? = null,
+    val expectedPathStamp: String? = null,
+    val expectedFollowing: List<String>? = null,
+    val confirmChanged: Boolean = false,
 )
 
 @Serializable
@@ -62,14 +104,23 @@ data class EditMessageRequest(
     val expectedBranch: String? = null,
     val revokeAffectedCheckpoints: Boolean = false,
     val expectedNodeId: String? = null,
+    val expectedCurrentId: String? = null,
     val expectedAgySessionId: String? = null,
     val expectedSummary: String? = null,
     val expectedAffectedCheckpoints: List<String>? = null,
+    val textSlots: List<Int>? = null,
+    val removedAttachmentSlots: List<Int> = emptyList(),
+    val expectedReplyEpoch: Long? = null,
+    val expectedPathStamp: String? = null,
 )
 
 @Serializable
 data class ForkConversationRequest(
-    val messageId: String
+    val messageId: String,
+    val operationId: String? = null,
+    val expectedGeneration: Long? = null,
+    val expectedPath: List<HistoryRef>? = null,
+    val expectedPrefix: String? = null,
 )
 
 @Serializable
@@ -79,6 +130,9 @@ data class SelectMessageNodeRequest(
     val expectedTargetId: String? = null,
     val revokeAffectedCheckpoints: Boolean = false,
     val expectedAffectedCheckpoints: List<String>? = null,
+    val expectedReplyEpoch: Long? = null,
+    val expectedPathStamp: String? = null,
+    val locate: HistoryRef? = null,
 )
 
 @Serializable
@@ -258,6 +312,18 @@ data class UploadFilesResponseDto(
     data class Rejected(val fileName: String, val reason: String)
 }
 
+// JsonInstant encodes defaults. Even empty local bindings must stay off the wire.
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+private object WebCliSessionSerializer : JsonTransformingSerializer<ConversationCliSession>(ConversationCliSession.serializer()) {
+    private val visible = setOf(
+        "agentId", "acpSessionId", "permissionMode", "modelId", "modeId", "configValues", "historyFingerprint",
+        "needsHistorySeed", "lastActiveAtMillis", "profileMode", "workspaceAgentName", "replaceWorkspaceAgentBody",
+        "usesSharedWorkspace", "freehandWorkspaceId",
+    )
+
+    override fun transformSerialize(element: JsonElement): JsonElement = JsonObject(element.jsonObject.filterKeys { it in visible })
+}
+
 @Serializable
 data class ConversationDto(
     val id: String,
@@ -274,7 +340,8 @@ data class ConversationDto(
     val workspaceCwdScoped: Boolean = true,
     val folderId: String? = null,
     val characterId: String? = null,
-    val cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession? = null,
+    @Serializable(with = WebCliSessionSerializer::class)
+    val cliSession: ConversationCliSession? = null,
     val agyRevisionActive: Boolean = false,
     /** 本会话的压缩设置（mode: off | notify | auto，templateId）；null 或缺字段 = 跟随全局 */
     val compression: me.rerere.rikkihub.data.ai.ConversationCompressionOverride? = null,
@@ -286,6 +353,28 @@ data class ConversationDto(
     val replyMessageId: String? = null,
     val generation: Long = 0,
     val linkedTavernSources: List<String> = emptyList(),
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val attachedSend: AttachedSendDto? = null,
+    val workspaceTarget: WorkspaceTarget? = null,
+    val historyStatus: String? = null,
+    val replyEpoch: Long = 0,
+    val replyPathKey: String = "",
+    val pathStamp: String? = null,
+    val canRetryFork: Boolean = false,
+)
+
+@Serializable
+data class AttachedSendDto(
+    val messageId: String,
+    val operationId: String,
+    val canContinueDirectly: Boolean,
+    val canContinueWithConfirm: Boolean,
+    val targetChanged: Boolean = false,
+    val reason: String? = null,
+    val runId: String? = null,
+    val workspace: WorkspaceTarget? = null,
+    val holdReason: String? = null,
 )
 
 @Serializable
@@ -294,6 +383,16 @@ data class MessageNodeDto(
     val messages: List<MessageDto>,
     val selectIndex: Int,
     val isFavorite: Boolean = false,
+    val forkPrefix: String? = null,
+)
+
+@Serializable
+internal data class MessageLocationDto(
+    val visible: Boolean,
+    val node: MessageNodeDto,
+    val path: List<HistoryRef>,
+    val replyEpoch: Long,
+    val pathStamp: String,
 )
 
 @Serializable
@@ -302,12 +401,26 @@ data class QueuedMessageDto(
     val parts: List<UIMessagePart>,
     val answer: Boolean,
     val isEditing: Boolean,
+    val runId: String? = null,
+    val workspace: WorkspaceTarget? = null,
+    val holdReason: String? = null,
+    val operationId: String? = null,
+)
+
+@Serializable
+data class ConversationWaitDto(
+    val reason: String,
+    val operationId: String? = null,
+    val runId: String? = null,
+    val messageId: String? = null,
+    val replyId: String? = null,
 )
 
 @Serializable
 data class MessageQueueDto(
     val messages: List<QueuedMessageDto>,
     val paused: Boolean,
+    val wait: ConversationWaitDto? = null,
 )
 
 @Serializable
@@ -350,8 +463,34 @@ data class MessageDto(
     val companionRevision: me.rerere.rikkihub.data.board.CompanionRevision? = null,
     val hasCodexDetails: Boolean = false,
     val cliHistoryStatus: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val cliInput: List<CliInputDto> = emptyList(),
     val isSynthetic: Boolean = false,
     val literalInput: Boolean = false,
+    val editableTextSlots: List<Int>? = null,
+    val stoppedBodySlots: List<Int>? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val cliNotices: List<CliNoticeDto> = emptyList(),
+)
+
+@Serializable
+data class CliNoticeDto(val kind: String, val call: String)
+
+@Serializable
+data class CliInputDto(
+    val messageId: String? = null,
+    val part: Int? = null,
+    val kind: String,
+    val status: String,
+    val retainedBytes: Long? = null,
+    val totalBytes: Long,
+    val role: String? = null,
+    val call: String = "initial",
+    val scope: String? = null,
+    val clipStamp: String? = null,
+    val sourceKey: String? = null,
 )
 
 @Serializable
@@ -382,6 +521,7 @@ data class ErrorResponse(
     val error: String,
     val code: Int,
     val errorCode: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val messageId: String? = null,
 )
 
 // ========== SSE Event DTOs ==========
@@ -412,6 +552,9 @@ data class ConversationNodeUpdateEvent(
     val isGenerating: Boolean,
     val serverTime: Long = System.currentTimeMillis(),
     val replyMessageId: String? = null,
+    val replyEpoch: Long = 0,
+    val replyPathKey: String = "",
+    val pathStamp: String? = null,
 )
 
 @Serializable
@@ -429,11 +572,22 @@ data class ConversationQueueEvent(
 )
 
 @Serializable
+data class ConversationAttachedSendEvent(
+    val type: String = "attached_send",
+    val conversationId: String,
+    val attachedSend: AttachedSendDto? = null,
+    val serverTime: Long = System.currentTimeMillis()
+)
+
+@Serializable
 data class ErrorEvent(
     val type: String = "error",
     val message: String,
     /** compress_and_retry：回复超出上下文窗口，可「压缩后重试」 */
     val solution: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val errorCode: String? = null,
 )
 
 @Serializable
@@ -445,6 +599,9 @@ data class ConversationErrorDto(
     val solution: String? = null,
     val timestamp: Long,
     val affectsReply: Boolean = true,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val errorCode: String? = null,
 )
 
 @Serializable
@@ -505,12 +662,21 @@ fun Conversation.toDto(
     isGenerating: Boolean = false,
     queueSize: Int = 0,
     queuePaused: Boolean = false,
+    attachedSend: AttachedSendDto? = null,
+    workspaceTarget: WorkspaceTarget? = null,
+    historyStatus: String? = null,
+    forkPrefixes: Map<Uuid, String> = forkPrefixStamps(),
+    canRetryFork: Boolean = false,
 ) = ConversationDto(
     id = id.toString(),
     generation = generation,
     assistantId = assistantId.toString(),
     title = title,
-    messages = messageNodes.map { it.toDto() },
+    messages = messageNodes.map { it.toDto(forkPrefixes[it.id]) },
+    replyEpoch = replyEpoch,
+    replyPathKey = replyPathKey,
+    pathStamp = replyPathStamp,
+    canRetryFork = canRetryFork,
     chatSuggestions = chatSuggestions,
     isPinned = isPinned,
     customSystemPrompt = customSystemPrompt,
@@ -522,39 +688,51 @@ fun Conversation.toDto(
     folderId = folderId?.toString(),
     characterId = characterId?.toString(),
     agyRevisionActive = cliSession?.agentId == CliAgent.AGY && cliSession.agyRevision != null,
-    cliSession = cliSession?.copy(
-        agyRevision = null,
-        agyRevisionPending = false,
-        agyRevisionProof = null,
-        agyFirstNode = null,
-        agyHistoryCopies = emptyMap(),
-        agyQuestionByAnswer = emptyMap(),
-        agyCarried = emptySet(),
-        agyCarriedByQuestion = emptyMap(),
-        agyPartlyCarried = emptySet(),
-        agyOmitted = emptySet(),
-        agyPreviousSid = null,
-        agyPendingTurn = null,
-        agyVariableChange = null,
-        agyRestoreStamp = null,
-        agyUnsettled = emptyList(),
-        agyForkFromSid = null,
-        inheritedThoughtLevel = false,
-        localBinding = null,
-        historyLookup = false,
-        lastPromptTokens = null,
-        lastPromptModel = null,
-        injectedWorldInfo = emptyMap(),
-    ),
+    cliSession = cliSession?.let { cli ->
+        // Older clients use the presence and changes of the session ID for display and cache invalidation.
+        ConversationCliSession(
+            agentId = cli.agentId,
+            acpSessionId = cli.acpSessionId?.takeIf { it.isNotBlank() }?.let { CliPrompts.hash("$id/$it") },
+            permissionMode = cli.permissionMode,
+            modelId = cli.modelId,
+            modeId = cli.modeId,
+            configValues = cli.configValues,
+            historyFingerprint = cli.historyFingerprint?.let { CliPrompts.hash("$id/$it") },
+            agyFragmentCopies = emptyMap(),
+            needsHistorySeed = cli.needsHistorySeed,
+            lastActiveAtMillis = cli.lastActiveAtMillis,
+            profileMode = cli.profileMode,
+            workspaceAgentName = cli.workspaceAgentName,
+            replaceWorkspaceAgentBody = cli.replaceWorkspaceAgentBody,
+            usesSharedWorkspace = cli.usesSharedWorkspace,
+            freehandWorkspaceId = cli.freehandWorkspaceId?.takeIf { it.isNotBlank() }?.let { CliPrompts.hash("$id/$it") },
+        )
+    },
     compression = compression,
     createAt = createAt.toEpochMilli(),
     updateAt = updateAt.toEpochMilli(),
     isGenerating = isGenerating,
     queueSize = queueSize,
     queuePaused = queuePaused,
+    attachedSend = attachedSend,
+    workspaceTarget = workspaceTarget,
+    historyStatus = historyStatus,
 )
 
-fun MessageNode.toDto() = MessageNodeDto(
+fun me.rerere.rikkihub.service.AttachedSendState.toDto() = AttachedSendDto(
+    messageId = messageId.toString(),
+    operationId = operationId.toString(),
+    canContinueDirectly = canContinueDirectly,
+    canContinueWithConfirm = canContinueWithConfirm,
+    targetChanged = targetChanged,
+    reason = reason,
+    runId = runId.toString(),
+    workspace = workspace,
+    holdReason = holdReason,
+)
+
+fun MessageNode.toDto(forkPrefix: String? = null) = MessageNodeDto(
+    forkPrefix = forkPrefix,
     id = id.toString(),
     messages = messages.map { it.toDto() },
     selectIndex = selectIndex,
@@ -563,27 +741,95 @@ fun MessageNode.toDto() = MessageNodeDto(
 
 fun me.rerere.rikkihub.service.QueuedMessage.toDto() = QueuedMessageDto(
     id = id.toString(),
-    parts = parts,
+    operationId = operation.toString(),
+    parts = sanitizeToolPartsForWeb(parts),
     answer = answer,
     isEditing = isEditing,
+    runId = queueRunId.toString(),
+    workspace = workspace,
+    holdReason = holdReason,
 )
 
-fun me.rerere.rikkihub.service.MessageQueueState.toDto() = MessageQueueDto(
+fun me.rerere.rikkihub.service.MessageQueueState.toDto(wait: ConversationWaitDto? = null) = MessageQueueDto(
+    wait = wait,
     messages = messages.map { it.toDto() },
     paused = paused,
 )
 
-private fun sanitizeToolPartsForWeb(parts: List<UIMessagePart>): List<UIMessagePart> {
+private val publicResultFields = setOf(
+    "v", "receiptId", "kind", "preview", "version", "firstLine", "lastLine", "verified",
+    "complete", "bytes", "total", "nextOffset", "unit",
+)
+
+internal fun sanitizeToolPartsForWeb(parts: List<UIMessagePart>): List<UIMessagePart> {
     var changed = false
     val mapped = parts.map { part ->
+        if (part is UIMessagePart.Text && part.metadata?.containsKey("tool_result") == true) {
+            changed = true
+            return@map part.copy(metadata = (part.metadata.orEmpty() - "tool_result").takeIf { it.isNotEmpty() }?.let(::JsonObject))
+        }
         if (part !is UIMessagePart.Tool) return@map part
-        val meta = part.metadata ?: return@map part
-        if ("codemode_store_writes" !in meta && "codemode_approval_grant" !in meta) return@map part
+        val output = sanitizeToolPartsForWeb(part.output)
+        val meta = part.metadata
+        val filtered = meta?.toMutableMap()?.apply {
+            remove("codemode_store_writes")
+            remove("codemode_approval_grant")
+            remove("freehand_execution_id")
+            (get("agy_approval") as? JsonObject)?.let { review ->
+                put("agy_approval", JsonObject(review - "target" - "tool_result"))
+            }
+            (get("acp") as? JsonObject)?.let { acp ->
+                put("acp", JsonObject(acp - "sessionId" - "commandChannel" - "commandOrigin" - "freehandWorkspaceId"))
+            }
+            if ("tool_result" in this) {
+                val result = remove("tool_result") as? JsonObject
+                if (result != null) put("tool_result", JsonObject(result.filter { (key, value) ->
+                    key in publicResultFields && value is JsonPrimitive
+                }))
+            }
+        }?.takeIf { it.isNotEmpty() }?.let(::JsonObject)
+        if (output === part.output && filtered == meta) return@map part
         changed = true
-        val filtered = meta.filterKeys { it != "codemode_store_writes" && it != "codemode_approval_grant" }
-        part.copy(metadata = if (filtered.isEmpty()) null else JsonObject(filtered))
+        part.copy(output = output, metadata = filtered)
     }
     return if (changed) mapped else parts
+}
+
+internal fun UIMessage.CliInput.clipStamp(anchorId: Uuid, index: Int): String =
+    CliPrompts.hash("$anchorId/$index/" + JsonInstant.encodeToString(UIMessage.CliInput.serializer(), this))
+
+internal fun UIMessage.CliInput.deliverySource(): UIMessage.CliInput? =
+    if (messageId == null || part == null || sha256.isBlank()) null
+    else copy(attempt = "", step = null, call = "", path = path.drop(1), retainedBytes = null)
+
+private fun UIMessage.CliInput.toWebDto(anchorId: Uuid, index: Int): CliInputDto {
+    val safeTotal = totalBytes.coerceAtLeast(0L)
+    val safeRetained = retainedBytes?.takeIf { it >= 0L && kind != "reference" }
+    val status = when {
+        kind == "reference" -> "reference"
+        safeRetained == null -> "unknown"
+        safeTotal == 0L -> "full"
+        safeRetained == 0L -> "missing"
+        safeRetained < safeTotal -> "partial"
+        else -> "full"
+    }
+    return CliInputDto(
+        messageId = messageId?.toString(),
+        part = part,
+        kind = kind,
+        status = status,
+        retainedBytes = safeRetained,
+        totalBytes = safeTotal,
+        role = role?.takeIf { it in setOf("user", "assistant", "system", "tool") },
+        call = call.takeIf { it in setOf("initial", "continuation") } ?: "initial",
+        scope = scope?.takeIf { it in setOf("current", "material", "history", "auxiliary") },
+        clipStamp = if (messageId != null && status in setOf("partial", "missing") &&
+            kind in setOf("text", "history", "document", "request") && (field == null || field == "text")
+        ) clipStamp(anchorId, index) else null,
+        sourceKey = deliverySource()?.let {
+            CliPrompts.hash("$anchorId/" + JsonInstant.encodeToString(UIMessage.CliInput.serializer(), it))
+        },
+    )
 }
 
 fun UIMessage.toDto(): MessageDto {
@@ -620,6 +866,16 @@ fun UIMessage.toDto(): MessageDto {
         companionRevision = me.rerere.rikkihub.data.board.CompanionRevision.of(this),
         hasCodexDetails = codex != null,
         cliHistoryStatus = cliHistoryStatus,
+        cliInput = cliInput.mapIndexed { index, item -> item.toWebDto(id, index) },
+        cliNotices = UIMessage.CliNotice.merge(emptyList(), cliNotices).mapNotNull {
+            when (it.kind) {
+                "compacted", "history_summary", "current_summary", "budget_error", "no_answer_request" ->
+                    CliNoticeDto(it.kind, if (it.prompt == 0) "initial" else "continuation")
+                else -> null
+            }
+        },
+        editableTextSlots = agyEditableTextSlots(),
+        stoppedBodySlots = stopped?.bodySlots,
         isSynthetic = isSynthetic,
         literalInput = literalInput,
     )

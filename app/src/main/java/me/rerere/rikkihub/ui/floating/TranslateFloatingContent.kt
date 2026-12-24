@@ -65,9 +65,11 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
@@ -80,11 +82,14 @@ import me.rerere.hugeicons.stroke.LockOpen
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.Translate
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.ai.LongTextInputDelivery
+import me.rerere.rikkihub.data.ai.LongTextTask
 import me.rerere.rikkihub.data.ai.ScreenshotVisionOutcome
 import me.rerere.rikkihub.data.ai.ScreenshotVisionProtocolException
 import me.rerere.rikkihub.data.ai.ScreenshotVisionTruncatedException
 import me.rerere.rikkihub.data.ai.TranslationRunner
 import me.rerere.rikkihub.data.ai.VisionModelUnsupportedException
+import me.rerere.rikkihub.ui.components.ai.LongTextDeliveryNotice
 import me.rerere.rikkihub.ui.components.ai.translationLanguageName
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
 import me.rerere.rikkihub.utils.writeClipboardText
@@ -125,6 +130,8 @@ internal class FloatingTranslateSession(
     var errorMessage by mutableStateOf<String?>(null)
         private set
     var emptyResult by mutableStateOf(false)
+        private set
+    var inputDelivery by mutableStateOf<LongTextInputDelivery?>(null)
         private set
     var screenshotGuidance by mutableStateOf<ScreenshotGuidance?>(null)
         private set
@@ -303,6 +310,7 @@ internal class FloatingTranslateSession(
         translatedText = ""
         errorMessage = null
         emptyResult = false
+        inputDelivery = null
         screenshotGuidance = null
     }
 
@@ -312,6 +320,7 @@ internal class FloatingTranslateSession(
 
         errorMessage = null
         emptyResult = false
+        inputDelivery = null
         screenshotGuidance = null
         recognizing = false
         translatedText = ""
@@ -319,11 +328,19 @@ internal class FloatingTranslateSession(
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val activeJob = coroutineContext[Job]
+            val progressTask = LongTextTask(onProgress = { progress ->
+                if (progress.inputDelivery != null) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (currentJob === activeJob) inputDelivery = progress.inputDelivery
+                    }
+                }
+            })
             try {
                 val result = runner.value.translate(
                     sourceText = textToTranslate,
                     targetLanguage = targetLanguage,
                     sensitiveContent = isSensitive,
+                    task = progressTask,
                     onStreamUpdate = { snapshot ->
                         if (currentJob === activeJob) translatedText = snapshot
                     },
@@ -792,6 +809,9 @@ internal fun TranslateFloatingPanel(
                                             .fillMaxWidth()
                                             .testTag("floating_translate_error"),
                                     )
+                                }
+                                if (session.inputDelivery != null) {
+                                    LongTextDeliveryNotice(session.inputDelivery)
                                 }
                                 Text(
                                     text = session.translatedText,

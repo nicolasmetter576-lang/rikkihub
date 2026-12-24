@@ -2,10 +2,10 @@ package me.rerere.rikkihub.data.cli
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
@@ -14,7 +14,12 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.tools.TOOL_REVIEW
+import me.rerere.rikkihub.data.ai.tools.ToolReview
+import me.rerere.rikkihub.data.ai.tools.matchesApprovalTarget
+import me.rerere.rikkihub.data.ai.tools.review
 import me.rerere.rikkihub.data.datastore.findModelById
+import me.rerere.rikkihub.service.ToolOutputFile
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.generateUnifiedDiff
 import kotlin.time.Clock
@@ -44,9 +49,8 @@ object AcpParts {
 
     fun status(part: UIMessagePart.Tool): String? = part.metadata?.obj(META_KEY)?.str("status")
 
-    private val background = Regex("""(?i)\b(?:tool is running as a )?background task with task id:\s*['"`]?([\w.-]+)?""")
-    private val exit = Regex("""(?i)\bcommand exited with code\s+(-?\d+)\b""")
-    private val notifiedTask = Regex("""(?im)^\s*task id\s*:\s*([\w.-]+)""")
+    private val background = Regex("""(?i)^\s*(?:tool is running as a )?background task with task id:\s*['"`]?([\w.-]+)?""")
+    private val notifiedTask = Regex("""(?i)^\s*task id\s*:\s*([\w.-]+)""")
 
     internal fun commandCall(id: String, input: JsonObject, status: String) = buildJsonObject {
         put("sessionUpdate", "tool_call")
@@ -59,13 +63,14 @@ object AcpParts {
 
     internal fun startCommand(
         message: UIMessage, id: String, input: JsonObject, workspaceId: String, sessionId: String,
-        commandChannel: String? = null,
+        commandChannel: String? = null, attemptId: String? = null,
     ): UIMessage {
         val started = fold(message, commandCall(id, input, "in_progress"))
         return started.copy(parts = started.parts.map { part ->
             if (part !is UIMessagePart.Tool || part.toolCallId != id) part else {
                 val acp = part.metadata?.obj(META_KEY).orEmpty() + buildMap {
                     commandChannel?.let { put("commandChannel", JsonPrimitive(it)) }
+                    put("commandOrigin", JsonPrimitive(CliPrompts.hash("${message.id}/$attemptId/$id")))
                     put("freehandWorkspaceId", JsonPrimitive(workspaceId))
                     put("sessionId", JsonPrimitive(sessionId))
                 }
@@ -88,21 +93,21 @@ object AcpParts {
 
     internal fun commandResult(message: UIMessage, id: String, payload: JsonObject): UIMessage {
         val output = payload["toolResponse"] ?: payload["toolOutput"] ?: payload["result"] ?: return message
-        val text = rawOutputText(output)
-        if (!background.containsMatchIn(text) && !exit.containsMatchIn(text) &&
-            (output as? JsonObject)?.get("backgroundTaskId") == null &&
-            (output as? JsonObject)?.get("exitCode") == null &&
-            (output as? JsonObject)?.get("exit_code") == null
+        val code = ToolOutputFile.postExit(payload)
+        if (code == null && !background.containsMatchIn(ToolOutputFile.commandText(output)) &&
+            (output as? JsonObject)?.get("backgroundTaskId") == null
         ) return message
         return fold(message, buildJsonObject {
             put("sessionUpdate", "tool_call_update")
             put("toolCallId", id)
             put("status", "completed")
+            code?.let { put("exitCode", it) }
             put("rawOutput", output)
         })
     }
 
     internal fun unconfirmedWorkspace(part: UIMessagePart.Tool): String? {
+        if (part.approvalState is ToolApprovalState.Denied || part.approvalState is ToolApprovalState.Pending) return null
         val acp = part.metadata?.obj(META_KEY) ?: return null
         return acp.str("freehandWorkspaceId")?.takeIf {
             acp.str("sessionId") != null && acp.str("status") in setOf("background", "interrupted_unconfirmed", "in_progress")
@@ -120,15 +125,16 @@ object AcpParts {
                 approvalState = if (part.approvalState is ToolApprovalState.Pending) {
                     ToolApprovalState.Denied("历史审批已失效。")
                 } else part.approvalState,
-                metadata = JsonObject(meta + (META_KEY to JsonObject(acp - "sessionId"))),
+                metadata = JsonObject(meta + (META_KEY to JsonObject(acp - "sessionId" - "commandChannel" - "commandOrigin"))),
             )
         })
     }
 
     private fun unconfirmed(part: UIMessagePart.Tool): UIMessagePart.Tool {
         val text = pendingOutputOf(part).takeIf { it.isNotBlank() }?.let { listOf(UIMessagePart.Text(it)) }.orEmpty()
+        val reason = if (part.toolName == "acp_run_command") "回复已停，命令是否结束未确认" else "回复已停，文件是否写入未确认"
         return part.copy(
-            output = part.output + text + UIMessagePart.Text("回复已停，命令是否结束未确认"),
+            output = part.output.takeUnless { hasPlaceholderOutput(part) }.orEmpty() + text + UIMessagePart.Text(reason),
             metadata = stripTransientAcpMeta(part.metadata, "interrupted_unconfirmed"),
             finishedAt = null,
         )
@@ -147,14 +153,37 @@ object AcpParts {
         })
     }
 
+    private fun UIMessagePart.Tool.matchesReceipt(sid: String, channel: String?, id: String?, task: String?): Boolean {
+        val acp = metadata?.obj(META_KEY) ?: return false
+        if (acp.str("sessionId") != sid || acp.str("commandChannel") != channel) return false
+        val originalTask = acp.str("backgroundTaskId")
+        return (id == toolCallId || id == null && task != null && task == originalTask) &&
+            (task == null || originalTask == null || task == originalTask)
+    }
+
+    /** Edited versions can share the original command, but two invocations can reuse a task id. */
+    internal fun uniqueBackgroundReceipt(
+        messages: Sequence<UIMessage>, sessionId: String, update: JsonObject, channel: String?,
+    ): Boolean {
+        val id = update.str("toolCallId")
+        val task = taskId(update, outputText(update))
+        var origin: String? = null
+        var input: String? = null
+        for (message in messages) for (tool in message.getTools()) {
+            if (!tool.matchesReceipt(sessionId, channel, id, task)) continue
+            val key = tool.metadata?.obj(META_KEY)?.str("commandOrigin") ?: "${message.id}/${tool.toolCallId}"
+            if (origin != null && (origin != key || input != tool.input)) return false
+            origin = key
+            input = tool.input
+        }
+        return origin != null
+    }
+
     internal fun backgroundReceipt(message: UIMessage, sessionId: String, update: JsonObject, channel: String? = null): UIMessage {
+        val id = update.str("toolCallId")
+        val task = taskId(update, outputText(update))
         val candidate = message.getTools().singleOrNull { tool ->
-            val acp = tool.metadata?.obj(META_KEY)
-            val id = update.str("toolCallId")
-            val task = taskId(update, outputText(update))
-            acp?.str("sessionId") == sessionId && acp.str("commandChannel") == channel && status(tool) in setOf("background", "interrupted_unconfirmed") &&
-                (id == tool.toolCallId || id == null && task != null && task == acp.str("backgroundTaskId")) &&
-                (task == null || acp.str("backgroundTaskId") == null || task == acp.str("backgroundTaskId"))
+            status(tool) in setOf("background", "interrupted_unconfirmed") && tool.matchesReceipt(sessionId, channel, id, task)
         } ?: return message
         val receipt = JsonObject(update + ("toolCallId" to JsonPrimitive(candidate.toolCallId)))
         val parts = upsertTool(message.parts, receipt, Clock.System.now(), create = false)
@@ -166,8 +195,10 @@ object AcpParts {
             (source.str("backgroundTaskId") ?: source.str("taskId") ?: source.str("task_id"))
                 ?.takeIf { it.isNotBlank() }?.let { return it }
         }
-        return (background.find(text)?.groupValues?.get(1) ?: notifiedTask.find(text)?.groupValues?.get(1))
-            ?.trimEnd('.')?.takeIf { it.isNotBlank() }
+        val header = ToolOutputFile.commandText(update["rawOutput"], text)
+        val notification = update.str("sessionUpdate") in setOf("task_update", "task_notification")
+        val match = background.find(header) ?: if (notification) notifiedTask.find(header) else null
+        return match?.groupValues?.get(1)?.trimEnd('.')?.takeIf { it.isNotBlank() }
     }
 
     internal fun openToolIds(message: UIMessage): Set<String> = message.parts.mapNotNullTo(mutableSetOf()) {
@@ -288,6 +319,89 @@ object AcpParts {
             else -> message
         }
 
+    internal fun foldStopped(message: UIMessage, update: JsonObject): UIMessage {
+        when (update.str("sessionUpdate")) {
+            "task_update", "task_notification" -> return fold(message, update)
+            "tool_call", "tool_call_update" -> Unit
+            else -> return message
+        }
+        val id = update.str("toolCallId") ?: return message
+        val tool = message.getTools().singleOrNull { it.toolCallId == id && isAcpTool(it) } ?: return message
+        if (tool.approvalState is ToolApprovalState.Denied || tool.isPending ||
+            update.str("status") in setOf("pending", "in_progress")
+        ) return message
+        val name = tool.metadata?.obj(META_KEY)?.str("name")
+        if (name != null && update.str("name")?.let { it != name } == true) return message
+        val raw = update["rawInput"] ?: update["args"]
+        if (raw != null && raw !is JsonNull && !(raw is JsonObject && raw.isEmpty()) && tool.inputAsJson() != raw) return message
+        val receipt = JsonObject(update - setOf("rawInput", "args", "name", "kind", "title", "locations"))
+        val parts = upsertTool(message.parts, receipt, Clock.System.now(), create = false)
+        return if (parts == message.parts) message else message.copy(parts = parts)
+    }
+
+    /** Local PostToolUse can finish after the stop click. Never replace the frozen body or approval. */
+    internal fun mergeStoppedTools(frozen: UIMessage, next: UIMessage): UIMessage {
+        if (frozen.id != next.id) return frozen
+        val tools = next.getTools()
+        var changed = false
+        val parts = frozen.parts.map { part ->
+            if (part !is UIMessagePart.Tool || !isAcpTool(part) || part.approvalState is ToolApprovalState.Denied) return@map part
+            val receipt = tools.singleOrNull { it.toolCallId == part.toolCallId } ?: return@map part
+            if (receipt.toolName != part.toolName || receipt.input != part.input || !isAcpTool(receipt)) return@map part
+            val metadata = part.metadata.orEmpty().toMutableMap()
+            receipt.metadata?.obj("tool_result")?.let { metadata["tool_result"] = it }
+            val review = receipt.review
+            if (review != null && review["verified"] == JsonPrimitive(true) && part.review?.matchesApprovalTarget(review) == true) {
+                metadata[TOOL_REVIEW] = review
+            }
+            val previous = part.metadata?.obj(META_KEY)
+            val incoming = receipt.metadata?.obj(META_KEY)
+            val command = if (part.toolName == "acp_run_command" && previous != null && incoming != null &&
+                previous.str("commandOrigin") != null && previous.str("commandOrigin") == incoming.str("commandOrigin") &&
+                previous.str("commandChannel") == incoming.str("commandChannel") && previous.str("sessionId") == incoming.str("sessionId") &&
+                (status(part) !in setOf("completed", "failed") || hasPlaceholderOutput(part)) &&
+                status(receipt) in setOf("completed", "failed", "background") &&
+                receipt.isExecuted && !hasPlaceholderOutput(receipt)
+            ) {
+                metadata[META_KEY] = incoming
+                part.copy(output = receipt.output, finishedAt = receipt.finishedAt)
+            } else part
+            if (metadata == part.metadata) return@map part
+            changed = true
+            val merged = command.copy(metadata = JsonObject(metadata))
+            if (status(part) == "interrupted_unconfirmed") merged.settleEffect(false, Clock.System.now()) ?: merged else merged
+        }
+        return if (changed) frozen.copy(parts = parts) else frozen
+    }
+
+    // A cancelled ACP call can report an empty failure after PostToolUse has already verified the file.
+    private fun UIMessagePart.Tool.settleEffect(interrupted: Boolean, now: Instant?): UIMessagePart.Tool? {
+        if (approvalState is ToolApprovalState.Denied || approvalState is ToolApprovalState.Pending ||
+            isExecuted && !hasPlaceholderOutput(this) && status(this) != "interrupted_unconfirmed"
+        ) return null
+        val write = toolName == "acp_write_file" || toolName == "acp_edit_file"
+        if (!write && toolName != "acp_run_command") return null
+        val result = metadata?.obj("tool_result") ?: review?.obj("tool_result")
+        val verified = write && (review?.get("verified") == JsonPrimitive(true) ||
+            result?.str("kind") == "write" && result["verified"] == JsonPrimitive(true))
+        if (!verified) {
+            if (!interrupted || status(this) == "interrupted_unconfirmed") return null
+            // A legacy ACP card can be in progress before the host has issued any execution permission.
+            val reviewed = review?.let {
+                it.str("target") != null && (if (write) ToolReview(it).writing else it.str("operation") == "command")
+            } == true
+            val command = if (write) null else metadata?.obj(META_KEY)
+            val checkpoint = command?.str("freehandWorkspaceId") != null && command.str("sessionId") != null
+            if (!reviewed && !checkpoint && result?.str("kind") != (if (write) "write" else "command")) return null
+            return unconfirmed(this)
+        }
+        return copy(
+            output = listOf(UIMessagePart.Text("已核对，文件已写入。")),
+            metadata = stripTransientAcpMeta(metadata, "completed"),
+            finishedAt = finishedAt ?: now,
+        )
+    }
+
     /**
      * End of turn: every ACP tool without output gets one, so no card stays "running" or is
      * later taken for an interrupted call. An [ASK_QUESTION] card gets an empty output: it is
@@ -302,6 +416,7 @@ object AcpParts {
     ): UIMessage =
         message.copy(parts = closeReasoning(message.parts, now).map { part ->
             if (part is UIMessagePart.Tool && isAcpTool(part)) {
+                part.settleEffect(cancelledCalls != null || disconnected, now)?.let { return@map it }
                 if (unconfirmedWorkspace(part) != null && status(part) != "interrupted_unconfirmed" &&
                     (status(part) != "background" || disconnected || cancelledCalls != null)
                 ) return@map unconfirmed(part)
@@ -373,7 +488,12 @@ object AcpParts {
                     changed = true
                     unconfirmed(part)
                 }
-                part is UIMessagePart.Tool && isAcpTool(part) && !part.isExecuted -> {
+                part is UIMessagePart.Tool && isAcpTool(part) && (!part.isExecuted || hasPlaceholderOutput(part)) -> {
+                    part.settleEffect(interrupted = true, now = null)?.let {
+                        changed = true
+                        return@map it
+                    }
+                    if (part.isExecuted) return@map part
                     changed = true
                     val staged = pendingOutputOf(part)
                     if (part.toolName == ASK_QUESTION) {
@@ -462,19 +582,30 @@ object AcpParts {
         val wasPlaceholder = (previous[META_PLACEHOLDER] as? JsonPrimitive)?.booleanOrNull == true
         val incoming = outputText(update)
         val reported = update.str("status")
-        val command = (previous.str("name") ?: update.str("name")) == "run_command"
-        if (command && existing?.approvalState is ToolApprovalState.Denied) return parts
+        val name = previous.str("name") ?: update.str("name")
+        val command = name == "run_command"
+        if (existing?.approvalState is ToolApprovalState.Denied) return parts
+        val raw = update["rawInput"]?.takeUnless { it is JsonNull } ?: update["args"]?.takeUnless { it is JsonNull }
+        val input = raw?.let { JsonInstant.encodeToString(JsonElement.serializer(), it) }
+        val native = command || name == "write_file" || name == "edit_file" || name == "read_file" || name == "view_file"
+        if (native && existing != null) {
+            if (update.str("name")?.let { it != name } == true) return parts
+            if (input != null && input != "{}" && existing.input != "{}" &&
+                input != existing.input && existing.inputAsJson() != raw
+            ) return parts
+        }
         val task = if (command) taskId(update, incoming) else null
         val oldTask = previous.str("backgroundTaskId")
         if (oldTask != null && task != null && task != oldTask) return parts
         val prior = previous.str("status")
+        if (prior in setOf("completed", "failed") && !wasPlaceholder &&
+            reported != null && reported != prior
+        ) return parts
         val tracking = prior == "background" || prior == "interrupted_unconfirmed"
-        val code = if (command) (update["exitCode"] as? JsonPrimitive)?.intOrNull
-            ?: (update.obj("rawOutput")?.get("exitCode") as? JsonPrimitive)?.intOrNull
-            ?: (update.obj("rawOutput")?.get("exit_code") as? JsonPrimitive)?.intOrNull
-            ?: exit.find(incoming)?.groupValues?.get(1)?.toIntOrNull() else null
-        val backgrounded = command && (background.containsMatchIn(incoming) ||
-            update["backgroundTask"] == JsonPrimitive(true) || task != null && !tracking && code == null)
+        val header = if (command) ToolOutputFile.commandText(update["rawOutput"], incoming) else ""
+        val code = if (command) ToolOutputFile.exitCode(update, update["rawOutput"], header, previous.str("sessionId")) else null
+        val backgrounded = command && code == null && (background.containsMatchIn(header) ||
+            update["backgroundTask"] == JsonPrimitive(true) || task != null && !tracking)
         if (previous["backgroundTask"] == JsonPrimitive(true) && (!tracking || backgrounded)) return parts
         if ("freehandWorkspaceId" in previous && prior == "in_progress") {
             // ACP can report an empty failed frame while cancelling, without an exit receipt.
@@ -488,7 +619,6 @@ object AcpParts {
         }
         val finished = status == "completed" || status == "failed"
         val initialName = update.str("name") ?: update.str("kind") ?: previous.str("name") ?: previous.str("kind") ?: "other"
-        val input = (update["rawInput"] ?: update["args"])?.let { JsonInstant.encodeToString(JsonElement.serializer(), it) }
         val base = existing ?: UIMessagePart.Tool(toolCallId = id, toolName = TOOL_PREFIX + initialName, input = input ?: "{}")
 
         val nextOutput: List<UIMessagePart>
@@ -503,27 +633,18 @@ object AcpParts {
             if (base.output.isEmpty()) {
                 nextStaged = incoming.ifBlank { prevStaged }.takeIf { it.isNotBlank() }
             }
-        } else {
-            when {
-                base.output.isEmpty() -> {
-                    val resolved = incoming.ifBlank { prevStaged }
-                    if (resolved.isNotBlank()) {
-                        nextOutput = listOf(UIMessagePart.Text(resolved))
-                    } else {
-                        nextOutput = listOf(UIMessagePart.Text("[$status]"))
-                        nextPlaceholder = true
-                    }
+        } else if (base.output.isEmpty() || wasPlaceholder) {
+            val resolved = incoming.ifBlank { prevStaged }
+            nextOutput = when {
+                resolved.isNotBlank() -> listOf(UIMessagePart.Text(resolved))
+                code != null -> listOf(UIMessagePart.Text("退出码 $code"))
+                else -> {
+                    nextPlaceholder = true
+                    listOf(UIMessagePart.Text("[$status]"))
                 }
-                wasPlaceholder && base.approvalState !is ToolApprovalState.Denied -> {
-                    if (incoming.isNotBlank()) {
-                        nextOutput = listOf(UIMessagePart.Text(incoming))
-                    } else {
-                        nextOutput = listOf(UIMessagePart.Text("[$status]"))
-                        nextPlaceholder = true
-                    }
-                }
-                else -> nextOutput = base.output
             }
+        } else {
+            nextOutput = base.output
         }
 
         val acp = JsonObject(buildMap {
@@ -549,10 +670,9 @@ object AcpParts {
             nextStaged?.let { put(META_PENDING_OUTPUT, JsonPrimitive(it)) }
             if (nextPlaceholder) put(META_PLACEHOLDER, JsonPrimitive(true))
         })
-        val name = acp.str("name") ?: acp.str("kind") ?: "other"
         val tool = base.copy(
-            toolName = TOOL_PREFIX + name,
-            input = input ?: base.input,
+            toolName = TOOL_PREFIX + (acp.str("name") ?: acp.str("kind") ?: "other"),
+            input = if (native && base.input != "{}") base.input else input ?: base.input,
             metadata = JsonObject(base.metadata.orEmpty() + (META_KEY to acp)),
             startedAt = base.startedAt ?: now.takeIf { status == "in_progress" || finished },
             finishedAt = when {

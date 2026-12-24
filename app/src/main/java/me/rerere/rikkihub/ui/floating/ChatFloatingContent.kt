@@ -128,6 +128,9 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.ai.tools.decisionId
+import me.rerere.rikkihub.ui.components.message.tools.localizedTitle
+import me.rerere.rikkihub.ui.components.message.tools.reviewInfo
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.datastore.Settings
@@ -145,8 +148,11 @@ import me.rerere.rikkihub.data.model.pendingToolRefs
 import me.rerere.rikkihub.ui.components.message.tools.extractCodemodeScriptCode
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.MessageQueueState
+import me.rerere.rikkihub.service.WorkspaceTarget
+import me.rerere.rikkihub.ui.components.ui.workspaceErrorResource
 import me.rerere.rikkihub.ui.components.message.labelRes
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.utils.JsonInstant
@@ -223,6 +229,8 @@ data class FloatingChatUiState(
     val modelId: Uuid? = null,
     val modelName: String = "",
     val messages: List<FloatingChatMessageItem> = emptyList(),
+    val workspaceTarget: WorkspaceTarget? = null,
+    val conversationRevision: Long = 0L,
 ) {
     val failed: Boolean get() = !generating && error != null
 }
@@ -1029,7 +1037,7 @@ private fun CheckpointDivider(kind: ContextCheckpointKind, compact: Boolean) {
 @Composable
 private fun CliOutputBox(output: String) {
     Text(
-        text = output,
+        text = rememberLongLineText(output),
         fontFamily = JetbrainsMono,
         fontSize = 11.sp,
         lineHeight = 15.sp,
@@ -1218,10 +1226,11 @@ private fun PendingToolCard(
     onOpenConversation: () -> Unit,
     onReviewCodemode: (() -> Unit)? = null,
 ) {
-    fun onApproval(approved: Boolean) = onToolApproval(tool.toolCallId, approved, target?.messageId, target?.partIndex)
+    fun onApproval(approved: Boolean) = onToolApproval(tool.decisionId, approved, target?.messageId, target?.partIndex)
     val isAskUser = tool.isAskUserTool()
     val cmMeta = remember(tool.metadata) { tool.metadataAs<CodemodeMetadata>() }
     val isCodemode = cmMeta != null || tool.toolName == BuiltinToolIds.CODEMODE
+    val review = remember(tool.metadata) { tool.reviewInfo() }
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1234,6 +1243,10 @@ private fun PendingToolCard(
                 text = when {
                     isAskUser -> stringResource(R.string.floating_chat_ask_user)
                     isCodemode -> stringResource(R.string.codemode_card_title) + " · " + stringResource(R.string.codemode_card_pending)
+                    review != null -> review.localizedTitle() ?: run {
+                        val toolTitle = if (AcpParts.isAcpTool(tool)) AcpParts.titleOf(tool) else tool.toolName.substringAfterLast("__")
+                        stringResource(R.string.floating_chat_tool_request, toolTitle)
+                    }
                     else -> {
                         val toolTitle = if (AcpParts.isAcpTool(tool)) {
                             AcpParts.titleOf(tool)
@@ -1246,7 +1259,56 @@ private fun PendingToolCard(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
-            if (isCodemode) {
+            if (review != null && !isCodemode && !isAskUser) {
+                if (review.refreshed) {
+                    Text(
+                        text = stringResource(R.string.agy_approval_target_changed),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                review.recipient?.let { recipient ->
+                    Text(
+                        text = stringResource(R.string.agy_approval_recipient, recipient),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                    )
+                }
+                review.path?.let { path ->
+                    Text(
+                        text = stringResource(R.string.agy_approval_path, path),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                review.scope?.let { dirScope ->
+                    Text(
+                        text = stringResource(R.string.agy_approval_scope_dir, dirScope),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.agy_approval_scope_once),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                val diffSnippet = review.diff?.lineSequence()?.dropWhile { it.startsWith("---") || it.startsWith("+++") }
+                    ?.take(4)?.joinToString("\n")
+                if (!diffSnippet.isNullOrBlank()) {
+                    Text(
+                        text = diffSnippet,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (isCodemode) {
                 val snippet = remember(tool.input) {
                     extractCodemodeScriptCode(tool, tool.inputAsJson()).lineSequence().take(2).joinToString("\n")
                 }
@@ -1319,7 +1381,13 @@ private fun PendingToolCard(
                             shape = MaterialTheme.shapes.small,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             modifier = Modifier.heightIn(min = 32.dp).testTag("floating_pending_tool_approve_${target?.partIndex}"),
-                        ) { Text(stringResource(R.string.chat_message_tool_approve)) }
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (review != null) R.string.agy_approval_allow_once else R.string.chat_message_tool_approve,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -1491,7 +1559,8 @@ private fun FloatingChatUiState.statusText(): String {
     }
     if (!generating) {
         return when {
-            error != null -> error.title ?: error.error.message ?: stringResource(R.string.floating_chat_status_failed)
+            error != null -> workspaceErrorResource(error.error.message)?.let { stringResource(it) }
+                ?: error.title ?: error.error.message ?: stringResource(R.string.floating_chat_status_failed)
             stopReason != null -> stringResource(stopReason.labelRes())
             hasReply -> stringResource(R.string.floating_chat_status_done)
             else -> stringResource(R.string.floating_chat_status_idle)

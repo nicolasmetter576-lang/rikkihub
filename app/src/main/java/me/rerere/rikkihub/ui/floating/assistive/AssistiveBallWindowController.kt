@@ -3,6 +3,7 @@ package me.rerere.rikkihub.ui.floating.assistive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.ai.supportsScreenshotVision
+import me.rerere.rikkihub.data.ai.tools.decisionId
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.data.cli.CliToolsUnavailableException
@@ -215,6 +216,9 @@ import me.rerere.rikkihub.ui.pages.notes.NoteEditorState
 import me.rerere.rikkihub.ui.pages.notes.NotePanel
 import me.rerere.rikkihub.ui.pages.notes.NotePaste
 import me.rerere.rikkihub.service.AssistiveBindingException
+import me.rerere.rikkihub.service.WorkspaceTarget
+import me.rerere.rikkihub.service.workspaceTarget
+import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
 import me.rerere.rikkihub.service.AssistiveChatActivity
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.CompressStatus
@@ -639,7 +643,11 @@ internal class AssistiveBallWindowController(
     private var backOwner: RouteActivity? = null
     private var newPanelChatJob: Job? = null
     private var scrollRequest by mutableStateOf(0)
-    private val drafts = mutableStateMapOf<Uuid, String>()
+    private class FloatingDraft(val text: String) {
+        var submitting = false
+    }
+
+    private val drafts = mutableStateMapOf<Uuid, FloatingDraft>()
     private val displayChatContent = MutableStateFlow(false)
     private val needChatMessages = MutableStateFlow(false)
     private val enabled = MutableStateFlow(false)
@@ -2620,7 +2628,7 @@ internal class AssistiveBallWindowController(
                             runCatching {
                                 chatService.handleToolApproval(
                                     conversationId = showing.conversationId,
-                                    toolCallId = tool.toolCallId,
+                                    toolCallId = tool.decisionId,
                                     approved = false,
                                     messageId = showing.messageId,
                                     partIndex = showing.partIndex,
@@ -2638,7 +2646,7 @@ internal class AssistiveBallWindowController(
                             runCatching {
                                 chatService.handleToolApproval(
                                     conversationId = showing.conversationId,
-                                    toolCallId = tool.toolCallId,
+                                    toolCallId = tool.decisionId,
                                     approved = true,
                                     messageId = showing.messageId,
                                     partIndex = showing.partIndex,
@@ -2670,12 +2678,13 @@ internal class AssistiveBallWindowController(
         fun reportFailure(block: () -> Unit) {
             runCatching(block).onFailure { if (it !is AssistiveBindingException) chatService.addError(it, id) }
         }
-        fun clearSent(text: String) {
-            if (drafts[id]?.trim() == text) drafts.remove(id)
+        val displayedDraft = drafts[id]
+        fun clearSent() {
+            if (drafts[id] === displayedDraft) drafts.remove(id)
         }
-        fun openCli(text: String) {
+        fun openCli(text: String, target: WorkspaceTarget) {
             closeOverlay()
-            val command = AssistiveChatCommand.Cli(text) { clearSent(text) }
+            val command = AssistiveChatCommand.Cli(text, target, ::clearSent)
             actions.open(AssistiveRouteRequest.Chat(id, command), this)
         }
         val settings = LocalSettings.current
@@ -2732,17 +2741,43 @@ internal class AssistiveBallWindowController(
                     Toast.makeText(app, state.sendBlockedReason, Toast.LENGTH_SHORT).show()
                     return@send false
                 }
+                val target = state.workspaceTarget
+                if (target == null || WorkspaceSelection.pendingFor(target.assistantId) != null) {
+                    Toast.makeText(app, R.string.workspace_binding_busy, Toast.LENGTH_SHORT).show()
+                    return@send false
+                }
+                if (displayedDraft == null || drafts[id] !== displayedDraft || displayedDraft.submitting) return@send false
                 val input = if (state.isCliSession) CliInput.parse(text) else CliInput.Prompt
                 val chat = chatService.getConversationFlow(id).value
-                val compact = state.isCliSession && chat.cliSession?.agentId == CliAgent.AGY && CliInput.slashName(text) == "compact"
+                val compact = target.cliAgentId == CliAgent.AGY && CliInput.slashName(text) == "compact"
                 if (input == CliInput.Prompt && !compact) {
-                    return@send runCatching { chatService.sendMessage(id, listOf(UIMessagePart.Text(text))) }
-                        .onFailure { if (it !is AssistiveBindingException) chatService.addError(it, id) }.isSuccess
+                    val admission = runCatching {
+                        chatService.sendMessage(
+                            id, listOf(UIMessagePart.Text(text)), expectedWorkspace = target, messageId = Uuid.random(),
+                        )
+                    }.getOrElse {
+                        if (it !is AssistiveBindingException) chatService.addError(it, id)
+                        return@send false
+                    } ?: return@send true
+                    displayedDraft.submitting = true
+                    scope.launch {
+                        try {
+                            admission.await()
+                            clearSent()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            chatService.addError(e, id)
+                        } finally {
+                            displayedDraft.submitting = false
+                        }
+                    }
+                    return@send false
                 }
                 if (input is CliInput.LocalCommand && input.local != CliInput.Local.RESTART ||
                     compact && (!CliInput.isBareCompact(text) || settingsStore.settingsFlow.value.compression.resolvedFor(chat.compression).reviewBeforeApply)
                 ) {
-                    openCli(text)
+                    openCli(text, target)
                     return@send false
                 }
                 if (state.generating || state.compressing || pendingCommand?.isActive == true) {
@@ -2752,18 +2787,20 @@ internal class AssistiveBallWindowController(
                 pendingCommand = scope.launch {
                     try {
                         when (input) {
-                            is CliInput.Shell -> chatService.runCliShellCommand(id, input.command)
+                            is CliInput.Shell -> chatService.runCliShellCommand(id, input.command, expectedWorkspace = target)
                             is CliInput.LocalCommand -> chatService.restartCliSession(id)
-                            CliInput.Prompt -> chatService.startCliCompact(id, CompressOrigin.APP, expectedRevision = chat.revision)
+                            CliInput.Prompt -> chatService.startCliCompact(
+                                id, CompressOrigin.APP, expectedRevision = state.conversationRevision, expectedWorkspace = target,
+                            )
                         }
-                        clearSent(text)
+                        clearSent()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
                         if (error is CompressRejectedException && (error.code == CompressErrorCodes.CLI_APP_SUMMARY_REQUIRED ||
                                 error.code == CompressErrorCodes.CLI_MULTIPLE_REQUESTS)
                         ) {
-                            openCli(text)
+                            openCli(text, target)
                         } else {
                             chatService.addError(error, id)
                         }
@@ -2804,8 +2841,8 @@ internal class AssistiveBallWindowController(
                 },
             ),
             scrollRequest = scrollRequest,
-            draft = drafts[id].orEmpty(),
-            onDraftChange = { if (it.isEmpty()) drafts.remove(id) else drafts[id] = it },
+            draft = displayedDraft?.text.orEmpty(),
+            onDraftChange = { if (it.isEmpty()) drafts.remove(id) else drafts[id] = FloatingDraft(it) },
             inputGate = if (overlay.passesOutsideTouches()) FloatingInputGate(
                 editable = panelEditing == PanelEditing.ACTIVE,
                 focusNow = panelEditing == PanelEditing.ACTIVE,
@@ -3153,6 +3190,8 @@ internal class AssistiveBallWindowController(
                 includeMessages = includeMessages,
                 messageCache = messageCache,
             ).copy(
+                workspaceTarget = workspaceView(conversation, settings).workspaceTarget(settings),
+                conversationRevision = conversation.revision,
                 assistantId = conversation.assistantId,
                 assistantName = settings.getAssistantById(conversation.assistantId)?.name.orEmpty(),
                 modelId = resolvedModel?.id,

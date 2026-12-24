@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.SettingsLedger.WorkspaceOrigin
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.management.adapters.SettingsCollectionInterpreter
@@ -52,8 +53,9 @@ class SettingsManagementPort(
             entry.collectionId.removePrefix("settings.") to entry.expected.revision
         }
         val fingerprint = fingerprint(ops)
+        val origin = if (ops.any { it is SettingsRestoreOp }) WorkspaceOrigin.UNDO else WorkspaceOrigin.SKILL
         try {
-            settingsStore.mutate(operationId = operationId, actor = MutationActor.MANAGEMENT,
+            settingsStore.mutate(workspaceOrigin = origin, operationId = operationId, actor = MutationActor.MANAGEMENT,
                 expected = ExpectedVersions(objects, collections), requestFingerprint = fingerprint) { latest ->
                 ops.fold(latest) { current, op ->
                     when (op) {
@@ -72,7 +74,7 @@ class SettingsManagementPort(
                                 })
                             })
                         }
-                        else -> SettingsCollectionInterpreter.apply(current, op, authorizedImageUris)
+                        else -> SettingsCollectionInterpreter.apply(current, op, authorizedImageUris, workspaceBaseline = latest)
                     }
                 }
             }

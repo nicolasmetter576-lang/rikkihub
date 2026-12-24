@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, Clipboard, Download, FileText, ListTree, RefreshCw, Square } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, Clipboard, Download, FileText, ListTree, RefreshCw, Square, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { v4 as uuid } from "uuid";
@@ -15,8 +15,9 @@ import { Input } from "~/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "~/components/ui/sheet";
 import { ReadingSurface } from "~/components/reading-surface";
 import { Textarea } from "~/components/ui/textarea";
-import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDetail, type WorkTab, type WorkTask, type WorkVersion, type WorkReview, type Resolution } from "~/hooks/use-work";
+import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDeliveryItem, type WorkDetail, type WorkSupplementTarget, type WorkTab, type WorkTask, type WorkVersion, type WorkReview, type Resolution } from "~/hooks/use-work";
 import { copyTextToClipboard } from "~/lib/clipboard";
+import { extractMissingRanges, extractMissingSuffix, insertAtCursor, trackManualEdit, undoLastInsert, type DraftInsertUndo } from "~/lib/draft-insertion";
 import { getAssistantDisplayName } from "~/lib/display";
 import { panelPosition, restorePanelPosition } from "~/lib/panel-position";
 import { cn } from "~/lib/utils";
@@ -28,7 +29,15 @@ type Chat = { id: string; title: string };
 type RecipientChat = Chat & { recipient: { assistantId: string; generation: number; revision: number } };
 const recipientKey = ({ id, recipient }: RecipientChat) =>
   [id, recipient.assistantId, recipient.generation, recipient.revision].join("/");
-type PanelProps = { work: WorkController; chats: Chat[]; companion?: CompanionController };
+type MainDraftInsertMeta = { taskId: string; taskAttempt: number };
+type PanelProps = {
+  work: WorkController;
+  onLocate?: (conversationId: string, nodeId: string, messageId: string) => void;
+  chats: Chat[];
+  companion?: CompanionController;
+  onInsertMainDraft?: (conversationId: string, text: string, meta?: MainDraftInsertMeta) => boolean;
+  onUndoMainDraft?: (conversationId: string) => boolean;
+};
 const selectClass = "h-8 min-w-0 max-w-full truncate rounded-md border bg-background px-2 text-sm";
 const date = (time: number) => new Date(time).toLocaleString();
 const short = (id: string) => id.slice(0, 8);
@@ -403,11 +412,22 @@ function ReviewSteps({ task, work, review, view }: {
   </section>;
 }
 
-interface ReplyDraft { text: string; question: string | null; id: string; start: number; end: number }
+interface ReplyDraft {
+  text: string;
+  question: string | null;
+  id: string;
+  start: number;
+  end: number;
+  insertUndos?: DraftInsertUndo[];
+}
 
-function ReplyForm({ work, task, data, possible }: {
+interface ReplyFormHandle {
+  insertAtCursor: (entry: string) => boolean;
+}
+
+const ReplyForm = React.forwardRef<ReplyFormHandle, {
   work: WorkController; task: WorkTask; data?: WorkDetail; possible: boolean;
-}) {
+}>(function ReplyForm({ work, task, data, possible }, ref) {
   const { t, name } = useLabels(work.tasks);
   const key = "rikkihub/work/reply/" + task.id;
   const [draft, setDraft] = React.useState<ReplyDraft | null>(() => {
@@ -415,6 +435,7 @@ function ReplyForm({ work, task, data, possible }: {
   });
   const field = React.useRef<HTMLTextAreaElement>(null);
   const restored = React.useRef(false);
+  const pendingSelection = React.useRef<{ start: number; end: number } | null>(null);
   const original = draft ? draft.question : task.questionId;
   const question = data?.deliveries.find(event => event.id === original);
   const obsolete = !!draft && draft.question !== task.questionId;
@@ -428,11 +449,40 @@ function ReplyForm({ work, task, data, possible }: {
     queryFn: ({ signal }) => api.get<{ question: string }>("work/tasks/" + task.id + "/brief", { signal, cache: "no-store" }),
     retry: false, gcTime: 0,
   });
+  React.useImperativeHandle(ref, () => ({
+    insertAtCursor(entry: string) {
+      if (!possible || obsolete || !entry) return false;
+      const el = field.current;
+      const currentText = draft?.text ?? "";
+      const start = el ? el.selectionStart : (draft?.start ?? currentText.length);
+      const end = el ? el.selectionEnd : (draft?.end ?? currentText.length);
+      const direction = (el?.selectionDirection as "forward" | "backward" | "none" | undefined) ?? "none";
+      const result = insertAtCursor(currentText, start, end, entry, draft?.insertUndos, direction);
+      pendingSelection.current = { start: result.caret, end: result.caret };
+      setDraft({
+        text: result.text,
+        question: draft ? draft.question : task.questionId,
+        id: uuid(),
+        start: result.caret,
+        end: result.caret,
+        insertUndos: result.undos,
+      });
+      toast.info(t("draftInsertedUnsent"));
+      return true;
+    },
+  }), [draft, obsolete, possible, t, task.questionId]);
   React.useEffect(() => {
     try {
       if (draft) localStorage.setItem(key, JSON.stringify(draft));
       else localStorage.removeItem(key);
     } catch { toast.error(t("draftUnsaved")); }
+    if (pendingSelection.current && field.current) {
+      const { start, end } = pendingSelection.current;
+      pendingSelection.current = null;
+      field.current.focus();
+      field.current.setSelectionRange(start, end);
+      return;
+    }
     if (!restored.current && field.current) {
       restored.current = true;
       if (draft) field.current.setSelectionRange(draft.start, draft.end);
@@ -441,6 +491,23 @@ function ReplyForm({ work, task, data, possible }: {
   const waiting = work.tasks.filter(item => data?.deliveries.some(event =>
     event.id === item.questionId && event.targetId === task.id));
   if (!possible && !draft && !question && !waiting.length) return null;
+  const canUndoInsert = Boolean(draft?.insertUndos?.length);
+  const handleUndoInsert = () => {
+    if (!draft?.insertUndos?.length) return;
+    const caret = field.current ? field.current.selectionEnd : draft.end;
+    const result = undoLastInsert(draft.text, caret, draft.insertUndos);
+    if (!result) return;
+    pendingSelection.current = { start: result.start, end: result.end };
+    setDraft(result.text || result.undos.length ? {
+      text: result.text,
+      question: draft.question,
+      id: uuid(),
+      start: result.start,
+      end: result.end,
+      insertUndos: result.undos.length ? result.undos : undefined,
+    } : null);
+    toast.info(t("draftInsertUndone"));
+  };
   return <form className="space-y-1" onSubmit={async e => {
     e.preventDefault();
     if (!draft || !possible || obsolete || !draft.text.trim()) return;
@@ -458,13 +525,20 @@ function ReplyForm({ work, task, data, possible }: {
       {body.data?.text ?? t(body.isError ? "readFailed" : "loading")}
     </div>}
     {obsolete && <p className="text-xs text-destructive">{t("draftStale")}</p>}
+    {canUndoInsert && <div className="flex justify-end">
+      <Button type="button" size="xs" variant="ghost" data-testid="work-note-undo-insert" onClick={handleUndoInsert}>
+        <Undo2 className="size-3" />{t("undoInsert")}
+      </Button>
+    </div>}
     {(possible || draft) && <div className="flex items-center gap-1">
       <Textarea ref={field} aria-label={t(original ? "answer" : "instruction")} className="min-h-14 max-h-28 min-w-0 flex-1"
       value={draft?.text ?? ""}
       placeholder={t("instructionHint")} onChange={e => {
         const el = e.currentTarget;
-        setDraft(el.value ? { text: el.value, question: draft ? draft.question : task.questionId,
-          id: uuid(), start: el.selectionStart, end: el.selectionEnd } : null);
+        const nextText = el.value;
+        const nextUndos = draft ? trackManualEdit(draft.text, nextText, draft.insertUndos) : undefined;
+        setDraft(nextText ? { text: nextText, question: draft ? draft.question : task.questionId,
+          id: uuid(), start: el.selectionStart, end: el.selectionEnd, insertUndos: nextUndos } : null);
       }}
       onSelect={e => {
         const { selectionStart: start, selectionEnd: end } = e.currentTarget;
@@ -482,13 +556,511 @@ function ReplyForm({ work, task, data, possible }: {
       {t(task.questionId ? "useForQuestion" : "useForNote")}
     </Button>}
   </form>;
+});
+
+function deriveLegacyDeliveryItems(task: WorkTask, data: WorkDetail): WorkDeliveryItem[] {
+  return data.deliveries
+    .filter((event): event is typeof event & { versionId: string } => Boolean(event.versionId))
+    .map((event) => {
+      const submitted = event.stage === "DISCARDED" ? "discarded"
+        : event.stage === "PENDING" || event.stage === "CLAIMED" ? "pending"
+        : event.stage === "FAILED" && event.sentAt == null ? "failed"
+        : event.coverage === "REFERENCE" ? "reference"
+        : "submitted";
+      // Never promote legacy FULL without structured evidence into verified model delivery.
+      const delivered = event.coverage === "REFERENCE" ? "reference"
+        : event.coverage === "UNAVAILABLE" ? "missing"
+        : event.coverage === "PARTIAL" ? (event.sentBytes === 0 ? "missing" : "partial")
+        : "unknown";
+      const isAgy = task.backend.startsWith("AGY");
+      const executed = event.stage === "PROCESSED" ? (isAgy ? "unknown" : "processed")
+        : event.stage === "AWAKE" ? "running"
+        : event.stage === "RECEIVED" ? "received"
+        : event.stage === "SENT" ? "sent"
+        : event.stage === "PENDING" || event.stage === "CLAIMED" ? "pending"
+        : event.stage === "FAILED" ? "failed"
+        : event.stage === "DISCARDED" ? "discarded"
+        : "unknown";
+      return {
+        key: `legacy:${event.id}:${event.attempt ?? task.attempt}:${event.versionId}`,
+        eventId: event.id,
+        versionId: event.versionId,
+        label: event.kind,
+        attempt: event.attempt ?? task.attempt,
+        kind: event.kind.toLowerCase(),
+        incoming: event.targetId === task.id,
+        senderId: event.senderId,
+        targetId: event.targetId,
+        submitted,
+        delivered,
+        executed,
+        retainedBytes: delivered === "partial" ? event.sentBytes : delivered === "missing" ? 0 : null,
+        totalBytes: event.sentBytes ?? 0,
+        missingStartBytes: delivered === "missing" ? 0 : null,
+        missingRanges: [],
+        hasEvidence: false,
+        discarded: event.stage === "DISCARDED",
+      };
+    });
 }
 
-function TaskDetail({ work, task, view }: {
-  work: WorkController; task: WorkTask; view: (id: string) => void;
+function WorkDeliveryBreakdown({
+  task,
+  work,
+  items,
+  supplement,
+  chats,
+  view,
+  onInsertTaskDraft,
+  onInsertMainDraft,
+  onUndoMainDraft,
+}: {
+  task: WorkTask;
+  work: WorkController;
+  items: WorkDeliveryItem[];
+  supplement?: WorkSupplementTarget | null;
+  chats: Chat[];
+  view: (id: string) => void;
+  onInsertTaskDraft: (entry: string) => boolean;
+  onInsertMainDraft?: (conversationId: string, text: string, meta?: MainDraftInsertMeta) => boolean;
+  onUndoMainDraft?: (conversationId: string) => boolean;
+}) {
+  const { t, name } = useLabels(work.tasks);
+  const { t: common } = useTranslation("common");
+  const active = React.useMemo(() => items.filter((item) => !item.discarded), [items]);
+  const partialCount = active.filter((item) => item.delivered === "partial").length;
+  const missingCount = active.filter((item) => item.delivered === "missing").length;
+  const fullCount = active.filter((item) => item.delivered === "full").length;
+  const unknownCount = active.filter((item) => item.delivered === "unknown").length;
+  const hasGaps = partialCount > 0 || missingCount > 0;
+  const supplementItems = React.useMemo(
+    () => items.filter((item) => item.incoming && !item.discarded && (item.delivered === "partial" || item.delivered === "missing")),
+    [items],
+  );
+
+  const [expanded, setExpanded] = React.useState(hasGaps);
+  const [showBatchMissing, setShowBatchMissing] = React.useState(false);
+  const [batchText, setBatchText] = React.useState<string | null>(null);
+  const [batchLoading, setBatchLoading] = React.useState(false);
+  const [openKey, setOpenKey] = React.useState<string | null>(null);
+  const [itemTexts, setItemTexts] = React.useState<Record<string, string>>({});
+  const [loadingKey, setLoadingKey] = React.useState<string | null>(null);
+  const [mainUndoChatId, setMainUndoChatId] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    setExpanded(hasGaps);
+    setShowBatchMissing(false);
+    setBatchText(null);
+    setOpenKey(null);
+  }, [task.id, task.attempt, hasGaps]);
+
+  React.useEffect(() => {
+    if (supplement?.mode !== "main_chat_draft") setMainUndoChatId(null);
+  }, [supplement?.mode, supplement?.conversationId]);
+
+  const loadItemMissing = React.useCallback(async (item: WorkDeliveryItem): Promise<string> => {
+    const controller = new AbortController();
+    const loaded = await readWorkVersion(item.versionId, controller.signal);
+    if (item.delivered !== "partial") return loaded.text;
+    if (item.totalBytes > 0 && new TextEncoder().encode(loaded.text).length !== item.totalBytes) {
+      return loaded.text;
+    }
+    if (item.missingRanges && item.missingRanges.length > 0) {
+      return extractMissingRanges(loaded.text, item.missingRanges);
+    }
+    if (item.missingStartBytes != null) {
+      return extractMissingSuffix(loaded.text, item.missingStartBytes);
+    }
+    return loaded.text;
+  }, []);
+
+  const loadCombinedMissing = React.useCallback(async (): Promise<string> => {
+    if (supplementItems.length === 1) return loadItemMissing(supplementItems[0]);
+    const parts: string[] = [];
+    for (const item of supplementItems) {
+      const part = await loadItemMissing(item);
+      if (part) parts.push(`${item.label}\n${part}`);
+    }
+    return parts.join("\n\n");
+  }, [loadItemMissing, supplementItems]);
+
+  const summaryText =
+    partialCount > 0 && missingCount > 0
+      ? t("deliverySummaryPartialMissing", { partial: partialCount, missing: missingCount })
+      : partialCount > 0
+        ? t("deliverySummaryPartial", { partial: partialCount })
+        : missingCount > 0
+          ? t("deliverySummaryMissing", { missing: missingCount })
+          : unknownCount > 0 && fullCount === 0
+            ? t("deliverySummaryUnverified", { count: active.length })
+            : t("deliverySummaryItems", { count: active.length });
+
+  const destinationChatTitle =
+    supplement?.conversationTitle?.trim() ||
+    chats.find((chat) => chat.id === (supplement?.conversationId ?? task.conversationId))?.title?.trim() ||
+    common("conversation_sidebar.unnamed_conversation");
+
+  const handleInsertMain = async (text: string) => {
+    if (!supplement?.conversationId || !onInsertMainDraft) return;
+    let verifiedTargetId = supplement.conversationId;
+    try {
+      const fresh = await api.get<WorkDetail>(`work/tasks/${task.id}`, { cache: "no-store", retry: 0 });
+      const freshSupp = fresh.supplement;
+      if (freshSupp) {
+        if (freshSupp.mode !== "main_chat_draft" || !freshSupp.conversationId) {
+          const msgKey =
+            freshSupp.mode === "blocked_redirected" ? "supplementRedirected"
+              : freshSupp.mode === "blocked_revoked" ? "supplementRevoked"
+                : freshSupp.mode === "blocked_target_missing" ? "supplementTargetMissing"
+                  : freshSupp.mode === "blocked_unconfirmed" ? "supplementUnconfirmed"
+                    : "supplementUnavailable";
+          toast.error(t(msgKey));
+          return;
+        }
+        verifiedTargetId = freshSupp.conversationId;
+      }
+    } catch {
+      toast.error(t("supplementUnavailable"));
+      return;
+    }
+    if (onInsertMainDraft(verifiedTargetId, text, { taskId: task.id, taskAttempt: task.attempt })) {
+      if (verifiedTargetId === work.conversationId) {
+        setMainUndoChatId(verifiedTargetId);
+      }
+      toast.info(t("draftInsertedUnsent"));
+    } else {
+      toast.error(t("supplementUnavailable"));
+    }
+  };
+
+  const submittedLabel = (value: string) => t(`submittedState.${value}`, { defaultValue: t("unknown") });
+  const deliveredLabel = (item: WorkDeliveryItem) => {
+    const base = t(`deliveredState.${item.delivered}`, { defaultValue: t("unknown") });
+    if (item.delivered === "partial" && item.retainedBytes != null && item.totalBytes > 0) {
+      return `${base} · ${item.retainedBytes.toLocaleString()} / ${item.totalBytes.toLocaleString()} B`;
+    }
+    if (!item.hasEvidence && item.delivered === "unknown") {
+      return `${base} · ${t("legacyTag")}`;
+    }
+    return base;
+  };
+  const executedLabel = (value: string) => t(`executedState.${value}`, { defaultValue: t("unknown") });
+
+  return (
+    <section data-testid="work-delivery-breakdown" className="space-y-2 text-xs">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        className={cn(
+          "flex w-full items-center justify-between gap-2 py-1 text-left text-sm font-medium",
+          hasGaps ? "text-amber-700 dark:text-amber-300" : "text-primary",
+        )}
+      >
+        <span className="min-w-0 flex-1 break-words">{summaryText}</span>
+        <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", expanded && "rotate-90")} />
+      </button>
+
+      {expanded && (
+        <div className="space-y-2.5 border-y border-border/70 py-2">
+          {items.map((item, index) => {
+            const isOpen = openKey === item.key;
+            const clip = itemTexts[item.key];
+            const needsSupplement =
+              item.incoming && !item.discarded && (item.delivered === "partial" || item.delivered === "missing");
+            const direction = !item.incoming ? ` → ${name(item.targetId)}` : "";
+            const dLabel = deliveredLabel(item);
+            return (
+              <div key={item.key} className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 flex-1 break-words text-sm font-medium">
+                    {index + 1}  {item.label}{direction}
+                  </span>
+                  <span
+                    className={cn(
+                      "shrink-0 tabular-nums",
+                      item.delivered === "full"
+                        ? "text-emerald-700 dark:text-emerald-300"
+                        : item.delivered === "partial" || item.delivered === "missing"
+                          ? "text-amber-700 dark:text-amber-300"
+                          : "text-muted-foreground",
+                    )}
+                  >
+                    {dLabel}
+                  </span>
+                </div>
+                <p className="text-muted-foreground">
+                  {[
+                    t("colSubmitted", { value: submittedLabel(item.submitted) }),
+                    t("colDelivered", { value: dLabel }),
+                    t("colExecuted", { value: executedLabel(item.executed) }),
+                  ].join(" · ")}
+                </p>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={async () => {
+                      if (isOpen) {
+                        setOpenKey(null);
+                        return;
+                      }
+                      setOpenKey(item.key);
+                      if (itemTexts[item.key] != null) return;
+                      setLoadingKey(item.key);
+                      try {
+                        const text = await loadItemMissing(item);
+                        setItemTexts((prev) => ({ ...prev, [item.key]: text }));
+                      } catch {
+                        toast.error(t("readFailed"));
+                      } finally {
+                        setLoadingKey((cur) => (cur === item.key ? null : cur));
+                      }
+                    }}
+                  >
+                    {t(
+                      isOpen
+                        ? "hideOriginal"
+                        : item.delivered === "partial" &&
+                            ((item.missingRanges && item.missingRanges.length > 0) || item.missingStartBytes != null)
+                          ? "viewMissing"
+                          : "body",
+                    )}
+                  </Button>
+                  <Button type="button" size="xs" variant="ghost" onClick={() => view(item.versionId)}>
+                    {t("openFullVersion")}
+                  </Button>
+                  {needsSupplement && supplement?.mode === "task_draft" && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={async () => {
+                        try {
+                          const text = itemTexts[item.key] ?? (await loadItemMissing(item));
+                          if (text) onInsertTaskDraft(text);
+                        } catch {
+                          toast.error(t("readFailed"));
+                        }
+                      }}
+                    >
+                      {t("insertTaskDraft")}
+                    </Button>
+                  )}
+                  {needsSupplement && supplement?.mode === "main_chat_draft" && onInsertMainDraft && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={async () => {
+                        try {
+                          const text = itemTexts[item.key] ?? (await loadItemMissing(item));
+                          if (text) await handleInsertMain(text);
+                        } catch {
+                          toast.error(t("readFailed"));
+                        }
+                      }}
+                    >
+                      {t("insertMainDraft")}
+                    </Button>
+                  )}
+                </div>
+                {isOpen && (
+                  loadingKey === item.key && clip == null ? (
+                    <p role="status" className="text-muted-foreground">{t("loading")}</p>
+                  ) : clip ? (
+                    <div className="space-y-1">
+                      <pre
+                        tabIndex={0}
+                        className="max-h-32 select-text overflow-auto rounded-md bg-muted/60 px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+                      >
+                        {clip}
+                      </pre>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          void copyTextToClipboard(clip).then(
+                            () => toast.success(t("copied")),
+                            () => toast.error(t("failed")),
+                          )
+                        }
+                      >
+                        <Clipboard className="size-3" />{t("copy")}
+                      </Button>
+                    </div>
+                  ) : null
+                )}
+              </div>
+            );
+          })}
+
+          {supplementItems.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="work-view-missing"
+                  onClick={async () => {
+                    if (showBatchMissing) {
+                      setShowBatchMissing(false);
+                      return;
+                    }
+                    setShowBatchMissing(true);
+                    if (batchText != null) return;
+                    setBatchLoading(true);
+                    try {
+                      setBatchText(await loadCombinedMissing());
+                    } catch {
+                      toast.error(t("readFailed"));
+                    } finally {
+                      setBatchLoading(false);
+                    }
+                  }}
+                >
+                  {t(
+                    showBatchMissing
+                      ? "hideOriginal"
+                      : supplementItems.every(
+                            (item) =>
+                              item.delivered === "missing" ||
+                              (item.missingRanges && item.missingRanges.length > 0) ||
+                              item.missingStartBytes != null,
+                          )
+                        ? "viewMissing"
+                        : "body",
+                  )}
+                </Button>
+
+                {supplement?.mode === "task_draft" && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    data-testid="work-insert-missing"
+                    onClick={async () => {
+                      try {
+                        const text = batchText ?? (await loadCombinedMissing());
+                        setBatchText(text);
+                        if (text) onInsertTaskDraft(text);
+                      } catch {
+                        toast.error(t("readFailed"));
+                      }
+                    }}
+                  >
+                    {t("insertTaskDraft")}
+                  </Button>
+                )}
+
+                {supplement?.mode === "main_chat_draft" && onInsertMainDraft && (
+                  <>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      data-testid="work-insert-missing"
+                      onClick={async () => {
+                        try {
+                          const text = batchText ?? (await loadCombinedMissing());
+                          setBatchText(text);
+                          if (text) await handleInsertMain(text);
+                        } catch {
+                          toast.error(t("readFailed"));
+                        }
+                      }}
+                    >
+                      {t("insertMainDraft")}
+                    </Button>
+                    {mainUndoChatId && mainUndoChatId === supplement.conversationId && onUndoMainDraft && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        data-testid="work-undo-main-insert"
+                        onClick={() => {
+                          if (onUndoMainDraft(mainUndoChatId)) {
+                            setMainUndoChatId(null);
+                            toast.info(t("draftInsertUndone"));
+                          }
+                        }}
+                      >
+                        <Undo2 className="size-3" />{t("undoInsert")}
+                      </Button>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {showBatchMissing && (
+                batchLoading && batchText == null ? (
+                  <p role="status" className="text-muted-foreground">{t("loading")}</p>
+                ) : batchText ? (
+                  <div className="space-y-1">
+                    <pre
+                      tabIndex={0}
+                      data-testid="work-missing-clip"
+                      className="max-h-36 select-text overflow-auto rounded-md bg-muted/60 px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+                    >
+                      {batchText}
+                    </pre>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() =>
+                        void copyTextToClipboard(batchText).then(
+                          () => toast.success(t("copied")),
+                          () => toast.error(t("failed")),
+                        )
+                      }
+                    >
+                      <Clipboard className="size-3" />{t("copy")}
+                    </Button>
+                  </div>
+                ) : null
+              )}
+
+              {supplement?.mode === "task_draft" && (
+                <p className="text-muted-foreground">{t("supplementTaskHint")}</p>
+              )}
+              {supplement?.mode === "main_chat_draft" && (
+                <p className="text-muted-foreground">{t("supplementMainHint", { title: destinationChatTitle })}</p>
+              )}
+              {supplement?.mode === "blocked_redirected" && (
+                <p className="text-destructive">{t("supplementRedirected")}</p>
+              )}
+              {supplement?.mode === "blocked_revoked" && (
+                <p className="text-destructive">{t("supplementRevoked")}</p>
+              )}
+              {supplement?.mode === "blocked_target_missing" && (
+                <p className="text-destructive">{t("supplementTargetMissing")}</p>
+              )}
+              {supplement?.mode === "blocked_unconfirmed" && (
+                <p className="text-destructive">{t("supplementUnconfirmed")}</p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function TaskDetail({ work, task, chats, view, onInsertMainDraft, onUndoMainDraft }: {
+  work: WorkController;
+  task: WorkTask;
+  chats: Chat[];
+  view: (id: string) => void;
+  onInsertMainDraft?: (conversationId: string, text: string, meta?: MainDraftInsertMeta) => boolean;
+  onUndoMainDraft?: (conversationId: string) => boolean;
 }) {
   const { t, name, label } = useLabels(work.tasks);
   const [context, setContext] = React.useState(false);
+  const replyFormRef = React.useRef<ReplyFormHandle>(null);
   const detail = useQuery({
     queryKey: ["work", "detail", task.id],
     queryFn: ({ signal }) => api.get<WorkDetail>(`work/tasks/${task.id}`, { signal, cache: "no-store" }),
@@ -522,9 +1094,46 @@ function TaskDetail({ work, task, view }: {
     return <Button key={id} size="xs" variant="link" disabled={!member} className="max-w-full truncate px-1"
       onClick={() => work.setSelected(member)}>{name(id)}</Button>;
   };
+  const deliveryItems = React.useMemo(() => {
+    if (!data) return [];
+    if (data.deliveryItems && data.deliveryItems.length > 0) return data.deliveryItems;
+    return deriveLegacyDeliveryItems(task, data);
+  }, [data, task]);
+  const supplement = React.useMemo<WorkSupplementTarget | null>(() => {
+    if (data?.supplement) return data.supplement;
+    if (!data) return null;
+    if (data.operations.some((op) => op.name === "REDIRECT" && op.stage === "PROCESSED") || data.review?.newTask) {
+      return { mode: "blocked_redirected" };
+    }
+    if (diagnosis?.cause === "ACCESS" || data.review?.reason === "GRANT") {
+      return { mode: "blocked_revoked" };
+    }
+    if (possible) return { mode: "task_draft" };
+    if (["COMPLETED", "STOPPED", "FAILED", "STOPPING"].includes(task.status)) {
+      return {
+        mode: "main_chat_draft",
+        conversationId: task.conversationId,
+        conversationTitle: chats.find((chat) => chat.id === task.conversationId)?.title ?? "",
+      };
+    }
+    return { mode: "blocked_unconfirmed" };
+  }, [chats, data, diagnosis?.cause, possible, task.conversationId, task.status]);
   return <div className="space-y-3 break-words text-sm">
     <div className="flex items-center gap-2"><strong className="min-w-0 flex-1">{label(task)}</strong><TaskStatus task={task} /></div>
-    <ReplyForm key={task.id} work={work} task={task} data={data} possible={possible} />
+    <ReplyForm ref={replyFormRef} key={task.id} work={work} task={task} data={data} possible={possible} />
+    {deliveryItems.length > 0 && (
+      <WorkDeliveryBreakdown
+        task={task}
+        work={work}
+        items={deliveryItems}
+        supplement={supplement}
+        chats={chats}
+        view={view}
+        onInsertTaskDraft={(entry) => replyFormRef.current?.insertAtCursor(entry) ?? false}
+        onInsertMainDraft={onInsertMainDraft}
+        onUndoMainDraft={onUndoMainDraft}
+      />
+    )}
     {data?.review && <ReviewSteps key={data.review.key + Object.keys(data.review.recipients).join()} task={task}
       work={work} review={data.review} view={view} />}
     <details className="space-y-1">
@@ -623,12 +1232,19 @@ function TaskDetail({ work, task, view }: {
       </section>}
       {!!data.deliveries.length && <section className="space-y-2">
         <strong>{t("communication")}</strong>
-        {data.deliveries.map(event => <div key={event.id} className="space-y-1 border-l-2 pl-2">
+        {data.deliveries.map(event => {
+          const hasProof = deliveryItems.some(item => item.eventId === event.id && item.hasEvidence);
+          const coverageText = !hasProof && event.coverage === "FULL"
+            ? t("legacySubmittedOnly")
+            : event.coverage === "PARTIAL" && event.sentBytes === 0
+              ? t("coverage.UNAVAILABLE")
+              : t(`coverage.${event.coverage}`);
+          return <div key={event.id} className="space-y-1 border-l-2 pl-2">
           <p>{event.senderId ? name(event.senderId) : t("user")} → {name(event.targetId)} · {t(`kind.${event.kind}`)}</p>
           <p>{date(event.createdAt)} · {t(`stage.${event.stage}`)} · {t(event.wake ? "wakeRequested" : "quiet")}</p>
           {event.versionId && <div className="flex flex-wrap items-center gap-1">
             <Button size="xs" variant="secondary" onClick={() => view(event.versionId!)}>{t("body")}</Button>
-            {t(`coverage.${event.coverage}`)} {event.sentBytes != null && ` · ${event.sentBytes} B`}
+            {coverageText}{(hasProof || event.coverage === "PARTIAL") && event.sentBytes != null && ` · ${event.sentBytes} B`}
           </div>}
           {failedStage(event) && <p className="text-destructive">{t(failedStage(event)!)}</p>}
           {event.error && <p className="text-destructive">{event.error}</p>}
@@ -640,7 +1256,8 @@ function TaskDetail({ work, task, view }: {
               {t(field)} · {event[field] == null ? t("unknown") : date(event[field])}
             </p>)}
           </details>
-        </div>)}
+        </div>;
+        })}
       </section>}
       <section className="space-y-2">
         <strong>{t("timeline")}</strong>
@@ -923,7 +1540,7 @@ export function VersionDialog({ id, work, view, redirect }: { work: WorkControll
   </Dialog>;
 }
 
-export function WorkPanel({ work, chats, companion }: PanelProps) {
+export function WorkPanel({ work, chats, companion, onInsertMainDraft, onUndoMainDraft, onLocate }: PanelProps) {
   const { label, t } = useLabels(work.tasks);
   const [version, view] = React.useState<string>();
   const [viewport, setViewport] = React.useState<React.CSSProperties>();
@@ -955,6 +1572,11 @@ export function WorkPanel({ work, chats, companion }: PanelProps) {
             {work.selected && <Button aria-label={t("back")} size="icon-sm" variant="ghost"
               onClick={() => work.setSelected(undefined)}><ArrowLeft /></Button>}
             {t(work.selected ? "detail" : "title")}
+            {work.focused?.anchor && onLocate && <Button size="xs" variant="ghost" onClick={() => {
+              const { conversationId, anchor } = work.focused!;
+              work.close();
+              onLocate(conversationId, anchor, anchor);
+            }}>{t("locateQuestion")}</Button>}
             <Button size="icon-sm" className="ml-auto" variant="ghost" aria-label={t("refresh")}
               onClick={work.refresh}><RefreshCw className="size-3.5" /></Button>
           </SheetTitle>
@@ -974,7 +1596,8 @@ export function WorkPanel({ work, chats, companion }: PanelProps) {
           {work.selected ? (work.focused
             ? <>
               {companion?.id === work.focused.conversationId && <SpecialistMemoryReviews c={companion} taskId={work.focused.id} />}
-              <TaskDetail task={work.focused} work={work} view={view} />
+              <TaskDetail task={work.focused} work={work} chats={chats} view={view}
+                onInsertMainDraft={onInsertMainDraft} onUndoMainDraft={onUndoMainDraft} />
             </>
             : !work.error && <p role="status">{t(work.loading ? "loading" : "readFailed")}</p>)
             : work.tab === "documents" ? <DocumentList work={work} view={view} />

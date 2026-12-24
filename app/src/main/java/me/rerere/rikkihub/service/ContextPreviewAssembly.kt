@@ -704,10 +704,19 @@ internal fun classifyOmittedHistoryReason(
 ): String {
     val id = message.id.toString()
     val node = base.messageNodes.firstOrNull { it.currentMessage.id == message.id }
-    val excludedByAgyVariant = isCli && policy.excluded.isNotEmpty() &&
+    val excludedByAgyVariant = isCli && node?.id !in base.replyAnchorIds && policy.excluded.isNotEmpty() &&
         node?.messages?.any { it.id.toString() in policy.excluded } == true
     if (id in policy.excluded || excludedByAgyVariant) return "excluded"
     if (id in policy.invalidated) return "invalidated"
+    if (isCli && message.isContextCheckpoint && message.agySummarySource != null &&
+        projectedMessages.none { it.id == message.id }
+    ) {
+        val active = projectedMessages.firstOrNull { it.isContextCheckpoint }
+        val boundary = base.messageNodes.indexOfLast {
+            it.currentMessage.isClearContextCheckpoint || it.currentMessage.id == active?.id
+        }
+        return if (boundary > base.messageNodes.indexOf(node)) "checkpoint" else "invalidated"
+    }
     if (message.isContextCheckpoint && message.cliHistoryStatus == "stale") return "checkpoint"
     if (projectedMessages.none { it.id == message.id }) return "excluded"
     if (id in checkpointCutIds) return "checkpoint"

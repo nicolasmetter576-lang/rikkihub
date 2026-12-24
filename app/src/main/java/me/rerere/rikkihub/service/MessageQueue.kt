@@ -1,19 +1,71 @@
 package me.rerere.rikkihub.service
 
-import me.rerere.rikkihub.data.siwc.SiwcPermit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkihub.data.ai.tavern.ProcessedInput
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.assistive.AssistivePostAction
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.addLocalFileUrls
 import me.rerere.rikkihub.data.model.localFileUrls
+import me.rerere.rikkihub.data.siwc.SiwcPermit
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import kotlin.uuid.Uuid
 
 internal const val DRAFT_QUOTE_PREFIX = "> "
+
+@Serializable
+data class WorkspaceTarget(
+    val assistantId: Uuid,
+    val workspaceId: Uuid?,
+    val bindingId: String,
+    val workspaceCwd: String?,
+    val workspaceCwdScoped: Boolean,
+    val generation: Long,
+    val branch: String,
+    val cliAgentId: String,
+    val freehand: Boolean,
+)
+
+internal fun Conversation.workspaceTarget(settings: Settings): WorkspaceTarget? {
+    val assistant = settings.getAssistantById(assistantId) ?: return null
+    return WorkspaceTarget(
+        assistantId = assistantId,
+        workspaceId = assistant.workspaceId,
+        bindingId = settings.workspaceBinding(assistantId),
+        workspaceCwd = workspaceCwd,
+        workspaceCwdScoped = workspaceCwdScoped,
+        generation = generation,
+        branch = selectedBranch,
+        cliAgentId = cliSession?.agentId.orEmpty(),
+        freehand = cliSession?.isFreehandAgy == true,
+    )
+}
+
+@Serializable
+data class HistoryRef(val nodeId: Uuid, val messageId: Uuid)
+
+@Serializable
+data class HistoryChoice(
+    val mode: String,
+    val selected: List<HistoryRef> = emptyList(),
+    val selectionStamp: String? = null,
+)
+
+internal fun queuedHoldReason(current: String?, reason: String): String = when {
+    current == "IMPORTED" || reason == "IMPORTED" -> "IMPORTED"
+    current == "WORKSPACE_CHANGED" || reason == "WORKSPACE_CHANGED" -> "WORKSPACE_CHANGED"
+    current == "HISTORY_CHOICE" || reason == "HISTORY_CHOICE" -> "HISTORY_CHOICE"
+    else -> reason
+}
 
 data class ChatRequestRecovery(
     val pureTextWithoutTools: Boolean = false,
@@ -45,8 +97,24 @@ data class QueuedMessage(
     val scriptVisit: Uuid? = null,
     val webOperation: Uuid? = null,
     val editToken: Uuid? = null,
+    val workspace: WorkspaceTarget? = null,
+    val historyChoice: HistoryChoice? = null,
+    val holdReason: String? = null,
+    internal val agyAuthGeneration: String? = null,
+    // 双端继续与撤回要核对编辑后的版本，普通热队列的工具审批仍归原轮次。
+    internal val queueRunId: Uuid = runId,
+    internal val replyEpoch: Long? = null,
 ) {
-    internal fun matchesBranch(chat: Conversation): Boolean = expectedBranch == null || expectedBranch == chat.selectedBranch
+    internal val operation: Uuid get() = webOperation ?: id
+
+    internal fun matchesBranch(chat: Conversation): Boolean =
+        (replyEpoch == null || replyEpoch == chat.replyEpoch) &&
+            (expectedBranch == null || expectedBranch == chat.selectedBranch) &&
+            (workspace == null || workspace.branch == chat.selectedBranch)
+
+    internal fun matchesPermissions(chat: Conversation, settings: Settings, epoch: (String) -> Long): Boolean =
+        (chat.cliSession?.agentId != CliAgent.AGY || agyAuthGeneration == settings.agyAuthGeneration) &&
+            (!answer || freehandBinding == chat.queuedFreehandBinding(epoch))
 
     data class FreehandBinding(
         val assistantId: Uuid,
@@ -58,6 +126,10 @@ data class QueuedMessage(
         val permissionMode: me.rerere.rikkihub.data.cli.CliPermissionMode,
     )
 }
+
+// A workspace rename also advances the general policy epoch. Only a command revocation invalidates this grant.
+internal fun WorkspaceRuntimeGate.queuedCommandEpoch(workspaceId: String): Long =
+    currentToolEpoch(workspaceId, BuiltinToolIds.BASH)
 
 internal fun Conversation.queuedFreehandBinding(epoch: (String) -> Long = { 0L }): QueuedMessage.FreehandBinding? =
     cliSession?.takeIf { it.isFreehandAgy }?.let {
@@ -100,11 +172,79 @@ class MessageQueue {
     private val mutableState = MutableStateFlow(MessageQueueState())
     val state = mutableState.asStateFlow()
     private val awaitingChoice = mutableSetOf<Uuid>()
+    private var headWait: Job? = null
     @Volatile internal var userPaused = false
         private set
 
+    private val QueuedMessage.held get() = holdReason != null || id in awaitingChoice
+
+    private fun publish(messages: List<QueuedMessage>) {
+        mutableState.value = MessageQueueState(messages, paused = userPaused || messages.firstOrNull()?.held == true)
+    }
+
+    // The command receipt needs the chat's generation slot. While waiting, leave the input at the head.
+    internal fun registerWait(message: QueuedMessage, waiter: Job): Boolean {
+        val accepted = synchronized(this) {
+            if (headWait === waiter) return ownsHead(message)
+            if (headWait != null || !ownsHead(message) || waiter.isCancelled || waiter.isCompleted) return@synchronized false
+            headWait = waiter
+            true
+        }
+        if (accepted) {
+            waiter.invokeOnCompletion {
+                synchronized(this) { if (headWait === waiter) headWait = null }
+            }
+        } else waiter.cancel()
+        return accepted
+    }
+
+    @Synchronized
+    internal fun finishWait(message: QueuedMessage, waiter: Job): Boolean {
+        if (headWait !== waiter || !ownsHead(message)) return false
+        headWait = null
+        return !waiter.isCancelled
+    }
+
+    internal fun cancelWait() {
+        val waiter = synchronized(this) { headWait.also { headWait = null } }
+        waiter?.cancel()
+    }
+
+    private fun ownsHead(message: QueuedMessage): Boolean {
+        val head = peekNext() ?: return false
+        return head.id == message.id && head.operation == message.operation && head.queueRunId == message.queueRunId
+    }
+
+    private inline fun <T> changeHead(change: () -> T): T {
+        var cancel: Job? = null
+        val result = synchronized(this) {
+            val head = state.value.messages.firstOrNull()
+            val waiting = headWait
+            val result = change()
+            if (waiting != null && headWait === waiting && peekNext() !== head) {
+                cancel = waiting
+                headWait = null
+            }
+            result
+        }
+        // Cancellation may immediately resume the waiter and re-enter the session.
+        cancel?.cancel()
+        return result
+    }
+
     fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true, reply: CompletableDeferred<String?>? = null) =
         enqueue(QueuedMessage(parts = parts, answer = answer, reply = reply))
+
+    @Synchronized
+    fun isHeld(id: Uuid): Boolean = userPaused || state.value.messages.any { it.id == id && it.held }
+
+    @Synchronized
+    internal fun hasHeldItems(): Boolean = userPaused || state.value.messages.any { it.held }
+
+    @Synchronized
+    internal fun heldIds(): Set<Uuid> = state.value.messages.mapNotNullTo(linkedSetOf()) {
+        if (userPaused || it.held) it.id else null
+    }
 
     @Synchronized
     internal fun enqueue(message: QueuedMessage) {
@@ -112,108 +252,144 @@ class MessageQueue {
             message.reply?.complete(null)
             return
         }
-        mutableState.value = state.value.copy(
-            messages = state.value.messages + message.copy(parts = message.parts.toList()),
-            paused = userPaused,
-        )
+        publish(state.value.messages + message.copy(parts = message.parts.toList()))
     }
 
-    /** 下一条会被 [takeNext] 取走的消息，不取走。 */
+    /** 下一条会被 [takeNext] 取走的消息，不取走。队首被暂留或编辑时不跳过插队。 */
     @Synchronized
     fun peekNext(): QueuedMessage? {
         val current = state.value
         if (current.paused) return null
-        return current.messages.firstOrNull { it.isEditing || it.id !in awaitingChoice }?.takeUnless { it.isEditing }
+        return current.messages.firstOrNull()?.takeUnless { it.isEditing }
     }
 
     @Synchronized
     fun takeNext(): QueuedMessage? {
-        val current = state.value
-        if (current.paused) return null
+        if (headWait != null) return null
         val next = peekNext() ?: return null
-        val remaining = current.messages.filterNot { it.id == next.id }
-        mutableState.value = current.copy(messages = remaining,
-            paused = remaining.isNotEmpty() && remaining.all { it.id in awaitingChoice })
+        publish(state.value.messages.filterNot { it.id == next.id })
         return next
     }
 
-    @Synchronized
-    internal fun returnToFront(message: QueuedMessage) {
-        mutableState.value = state.value.copy(messages = listOf(message) + state.value.messages)
+    internal fun returnToFront(message: QueuedMessage) = changeHead {
+        publish(listOf(message) + state.value.messages)
     }
 
-    fun remove(id: Uuid): QueuedMessage? {
-        val removed = synchronized(this) {
-            state.value.messages.find { it.id == id }?.also {
+    internal fun updateMessage(id: Uuid, clearChoice: Boolean = false, transform: (QueuedMessage) -> QueuedMessage) = changeHead {
+        if (clearChoice) awaitingChoice.remove(id)
+        publish(state.value.messages.map { if (it.id == id && it.holdReason == null) transform(it) else it })
+    }
+
+    @Synchronized
+    internal fun continueHeld(id: Uuid, expectedRunId: Uuid, updated: QueuedMessage): Boolean {
+        val messages = state.value.messages
+        val previous = messages.firstOrNull { it.id == id } ?: return false
+        if (!previous.held || previous.isEditing || previous.queueRunId != expectedRunId ||
+            updated.id != id || updated.operation != previous.operation || updated.queueRunId == expectedRunId
+        ) {
+            return false
+        }
+        awaitingChoice.remove(id)
+        val next = previous.copy(
+            runId = updated.runId,
+            queueRunId = updated.queueRunId,
+            replyEpoch = updated.replyEpoch,
+            workspace = updated.workspace,
+            historyChoice = updated.historyChoice,
+            holdReason = null,
+            expectedBranch = updated.expectedBranch,
+            freehandBinding = updated.freehandBinding,
+            cliRevision = updated.cliRevision,
+            siwcPermit = updated.siwcPermit,
+            agyAuthGeneration = updated.agyAuthGeneration,
+            recovery = null,
+        )
+        publish(messages.map { if (it.id == id) next else it })
+        return true
+    }
+
+    fun remove(id: Uuid, expectedRunId: Uuid? = null): QueuedMessage? {
+        val removed = changeHead {
+            state.value.messages.find { it.id == id && (expectedRunId == null || it.queueRunId == expectedRunId) }?.also {
                 awaitingChoice.remove(id)
-                val remaining = state.value.messages.filterNot { msg -> msg.id == id }
-                mutableState.value = state.value.copy(messages = remaining,
-                    paused = userPaused || remaining.isNotEmpty() && remaining.all { msg -> msg.id in awaitingChoice })
+                publish(state.value.messages.filterNot { msg -> msg.id == id })
             }
         }
         removed?.reply?.complete(null)
         return removed
     }
 
-    @Synchronized
-    fun beginEdit(id: Uuid): QueuedMessage? {
-        val message = state.value.messages.find { it.id == id && !it.isEditing } ?: return null
+    fun beginEdit(id: Uuid): QueuedMessage? = changeHead {
+        val message = state.value.messages.find { it.id == id && !it.isEditing } ?: return@changeHead null
         val locked = message.copy(isEditing = true, editToken = Uuid.random())
-        mutableState.value = state.value.copy(
-            messages = state.value.messages.map { if (it.id == id) locked else it },
-        )
-        return locked
+        publish(state.value.messages.map { if (it.id == id) locked else it })
+        locked
     }
 
-    @Synchronized
     fun finishEdit(id: Uuid, parts: List<UIMessagePart>? = null, siwcPermit: SiwcPermit? = null): QueuedMessage? =
         (finishEditWithToken(id, parts, siwcPermit, expectedEditToken = null) as? FinishEditResult.Applied)
             ?.previousForCleanup
 
-    @Synchronized
     fun finishEditWithToken(
         id: Uuid,
         parts: List<UIMessagePart>? = null,
         siwcPermit: SiwcPermit? = null,
         expectedEditToken: Uuid? = null,
-    ): FinishEditResult {
-        if (parts != null && parts.isEmptyInputMessage()) return FinishEditResult.EmptyInput
-        val previous = state.value.messages.find { it.id == id } ?: return FinishEditResult.NotFound
+    ): FinishEditResult = changeHead {
+        if (parts != null && parts.isEmptyInputMessage()) return@changeHead FinishEditResult.EmptyInput
+        val previous = state.value.messages.find { it.id == id } ?: return@changeHead FinishEditResult.NotFound
         if (expectedEditToken != null) {
             if (!previous.isEditing) {
-                return if (parts == null) FinishEditResult.AlreadyUnlocked else FinishEditResult.LockChanged
+                return@changeHead if (parts == null) FinishEditResult.AlreadyUnlocked else FinishEditResult.LockChanged
             }
             if (previous.editToken != expectedEditToken) {
-                return FinishEditResult.LockChanged
+                return@changeHead FinishEditResult.LockChanged
             }
         }
-        mutableState.value = state.value.copy(
-            messages = state.value.messages.map {
-                if (it.id == id) it.copy(
-                    parts = parts?.toList() ?: it.parts,
-                    siwcPermit = if (parts == null) it.siwcPermit else siwcPermit,
-                    containsQuote = it.containsQuote && (parts == null || parts.any { part ->
-                        part is UIMessagePart.Text && DRAFT_QUOTE_PREFIX in part.text
-                    }),
-                    isEditing = false,
-                    editToken = null,
-                ) else it
-            },
-        )
+        val unlocked = previous.copy(isEditing = false, editToken = null)
+        val next = if (parts == null) unlocked else {
+            val version = Uuid.random()
+            val renewRun = previous.held || previous.historyChoice != null || previous.freehandBinding != null ||
+                previous.siwcPermit != null || siwcPermit != null
+            unlocked.copy(
+                parts = parts.toList(),
+                runId = if (renewRun) version else previous.runId,
+                queueRunId = version,
+                historyChoice = null,
+                holdReason = if (previous.historyChoice != null) {
+                    queuedHoldReason(previous.holdReason, "HISTORY_CHOICE")
+                } else previous.holdReason,
+                siwcPermit = siwcPermit.takeIf { previous.holdReason == null || previous.holdReason == "WAITING_SOURCE" },
+                containsQuote = previous.containsQuote && parts.any {
+                    it is UIMessagePart.Text && DRAFT_QUOTE_PREFIX in it.text
+                },
+            )
+        }
+        publish(state.value.messages.map { if (it.id == id) next else it })
         // 取消编辑只释放占位，不能清理原附件。
-        return FinishEditResult.Applied(previous.takeIf { parts != null })
+        FinishEditResult.Applied(previous.takeIf { parts != null })
     }
 
-    @Synchronized
-    internal fun holdForChoice(affected: (QueuedMessage) -> Boolean) {
+    internal fun holdForChoice(reason: String? = null, affected: (QueuedMessage) -> Boolean) = changeHead {
         val messages = state.value.messages
-        messages.filter(affected).mapTo(awaitingChoice) { it.id }
-        mutableState.value = state.value.copy(paused = userPaused || messages.isNotEmpty() &&
-            messages.all { it.id in awaitingChoice })
+        if (reason == null) {
+            messages.filter(affected).mapTo(awaitingChoice) { it.id }
+            publish(messages)
+            return@changeHead
+        }
+        publish(messages.map { message ->
+            if (!affected(message)) return@map message
+            val hold = queuedHoldReason(message.holdReason, reason)
+            message.copy(
+                holdReason = hold,
+                historyChoice = message.historyChoice.takeIf { hold == "WAITING_SOURCE" },
+                siwcPermit = message.siwcPermit.takeIf { hold == "WAITING_SOURCE" },
+            )
+        })
     }
 
     fun pause() {
-        val waiters = synchronized(this) {
+        val waiters = changeHead {
             userPaused = true
             mutableState.value = state.value.copy(paused = true)
             state.value.messages.mapNotNull { it.reply }
@@ -232,6 +408,6 @@ class MessageQueue {
     fun resume() {
         userPaused = false
         awaitingChoice.clear()
-        mutableState.value = state.value.copy(paused = false)
+        publish(state.value.messages)
     }
 }

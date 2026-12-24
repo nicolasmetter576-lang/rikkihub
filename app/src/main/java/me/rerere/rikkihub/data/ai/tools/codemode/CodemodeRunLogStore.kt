@@ -4,12 +4,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
-import me.rerere.rikkihub.data.db.entity.MessageNodeJson
+import me.rerere.rikkihub.data.db.entity.INLINE_NODE_BYTES
 import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
 import me.rerere.rikkihub.data.files.FileFolders
 import okio.utf8Size
@@ -18,6 +19,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.uuid.Uuid
 
 @Serializable
 data class CodemodeRunLogCallEntry(
@@ -45,12 +47,12 @@ data class CodemodeRunLogDocument(
 )
 
 /**
- * Manages persisted Codemode run logs and 1.2 MiB whole-node overflow blobs under
+ * Manages persisted Codemode run logs and recoverable overflow text under
  * `<filesDir>/codemode_runs/` (NEVER `tool_outputs/`, which is wiped on every cold start).
  */
 object CodemodeRunLogStore {
-    /** Hard whole-node UTF-8 budget well below Android SQLite 2 MiB CursorWindow ceiling. */
-    const val MAX_NODE_UTF8_BYTES = 1_200_000
+    /** Larger nodes are read in slices. Compact recoverable Codemode output before taking that path. */
+    const val MAX_NODE_UTF8_BYTES = INLINE_NODE_BYTES
     /** Single-card metadata soft target and hard ceiling. */
     const val CARD_METADATA_SOFT_BYTES = 96 * 1024
     const val CARD_METADATA_HARD_BYTES = 128 * 1024
@@ -151,71 +153,53 @@ object CodemodeRunLogStore {
     private fun String.exceedsUtf8Budget(maxBytes: Int): Boolean =
         length > maxBytes || (length > maxBytes / 3 && utf8Size() > maxBytes)
 
-    /**
-     * Enforces Android 2 MiB SQLite CursorWindow protection at whole-node granularity
-     * ([MAX_NODE_UTF8_BYTES] = 1.2 MiB) BEFORE writing [MessageNodeEntity.messages].
-     *
-     * When a node exceeds 1.2 MiB (e.g., 6 regenerated branches), externalizes recoverable
-     * Codemode inline calls and large text outputs to `filesDir/codemode_runs/` leaving bounded
-     * references (`overflowOutputPath`). Throws [IllegalStateException] if still oversized.
-     */
+    /** Only callers with a separate, explicit size requirement impose a hard limit. */
     fun enforceNodeUtf8Budget(
         filesDir: File,
         messages: List<UIMessage>,
-        maxBytes: Int = MAX_NODE_UTF8_BYTES,
+        maxBytes: Int? = null,
+        extensions: Map<Uuid, JsonObject> = emptyMap(),
     ): Pair<List<UIMessage>, String> {
-        val initialJson = MessageNodeJson.encodeToString(messages)
-        if (!initialJson.exceedsUtf8Budget(maxBytes)) {
-            return messages to initialJson
-        }
-        // Pass 1: drop inline Codemode call lists (full list already lives in `logPath`) & externalize large Codemode outputs.
-        var counter = 0
+        val target = maxBytes ?: MAX_NODE_UTF8_BYTES
+        val initialJson = encodeStoredMessages(messages, target, extensions = extensions)
+        if (!initialJson.exceedsUtf8Budget(target)) return messages to initialJson
+
+        var compactedAny = false
         val compacted = messages.map { msg ->
+            if (!msg.hasPart<UIMessagePart.Tool>()) return@map msg
             var changed = false
-            val newParts = msg.parts.map { part ->
-                if (part !is UIMessagePart.Tool) return@map part
-                val cm = part.metadataAs<CodemodeMetadata>() ?: return@map part
-                val runId = cm.runId ?: "overflow_${msg.id}_${++counter}"
-                var partChanged = false
-                var updatedMeta = cm
-                var updatedOutput = part.output
-                if (!cm.calls.isNullOrEmpty()) {
-                    updatedMeta = updatedMeta.copy(calls = emptyList(), callsTruncated = true)
-                    partChanged = true
+            val newParts = msg.parts.map parts@{ part ->
+                if (part !is UIMessagePart.Tool) return@parts part
+                val cm = part.metadataAs<CodemodeMetadata>() ?: return@parts part
+                val runId = cm.runId ?: return@parts part
+                if (cm.codemodeStatus != "completed" || cm.overflowOutputPath != null) return@parts part
+                // A single overflow file cannot reproduce interleaved text, images or separate outputs.
+                val output = part.output.singleOrNull() as? UIMessagePart.Text ?: return@parts part
+                if (!output.text.exceedsUtf8Budget(8 * 1024)) return@parts part
+                val path = relativePathForOverflow(runId)
+                runsDir(filesDir).mkdirs()
+                val file = resolveSafeFile(filesDir, path) ?: return@parts part
+                if (!Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { writeOverflowOutputAtomic(filesDir, runId, output.text) }
                 }
-                val combinedText = part.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-                if (combinedText.exceedsUtf8Budget(8 * 1024)) {
-                    val overflowPath = cm.overflowOutputPath ?: runCatching {
-                        writeOverflowOutputAtomic(filesDir, runId, combinedText)
-                    }.getOrNull()
-                    if (overflowPath != null) {
-                        updatedMeta = updatedMeta.copy(overflowOutputPath = overflowPath)
-                        val shortPreview = combinedText.take(2048) +
-                            "\n\n[Full output externalized to $overflowPath to stay within storage limit]"
-                        val nonText = part.output.filterNot { it is UIMessagePart.Text }
-                        updatedOutput = listOf(UIMessagePart.Text(shortPreview)) + nonText
-                        partChanged = true
-                    }
-                }
-                if (partChanged) {
-                    changed = true
-                    val mergedMeta = mergeCodemodeMetadataPreservingOthers(part.metadata, updatedMeta)
-                    part.copy(output = updatedOutput, metadata = mergedMeta)
-                } else {
-                    part
-                }
+                // A prior version may own this run ID. Keep this version inline if the contents differ.
+                if (readOverflowOutput(filesDir, path) != output.text) return@parts part
+                val preview = output.text.take(2048).dropLastWhile { it.isHighSurrogate() } +
+                    "\n\n[Full output externalized to $path to stay within storage limit]"
+                changed = true
+                compactedAny = true
+                part.copy(
+                    output = listOf(output.copy(text = preview)),
+                    metadata = JsonObject(part.metadata.orEmpty() + ("codemode_overflow_output_path" to JsonPrimitive(path))),
+                )
             }
             if (changed) msg.copy(parts = newParts) else msg
         }
-        val compactedJson = encodeStoredMessages(compacted, maxBytes)
-        val finalSize = compactedJson.utf8Size()
-        if (finalSize > maxBytes) {
-            throw IllegalStateException(
-                "Message node serialized size ($finalSize bytes) exceeds safe CursorWindow budget ($maxBytes bytes). " +
-                    "Please clear old branches or start a new conversation."
-            )
+        val json = if (compactedAny) encodeStoredMessages(compacted, target, extensions = extensions) else initialJson
+        if (maxBytes != null) check(!json.exceedsUtf8Budget(maxBytes)) {
+            "Message node exceeds the requested limit of $maxBytes bytes"
         }
-        return compacted to compactedJson
+        return (if (compactedAny) compacted else messages) to json
     }
 
     /** Merges updated [CodemodeMetadata] keys over existing metadata without stripping vendor fields like `thoughtSignature`. */

@@ -124,9 +124,14 @@ class CodexSessions(private val dao: CodexDialogDao) {
         updated
     }
 
-    suspend fun inherit(source: String, target: String) = writes.withLock {
+    internal suspend fun prepareFork(source: String, target: String): suspend () -> Unit {
         val settings = get(source).inherited()
-        if (settings != CodexDialog()) dao.save(listOf(CodexDialogEntity(target, Json.encodeToString(settings))))
+        val row = settings.takeUnless { it == CodexDialog() }?.let { CodexDialogEntity(target, Json.encodeToString(it)) }
+        return { if (row != null) dao.save(listOf(row)) }
+    }
+
+    suspend fun inherit(source: String, target: String) = writes.withLock {
+        prepareFork(source, target).invoke()
     }
 
     suspend fun change(

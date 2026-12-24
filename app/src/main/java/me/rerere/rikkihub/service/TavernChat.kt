@@ -613,7 +613,8 @@ internal class TavernChat(
         }
         val conversation = session.state.value
         val overrideHistory = (overrides?.get("chat_history") as? JsonObject)?.get("prompts") as? JsonArray
-        val history = overrideHistory?.map { rolePrompt(it.jsonObject) } ?: conversation.tavernMetadata.messageAttributes.visibleHistory(conversation.currentMessages)
+        val history = overrideHistory?.map { rolePrompt(it.jsonObject) } ?: conversation.tavernMetadata.messageAttributes.visibleHistory(
+            conversation.currentMessages.filterNot { it.isCancelledUnsent })
         val maxHistory = options["max_chat_history"]?.jsonPrimitive?.intOrNull
         val selected = maxHistory?.let { history.takeLast(it.coerceAtLeast(0)) } ?: history
         val ordered = options["ordered_prompts"] as? JsonArray

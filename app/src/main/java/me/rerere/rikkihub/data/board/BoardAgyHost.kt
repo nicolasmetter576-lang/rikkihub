@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.WorkCoordinator
 import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -43,6 +44,7 @@ import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
 import me.rerere.rikkihub.data.cli.AgyProfileStore
 import me.rerere.rikkihub.data.cli.AgyReconstruction
 import me.rerere.rikkihub.data.cli.AgyTurnRecord
+import me.rerere.rikkihub.data.cli.AgyPromptSource
 import me.rerere.rikkihub.data.cli.BridgeTool
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliHistory
@@ -76,6 +78,7 @@ class BoardAgyHost internal constructor(
     private val stewards: BoardStewardDAO,
     private val scope: CoroutineScope,
     private val protectedSessions: suspend () -> Set<String> = { emptySet() },
+    private val scratch: File = root,
     private val start: suspend (Target, File) -> Process,
 ) {
     constructor(
@@ -83,6 +86,7 @@ class BoardAgyHost internal constructor(
         work: me.rerere.rikkihub.data.db.dao.WorkDAO,
     ) : this(
         root = File(context.filesDir, DIR),
+        scratch = context.cacheDir,
         stewards = stewards,
         scope = appScope,
         protectedSessions = {
@@ -179,6 +183,7 @@ class BoardAgyHost internal constructor(
         val stewards = java.util.concurrent.ConcurrentHashMap<String, Session>()
         var users = 0
         var drained = CompletableDeferred<Unit>()
+        @Volatile var draining = false
     }
 
     private class Held(val host: BoardAgyHost, val lease: Lease) : AbstractCoroutineContextElement(Held) {
@@ -201,9 +206,11 @@ class BoardAgyHost internal constructor(
             var wait: CompletableDeferred<Unit>? = null
             val current = leases.withLock {
                 val previous = running
-                if (previous != null && previous.users > 0 && (!previous.process.isAlive || !previous.target.sameRuntime(target))) {
-                    wait = previous.drained
-                    null
+                if (previous != null && previous.users > 0) {
+                    if (previous.draining || !previous.process.isAlive || !previous.target.sameRuntime(target)) {
+                        wait = previous.drained
+                        null
+                    } else previous.also { it.users++ }
                 } else {
                     idle?.cancel()
                     ensure(target).also {
@@ -212,7 +219,11 @@ class BoardAgyHost internal constructor(
                 }
             }
             if (current == null) {
-                checkNotNull(wait).await()
+                val drained = checkNotNull(wait)
+                val work = currentCoroutineContext()[WorkRun]
+                val slot = work?.slot ?: currentCoroutineContext()[WorkCoordinator.Slot]
+                if (slot == null) drained.await() else slot.awaitDecision("connection") { drained.await() }
+                work?.checkRequest()
                 continue
             }
             try {
@@ -222,8 +233,8 @@ class BoardAgyHost internal constructor(
                 withContext(NonCancellable) {
                     leases.withLock {
                         if (--current.users == 0) {
+                            if (current.draining) retire() else scheduleIdle()
                             current.drained.complete(Unit)
-                            scheduleIdle()
                         }
                     }
                 }
@@ -305,7 +316,7 @@ class BoardAgyHost internal constructor(
     }
 
     private suspend fun ensure(target: Target): Running {
-        running?.takeIf { it.process.isAlive && it.target.sameRuntime(target) }
+        running?.takeIf { !it.draining && it.process.isAlive && it.target.sameRuntime(target) }
             ?.let { return it }
         retire()
         val profile = withContext(Dispatchers.IO) {
@@ -389,13 +400,16 @@ class BoardAgyHost internal constructor(
             ))
             val meta = buildJsonObject { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", fullSystem(system, serverName, tools)) } } }
             val opened = try {
-                current.process.session.open(saved, WorkspaceManager.ROOTFS_WORKSPACE_DIR, meta, JsonArray(if (tools.isEmpty()) emptyList() else listOf(route.toAcpMcpServerJson())), reopenMeta = meta)
+                val transport = current.process.session
+                val host = current
+                transport.onAbandonedChannel = { host.draining = true }
+                transport.open(saved, WorkspaceManager.ROOTFS_WORKSPACE_DIR, meta, JsonArray(if (tools.isEmpty()) emptyList() else listOf(route.toAcpMcpServerJson())), reopenMeta = meta)
             } catch (t: Throwable) {
                 route.close()
                 throw t
             }
             val session = Session(opened.channel, opened.result, route, serverName, promptHash(system, serverName, tools),
-                readable(opened.result.sessionId), target, File(profileDir, DATA_DIR))
+                readable(opened.result.sessionId), target, File(profileDir, DATA_DIR), root, scratch)
             session.bind(tools)
             bridge.bindHooks(opened.result.sessionId, route)
             return session
@@ -412,7 +426,11 @@ class BoardAgyHost internal constructor(
         private val readable: List<String>,
         private val target: Target,
         private val dataDir: File,
+        private val root: File,
+        private val scratch: File,
     ) {
+        private var firstPrompt = opened is AcpOpenResult.Created
+
         /** Serves [tools] from now on (a steward session gets each turn's tools). */
         fun bind(
             tools: Map<String, BridgeTool>,
@@ -458,6 +476,7 @@ class BoardAgyHost internal constructor(
                 owner = currentCoroutineContext()[Job],
                 sessionId = { channel.sessionId },
                 allowExecution = true,
+                approvalCurrent = work?.let { it::approvalCurrent },
                 onMcpResponse = record.onMcpResponse,
                 recordContext = (run ?: kotlin.coroutines.EmptyCoroutineContext) +
                     (work ?: kotlin.coroutines.EmptyCoroutineContext) +
@@ -471,10 +490,17 @@ class BoardAgyHost internal constructor(
                     board = true,
                 )
             }) {
-                channel.prompt(wire, onUpdate, onCancel) {
-                    onPermission()
-                    answer(it)
-                }.let { route.turn.finish(it) }
+                val source = AgyPromptSource(
+                    root, dataDir, scratch, fresh = firstPrompt, cursor = null,
+                    conversationId = run?.conversationId ?: work?.task?.conversationId?.let(Uuid::parseOrNull),
+                )
+                firstPrompt = false
+                withContext(source) {
+                    channel.prompt(wire, onUpdate, onCancel) {
+                        onPermission()
+                        answer(it)
+                    }.let { route.turn.finish(it) }
+                }
             }
         } finally {
             withContext(kotlinx.coroutines.NonCancellable) { route.endTurn() }

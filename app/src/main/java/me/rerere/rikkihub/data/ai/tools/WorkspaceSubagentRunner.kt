@@ -452,6 +452,7 @@ class WorkspaceSubagentRunner(
                     processingStatus = MutableStateFlow(null),
                     conversationSystemPrompt = null,
                     conversationId = runConversationId,
+                    archiveConversationId = ownerId,
                     workspaceCwd = cwd.takeIf { hasWorkspace },
                     exposeUpload = hasWorkspace,
                     // 统计走生产侧观测口: flowOn 的 channel 在上游抛错时会丢弃

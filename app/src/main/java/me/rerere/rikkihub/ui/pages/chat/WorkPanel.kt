@@ -2,11 +2,30 @@
 
 package me.rerere.rikkihub.ui.pages.chat
 
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.service.WorkDeliveryItem
+import me.rerere.rikkihub.service.WorkDeliveryProjection
+import me.rerere.rikkihub.service.WorkSupplementDestination
+import me.rerere.rikkihub.ui.hooks.DraftInsertUndo
+import me.rerere.rikkihub.ui.hooks.DraftInsertion
 import me.rerere.rikkihub.ui.pages.vault.VaultDocuments
 import me.rerere.rikkihub.ui.pages.work.LocalWorkActive
 import me.rerere.rikkihub.ui.pages.work.WorkHeading
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.utils.writeClipboardText
+import org.koin.androidx.compose.koinViewModel
+import java.text.NumberFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -459,10 +478,25 @@ internal fun WorkPanel(
     onInspect: ((String) -> Unit)?,
     openDocuments: ((String?) -> Unit)? = null,
     initialTask: WorkTask? = null,
+    onInsertMainDraft: (suspend (conversationId: String, text: String) -> Boolean)? = null,
+    onOpenOriginal: ((Uuid, Uuid, Uuid) -> Unit)? = null,
+    onUndoMainDraft: (suspend (conversationId: String) -> Boolean)? = null,
     onDismiss: () -> Unit,
 ) {
     val ledger = work.ledger
     val tablet = LocalTablet.current
+    val activity = LocalContext.current as? ComponentActivity
+    val fallbackDrafts = if (onInsertMainDraft == null && activity != null) {
+        koinViewModel<ChatDraftStore>(viewModelStoreOwner = activity)
+    } else null
+    val insertMain: suspend (String, String) -> Boolean = onInsertMainDraft ?: { targetId, text ->
+        val uuid = Uuid.parseOrNull(targetId)
+        if (uuid != null && fallbackDrafts != null) fallbackDrafts.insertIntoMainDraft(uuid, text) else false
+    }
+    val undoMain: suspend (String) -> Boolean = onUndoMainDraft ?: { targetId ->
+        val uuid = Uuid.parseOrNull(targetId)
+        if (uuid != null && fallbackDrafts != null) fallbackDrafts.undoMainDraftInsert(uuid) else false
+    }
     var allChats by rememberSaveable { mutableStateOf(global) }
     var tab by rememberSaveable { mutableStateOf(0) }
     var documents by rememberSaveable { mutableStateOf(false) }
@@ -537,6 +571,9 @@ internal fun WorkPanel(
                         onTask = { selectedId = it.id },
                         onSegment = { segment = it },
                         onInspect = if (selected.conversationId == conversationId) onInspect else null,
+                        onOpenOriginal = onOpenOriginal,
+                        onInsertMainDraft = insertMain,
+                        onUndoMainDraft = undoMain,
                     )
                 }
             } else {
@@ -834,6 +871,8 @@ private data class WorkTrace(
     val files: List<WorkVersion>,
     val diagnosis: WorkDiagnosis?,
     val review: WorkLedger.Review? = null,
+    val deliveryItems: List<WorkDeliveryItem> = emptyList(),
+    val supplement: WorkSupplementDestination? = null,
 )
 
 @Composable
@@ -846,20 +885,37 @@ private fun ColumnScope.WorkDetails(
     onTask: (WorkTask) -> Unit,
     onSegment: (Int) -> Unit,
     onInspect: ((String) -> Unit)?,
+    onOpenOriginal: ((Uuid, Uuid, Uuid) -> Unit)?,
+    onInsertMainDraft: suspend (String, String) -> Boolean,
+    onUndoMainDraft: suspend (String) -> Boolean,
 ) {
     val scope = koinInject<AppScope>()
+    val uiScope = rememberCoroutineScope()
+    val repository = koinInject<ConversationRepository>()
     val context = LocalContext.current
     val toaster = LocalToaster.current
     var reload by remember(task.id) { mutableStateOf(0) }
-    val trace by produceState(WorkTrace(emptyList(), emptyList(), emptyList(), emptyList(), null), task.id, task.revision, reload) {
+    val trace by produceState(WorkTrace(emptyList(), emptyList(), emptyList(), emptyList(), null), task.id, task.revision, task.status, task.attempt, reload) {
         work.ledger.observeChanges().collectLatest {
             val deliveries = work.ledger.deliveries(task.id)
             val operations = work.ledger.operations(task.id)
+            val attempts = work.ledger.attempts(task.id)
+            val evidence = work.ledger.deliveryEvidence(task)
+            val diagnosis = task.diagnose(deliveries, operations)
+            val review = if (task.status in setOf(WorkStatus.UNKNOWN, WorkStatus.INTERRUPTED) || operations.any { it.isReview })
+                work.review(task).takeIf { !it.recordOnly || it.issues.isNotEmpty() } else null
+            val isAgy = task.backend.startsWith("AGY") ||
+                operations.any(WorkDeliveryProjection::isInternalDeliveryRecord)
+            val deliveryItems = WorkDeliveryProjection.projectItems(task, deliveries, evidence, attempts, isAgy) {
+                work.ledger.version(it)
+            }
+            val activeChat = repository.getActiveConversationSummaries(listOf(task.conversationId))[task.conversationId]
+            val supplement = WorkDeliveryProjection.projectSupplementDestination(
+                task, operations, diagnosis, review, activeChat?.title,
+            )
             value = WorkTrace(
-                deliveries, work.ledger.attempts(task.id), operations, work.ledger.files(task.id),
-                task.diagnose(deliveries, operations),
-                if (task.status in setOf(WorkStatus.UNKNOWN, WorkStatus.INTERRUPTED) || operations.any { it.isReview })
-                    work.review(task).takeIf { !it.recordOnly || it.issues.isNotEmpty() } else null,
+                deliveries, attempts, operations, work.ledger.files(task.id),
+                diagnosis, review, deliveryItems, supplement,
             )
         }
     }
@@ -882,9 +938,11 @@ private fun ColumnScope.WorkDetails(
     var target by remember(task.id) { mutableStateOf(drafts.getString("$draftKey/question", null)) }
     var operation by remember(task.id) { mutableStateOf(drafts.getString("$draftKey/id", null) ?: Uuid.random().toString()) }
     var writing by rememberSaveable { mutableStateOf(false) }
+    var noteUndos by remember(task.id, task.attempt) { mutableStateOf<List<DraftInsertUndo>>(emptyList()) }
+    var mainUndoConversationId by remember(task.id, task.attempt) { mutableStateOf<String?>(null) }
     val original = if (note.text.isEmpty()) task.questionId else target
     val conflict = note.text.isNotEmpty() && target != task.questionId
-    fun edit(value: TextFieldValue, question: String?) {
+    fun persistNote(value: TextFieldValue, question: String?) {
         if (value.text != note.text || question != target) operation = Uuid.random().toString()
         target = question
         note = value
@@ -897,12 +955,38 @@ private fun ColumnScope.WorkDetails(
         }
         change.apply()
     }
+    fun edit(value: TextFieldValue, question: String?) {
+        if (value.text != note.text) {
+            noteUndos = if (value.text.isEmpty()) emptyList() else DraftInsertion.trackManualEdit(note.text, value.text, noteUndos)
+        }
+        persistNote(value, question)
+    }
+    val canSend = !task.status.terminal && task.status != WorkStatus.STOPPING &&
+        (task.questionId != null || task.status !in setOf(WorkStatus.INTERRUPTED, WorkStatus.UNKNOWN))
+    LaunchedEffect(trace.supplement) {
+        if (trace.supplement !is WorkSupplementDestination.TaskDraft) noteUndos = emptyList()
+        if (trace.supplement !is WorkSupplementDestination.MainChatDraft) mainUndoConversationId = null
+    }
+    fun insertIntoTaskDraft(entry: String): Boolean {
+        if (!canSend || conflict || entry.isEmpty()) return false
+        val res = DraftInsertion.insertAtCursor(note.text, note.selection.start, note.selection.end, entry, noteUndos)
+        noteUndos = res.undos
+        writing = true
+        persistNote(TextFieldValue(res.text, TextRange(res.caret)), original)
+        toaster.show(context.getString(R.string.draft_inserted_unsent), ToastType.Info)
+        return true
+    }
+    fun undoTaskDraftInsert(): Boolean {
+        val res = DraftInsertion.undoLastInsert(note.text, note.selection.end, noteUndos) ?: return false
+        noteUndos = res.undos
+        persistNote(TextFieldValue(res.text, TextRange(res.start, res.end)), original)
+        toaster.show(context.getString(R.string.draft_insert_undone), ToastType.Info)
+        return true
+    }
     val question = trace.deliveries.singleOrNull { it.id == original && it.kind == WorkKind.QUESTION }
     val body by key(question?.versionId) {
         produceState("") { value = question?.versionId?.let { work.ledger.text(it) }.orEmpty() }
     }
-    val canSend = !task.status.terminal && task.status != WorkStatus.STOPPING &&
-        (task.questionId != null || task.status !in setOf(WorkStatus.INTERRUPTED, WorkStatus.UNKNOWN))
     var busy by remember { mutableStateOf(false) }
     fun act(block: suspend () -> Boolean) {
         if (busy) return
@@ -991,6 +1075,16 @@ private fun ColumnScope.WorkDetails(
     var evidence by rememberSaveable(task.id, recovery) { mutableStateOf(!recovery) }
     LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         item {
+            val origin = Uuid.parseOrNull(task.anchor)
+            val chat = Uuid.parseOrNull(task.conversationId)
+            if (onOpenOriginal != null && chat != null && origin != null && origin != chat) {
+                val node by produceState<Uuid?>(null, chat, origin) {
+                    value = withContext(Dispatchers.IO) { repository.originalNodeId(chat, origin) }
+                }
+                node?.let { id ->
+                    ReplyResult(chat, id, origin, open = { onOpenOriginal(chat, id, origin) }) {}
+                }
+            }
             Text(task.name() + " · " + task.stateLabel(tasks), style = MaterialTheme.typography.titleSmall)
         }
         if (question != null) item(key = "reply/${question.id}") {
@@ -1117,6 +1211,57 @@ private fun ColumnScope.WorkDetails(
             }
         }
         if (!evidence) return@LazyColumn
+        if (trace.deliveryItems.isNotEmpty()) {
+            item(key = "delivery-breakdown") {
+                WorkDeliveryBreakdown(
+                    task = task,
+                    tasks = tasks,
+                    items = trace.deliveryItems,
+                    destination = trace.supplement,
+                    loadText = { versionId -> withContext(Dispatchers.IO) { work.ledger.text(versionId) } },
+                    onVersion = onVersion,
+                    onInsertTaskDraft = { entry -> insertIntoTaskDraft(entry) },
+                    onInsertMainDraft = { conversationId, entry ->
+                        uiScope.launch {
+                            val freshTask = work.ledger.get(task.id)
+                            val allowed = if (freshTask != null) {
+                                val freshOps = work.ledger.operations(freshTask.id)
+                                val freshDeliveries = work.ledger.deliveries(freshTask.id)
+                                val freshDiag = freshTask.diagnose(freshDeliveries, freshOps)
+                                val freshReview = if (freshTask.status in setOf(WorkStatus.UNKNOWN, WorkStatus.INTERRUPTED) ||
+                                    freshOps.any { it.isReview }
+                                ) work.review(freshTask).takeIf { !it.recordOnly || it.issues.isNotEmpty() } else null
+                                val freshChat = repository.getActiveConversationSummaries(listOf(freshTask.conversationId))[freshTask.conversationId]
+                                val freshDest = WorkDeliveryProjection.projectSupplementDestination(
+                                    freshTask, freshOps, freshDiag, freshReview, freshChat?.title,
+                                )
+                                freshDest is WorkSupplementDestination.MainChatDraft &&
+                                    freshDest.conversationId == conversationId
+                            } else false
+                            val ok = allowed && onInsertMainDraft(conversationId, entry)
+                            if (ok) {
+                                mainUndoConversationId = conversationId
+                                toaster.show(context.getString(R.string.draft_inserted_unsent), ToastType.Info)
+                            } else {
+                                toaster.show(context.getString(R.string.work_supplement_unavailable), ToastType.Warning)
+                            }
+                        }
+                    },
+                    canUndoMainDraft = mainUndoConversationId != null &&
+                        trace.supplement is WorkSupplementDestination.MainChatDraft &&
+                        (trace.supplement as WorkSupplementDestination.MainChatDraft).conversationId == mainUndoConversationId,
+                    onUndoMainDraft = {
+                        val targetChat = mainUndoConversationId ?: return@WorkDeliveryBreakdown
+                        uiScope.launch {
+                            if (onUndoMainDraft(targetChat)) {
+                                mainUndoConversationId = null
+                                toaster.show(context.getString(R.string.draft_insert_undone), ToastType.Info)
+                            }
+                        }
+                    },
+                )
+            }
+        }
         if (trace.files.isNotEmpty()) {
             item { Text(stringResource(R.string.tool_ui_subagent_paths), style = MaterialTheme.typography.titleSmall) }
             items(trace.files, key = { it.id }) { file ->
@@ -1134,18 +1279,25 @@ private fun ColumnScope.WorkDetails(
             items(trace.deliveries, key = { it.id }) { event ->
                 val origin = tasks.find { it.id == event.senderId }?.name() ?: event.senderId?.take(8) ?: stringResource(R.string.work_user)
                 val target = tasks.find { it.id == event.targetId }?.name() ?: event.targetId.take(8)
+                val hasEvidence = trace.deliveryItems.any { it.eventId == event.id && it.hasEvidence }
                 Column(Modifier.fillMaxWidth().clickable(enabled = event.versionId != null) {
                     event.versionId?.let(onVersion)
                 }.padding(vertical = 5.dp)) {
                     Text("$origin → $target · " + stringResource(event.stage.title), style = MaterialTheme.typography.bodyMedium)
-                    val coverage = when (event.coverage) {
-                        WorkCoverage.FULL -> R.string.work_full
-                        WorkCoverage.PARTIAL -> R.string.work_partial
-                        WorkCoverage.REFERENCE -> R.string.work_reference
-                        WorkCoverage.UNAVAILABLE -> R.string.work_unavailable
-                        WorkCoverage.UNKNOWN -> null
+                    val coverage = when {
+                        !hasEvidence && event.coverage == WorkCoverage.FULL -> R.string.work_legacy_submitted_only
+                        event.coverage == WorkCoverage.FULL -> R.string.work_full
+                        event.coverage == WorkCoverage.PARTIAL && event.sentBytes == 0L -> R.string.work_unavailable
+                        event.coverage == WorkCoverage.PARTIAL -> R.string.work_partial
+                        event.coverage == WorkCoverage.REFERENCE -> R.string.work_reference
+                        event.coverage == WorkCoverage.UNAVAILABLE -> R.string.work_unavailable
+                        else -> null
                     }
-                    if (coverage != null) Hint(stringResource(coverage) + (event.sentBytes?.let { " · $it B" } ?: ""))
+                    if (coverage != null) {
+                        val bytesText = event.sentBytes?.takeIf { hasEvidence || event.coverage == WorkCoverage.PARTIAL }
+                            ?.let { " · $it B" } ?: ""
+                        Hint(stringResource(coverage) + bytesText)
+                    }
                     Hint(Instant.ofEpochMilli(event.updatedAt).toLocalDateTime())
                     event.error.workErrorCode()?.let { Hint(it, true) }
                 }
@@ -1176,7 +1328,9 @@ private fun ColumnScope.WorkDetails(
                 TextButton(onClick = { onVersion(id) }) { Text(stringResource(R.string.ctx_history)) }
             }
         }
-        items(trace.operations.filterNot { it.internalRecord && (it.name == "CONTEXT" || it.name == "SUBAGENT_LOG") }) { operation ->
+        items(trace.operations.filterNot {
+            it.internalRecord && (it.name == "CONTEXT" || it.name == "SUBAGENT_LOG" || it.name == "AGY_DELIVERY")
+        }) { operation ->
             SelectionContainer {
                 Column {
                     Text("#${operation.attempt} · ${operation.name} · " + stringResource(operation.stage.title),
@@ -1189,6 +1343,15 @@ private fun ColumnScope.WorkDetails(
         }
     }
     if (writing || note.text.isNotEmpty() || task.questionId != null && canSend) {
+        if (noteUndos.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(
+                    onClick = { undoTaskDraftInsert() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 30.dp).testTag("work_note_undo_insert"),
+                ) { Text(stringResource(R.string.draft_undo_insert), style = MaterialTheme.typography.labelMedium) }
+            }
+        }
         Row(
             Modifier.fillMaxWidth().padding(bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1209,7 +1372,8 @@ private fun ColumnScope.WorkDetails(
                         if (accepted) {
                             if (operation == sent && drafts.getString("$draftKey/id", null) == sent) {
                                 writing = false
-                                edit(TextFieldValue(), null)
+                                noteUndos = emptyList()
+                                persistNote(TextFieldValue(), null)
                             }
                             toaster.show(context.getString(R.string.work_queued), ToastType.Success)
                         }
@@ -1217,6 +1381,423 @@ private fun ColumnScope.WorkDetails(
                     }
                 },
             ) { Text(stringResource(R.string.send)) }
+        }
+    }
+}
+
+private fun formatWorkBytes(bytes: Long): String = "${NumberFormat.getIntegerInstance().format(bytes)} B"
+
+private fun workSubmittedRes(submitted: String): Int = when (submitted) {
+    "submitted" -> R.string.work_submitted_yes
+    "reference" -> R.string.work_reference
+    "pending" -> R.string.work_pending
+    "failed" -> R.string.work_submitted_failed
+    "discarded" -> R.string.work_discarded
+    else -> R.string.work_delivery_unknown
+}
+
+private fun workDeliveredRes(delivered: String): Int = when (delivered) {
+    "full" -> R.string.cli_delivery_state_full
+    "partial" -> R.string.cli_delivery_state_partial
+    "missing" -> R.string.cli_delivery_state_missing
+    "reference" -> R.string.cli_delivery_state_reference
+    else -> R.string.work_delivery_unknown
+}
+
+private fun workExecutedRes(executed: String): Int = when (executed) {
+    "processed" -> R.string.work_processed
+    "running" -> R.string.work_awake
+    "received" -> R.string.work_received
+    "sent" -> R.string.work_sent
+    "pending" -> R.string.work_pending
+    "failed" -> R.string.tool_ui_subagent_state_error
+    "stopped" -> R.string.board_steward_status_stopped
+    "discarded" -> R.string.work_discarded
+    else -> R.string.work_uncertain
+}
+
+@Composable
+private fun WorkDeliveryBreakdown(
+    task: WorkTask,
+    tasks: List<WorkTask>,
+    items: List<WorkDeliveryItem>,
+    destination: WorkSupplementDestination?,
+    loadText: suspend (String) -> String,
+    onVersion: (String) -> Unit,
+    onInsertTaskDraft: (String) -> Boolean,
+    onInsertMainDraft: (String, String) -> Unit,
+    canUndoMainDraft: Boolean,
+    onUndoMainDraft: () -> Unit,
+) {
+    val summary = remember(items) { WorkDeliveryProjection.summarize(items) }
+    val supplementItems = remember(items) { items.filter { it.needsSupplement } }
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val colorScheme = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+
+    var expanded by rememberSaveable(task.id, summary.hasGaps) { mutableStateOf(summary.hasGaps) }
+    var showBatchMissing by remember(task.id, items) { mutableStateOf(false) }
+    var batchMissingText by remember(task.id, items) { mutableStateOf<String?>(null) }
+    var batchLoading by remember(task.id, items) { mutableStateOf(false) }
+    var openItemKey by remember(task.id) { mutableStateOf<String?>(null) }
+    var openItemText by remember(task.id, openItemKey) { mutableStateOf<String?>(null) }
+    var loadingItemKey by remember(task.id) { mutableStateOf<String?>(null) }
+
+    suspend fun extractForItem(item: WorkDeliveryItem): String {
+        val raw = runCatching { loadText(item.versionId) }.getOrDefault("")
+        return WorkDeliveryProjection.extractMissingClip(item, raw)?.text.orEmpty()
+    }
+
+    suspend fun loadCombinedMissing(): String {
+        if (supplementItems.size == 1) return extractForItem(supplementItems.first())
+        return supplementItems.mapNotNull { item ->
+            val part = extractForItem(item)
+            if (part.isEmpty()) null else "${item.label}\n$part"
+        }.joinToString("\n\n")
+    }
+
+    val summaryText = when {
+        summary.partial > 0 && summary.missing > 0 ->
+            stringResource(R.string.work_delivery_summary_partial_missing, summary.partial, summary.missing)
+        summary.partial > 0 ->
+            stringResource(R.string.work_delivery_summary_partial, summary.partial)
+        summary.missing > 0 ->
+            stringResource(R.string.work_delivery_summary_missing, summary.missing)
+        summary.unknown > 0 && summary.full == 0 ->
+            stringResource(R.string.work_delivery_summary_unverified, summary.total)
+        else ->
+            stringResource(R.string.work_delivery_summary_items, summary.total)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("work_delivery_breakdown")
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = summaryText,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                color = if (summary.hasGaps) colorScheme.error else colorScheme.primary,
+            )
+            GlyphIcon(
+                Glyphs.Forward,
+                contentDescription = null,
+                size = 14.dp,
+                tint = if (summary.hasGaps) colorScheme.error else colorScheme.primary,
+                modifier = Modifier.rotate(if (expanded) 90f else 0f),
+            )
+        }
+
+        if (expanded) {
+            HorizontalDivider(color = colorScheme.outlineVariant.copy(alpha = 0.65f))
+            items.forEachIndexed { index, item ->
+                val deliveredColor = when (item.delivered) {
+                    "full" -> colorScheme.primary
+                    "partial", "missing" -> colorScheme.error
+                    else -> colorScheme.onSurfaceVariant
+                }
+                val deliveredLabel = buildString {
+                    append(stringResource(workDeliveredRes(item.delivered)))
+                    if (item.delivered == "partial" && item.retainedBytes != null && item.totalBytes > 0L) {
+                        append(" · ").append(
+                            stringResource(
+                                R.string.cli_delivery_bytes_ratio,
+                                formatWorkBytes(item.retainedBytes),
+                                formatWorkBytes(item.totalBytes),
+                            ),
+                        )
+                    } else if (!item.hasEvidence && item.delivered == "unknown") {
+                        append(" · ").append(stringResource(R.string.work_legacy_tag))
+                    }
+                }
+                val direction = if (!item.incoming) {
+                    val destName = tasks.find { it.id == item.targetId }?.name() ?: item.targetId.take(8)
+                    " → $destName"
+                } else ""
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${index + 1}  ${item.label}$direction",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = deliveredLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = deliveredColor,
+                        )
+                    }
+                    // Strictly separate Submitted / Actual Delivery / Execution
+                    Text(
+                        text = listOf(
+                            stringResource(R.string.work_col_submitted, stringResource(workSubmittedRes(item.submitted))),
+                            stringResource(R.string.work_col_delivered, deliveredLabel),
+                            stringResource(R.string.work_col_executed, stringResource(workExecutedRes(item.executed))),
+                        ).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        val isClipOpen = openItemKey == item.key
+                        TextButton(
+                            onClick = {
+                                if (isClipOpen) {
+                                    openItemKey = null
+                                } else {
+                                    openItemKey = item.key
+                                    openItemText = null
+                                    loadingItemKey = item.key
+                                    scope.launch {
+                                        val loaded = extractForItem(item)
+                                        if (openItemKey == item.key) openItemText = loaded
+                                        if (loadingItemKey == item.key) loadingItemKey = null
+                                    }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 30.dp),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    when {
+                                        isClipOpen -> R.string.cli_delivery_hide_original
+                                        item.delivered == "partial" && (item.missingRanges.isNotEmpty() || item.missingStartBytes != null) ->
+                                            R.string.cli_delivery_view_missing
+                                        else -> R.string.cli_delivery_view_original
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        TextButton(
+                            onClick = { onVersion(item.versionId) },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 30.dp),
+                        ) {
+                            Text(stringResource(R.string.work_open_full_version), style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (item.needsSupplement && destination is WorkSupplementDestination.TaskDraft) {
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        val text = extractForItem(item)
+                                        if (text.isNotEmpty()) onInsertTaskDraft(text)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.heightIn(min = 30.dp),
+                            ) {
+                                Text(stringResource(R.string.work_insert_task_draft), style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else if (item.needsSupplement && destination is WorkSupplementDestination.MainChatDraft) {
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        val text = extractForItem(item)
+                                        if (text.isNotEmpty()) onInsertMainDraft(destination.conversationId, text)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.heightIn(min = 30.dp),
+                            ) {
+                                Text(stringResource(R.string.work_insert_main_draft), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    if (openItemKey == item.key) {
+                        val text = openItemText
+                        if (loadingItemKey == item.key && text == null) {
+                            Hint(stringResource(R.string.cli_loading_options))
+                        } else if (!text.isNullOrEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                SelectionContainer {
+                                    Text(
+                                        text = text,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(colorScheme.surfaceContainerHighest.copy(alpha = 0.55f))
+                                            .heightIn(max = 140.dp)
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        context.writeClipboardText(text)
+                                        toaster.show(context.getString(R.string.copied), ToastType.Success)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                    modifier = Modifier.heightIn(min = 30.dp),
+                                ) { Text(stringResource(R.string.copy), style = MaterialTheme.typography.labelSmall) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (supplementItems.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (showBatchMissing) {
+                                showBatchMissing = false
+                            } else {
+                                showBatchMissing = true
+                                if (batchMissingText == null) {
+                                    batchLoading = true
+                                    scope.launch {
+                                        batchMissingText = loadCombinedMissing()
+                                        batchLoading = false
+                                    }
+                                }
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 36.dp).testTag("work_view_missing"),
+                    ) {
+                        val exactBatchMissing = supplementItems.all {
+                            it.delivered == "missing" || it.missingRanges.isNotEmpty() || it.missingStartBytes != null
+                        }
+                        Text(
+                            stringResource(
+                                when {
+                                    showBatchMissing -> R.string.cli_delivery_hide_original
+                                    exactBatchMissing -> R.string.cli_delivery_view_missing
+                                    else -> R.string.cli_delivery_view_original
+                                },
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+
+                    when (destination) {
+                        is WorkSupplementDestination.TaskDraft -> {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val combined = batchMissingText ?: loadCombinedMissing().also { batchMissingText = it }
+                                        if (combined.isNotEmpty()) onInsertTaskDraft(combined)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.heightIn(min = 36.dp).testTag("work_insert_missing"),
+                            ) {
+                                Text(stringResource(R.string.work_insert_task_draft), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        is WorkSupplementDestination.MainChatDraft -> {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val combined = batchMissingText ?: loadCombinedMissing().also { batchMissingText = it }
+                                        if (combined.isNotEmpty()) onInsertMainDraft(destination.conversationId, combined)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.heightIn(min = 36.dp).testTag("work_insert_missing"),
+                            ) {
+                                Text(stringResource(R.string.work_insert_main_draft), style = MaterialTheme.typography.labelMedium)
+                            }
+                            if (canUndoMainDraft) {
+                                TextButton(
+                                    onClick = onUndoMainDraft,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 36.dp).testTag("work_undo_main_insert"),
+                                ) {
+                                    Text(stringResource(R.string.draft_undo_insert), style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+
+                if (showBatchMissing) {
+                    val combined = batchMissingText
+                    if (batchLoading && combined == null) {
+                        Hint(stringResource(R.string.cli_loading_options))
+                    } else if (!combined.isNullOrEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SelectionContainer {
+                                Text(
+                                    text = combined,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(colorScheme.surfaceContainerHighest.copy(alpha = 0.55f))
+                                        .heightIn(max = 160.dp)
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("work_missing_clip"),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    context.writeClipboardText(combined)
+                                    toaster.show(context.getString(R.string.copied), ToastType.Success)
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.heightIn(min = 30.dp),
+                            ) { Text(stringResource(R.string.copy), style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                }
+
+                when (destination) {
+                    is WorkSupplementDestination.TaskDraft ->
+                        Hint(stringResource(R.string.work_supplement_task_hint))
+                    is WorkSupplementDestination.MainChatDraft -> {
+                        val chatTitle = destination.conversationTitle.ifBlank {
+                            stringResource(R.string.favorite_page_untitled_conversation)
+                        }
+                        Hint(stringResource(R.string.work_supplement_main_hint, chatTitle))
+                    }
+                    WorkSupplementDestination.BlockedRedirected ->
+                        Hint(stringResource(R.string.work_supplement_redirected), warning = true)
+                    WorkSupplementDestination.BlockedRevoked ->
+                        Hint(stringResource(R.string.work_supplement_revoked), warning = true)
+                    WorkSupplementDestination.BlockedTargetMissing ->
+                        Hint(stringResource(R.string.work_supplement_target_missing), warning = true)
+                    WorkSupplementDestination.BlockedUnconfirmed ->
+                        Hint(stringResource(R.string.work_supplement_unconfirmed), warning = true)
+                    null -> Unit
+                }
+            }
+            HorizontalDivider(color = colorScheme.outlineVariant.copy(alpha = 0.65f))
         }
     }
 }

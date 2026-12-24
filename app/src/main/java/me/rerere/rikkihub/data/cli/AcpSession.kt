@@ -4,17 +4,24 @@ import me.rerere.rikkihub.data.ai.TextContinuation
 import me.rerere.rikkihub.service.WorkRun
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -29,13 +36,18 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.cli.ReopenResult.Step
 import me.rerere.rikkihub.service.ContextRun
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 /** What the agent declared in `initialize`. */
 data class AcpAgentInfo(
@@ -56,6 +68,9 @@ data class AcpAgentInfo(
     val explicitLoadSession: Boolean? = null,
     val explicitResume: Boolean? = null,
 ) {
+    internal val canResumeSession: Boolean
+        get() = resume || (isBuiltInAgy && !loadSession && explicitResume != false)
+
     val canLoadSession: Boolean
         get() = loadSession || (isBuiltInAgy && explicitLoadSession != false)
 
@@ -88,6 +103,8 @@ data class AcpConfigOption(
 
 data class AcpCommand(val name: String, val description: String, val inputHint: String? = null)
 
+internal enum class AcpChoiceFailure { UNCONFIRMED, REJECTED, UNSUPPORTED, LEVEL_UNAVAILABLE, CHANGED }
+
 /**
  * Session state the agent reports outside the transcript. [configOptions] is the standard ACP
  * surface; [models]/[modes] are the older one, used only when an agent offers no config options.
@@ -103,6 +120,7 @@ data class AcpRuntimeInfo(
     val contextTokens: Long? = null,
     val title: String? = null,
     val commandsReady: Boolean = commands.isNotEmpty(),
+    internal val adjustedThoughtLevel: Pair<String, String>? = null,
 ) {
     val hasCatalogChoices: Boolean
         get() = configOptions.isNotEmpty() || models.isNotEmpty() || modes.isNotEmpty()
@@ -112,22 +130,40 @@ data class AcpRuntimeInfo(
             (it.id == "model" || it.category == "model") && (it.currentValue.isNotBlank() || it.options.isNotEmpty())
         }
 
+    internal fun option(key: String): AcpConfigOption? =
+        configOptions.firstOrNull { it.id == key || it.category == key }
+
     val effectiveModelId: String?
-        get() = configOptions.firstOrNull { it.category == "model" }?.currentValue?.takeIf { it.isNotBlank() }
-            ?: currentModelId
+        get() = option("model")?.currentValue?.takeIf { it.isNotBlank() } ?: currentModelId
 
     internal fun matchesModel(id: String): Boolean {
-        val family = configOptions.firstOrNull { it.category == "model" }?.currentValue ?: return currentModelId == id
-        val level = configOptions.firstOrNull { it.category == "thought_level" }?.currentValue
-        // AGY also advertises explicit variants in its legacy models list.
-        return id == family || level != null && models.any { it.id == id && it.id == "$family-$level" }
+        val family = option("model")?.currentValue?.takeIf { it.isNotBlank() }
+            ?: return currentModelId == id
+        if (id == family) return true
+        val level = option("thought_level")?.currentValue?.takeIf { it.isNotBlank() } ?: return false
+        // The active full ID can be absent from availableModels. A family alone never confirms a variant.
+        return id == "$family-$level" && (currentModelId == id ||
+            (currentModelId == null || currentModelId == family) && models.any { it.id == id })
+    }
+
+    internal fun variantFamily(id: String): String? {
+        val family = option("model") ?: return null
+        val level = option("thought_level") ?: return null
+        if (id != currentModelId && models.none { it.id == id } ||
+            family.currentValue == id || family.options.any { it.id == id }
+        ) return null
+        // Only a unique combination of reported IDs can replace a saved variant on an explicit level change.
+        val levels = level.options.map { it.id } + level.currentValue
+        return (family.options.map { it.id } + family.currentValue).distinct().singleOrNull { model ->
+            model.isNotBlank() && levels.any { it.isNotBlank() && id == "$model-$it" }
+        }
     }
 
     val currentModelName: String? get() = currentName("model", models, currentModelId)
     val currentModeName: String? get() = currentName("mode", modes, currentModeId)
 
     private fun currentName(category: String, choices: List<AcpChoice>, currentId: String?): String? =
-        configOptions.firstOrNull { it.category == category }
+        configOptions.firstOrNull { it.category == category || it.id == category }
             ?.let { option -> option.options.firstOrNull { it.id == option.currentValue }?.name }
             ?: choices.firstOrNull { it.id == currentId }?.name
 }
@@ -145,6 +181,18 @@ sealed interface AcpPermissionOutcome {
     data object Cancelled : AcpPermissionOutcome
 }
 
+internal fun AcpPermissionOutcome.response() = buildJsonObject {
+    putJsonObject("outcome") {
+        when (val decision = this@response) {
+            is AcpPermissionOutcome.Selected -> {
+                put("outcome", "selected")
+                put("optionId", decision.optionId)
+            }
+            AcpPermissionOutcome.Cancelled -> put("outcome", "cancelled")
+        }
+    }
+}
+
 sealed interface AcpOpenResult {
     val sessionId: String
 
@@ -160,6 +208,8 @@ data class AcpPromptResult(
     val hasExplicitStopReason: Boolean = true,
     val parked: Boolean = false,
     val handoffUncertain: Boolean = false,
+    val cliInput: List<UIMessage.CliInput> = emptyList(),
+    val cliNotices: List<UIMessage.CliNotice> = emptyList(),
 ) {
     /** The turn's token counts as the agent reported them; null when it reported none. */
     fun tokenUsage(): TokenUsage? = usage?.let { usage ->
@@ -175,6 +225,29 @@ data class AcpPromptResult(
 
 /** A session [AcpSession.open] opened or reopened, and how. */
 data class AcpOpened(val channel: AcpSession.Channel, val result: AcpOpenResult)
+
+internal sealed interface ReopenResult {
+    enum class Step {
+        NOT_ATTEMPTED, UNSUPPORTED, OPENED, MISSING, UNREADABLE, CORRUPT, EMPTY_REPLAY,
+        BUSY, AUTH_REQUIRED, CONNECTION, REJECTED, MISMATCH, FAILED,
+    }
+
+    val resume: Step
+    val load: Step
+
+    data class Opened(
+        val opened: AcpOpened,
+        override val resume: Step,
+        override val load: Step,
+    ) : ReopenResult
+
+    data class Unavailable(
+        override val resume: Step,
+        override val load: Step,
+        val cause: Throwable,
+        val storageLost: Boolean = false,
+    ) : ReopenResult
+}
 
 /**
  * One ACP agent process: handshake and the sessions opened in it ([open]), each a [Channel] with
@@ -194,35 +267,89 @@ class AcpSession(
         val onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
         val record: ContextRun?,
         val providerUsage: ((JsonObject) -> Unit)?,
+        val source: AgyPromptSource?,
+        val input: AgyPromptInput?,
+        val sessionId: String,
+        val providerRequest: String?,
+        val owner: Job?,
+        val requireEvidence: Boolean = false,
+        val delivering: Boolean = false,
     ) {
-        val scope = CoroutineScope(SupervisorJob())
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job)
+        @Volatile var writing = false
+        @Volatile var ended = false
+        val receiving get() = writing && !ended
+        val active get() = receiving && owner?.isActive != false && scope.isActive
+        val permissions = mutableSetOf<String>()
+        val tools = mutableSetOf<String>()
+        val compactions = ConcurrentHashMap<String, String>()
+        var toolFinished = false
+        @Volatile var scan: AgyGenerationEvidence.Scan? = null
+        @Volatile var inspection: Deferred<Unit>? = null
+        @Volatile var hasOutput = false
+
+        fun observeBoundary() {
+            if (source == null || input == null || inspection?.isCompleted == false) return
+            inspection = scope.async(Dispatchers.IO) {
+                inspect(requireEvidence || delivering || input.parts.any { it.kind == "work" })
+            }
+        }
+
+        suspend fun inspect(required: Boolean) {
+            if (source == null || input == null) return
+            val observed = source.observe(
+                input.text, requireEvidence = required, sessionId = sessionId,
+                providerRequest = providerRequest, media = input.media,
+            )
+            scan = AgyGenerationEvidence.merge(scan, observed)
+        }
+
         @Volatile var internalError = false
         private var sawErrorLine = false
         private var sawOtherLine = false
         private var lineBuf = ""
+        private var budgetLine = false
+        private var lastMessageId: String? = null
+
+        val budgetError: Boolean
+            get() = internalError && if (sawErrorLine) {
+                lineBuf.isBlank() && budgetLine
+            } else lineBuf.isAgyInputBudgetError()
 
         fun resetMessageSegment() {
             sawErrorLine = false
             sawOtherLine = false
             lineBuf = ""
+            budgetLine = false
             internalError = false
+            lastMessageId = null
         }
 
-        fun observeMessage(text: String) {
+        fun observeMessage(text: String, messageId: String? = null) {
+            if (messageId != null && lastMessageId != null && messageId != lastMessageId) {
+                resetMessageSegment()
+            }
+            if (messageId != null) lastMessageId = messageId
             if (text.isEmpty()) return
+            if (text.hasVisibleAgyText()) hasOutput = true
+            if (sawOtherLine) return
             lineBuf += text
             var nl = lineBuf.indexOf('\n')
             while (nl >= 0) {
                 val line = lineBuf.substring(0, nl)
                 lineBuf = lineBuf.substring(nl + 1)
                 if (line.isNotBlank()) {
-                    if (line.hasAgyExecutorError()) sawErrorLine = true else sawOtherLine = true
+                    budgetLine = !sawErrorLine && !sawOtherLine && line.isAgyInputBudgetError()
+                    if (line.hasAgyExecutorError()) sawErrorLine = true
+                    else if (!sawErrorLine) sawOtherLine = true
                 }
                 nl = lineBuf.indexOf('\n')
             }
             val tail = lineBuf
             if (tail.isNotBlank()) {
                 when {
+                    sawErrorLine && !sawOtherLine -> internalError = true
                     tail.hasAgyExecutorError() -> internalError = !sawOtherLine
                     tail.endingAgyErrorPrefix().isNotEmpty() -> internalError = sawErrorLine && !sawOtherLine
                     else -> {
@@ -236,6 +363,8 @@ class AcpSession(
         }
     }
 
+    private val channels = ConcurrentHashMap<String, Channel>()
+
     private val client = AcpClient(
         input = stdout,
         output = stdin,
@@ -243,9 +372,8 @@ class AcpSession(
         scope = scope,
         onRequest = ::onRequest,
         onNotification = ::onNotification,
+        permissionGuard = { id -> channels[id]?.permissionGuard() ?: { false } },
     )
-
-    private val channels = ConcurrentHashMap<String, Channel>()
 
     private val connectionId = kotlin.uuid.Uuid.random().toString()
     lateinit var agent: AcpAgentInfo
@@ -253,11 +381,12 @@ class AcpSession(
 
     val closed get() = client.closed
     val isClosed: Boolean get() = client.isClosed
+    @Volatile internal var onAbandonedChannel: (() -> Unit)? = null
 
     fun stderrTail(): String = client.stderrTail()
 
     /** The open session [id], if it has a channel. */
-    fun channel(id: String): Channel? = channels[id]?.takeUnless { it.verifyingRevision }
+    fun channel(id: String): Channel? = channels[id]?.takeUnless { it.verifying }
 
     suspend fun initialize(
         advertiseCompaction: Boolean = false,
@@ -333,10 +462,12 @@ class AcpSession(
         val registration = Any()
         var created: Channel? = null
         var aborted = false
+        var appliedMeta = newSessionMeta
         try {
             requestWithMetaFallback(
                 method = "session/new",
                 meta = newSessionMeta,
+                onRetryWithoutMeta = { appliedMeta = null },
                 buildParams = { includeMeta ->
                     buildJsonObject {
                         put("cwd", cwd)
@@ -348,7 +479,7 @@ class AcpSession(
                 val result = value as? JsonObject
                 val id = result?.str("sessionId")?.takeIf { it.isNotBlank() }
                     ?: throw AcpException(AcpException.INTERNAL_ERROR, "session/new returned no sessionId")
-                val channel = Channel(id, newSessionMeta, cwd, mcpServers)
+                val channel = Channel(id, appliedMeta, cwd, mcpServers)
                 channel.applySessionState(result)
                 synchronized(registration) {
                     if (!aborted) {
@@ -370,6 +501,13 @@ class AcpSession(
         }
     }
 
+    private fun sessionParams(id: String, cwd: String, mcpServers: JsonArray, meta: JsonObject?) = buildJsonObject {
+        put("sessionId", id)
+        put("cwd", cwd)
+        put("mcpServers", mcpServers)
+        if (meta != null) put("_meta", meta)
+    }
+
     /** Fork an existing native session into a distinct session ID preserving its full prefix. */
     internal suspend fun fork(
         sourceSessionId: String,
@@ -382,22 +520,12 @@ class AcpSession(
         var forked: Channel? = null
         var aborted = false
         try {
-            requestWithMetaFallback(
-                method = "session/fork",
-                meta = meta,
-                buildParams = { includeMeta ->
-                    buildJsonObject {
-                        put("sessionId", sourceSessionId)
-                        put("cwd", cwd)
-                        put("mcpServers", mcpServers)
-                        if (includeMeta && meta != null) put("_meta", meta)
-                    }
-                },
-            ) { value ->
+            client.request("session/fork", sessionParams(sourceSessionId, cwd, mcpServers, meta)) { value ->
                 val result = value as? JsonObject
                 val id = result?.str("sessionId")?.takeIf { it.isNotBlank() && it != sourceSessionId }
                     ?: throw AcpException(AcpException.INTERNAL_ERROR, "session/fork returned no new sessionId")
                 val channel = Channel(id, meta, cwd, mcpServers, reopened = true)
+                check(channel.matchesTarget(result)) { "Antigravity 返回的工作目录不一致，本轮未发送。" }
                 channel.applySessionState(result)
                 synchronized(registration) {
                     if (!aborted) {
@@ -445,38 +573,23 @@ class AcpSession(
         check(id.isNotBlank() && agent.canLoadSession) {
             "此版本的 Antigravity 无法核实修改后的历史。"
         }
-        var replay = RevisedReplay(expected, allowAdditional)
+        val replay = RevisedReplay(expected, allowAdditional)
         val channel = Channel(id, meta, cwd, mcpServers, reopened = true)
-        channel.verifyingRevision = true
+        channel.verifying = true
         channel.receiveReplay = { replay.observe(it) }
         check(channels.putIfAbsent(id, channel) == null) { "原会话仍在使用，请等待当前操作完成。" }
         try {
-            requestWithMetaFallback(
-                method = "session/load",
-                meta = meta,
-                onRetryWithoutMeta = {
-                    replay = RevisedReplay(expected, allowAdditional)
-                    channel.receiveReplay = { replay.observe(it) }
-                },
-                buildParams = { includeMeta ->
-                    buildJsonObject {
-                        put("sessionId", id)
-                        put("cwd", cwd)
-                        put("mcpServers", mcpServers)
-                        if (includeMeta && meta != null) put("_meta", meta)
-                    }
-                },
-            ) { result ->
+            client.request("session/load", sessionParams(id, cwd, mcpServers, meta)) { result ->
                 // Runs on the ordered reader. Later live updates cannot complete a short replay.
                 channel.receiveReplay = null
-                check(result is JsonObject && result.str("sessionId") == id && replay.matches()) {
+                check(result is JsonObject && channel.matchesTarget(result) && replay.matches()) {
                     "Antigravity 返回的历史与当前选择不一致，本轮未发送。"
                 }
                 channel.restoreState(result)
             }
             verifyCatalog()
             currentCoroutineContext().ensureActive()
-            channel.verifyingRevision = false
+            channel.verifying = false
             check(channel.isOpen) { "原会话已关闭，本轮未发送。" }
             return AcpOpened(channel, AcpOpenResult.Resumed(id))
         } catch (error: Throwable) {
@@ -498,7 +611,7 @@ class AcpSession(
         private var offset = 0
         private var messageId: String? = null
         private var appendedUser = false
-        private var invalid = allowAdditional && history.hasAdditionalUser == false
+        private var invalid = history.hasAdditionalUser?.let { it != allowAdditional } == true
 
         // Session loading never grants execution. Historical cards, plans and thoughts have no
         // one-to-one relationship with user-visible chunks across versions.
@@ -515,13 +628,7 @@ class AcpSession(
             val text = content?.str("text")
             if (requireUser && index == expected.size) {
                 // A second assistant chunk could extend the last sealed answer.
-                appendedUser = !assistant && when (content?.str("type")) {
-                    "text" -> text?.hasVisibleAgyText() == true
-                    "image", "audio" -> !content.str("data").isNullOrBlank()
-                    "resource" -> !content.obj("resource")?.str("uri").isNullOrBlank()
-                    "resource_link" -> !content.str("uri").isNullOrBlank()
-                    else -> false
-                }
+                appendedUser = !assistant && hasReplayPayload(content)
                 invalid = assistant && content?.str("type") == "text" && !text.isNullOrEmpty()
                 return
             }
@@ -567,19 +674,98 @@ class AcpSession(
         }
     }
 
-    internal suspend fun tryReopen(
+    /** Original-id recovery only. Neither an empty replay nor a failed RPC authorizes session/new. */
+    internal suspend fun reopenAgy(
+        id: String,
+        cwd: String,
+        mcpServers: JsonArray,
+        meta: JsonObject?,
+    ): ReopenResult {
+        val params = sessionParams(id, cwd, mcpServers, meta)
+        var opened: AcpOpened? = null
+        var failure: Throwable? = null
+        suspend fun attempt(method: String): Step {
+            // A rejected resume cannot contribute replay or model choices to the subsequent load.
+            val channel = Channel(id, meta, cwd, mcpServers, reopened = true)
+            channel.verifying = true
+            var replayed = false
+            if (method == "session/load") channel.receiveReplay = { update ->
+                val kind = update.str("sessionUpdate")
+                if (!replayed && (kind == "user_message_chunk" || kind == "agent_message_chunk")) {
+                    replayed = hasReplayPayload(update.obj("content"))
+                }
+            }
+            if (channels.putIfAbsent(id, channel) != null) {
+                failure = IllegalStateException("原会话仍在使用，请等待当前操作完成。")
+                return Step.BUSY
+            }
+            try {
+                var outcome = Step.MISMATCH
+                client.request(method, params) { result ->
+                    channel.receiveReplay = null
+                    if (result is JsonObject && channel.matchesTarget(result)) {
+                        if (method == "session/load" && !replayed) {
+                            outcome = Step.EMPTY_REPLAY
+                        } else {
+                            channel.restoreState(result)
+                            outcome = Step.OPENED
+                        }
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (outcome != Step.OPENED) {
+                    failure = IllegalStateException(if (outcome == Step.EMPTY_REPLAY) {
+                        "Antigravity 未回放原会话的消息，本轮未发送。请稍后重试。"
+                    } else {
+                        "Antigravity 返回的会话或目录不一致，本轮未发送。"
+                    })
+                    return outcome
+                }
+                channel.verifying = false
+                if (!channel.isOpen) throw AcpClosedException("原会话已关闭，本轮未发送。")
+                opened = AcpOpened(channel, AcpOpenResult.Resumed(id))
+                return Step.OPENED
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                failure = error
+                return when (error) {
+                    is AcpException -> error.reopenStep(id)
+                    is IOException -> Step.CONNECTION
+                    else -> Step.FAILED
+                }
+            } finally {
+                channel.receiveReplay = null
+                if (opened == null) channels.remove(id, channel)
+            }
+        }
+        val resume = if (agent.canResumeSession) attempt("session/resume") else Step.UNSUPPORTED
+        val load = when (resume) {
+            Step.UNSUPPORTED, Step.MISSING, Step.UNREADABLE, Step.CORRUPT, Step.REJECTED, Step.FAILED ->
+                if (agent.canLoadSession) attempt("session/load") else Step.UNSUPPORTED
+            Step.NOT_ATTEMPTED, Step.OPENED, Step.EMPTY_REPLAY, Step.AUTH_REQUIRED, Step.BUSY,
+            Step.CONNECTION, Step.MISMATCH -> Step.NOT_ATTEMPTED
+        }
+        opened?.let { return ReopenResult.Opened(it, resume, load) }
+        val cause = when {
+            resume == Step.BUSY || load == Step.BUSY -> IllegalStateException("原会话仍在使用，请稍后重试。", failure)
+            resume == Step.UNSUPPORTED && load == Step.UNSUPPORTED ->
+                IllegalStateException("Antigravity 暂不支持恢复原会话，本轮未发送。", failure)
+            else -> checkNotNull(failure)
+        }
+        return ReopenResult.Unavailable(resume, load, cause)
+    }
+
+    /** Compatibility policy for callers of open() that allow the agent to replace an unavailable id. */
+    private suspend fun tryReopen(
         id: String,
         cwd: String,
         mcpServers: JsonArray,
         meta: JsonObject?,
     ): AcpOpened? {
-        fun buildParams(includeMeta: Boolean) = buildJsonObject {
-            put("sessionId", id)
-            put("cwd", cwd)
-            put("mcpServers", mcpServers)
-            if (includeMeta && meta != null) put("_meta", meta)
-        }
-        val canTryResume = agent.resume || (agent.isBuiltInAgy && !agent.loadSession && agent.explicitResume != false)
+        fun buildParams(includeMeta: Boolean) = sessionParams(id, cwd, mcpServers, meta.takeIf { includeMeta })
+        val canTryResume = agent.canResumeSession
         val canTryLoad = agent.canLoadSession
         if (!canTryResume && !canTryLoad) return null
         // Registered before the request so updates sent while reopening (a load's replay) reach it.
@@ -669,17 +855,7 @@ class AcpSession(
             },
         )
         val outcome = params.str("sessionId")?.let { channels[it] }?.askPermission(request) ?: AcpPermissionOutcome.Cancelled
-        return buildJsonObject {
-            putJsonObject("outcome") {
-                when (outcome) {
-                    is AcpPermissionOutcome.Selected -> {
-                        put("outcome", "selected")
-                        put("optionId", outcome.optionId)
-                    }
-                    AcpPermissionOutcome.Cancelled -> put("outcome", "cancelled")
-                }
-            }
-        }
+        return outcome.response()
     }
 
     private fun onNotification(method: String, params: JsonObject) {
@@ -697,6 +873,7 @@ class AcpSession(
         internal val reopened: Boolean = false,
     ) {
         internal val mcpName = (mcpServers.singleOrNull() as? JsonObject)?.str("name")
+        internal val mcpEndpoint = (mcpServers.singleOrNull() as? JsonObject)?.str("url")?.substringBefore("/revision-")
         internal var recordedProfile: AgyReconstruction.Profile? = null
         internal val systemAppend = meta?.obj("antigravity")?.obj("systemPrompt")?.str("append")
         @Volatile internal var lastPromptUsed: Long? = null
@@ -706,11 +883,25 @@ class AcpSession(
         @Volatile internal var runningCommands = false
         @Volatile internal var onBackgroundUpdate: ((JsonObject) -> Unit)? = null
         @Volatile internal var replayHadHistory = false
-        @Volatile internal var verifyingRevision = false
+        @Volatile internal var verifying = false
         @Volatile internal var receiveReplay: ((JsonObject) -> Unit)? = null
         @Volatile internal var compacted = false
             private set
+        @Volatile internal var cliNotices: List<UIMessage.CliNotice> = emptyList()
+            private set
+        @Volatile internal var cliInput: List<UIMessage.CliInput> = emptyList()
+            private set
+        private var promptIndex = 0
+        private var promptAttempt = ""
+        private val seenCompactions = mutableSetOf<String>()
         @Volatile private var configEpoch = 0L
+        private val operation = Mutex()
+        private val promptOwner = Any()
+        @Volatile private var unconfirmed = emptyMap<String, String>()
+        @Volatile private var onChoiceUpdate: ((AcpRuntimeInfo) -> Unit)? = null
+
+        internal fun matchesTarget(result: JsonObject) =
+            result.str("sessionId") == sessionId && ("cwd" !in result || result.str("cwd") == cwd)
 
         internal fun restoreState(result: JsonObject?) {
             val returned = result?.str("sessionId")
@@ -734,7 +925,21 @@ class AcpSession(
         val agent: AcpAgentInfo get() = this@AcpSession.agent
 
         /** False once [close]d or given up after a cancel the agent did not answer. */
-        val isOpen: Boolean get() = !verifyingRevision && channels[sessionId] === this && !isClosed
+        val isOpen: Boolean get() = !verifying && channels[sessionId] === this && !isClosed
+
+        private suspend fun runPrompt(block: suspend () -> AcpPromptResult): AcpPromptResult {
+            check(operation.tryLock(promptOwner)) { "An operation is already active on this channel" }
+            try {
+                compacted = false
+                cliNotices = emptyList()
+                cliInput = emptyList()
+                promptIndex = 0
+                promptAttempt = currentCoroutineContext()[AgyRevisionSend]?.attemptId ?: Uuid.random().toString()
+                return block().copy(cliInput = cliInput, cliNotices = cliNotices)
+            } finally {
+                operation.unlock(promptOwner)
+            }
+        }
 
         /**
          * One prompt turn. Updates of this session go to [onUpdate] (the user-message echo is dropped)
@@ -742,7 +947,7 @@ class AcpSession(
          * open permission requests with `cancelled`, sends `session/cancel` and waits up to
          * [CANCEL_WAIT_MS] for the agent to end the turn. If it does not, this channel is given up
          * (later updates of the session are dropped), and the process is closed unless another
-         * session of it is in a turn.
+         * session of it is in a turn or a shared process owner handles retirement.
          */
         suspend fun prompt(
             blocks: List<JsonObject>,
@@ -750,7 +955,7 @@ class AcpSession(
             onCancel: () -> Unit = {},
             onCancelSettled: (String?) -> Unit = {},
             onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
-        ): AcpPromptResult {
+        ): AcpPromptResult = runPrompt {
             val work = currentCoroutineContext()[WorkRun]
             if (work != null && work.deliveryParts.isNotEmpty() &&
                 blocks.any { it.obj("resource")?.str("uri") == work.resourceUri }
@@ -758,7 +963,9 @@ class AcpSession(
                 work.receivingParts = true
                 try {
                     for (part in work.deliveryParts) {
-                        val result = promptTurn(listOf(part), {}, onCancel, onCancelSettled = onCancelSettled) { AcpPermissionOutcome.Cancelled }
+                        val result = promptTurn(listOf(part), {}, onCancel, onCancelSettled = onCancelSettled, primary = false) {
+                            AcpPermissionOutcome.Cancelled
+                        }
                         check(result.hasExplicitStopReason && result.stopReason == "end_turn") {
                             "资料尚未全部送达，原稿已保留。"
                         }
@@ -770,7 +977,7 @@ class AcpSession(
                 }
             }
             if (work == null || !work.config.autoContinue || !agent.embeddedContext) {
-                return promptTurn(blocks, onUpdate, onCancel, onCancelSettled = onCancelSettled, onPermission = onPermission)
+                return@runPrompt promptTurn(blocks, onUpdate, onCancel, onCancelSettled = onCancelSettled, onPermission = onPermission)
             }
 
             val draft = StringBuilder()
@@ -786,10 +993,13 @@ class AcpSession(
                     else -> unsafe.set(true)
                 }
             }
+            var pendingDelivery: Pair<WorkLedger.AgyDelivery, Boolean>? = null
             var last = promptTurn(blocks, { update ->
                 collect(update, draft)
                 onUpdate(update)
-            }, onCancel, onCancelSettled = onCancelSettled) {
+            }, onCancel, onCancelSettled = onCancelSettled, onPendingDelivery = { delivery, historyClipped ->
+                pendingDelivery = delivery to historyClipped
+            }) {
                 unsafe.set(true)
                 onPermission(it)
             }
@@ -823,12 +1033,17 @@ class AcpSession(
                     work.continuingText = true
                     currentCoroutineContext()[AgyRevisionSend]?.continueText(sessionId, boundary.anchor)
                     currentCoroutineContext()[FreehandPrompt]?.nextPart(sessionId)
-                    promptTurn(listOf(resource), { collect(it, candidate) }, onCancel) {
+                    promptTurn(listOf(resource), { collect(it, candidate) }, onCancel, onCancelSettled = onCancelSettled, primary = false) {
                         unsafe.set(true)
                         AcpPermissionOutcome.Cancelled
                     }
                 } catch (failure: Throwable) {
-                    if (candidate.isNotBlank()) withContext(NonCancellable) { work.keepContinuation(candidate.toString()) }
+                    withContext(NonCancellable) {
+                        if (candidate.isNotBlank()) work.keepContinuation(candidate.toString())
+                        pendingDelivery?.let { (delivery, _) ->
+                            runCatching { work.supplementAgyEvidence(delivery) }
+                        }
+                    }
                     throw failure
                 } finally {
                     work.continuingText = work.resumedText != null
@@ -844,7 +1059,10 @@ class AcpSession(
                 } ?: total
                 if (next.stopReason == "cancelled") {
                     if (candidate.isNotBlank()) work.keepContinuation(candidate.toString())
-                    return next.copy(usage = total)
+                    pendingDelivery?.let { (delivery, _) ->
+                        withContext(NonCancellable) { runCatching { work.supplementAgyEvidence(delivery) } }
+                    }
+                    return@runPrompt next.copy(usage = total)
                 }
                 val suffix = if (unsafe.get() || !next.hasExplicitStopReason) null
                     else boundary.continuedText(candidate.toString(), next.stopReason)
@@ -861,15 +1079,28 @@ class AcpSession(
                 })
                 last = next
             }
-            return last.copy(usage = total)
+            pendingDelivery?.let { (delivery, historyClipped) ->
+                if (last.hasExplicitStopReason && last.stopReason == "end_turn") {
+                    work.settleAgyDelivery(delivery, historyClipped)
+                } else {
+                    work.supplementAgyEvidence(delivery)
+                }
+            }
+            last.copy(usage = total)
         }
 
         internal suspend fun providerPrompt(
             blocks: List<JsonObject>,
             onUpdate: (JsonObject) -> Unit,
             onUsage: (JsonObject) -> Unit,
+            attempt: AgyProviderAttempt = AgyProviderAttempt(),
+            request: String = Uuid.random().toHexString(),
             onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
-        ) = promptTurn(blocks, onUpdate, {}, onUsage, onPermission = onPermission)
+        ) = withContext(attempt) {
+            runPrompt {
+                promptTurn(blocks, onUpdate, {}, onUsage, providerRequest = request, onPermission = onPermission)
+            }
+        }
 
         private suspend fun promptTurn(
             blocks: List<JsonObject>,
@@ -877,6 +1108,9 @@ class AcpSession(
             onCancel: () -> Unit,
             providerUsage: ((JsonObject) -> Unit)? = null,
             onCancelSettled: (String?) -> Unit = {},
+            providerRequest: String? = null,
+            primary: Boolean = true,
+            onPendingDelivery: ((WorkLedger.AgyDelivery, Boolean) -> Unit)? = null,
             onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
         ): AcpPromptResult {
             check(isOpen) { "ACP session $sessionId is not open" }
@@ -884,10 +1118,57 @@ class AcpSession(
             check(agent.embeddedContext || blocks.none { it.str("type") == "resource" }) {
                 "当前 CLI 未声明支持嵌入资料。成果已保留。"
             }
-            val record = currentCoroutineContext()[ContextRun]?.takeIf { providerUsage == null && (it.source == "agy" || it.source == "cli") }
-            val current = Turn(onUpdate, onPermission, record?.takeIf { it.source == "agy" }, providerUsage)
+            val owner = currentCoroutineContext()
+            val provider = owner[AgyProviderAttempt]?.takeIf { providerRequest != null }
+            val revision = owner[AgyRevisionSend]?.takeIf { providerRequest == null }
+            val work = if (provider != null) provider.work else owner[WorkRun]
+            val record = owner[ContextRun]?.takeIf { providerRequest == null && (it.source == "agy" || it.source == "cli") }
+            val source = if (provider != null) provider.source else revision?.source ?: owner[AgyPromptSource]
+            val delivering = work != null && work.resuming && !work.received && (
+                if (provider != null) work.hasPendingDelivery
+                else blocks.any { it.obj("resource")?.str("uri") == work.resourceUri }
+            )
+            val input = when {
+                provider != null -> AgyPromptInput.assemble(blocks, provider = provider.material)
+                revision != null -> revision.prepareInput(blocks, work?.resourceUri, work?.let { it::promptParts })
+                source != null || delivering -> AgyPromptInput.assemble(
+                    blocks, workUri = work?.resourceUri, workParts = work?.let { it::promptParts },
+                )
+                else -> null
+            }
+            val requireEvidence = provider?.requireEvidence == true || revision != null && input?.parts?.any {
+                it.kind == "history" && it.role == "assistant" && it.messageId != null
+            } == true
+            val attemptId = providerRequest ?: promptAttempt
+            val index = promptIndex++
+            val current = Turn(
+                onUpdate, onPermission, record?.takeIf { it.source == "agy" }, providerUsage, source, input,
+                sessionId, providerRequest, owner[Job], requireEvidence, delivering,
+            )
+            val dispatch = if (provider != null) provider.dispatch else revision?.dispatch
+            var recorded = false
+            fun publishEvidence() {
+                if (recorded || !current.writing) return
+                recorded = true
+                val scan = current.scan
+                val protocolCompact = current.compactions.containsValue("completed")
+                if (protocolCompact || !scan?.checkpoints.isNullOrEmpty()) compacted = true
+                val notices = AgyGenerationEvidence.notices(
+                    attemptId, index, scan, compacted = protocolCompact,
+                    budgetError = (agent.isBuiltInAgy || revision != null || provider != null) &&
+                        current.budgetError && scan?.answer?.answerHash == null,
+                )
+                cliNotices = UIMessage.CliNotice.merge(cliNotices, notices)
+                if (primary) cliInput = input?.receipts(attemptId, scan).orEmpty()
+                if (provider != null) {
+                    provider.input = cliInput
+                    provider.cliNotices = cliNotices
+                    provider.answerHash = scan?.answer?.answerHash
+                } else {
+                    dispatch?.recordNotices(notices)
+                }
+            }
             lastPromptUsed = null
-            compacted = false
             turn = current
             try {
                 val params = buildJsonObject {
@@ -896,23 +1177,101 @@ class AcpSession(
                 }
                 record?.add("acp", "交给 CLI 的原文", params.toString(), "session/prompt")
                 // Once the write starts, retain its response even if cancellation races the IO dispatcher.
-                currentCoroutineContext().ensureActive()
-                val work = currentCoroutineContext()[WorkRun]?.takeIf { providerUsage == null }
-                val delivering = work != null && blocks.any { it.obj("resource")?.str("uri") == work.resourceUri }
-                if (work != null) {
+                owner.ensureActive()
+                if (work != null && provider == null) {
                     check(work.ledger.bind(work.task, sessionId, connectionId))
                 }
+                val dispatchAttemptId = if (provider != null) providerRequest else revision?.attemptId
+                var agyCommit: WorkRun.CommittedAgySend? = null
                 val response = withContext(NonCancellable) {
-                    client.call("session/prompt", params, beforeOutput = if (delivering) {
-                        { checkNotNull(work).beforeSend() }
-                    } else null) { value ->
-                        if (providerUsage != null) (value as? JsonObject)?.obj("usage")?.let(providerUsage)
+                    client.call(
+                        "session/prompt",
+                        params,
+                        beforeOutput = {
+                            owner.ensureActive()
+                            dispatch?.verify()
+                            if (delivering) checkNotNull(work).verifyAgySend(input, provider != null)
+                            else work?.checkRequest()
+                            source?.beforeWrite(sessionId, providerRequest)
+                            owner.ensureActive()
+                            val needsDispatchCommit = dispatch != null && dispatchAttemptId != null && !dispatch.attempted
+                            if (delivering && needsDispatchCommit) {
+                                var committedToken: String? = null
+                                val commit = checkNotNull(work).beforeAgySend(
+                                    attemptId, sessionId, connectionId, input, provider != null,
+                                    onSentInTransaction = {
+                                        committedToken = dispatch.writeInsideTransaction(dispatchAttemptId, sessionId)
+                                    },
+                                )
+                                agyCommit = commit
+                                if (commit != null) {
+                                    committedToken?.let(dispatch::markPrepared)
+                                } else {
+                                    dispatch.prepare(dispatchAttemptId, sessionId)
+                                }
+                            } else if (delivering) {
+                                agyCommit = checkNotNull(work).beforeAgySend(
+                                    attemptId, sessionId, connectionId, input, provider != null,
+                                )
+                            } else if (needsDispatchCommit) {
+                                dispatch.prepare(dispatchAttemptId, sessionId)
+                            }
+                        },
+                        onFinalSyncCheck = {
+                            if (!owner.isActive) throw CancellationException("本轮已取消，未发送。")
+                            check(isOpen && turn === current) { "本轮会话已变化，未发送。" }
+                            revision?.verifyChoices?.invoke()
+                            provider?.verifyChoices?.invoke()
+                            dispatch?.checkSync()
+                        },
+                        onWriting = { current.writing = true },
+                        onSettled = { current.ended = true },
+                        onRevertUnwritten = {
+                            if (!current.writing) {
+                                val commit = agyCommit
+                                agyCommit = null
+                                if (commit != null && delivering) {
+                                    val token = dispatch?.peekUnwrittenToken()
+                                    val ok = checkNotNull(work).revertUnwrittenAgySend(
+                                        commit,
+                                        onRevertInTransaction = if (token != null) {
+                                            { dispatch.revertInsideTransaction(token) }
+                                        } else null,
+                                    )
+                                    check(ok) { "Failed to revert unwritten AGY send" }
+                                    if (token != null) dispatch.clearPrepared()
+                                } else {
+                                    dispatch?.revertIfUnwritten()
+                                }
+                            }
+                        },
+                    ) { value ->
+                        val result = value as? JsonObject
+                        check(result == null || "sessionId" !in result || result.str("sessionId") == sessionId) {
+                            "ACP returned a different session"
+                        }
+                        if (providerUsage != null) result?.obj("usage")?.let(providerUsage)
                     }
                 }
+                suspend fun recordEvidence(interrupted: Boolean, inspect: Boolean = true) {
+                    if (recorded || !current.writing) return
+                    if (inspect) {
+                        suspend fun finish() {
+                            current.inspection?.join()
+                            current.inspect(current.internalError || requireEvidence || delivering)
+                        }
+                        if (interrupted) {
+                            withTimeoutOrNull(1_500L) { finish() }
+                        } else finish()
+                    }
+                    publishEvidence()
+                }
+                var cancelled = false
                 try {
                     val result = response.await() as? JsonObject
                     val reason = result?.str("stopReason")
                     if (reason == "cancelled") {
+                        cancelled = true
                         onCancel()
                         onCancelSettled("cancelled")
                     }
@@ -920,78 +1279,354 @@ class AcpSession(
                         reason?.let { put("stopReason", it) }
                         result?.obj("usage")?.let { put("usage", it) }
                     }.toString(), "session/prompt")
-                    val prompt = AcpPromptResult(reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null)
-                    if (delivering && work?.deliveryParts?.isNotEmpty() == true) {
-                        check(!current.internalError) { "本段资料未确认送达，原稿已保留。" }
+                    recordEvidence(interrupted = cancelled)
+                    val observation = current.scan?.answer
+                    val failedInternal = current.internalError && observation?.answerHash == null
+                    if (provider != null && delivering) {
+                        val evaluated = checkNotNull(work).evaluateAgyDelivery(observation)
+                        provider.delivery = evaluated
+                        provider.historyOnlyClipped = work.isHistoryOnlyClipped(observation, evaluated)
                     }
-                    if (delivering && reason == "end_turn" && !current.internalError) work?.acknowledgeAgy(prompt)
-                    work?.usage(prompt.tokenUsage()?.totalTokens)
+                    val prompt = AcpPromptResult(
+                        reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null,
+                        cliInput = cliInput, cliNotices = cliNotices,
+                    )
+                    if ((delivering || work?.receivingParts == true) && work?.deliveryParts?.isNotEmpty() == true) {
+                        check(!failedInternal) { "本段资料未确认送达，原稿已保留。" }
+                    }
+                    if (provider == null && delivering && work != null && !work.receivingParts) {
+                        val evaluated = work.evaluateAgyDelivery(observation)
+                        val historyOnlyClipped = work.isHistoryOnlyClipped(observation, evaluated)
+                        if (!failedInternal && reason == "end_turn" && (current.hasOutput || work.waiting)) {
+                            work.settleAgyDelivery(evaluated, historyOnlyClipped)
+                        } else if (!failedInternal && reason == "max_tokens" && evaluated != null && onPendingDelivery != null) {
+                            onPendingDelivery.invoke(evaluated, historyOnlyClipped)
+                        } else {
+                            work.supplementAgyEvidence(evaluated)
+                        }
+                    }
+                    if (provider == null) work?.usage(prompt.tokenUsage()?.totalTokens)
                     return prompt
                 } catch (cancel: CancellationException) {
                     withContext(NonCancellable) {
-                        onCancel()
+                        if (!cancelled) onCancel()
                         current.scope.cancel()
-                        runCatching { client.notify("session/cancel", buildJsonObject { put("sessionId", sessionId) }) }
+                        if (!response.isCompleted) {
+                            runCatching { client.notify("session/cancel", buildJsonObject { put("sessionId", sessionId) }) }
+                        }
                         val ended = withTimeoutOrNull(CANCEL_WAIT_MS) {
                             runCatching { response.await() as? JsonObject }.getOrNull()
                         }
                         val cancelStopReason = ended?.str("stopReason")
-                        onCancelSettled(cancelStopReason)
+                        if (!cancelled) onCancelSettled(cancelStopReason)
                         if (cancelStopReason !in setOf("cancelled", "end_turn")) work?.cancellationUnconfirmed = true
+                        recordEvidence(interrupted = true, inspect = ended != null)
+                        if (delivering && work != null) {
+                            runCatching { work.supplementAgyEvidence(work.evaluateAgyDelivery(current.scan?.answer)) }
+                        }
                         if (ended == null) {
-                            channels.remove(sessionId, this@Channel)
-                            if (channels.values.none { it.turn != null }) closeProcess()
+                            response.cancel()
+                            // Leases can predate their channels. Only the owner of a shared
+                            // process can tell when it is safe to retire the last one.
+                            if (channels.remove(sessionId, this@Channel) && provider == null) {
+                                val abandoned = onAbandonedChannel
+                                if (abandoned != null) abandoned()
+                                else if (channels.values.none { it.turn != null }) closeProcess()
+                            }
                         }
                     }
                     throw cancel
+                } catch (failure: Throwable) {
+                    withContext(NonCancellable) {
+                        recordEvidence(interrupted = true)
+                        if (delivering && work != null) {
+                            val observation = current.scan?.answer
+                            val evaluated = work.evaluateAgyDelivery(observation)
+                            if (provider != null) {
+                                provider.delivery = evaluated
+                                provider.historyOnlyClipped = work.isHistoryOnlyClipped(observation, evaluated)
+                            } else {
+                                runCatching { work.supplementAgyEvidence(evaluated) }
+                            }
+                        }
+                    }
+                    throw failure
                 }
             } finally {
-                current.scope.cancel()
+                current.ended = true
                 if (turn === current) turn = null
+                withContext(NonCancellable) { current.job.cancelAndJoin() }
+                // A partial write can fail before call() returns its Deferred.
+                publishEvidence()
             }
         }
 
-        @Volatile internal var modelUnconfirmed = false
-            private set
+        internal val modelUnconfirmed: Boolean get() = isChoiceUnconfirmed(null)
 
-        // A session load can return just the modes after a catalog fetch failure. Wait for an
-        // ordered update first. An empty acknowledgement must never stand in for the selected model.
-        internal suspend fun confirmSelectedModel(target: String, legacy: Boolean): Boolean {
-            check(isOpen && turn == null)
-            if (!modelUnconfirmed) {
-                if (withTimeoutOrNull(1_000L) { runtime.first { it.hasModelCatalog } } != null) return false
-                if (runtime.value.hasModelCatalog) return false
+        private fun choiceKey(configId: String): String {
+            val category = runtime.value.configOptions.firstOrNull { it.id == configId }?.category
+            return category?.takeIf { it == "model" || it == "mode" || it == "thought_level" } ?: configId
+        }
+
+        // A late catalogue can introduce (or drop) the category of a setting such as effort.
+        // Keep both the wire id and its category at dispatch until an actual confirmation.
+        private fun unresolvedIds(id: String): Set<String> {
+            if (unconfirmed.isEmpty()) return emptySet()
+            val key = choiceKey(id)
+            return unconfirmed.filter { (field, category) -> field == id || category == key || choiceKey(field) == key }.keys
+        }
+
+        internal fun isChoiceUnconfirmed(configId: String?): Boolean = unresolvedIds(configId ?: "model").isNotEmpty()
+
+        internal suspend fun applyAgyChoices(
+            cli: ConversationCliSession,
+            recheckTarget: (suspend () -> Unit)?,
+        ): List<String> {
+            val revised = cli.agyRevision != null
+            val initial = runtime.value
+            val pending = cli.configValues.filterValues { it.isNotBlank() }.toMutableMap()
+            val wanted = linkedMapOf<String, String>()
+            var adjustment: Pair<String, String>? = null
+
+            fun takeChoice(key: String, legacy: String?): String? {
+                val configured = initial.option(key)?.let { pending.remove(it.id) }
+                val fallback = pending.remove(key)
+                return legacy?.takeIf { it.isNotBlank() } ?: configured ?: fallback
             }
-            currentCoroutineContext().ensureActive()
-            check(isOpen && turn == null)
-            // A failed or cancelled setter may still produce a late notification. A future manual
-            // retry must receive its own confirmation before that notification can be trusted.
-            modelUnconfirmed = true
-            var emptyAckEpoch: Long? = null
-            val method = if (legacy) "session/set_model" else "session/set_config_option"
-            client.request(method, buildJsonObject {
-                put("sessionId", sessionId)
-                if (legacy) put("modelId", target) else {
-                    put("configId", "model")
-                    put("value", target)
+
+            val savedModel = takeChoice("model", cli.modelId)
+            val mode = takeChoice("mode", cli.modeId)
+            val initialLevel = initial.option("thought_level")
+            val explicitLevel = !cli.inheritedThoughtLevel &&
+                ("thought_level" in pending || initialLevel != null && initialLevel.id in pending)
+            val model = if (savedModel != null && explicitLevel) initial.variantFamily(savedModel) ?: savedModel else savedModel
+            if (!isOpen || revised && (!reopened || sessionId != cli.acpSessionId)) {
+                return listOf(model ?: mode ?: "session")
+            }
+            recheckTarget?.invoke()
+            if (model != null) {
+                val info = runtime.value
+                val field = info.option("model")
+                val offered = field?.options?.any { it.id == model } == true
+                val listedLegacy = info.models.any { it.id == model }
+                val legacy = model == cli.modelId && (!offered || listedLegacy)
+                val id = if (legacy) null else field?.id ?: "model"
+                if (!info.matchesModel(model) || modelUnconfirmed) {
+                    val listed = if (legacy) listedLegacy else offered
+                    if (recheckTarget == null && info.hasModelCatalog && !modelUnconfirmed && !listed) return listOf(model)
+                    val failure = confirmAgyChoice(id, model) { it.matchesModel(model) }
+                    if (failure != null) return listOf(model)
+                    recheckTarget?.invoke()
                 }
-            }) { result ->
-                val state = result as? JsonObject
-                restoreState(state)
-                if (state?.get("configOptions") !is JsonArray &&
-                    !(legacy && state?.obj("models")?.str("currentModelId") == target)
-                ) emptyAckEpoch = configEpoch
             }
-            fun confirmed(info: AcpRuntimeInfo): Boolean = configEpoch != emptyAckEpoch && if (legacy) {
-                info.hasModelCatalog && info.matchesModel(target)
-            } else info.configOptions.any { it.id == "model" && it.currentValue == target }
-            check(withTimeoutOrNull(3_000L) { runtime.first(::confirmed) } != null &&
-                isOpen && turn == null && confirmed(runtime.value))
-            modelUnconfirmed = false
-            return true
+
+            // Changing the model can replace both the option IDs and the supported values.
+            var legacyMode = false
+            if (mode != null) {
+                val info = runtime.value
+                val field = info.option("mode")
+                legacyMode = !cli.modeId.isNullOrBlank() && field?.currentValue != mode &&
+                    field?.options?.any { it.id == mode } != true
+                if (legacyMode) {
+                    if (info.currentModeId != mode || isChoiceUnconfirmed("mode")) {
+                        if (recheckTarget == null && info.modes.none { it.id == mode }) return listOf(mode)
+                        val failure = confirmChoice("session/set_mode", null, mode) { it.currentModeId == mode }
+                        if (failure != null) return listOf(mode)
+                        recheckTarget?.invoke()
+                    }
+                } else {
+                    pending[field?.id ?: "mode"] = mode
+                }
+            }
+            for ((key, value) in pending) {
+                val info = runtime.value
+                val level = key == "thought_level" || initialLevel?.id == key || info.option("thought_level")?.id == key
+                val option = if (level) info.option("thought_level") else info.configOptions.firstOrNull { it.id == key }
+                val id = option?.id ?: initialLevel?.id?.takeIf { level } ?: key
+                val label = "${option?.name?.takeIf { it.isNotBlank() } ?: id}=$value"
+                wanted[id] = value
+                if (option?.currentValue == value && !isChoiceUnconfirmed(id)) continue
+                if (recheckTarget == null && option?.options?.any { it.id == value } != true) return listOf(label)
+                val failure = confirmAgyChoice(id, value) { current ->
+                    current.configOptions.any { it.id == id && it.currentValue == value }
+                }
+                recheckTarget?.invoke()
+                if (failure == null) continue
+                if (!level || !cli.inheritedThoughtLevel || failure != AcpChoiceFailure.LEVEL_UNAVAILABLE) {
+                    return listOf(label)
+                }
+                val actual = runtime.value.option("thought_level") ?: return listOf(label)
+                if (actual.id != id || actual.currentValue.isBlank() || actual.currentValue == value ||
+                    actual.options.none { it.id == actual.currentValue }
+                ) return listOf(label)
+                adjustment = value to actual.currentValue
+                wanted[id] = actual.currentValue
+            }
+
+            fun unmet(): String? {
+                val now = runtime.value
+                if (!isOpen || revised && sessionId != cli.acpSessionId) return model ?: mode ?: "session"
+                unconfirmed.keys.firstOrNull()?.let { return it }
+                if (model != null && !now.matchesModel(model)) return model
+                if (legacyMode && now.currentModeId != mode) return mode
+                for ((id, value) in wanted) {
+                    if (now.configOptions.none { it.id == id && it.currentValue == value }) return "$id=$value"
+                }
+                return null
+            }
+            recheckTarget?.invoke()
+            unmet()?.let { return listOf(it) }
+            if (runtime.value.adjustedThoughtLevel != adjustment) {
+                _runtime.update { it.copy(adjustedThoughtLevel = adjustment) }
+            }
+            currentCoroutineContext()[AgyRevisionSend]?.verifyChoices = {
+                if (unmet() != null) throw AgyRevisionSend.Reopen(keepSession = true)
+            }
+            return emptyList()
+        }
+
+        internal suspend fun confirmAgyChoice(
+            configId: String?,
+            value: String,
+            matches: (AcpRuntimeInfo) -> Boolean,
+        ): AcpChoiceFailure? {
+            val info = runtime.value
+            val model = info.option("model")
+            // The provider list can retain a legacy ID even after the family picker returns.
+            val legacy = configId == null || model != null && configId == model.id &&
+                model.currentValue != value && model.options.none { it.id == value } &&
+                (info.currentModelId == value || info.models.any { it.id == value })
+            return if (legacy) confirmChoice("session/set_model", null, value, matches)
+            else confirmChoice("session/set_config_option", configId, value, matches)
+        }
+
+        private suspend fun confirmChoice(
+            method: String,
+            configId: String?,
+            value: String,
+            matches: (AcpRuntimeInfo) -> Boolean,
+        ): AcpChoiceFailure? {
+            if (operation.holdsLock(promptOwner)) return AcpChoiceFailure.CHANGED
+            return operation.withLock {
+                if (!isOpen) return@withLock AcpChoiceFailure.CHANGED
+                val mode = method == "session/set_mode"
+                val field = if (mode) "mode" else configId ?: "model"
+                if (!isChoiceUnconfirmed(field)) {
+                    // A load can return just modes while an ordered model catalogue is still in flight.
+                    if (reopened && choiceKey(field) == "model" && !runtime.value.hasModelCatalog && !matches(runtime.value)) {
+                        withTimeoutOrNull(1_000L) { runtime.first { it.hasModelCatalog } }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (!isOpen) return@withLock AcpChoiceFailure.CHANGED
+                    if (!isChoiceUnconfirmed(field) && matches(runtime.value)) return@withLock null
+                }
+                // Each write has its own signal. StateFlow can otherwise conflate an actual
+                // confirmation with an identical value cached before this request.
+                val update = MutableStateFlow<Boolean?>(null)
+                fun reported(info: AcpRuntimeInfo): Boolean? = when {
+                    configId != null -> info.configOptions.singleOrNull { it.id == configId }
+                        ?.currentValue?.takeIf { it.isNotBlank() }?.let { it == value }
+                    mode -> info.currentModeId?.let { it == value }
+                    info.currentModelId != null -> info.currentModelId == value
+                    info.configOptions.any { (it.id == "model" || it.category == "model") && it.currentValue.isNotBlank() } ->
+                        info.matchesModel(value)
+                    else -> null
+                }
+                var direct: Boolean? = null
+                var wrongSession = false
+                var unresolved = emptySet<String>()
+                val params = buildJsonObject {
+                    put("sessionId", sessionId)
+                    when {
+                        configId != null -> {
+                            put("configId", configId)
+                            put("value", value)
+                        }
+                        mode -> put("modeId", value)
+                        else -> put("modelId", value)
+                    }
+                }
+                try {
+                    val owner = currentCoroutineContext()
+                    client.request(method, params, timeoutMs = AcpSessionManager.PROBE_TIMEOUT_MS, onWriting = {
+                        owner.ensureActive()
+                        if (!isOpen) throw AcpClosedException("ACP session is no longer current")
+                        // After a failed setter a matching notification may belong to its old
+                        // request. Only a response linked by RPC id can resolve that ambiguity.
+                        unresolved = unresolvedIds(field)
+                        if (field !in unconfirmed) unconfirmed = unconfirmed + (field to choiceKey(field))
+                        if (unresolved.isEmpty()) onChoiceUpdate = { info ->
+                            reported(info)?.let { update.value = it }
+                        }
+                    }) { response ->
+                        val result = response as? JsonObject
+                        if (result != null && "sessionId" in result && result.str("sessionId") != sessionId) {
+                            wrongSession = true
+                        } else if (result != null && isOpen) {
+                            applySessionState(result)
+                            direct = reported(AcpRuntimeInfo(
+                                configOptions = if (result["configOptions"] is JsonArray) runtime.value.configOptions else emptyList(),
+                                models = runtime.value.models,
+                                currentModelId = result.obj("models")?.str("currentModelId"),
+                                currentModeId = result.obj("modes")?.str("currentModeId"),
+                            ))
+                        }
+                    }
+                    if (wrongSession || !isOpen) return@withLock AcpChoiceFailure.CHANGED
+                    val confirmed = direct ?: if (unresolved.isEmpty()) {
+                        withTimeoutOrNull(3_000L) { update.first { it == true } } ?: update.value
+                    } else null
+                    currentCoroutineContext().ensureActive()
+                    when {
+                        confirmed == null -> AcpChoiceFailure.UNCONFIRMED
+                        !confirmed || !isOpen || !matches(runtime.value) -> AcpChoiceFailure.CHANGED
+                        else -> {
+                            unconfirmed = unconfirmed - unresolved - field
+                            null
+                        }
+                    }
+                } catch (error: AcpException) {
+                    val rejected = error.data as? JsonObject
+                    if (rejected != null && ("sessionId" in rejected && rejected.str("sessionId") != sessionId ||
+                            "configId" in rejected && rejected.str("configId") != configId ||
+                            "value" in rejected && rejected.str("value") != value)
+                    ) return@withLock AcpChoiceFailure.CHANGED
+                    when (error.reopenStep(sessionId)) {
+                        Step.UNSUPPORTED -> {
+                            // No handler ran. An equivalent supported method can still report its own value.
+                            if (unresolved.isEmpty() && update.value == null) unconfirmed = unconfirmed - field
+                            AcpChoiceFailure.UNSUPPORTED
+                        }
+                        Step.REJECTED -> {
+                            // A method error, an incomplete catalogue or an unrelated invalid parameter
+                            // says nothing about whether the new model supports the inherited level.
+                            if (configId != null && choiceKey(configId) == "thought_level" &&
+                                error.message?.startsWith("Thinking level ${JsonPrimitive(value)} is not offered for model ") == true &&
+                                unresolved.isEmpty() && update.value == null && isOpen
+                            ) {
+                                unconfirmed = unconfirmed - field
+                                AcpChoiceFailure.LEVEL_UNAVAILABLE
+                            } else AcpChoiceFailure.REJECTED
+                        }
+                        else -> AcpChoiceFailure.UNCONFIRMED
+                    }
+                } catch (_: IOException) {
+                    AcpChoiceFailure.UNCONFIRMED
+                } finally {
+                    onChoiceUpdate = null
+                }
+            }
         }
 
         suspend fun setConfigOption(configId: String, value: String) {
+            if (agent.isBuiltInAgy) {
+                val failure = confirmAgyChoice(configId, value) { info ->
+                    if (info.option("model")?.id == configId) info.matchesModel(value)
+                    else info.configOptions.any { it.id == configId && it.currentValue == value }
+                }
+                check(failure == null) { "ACP option not confirmed: $configId" }
+                return
+            }
             val previous = configEpoch
             client.request("session/set_config_option", buildJsonObject {
                 put("sessionId", sessionId)
@@ -1000,50 +1635,56 @@ class AcpSession(
             }) { result ->
                 ((result as? JsonObject)?.get("configOptions") as? JsonArray)?.let(::updateOptions)
             }
-            if (agent.isBuiltInAgy) {
-                if (previous == configEpoch) withTimeoutOrNull(150L) {
-                    runtime.first { configEpoch != previous }
-                }
-                if (previous != configEpoch) {
-                    check(runtime.value.configOptions.any {
-                        it.id == configId && it.currentValue == value
-                    }) { "ACP option not confirmed: $configId" }
-                } else {
-                    _runtime.update { info ->
-                        info.copy(configOptions = info.configOptions.map { if (it.id == configId) it.copy(currentValue = value) else it })
-                    }
-                }
-            } else if (previous == configEpoch) {
+            if (previous == configEpoch) {
                 _runtime.update { info ->
                     info.copy(configOptions = info.configOptions.map { if (it.id == configId) it.copy(currentValue = value) else it })
                 }
             }
         }
 
+        private fun AcpRuntimeInfo.withOptions(values: List<AcpConfigOption>): AcpRuntimeInfo {
+            val next = copy(configOptions = values)
+            if (!agent.isBuiltInAgy) return next
+            val family = next.option("model")?.currentValue
+            val level = next.option("thought_level")?.currentValue
+            if ((family == null || family == option("model")?.currentValue) &&
+                (level == null || level == option("thought_level")?.currentValue)
+            ) return next
+            // AGY reports later switches through configOptions alone. Retire the old full ID
+            // without inventing a new one or carrying an earlier level adjustment across models.
+            return next.copy(
+                currentModelId = currentModelId?.takeIf { !family.isNullOrBlank() && next.matchesModel(it) },
+                adjustedThoughtLevel = null,
+            )
+        }
+
         private fun updateOptions(options: JsonArray) {
+            val listener = onChoiceUpdate
             val values = parseConfigOptions(options)
             configEpoch++
-            _runtime.update { it.copy(configOptions = values) }
+            _runtime.update { it.withOptions(values) }
+            listener?.invoke(AcpRuntimeInfo(configOptions = values, models = runtime.value.models))
         }
 
         suspend fun setModel(modelId: String) {
-            val previous = configEpoch
+            if (agent.isBuiltInAgy) {
+                check(confirmAgyChoice(null, modelId) { it.matchesModel(modelId) } == null) { "ACP model change not confirmed" }
+                return
+            }
             client.request("session/set_model", buildJsonObject {
                 put("sessionId", sessionId)
                 put("modelId", modelId)
             })
-            if (agent.isBuiltInAgy && runtime.value.configOptions.any { it.category == "model" }) {
-                if (previous == configEpoch) withTimeoutOrNull(150L) {
-                    runtime.first { configEpoch != previous && it.matchesModel(modelId) }
-                }
-                if (previous != configEpoch) {
-                    check(runtime.value.matchesModel(modelId)) { "ACP model change not confirmed" }
-                }
-            }
             _runtime.update { it.copy(currentModelId = modelId) }
         }
 
         suspend fun setMode(modeId: String) {
+            if (agent.isBuiltInAgy) {
+                check(confirmChoice("session/set_mode", null, modeId) { it.currentModeId == modeId } == null) {
+                    "ACP mode change not confirmed"
+                }
+                return
+            }
             client.request("session/set_mode", buildJsonObject {
                 put("sessionId", sessionId)
                 put("modeId", modeId)
@@ -1052,18 +1693,37 @@ class AcpSession(
         }
 
         /** Stops listening to this session and, best effort, tells the agent it may drop it. */
-        suspend fun close() = closeSession(sessionId)
+        suspend fun close() {
+            if (channels.remove(sessionId, this)) {
+                cancelTurn()
+                releaseSession(sessionId)
+            }
+        }
 
         internal fun cancelTurn() {
             turn?.scope?.cancel()
             _runtime.update { it.copy(commands = emptyList(), commandsReady = false) }
         }
 
+        internal fun permissionGuard(): () -> Boolean {
+            val current = turn
+            return { current != null && current === turn && current.active && isOpen }
+        }
+
         internal suspend fun askPermission(request: AcpPermissionRequest): AcpPermissionOutcome {
-            val current = turn ?: return AcpPermissionOutcome.Cancelled
+            val current = turn?.takeIf { it.active && isOpen } ?: return AcpPermissionOutcome.Cancelled
+            if (request.toolCall.str("sessionId")?.let { it != sessionId } == true) return AcpPermissionOutcome.Cancelled
+            if (agent.isBuiltInAgy && (request.toolCallId.isBlank() || !current.permissions.add(request.toolCallId))) {
+                return AcpPermissionOutcome.Cancelled
+            }
             return try {
-                current.scope.async { current.onPermission(request) }.await()
-                    .takeIf { turn === current && isOpen } ?: AcpPermissionOutcome.Cancelled
+                current.scope.async {
+                    if (turn !== current || !current.active || !isOpen) AcpPermissionOutcome.Cancelled
+                    else current.onPermission(request)
+                }.await().takeIf { outcome ->
+                    turn === current && current.active && isOpen && (outcome !is AcpPermissionOutcome.Selected ||
+                        request.options.count { it.optionId == outcome.optionId } == 1)
+                } ?: AcpPermissionOutcome.Cancelled
             } catch (_: CancellationException) {
                 AcpPermissionOutcome.Cancelled
             }
@@ -1072,11 +1732,12 @@ class AcpSession(
         internal fun onUpdate(update: JsonObject) {
             receiveReplay?.invoke(update)
             val kind = update.str("sessionUpdate") ?: return
-            if (turn == null && kind in setOf("tool_call_update", "task_notification", "task_update")) {
+            val current = turn?.takeIf { it.receiving }
+            if (current == null && kind in setOf("tool_call_update", "task_notification", "task_update")) {
                 onBackgroundUpdate?.invoke(update)
                 return
             }
-            turn?.record?.let { record ->
+            current?.record?.let { record ->
                 when (kind) {
                     "tool_call", "tool_call_update" -> record.add("tool", "CLI 工具事件", JsonObject(update - "_meta").toString(), kind)
                     "compaction_update" -> record.add("status", "CLI 压缩进度", JsonObject(update - "_meta").toString(), kind)
@@ -1104,44 +1765,87 @@ class AcpSession(
                     if (entries.isNotEmpty() && commands.isEmpty()) return
                     _runtime.update { it.copy(commands = commands, commandsReady = true) }
                 }
-                "current_mode_update" -> _runtime.update { it.copy(currentModeId = update.str("currentModeId")) }
+                "current_mode_update" -> {
+                    val listener = onChoiceUpdate
+                    val mode = update.str("currentModeId")
+                    _runtime.update { it.copy(currentModeId = mode) }
+                    listener?.invoke(AcpRuntimeInfo(currentModeId = mode))
+                }
                 "config_option_update" -> (update["configOptions"] as? JsonArray)?.let(::updateOptions)
                 "compaction_update" -> {
-                    if (turn != null && update.str("status") == "completed") compacted = true
-                    turn?.onUpdate?.invoke(update)
+                    val id = update.str("compactionId")?.takeIf(String::isNotBlank)
+                        ?: update.long("compactionId")?.toString() ?: return
+                    val fresh = seenCompactions.add(id)
+                    if (current == null) return
+                    val status = update.str("status") ?: return
+                    val previous = current.compactions[id]
+                    when (status) {
+                        "in_progress" -> if (!fresh || !current.active) return
+                        "completed" -> if (previous != "in_progress") return
+                        "cancelled", "failed" -> if (previous == null || previous == status) return
+                        else -> return
+                    }
+                    current.compactions[id] = status
+                    if (status == "completed") current.observeBoundary()
+                    current.onUpdate(update)
                 }
                 "usage_update" -> {
-                    turn?.providerUsage?.invoke(update.obj("usage") ?: update)
+                    current?.providerUsage?.invoke(update.obj("usage") ?: update)
                     val used = update.long("used")
-                    if (turn != null && used != null && used > 0) lastPromptUsed = used
+                    if (current != null && used != null && used > 0) {
+                        lastPromptUsed = used
+                        if (current.toolFinished) {
+                            current.toolFinished = false
+                            current.observeBoundary()
+                        }
+                    }
                     _runtime.update { it.copy(usedTokens = lastPromptUsed, contextTokens = update.long("size")) }
                 }
                 "session_info_update" -> update.str("title")?.let { title -> _runtime.update { it.copy(title = title) } }
-                "user_message_chunk" -> if (turn == null) replayHadHistory = true
+                "user_message_chunk" -> if (current == null) replayHadHistory = true
                 else -> {
-                    if (kind == "agent_message_chunk" && turn == null) replayHadHistory = true
-                    turn?.let { current ->
-                        if (kind == "tool_call" || kind == "tool_call_update") current.resetMessageSegment()
-                        if (kind == "agent_message_chunk") update.obj("content")?.str("text")?.let(current::observeMessage)
-                        current.onUpdate(update)
+                    if (current == null) {
+                        if (kind == "agent_message_chunk") replayHadHistory = true
+                        return
                     }
+                    val call = update.str("toolCallId")
+                    val known = call != null && (call in current.tools || call in current.permissions)
+                    if (!current.active && kind != "tool_call_update" && kind != "task_notification" && kind != "task_update" &&
+                        !(kind == "tool_call" && known && update.str("status") in setOf("completed", "failed"))
+                    ) return
+                    if (kind == "tool_call") {
+                        if (call != null) current.tools.add(call)
+                        if (current.inspection == null) current.observeBoundary()
+                    }
+                    // A previous ask_question can finish at the start of a new turn. Route the
+                    // receipt normally, but don't count it as output or reset this reply's error.
+                    if (kind == "tool_call" || kind == "tool_call_update" && (known || !agent.isBuiltInAgy)) {
+                        current.hasOutput = true
+                        current.resetMessageSegment()
+                        if (update.str("status") in setOf("completed", "failed")) current.toolFinished = true
+                    }
+                    if (kind == "agent_message_chunk") {
+                        update.obj("content")?.str("text")?.let { current.observeMessage(it, update.str("messageId")) }
+                    }
+                    current.onUpdate(update)
                 }
             }
         }
 
         internal fun applySessionState(result: JsonObject?) {
             result ?: return
-            _runtime.update { info ->
+            _runtime.update { previous ->
+                val info = (result["configOptions"] as? JsonArray)?.let { previous.withOptions(parseConfigOptions(it)) }
+                    ?: previous
                 val models = result.obj("models")
                 val modes = result.obj("modes")
                 info.copy(
-                    configOptions = (result["configOptions"] as? JsonArray)?.let(::parseConfigOptions) ?: info.configOptions,
-                    models = models?.arr("availableModels")?.mapNotNull { model ->
+                    models = (models?.get("availableModels") as? JsonArray)?.mapNotNull { model ->
                         val obj = model as? JsonObject ?: return@mapNotNull null
                         AcpChoice(obj.str("modelId") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
                     } ?: info.models,
                     currentModelId = models?.str("currentModelId") ?: info.currentModelId,
-                    modes = modes?.arr("availableModes")?.mapNotNull { mode ->
+                    modes = (modes?.get("availableModes") as? JsonArray)?.mapNotNull { mode ->
                         val obj = mode as? JsonObject ?: return@mapNotNull null
                         AcpChoice(obj.str("id") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
                     } ?: info.modes,
@@ -1153,6 +1857,14 @@ class AcpSession(
 
     companion object {
         const val CANCEL_WAIT_MS = 5_000L
+
+        private fun hasReplayPayload(content: JsonObject?): Boolean = when (content?.str("type")) {
+            "text" -> content.str("text")?.hasVisibleAgyText() == true
+            "image", "audio" -> !content.str("data").isNullOrBlank()
+            "resource" -> !content.obj("resource")?.str("uri").isNullOrBlank()
+            "resource_link" -> !content.str("uri").isNullOrBlank()
+            else -> false
+        }
 
         private fun parseConfigOptions(options: JsonArray): List<AcpConfigOption> = options.mapNotNull { option ->
             val obj = option as? JsonObject ?: return@mapNotNull null

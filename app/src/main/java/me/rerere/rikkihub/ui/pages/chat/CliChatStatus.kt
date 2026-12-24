@@ -24,12 +24,25 @@ import me.rerere.rikkihub.data.cli.AntigravityCliQueue.Stage
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.ocr.OfflineOcrModelState
 import me.rerere.rikkihub.data.ocr.PaddleOcrRuntime
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatRequestRecovery
 import me.rerere.rikkihub.ui.components.ai.*
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
+
+internal class ChatWait(val state: ChatService.Wait, val cancel: (() -> Unit)?) {
+    val label = when (state.reason) {
+        "command" -> R.string.cli_wait_command
+        "connection" -> R.string.cli_wait_connection
+        "write" -> R.string.cli_wait_write
+        "approval" -> R.string.cli_wait_approval
+        else -> R.string.cli_wait_capacity
+    }
+}
+
+internal val LocalChatWait = compositionLocalOf<ChatWait?> { null }
 
 internal fun ChatError.recoverableCause(): Throwable? = if (!affectsReply) null else
     generateSequence(error) { it.cause }.firstOrNull {

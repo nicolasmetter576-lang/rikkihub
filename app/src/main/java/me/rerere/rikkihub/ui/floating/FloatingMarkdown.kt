@@ -64,6 +64,8 @@ import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.parser.MarkdownParser
 import java.util.Collections
+import me.rerere.rikkihub.ui.components.richtext.hasLongProseLine
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 
 private const val SYNC_PARSE_LIMIT = 6_000
 private const val STREAM_PARSE_THROTTLE_MS = 40L
@@ -111,6 +113,10 @@ internal fun FloatingMarkdown(
     textColor: Color = MaterialTheme.colorScheme.onSurface,
 ) {
     if (content.isEmpty()) return
+    if (remember(content) { hasLongProseLine(content) }) {
+        Text(text = rememberLongLineText(content), style = textStyle, color = textColor, modifier = modifier)
+        return
+    }
     val syncRoot = remember(content, isStreaming) {
         astCache[content] ?: if (!isStreaming && content.length <= SYNC_PARSE_LIMIT) {
             runCatching { parseFloatingMarkdownAst(content, cacheable = true) }.getOrNull()
@@ -159,7 +165,7 @@ internal fun FloatingMarkdown(
 
     if (effectivePair == null) {
         Text(
-            text = content,
+            text = rememberLongLineText(content),
             style = textStyle,
             color = textColor,
             modifier = modifier,
@@ -489,7 +495,7 @@ private fun FloatingCodeBox(code: String, language: String, colorScheme: ColorSc
             )
         }
         Text(
-            text = code,
+            text = rememberLongLineText(code),
             fontFamily = JetbrainsMono,
             fontSize = 12.sp,
             lineHeight = 16.sp,

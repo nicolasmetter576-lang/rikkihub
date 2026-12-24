@@ -15,6 +15,8 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -25,7 +27,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -34,6 +39,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -45,7 +52,9 @@ import me.rerere.rikkihub.data.cli.AgyContextPreview
 import me.rerere.rikkihub.data.cli.AgyHistoryRewriter
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
+import me.rerere.rikkihub.data.cli.AgyWorkspaceBinding
 import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliAgentDefaultConfig
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.creator.CreatorAction
 import me.rerere.rikkihub.data.creator.CreatorResult
@@ -75,8 +84,11 @@ import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatErrorSolution
 import me.rerere.rikkihub.service.ChatService
-import me.rerere.rikkihub.service.agyRevisionText
-import me.rerere.rikkihub.service.agyBodyParts
+import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.service.ContextPolicy
+import me.rerere.rikkihub.service.HistoryRef
+import me.rerere.rikkihub.service.ResultRequest
+import me.rerere.rikkihub.service.forkPrefixStamps
 import me.rerere.rikkihub.service.agyQuestion
 import me.rerere.rikkihub.service.agyFollowing
 import me.rerere.rikkihub.service.isAgyLocalCommand
@@ -84,6 +96,8 @@ import me.rerere.rikkihub.service.MissingAgyFile
 import me.rerere.rikkihub.service.excludedAgyQuestion
 import me.rerere.rikkihub.service.MessageQueue
 import me.rerere.rikkihub.service.MessageQueueState
+import me.rerere.rikkihub.service.WorkspaceTarget
+import me.rerere.rikkihub.service.workspaceTarget
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.CodedApiException
@@ -98,14 +112,18 @@ import me.rerere.rikkihub.web.toAssistantUuid
 import java.io.File
 import me.rerere.rikkihub.web.dto.ConversationErrorDto
 import me.rerere.rikkihub.web.dto.ConversationErrorsEvent
+import me.rerere.rikkihub.web.dto.ContinueAttachedSendRequest
+import me.rerere.rikkihub.web.dto.ConversationAttachedSendEvent
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
 import me.rerere.rikkihub.web.dto.ConversationNodeUpdateEvent
 import me.rerere.rikkihub.web.dto.ConversationQueueEvent
 import me.rerere.rikkihub.web.dto.ConversationSnapshotEvent
+import me.rerere.rikkihub.web.dto.ConversationWaitDto
 import me.rerere.rikkihub.web.dto.EditMessageRequest
 import me.rerere.rikkihub.web.dto.ErrorEvent
 import me.rerere.rikkihub.web.dto.ForkConversationRequest
 import me.rerere.rikkihub.web.dto.ForkConversationResponse
+import me.rerere.rikkihub.web.dto.MessageLocationDto
 import me.rerere.rikkihub.web.dto.MoveConversationRequest
 import me.rerere.rikkihub.web.dto.MoveConversationToFolderRequest
 import me.rerere.rikkihub.web.dto.PagedResult
@@ -113,12 +131,14 @@ import me.rerere.rikkihub.web.dto.QueuedMessageDto
 import me.rerere.rikkihub.web.dto.RegenerateRequest
 import me.rerere.rikkihub.web.dto.SelectMessageNodeRequest
 import me.rerere.rikkihub.web.dto.SendMessageRequest
+import me.rerere.rikkihub.service.ToolChangeRequest
 import me.rerere.rikkihub.web.dto.ToolApprovalRequest
 import me.rerere.rikkihub.web.dto.MessageSearchResultDto
 import me.rerere.rikkihub.web.dto.TranslateMessageRequest
 import me.rerere.rikkihub.web.dto.UpdateConversationInjectionsRequest
 import me.rerere.rikkihub.web.dto.UpdateConversationTitleRequest
 import me.rerere.rikkihub.web.dto.toDto
+import me.rerere.rikkihub.web.dto.sanitizeToolPartsForWeb
 import me.rerere.rikkihub.web.dto.toListDto
 import me.rerere.rikkihub.utils.JsonInstant
 import java.util.Locale
@@ -149,6 +169,32 @@ fun Route.conversationRoutes(
         val permit = chatService.chatPlanPermit(model) ?: return null
         if (!canUseSiwc()) throw ForbiddenException("Sign in to use your ChatGPT plan")
         return permit
+    }
+
+    suspend fun historyState(chat: Conversation, hold: String?): Pair<String?, Boolean> {
+        val status = chatService.historyStatus(chat, hold)
+        val pending = chat.cliSession?.agyBindingStatus in setOf("WAITING_SOURCE", "NEEDS_CHOICE") &&
+            conversationRepo.forkReceipt(chat.id)?.phase in setOf("FORK_WAIT", "FORK_CHOICE")
+        return (status ?: chat.cliSession?.agyBindingStatus?.takeIf { pending }) to pending
+    }
+
+    suspend fun ApplicationCall.respondConversation(chat: Conversation) {
+        val settings = settingsStore.settingsFlow.value
+        val view = chatService.workspaceSnapshot(chat, settings)
+        val queue = chatService.getMessageQueueStateIfLoaded(chat.id)
+        val attached = chatService.getAttachedSendSnapshot(chat.id)
+        val (status, canRetry) = historyState(view, attached?.holdReason)
+        val generating = chatService.getGenerationJobStateFlow(chat.id).first() != null
+        val dto = view.toDto(
+            isGenerating = generating,
+            queueSize = queue?.messages?.size ?: 0,
+            queuePaused = queue?.paused ?: false,
+            attachedSend = attached?.toDto(),
+            workspaceTarget = view.workspaceTarget(settings),
+            historyStatus = status,
+            canRetryFork = canRetry,
+        ).copy(replyMessageId = if (generating) chatService.getReplyMessageIdFlow(chat.id).value?.toString() else null)
+        respond(HttpStatusCode.OK, displayProjector?.project(dto, view) ?: dto)
     }
 
     workRoutes(chatService, conversationRepo)
@@ -281,14 +327,7 @@ fun Route.conversationRoutes(
             val conversation = conversationRepo.getConversationById(uuid, seedBaseline = false)
                 ?: throw NotFoundException("Conversation not found")
 
-            val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
-            val dto = conversation.toDto(
-                isGenerating = isGenerating,
-                queueSize = queueState?.messages?.size ?: 0,
-                queuePaused = queueState?.paused ?: false,
-            )
-            call.respond(displayProjector?.project(dto, conversation) ?: dto)
+            call.respondConversation(conversation)
         }
 
         // PUT /api/conversations/{id} - Merge-patch conversation metadata
@@ -304,34 +343,20 @@ fun Route.conversationRoutes(
             val assistant = settings.assistants.firstOrNull { it.id == conversation.assistantId }
                 ?: throw NotFoundException("Assistant not found")
 
+            val expectedWorkspace = body["expectedWorkspace"]?.let {
+                (it as? JsonObject ?: throw BadRequestException("Invalid expectedWorkspace"))
+                    .decodeConversationMutation(WorkspaceTarget.serializer())
+            }
             val patch = parseConversationMetadataPatch(
-                body = body,
+                body = JsonObject(body - "expectedWorkspace"),
                 allowConversationSystemPrompt = assistant.allowConversationSystemPrompt,
             )
-            chatService.updateConversationMetadata(uuid, patch)
-
-            val updatedConversation = conversation.copy(
-                title = patch.title ?: conversation.title,
-                customSystemPrompt = if (patch.patchedCustomSystemPrompt) {
-                    patch.customSystemPrompt
-                } else {
-                    conversation.customSystemPrompt
-                },
-                workspaceCwd = if (patch.patchedWorkspaceCwd) {
-                    patch.workspaceCwd
-                } else {
-                    conversation.workspaceCwd
-                },
-                workspaceCwdScoped = patch.workspaceCwdScoped ?: conversation.workspaceCwdScoped,
-            )
-            val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
-            val dto = updatedConversation.toDto(
-                isGenerating = isGenerating,
-                queueSize = queueState?.messages?.size ?: 0,
-                queuePaused = queueState?.paused ?: false,
-            )
-            call.respond(HttpStatusCode.OK, displayProjector?.project(dto, updatedConversation) ?: dto)
+            val updatedConversation = try {
+                chatService.updateConversationMetadata(uuid, patch, expectedWorkspace = expectedWorkspace)
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict()
+            }
+            call.respondConversation(updatedConversation)
         }
 
         // DELETE /api/conversations/{id} - Delete conversation
@@ -449,14 +474,7 @@ fun Route.conversationRoutes(
             )
             chatService.updateConversationInjections(uuid, modeInjectionIds, lorebookIds, diceIds)
 
-            val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
-            val dto = updatedConversation.toDto(
-                isGenerating = isGenerating,
-                queueSize = queueState?.messages?.size ?: 0,
-                queuePaused = queueState?.paused ?: false,
-            )
-            call.respond(HttpStatusCode.OK, displayProjector?.project(dto, updatedConversation) ?: dto)
+            call.respondConversation(updatedConversation)
         }
 
         // POST /api/conversations/{id}/move - Move conversation to another assistant
@@ -499,11 +517,27 @@ fun Route.conversationRoutes(
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 
-        // POST /api/conversations/{id}/messages - Send a message
         get("/{id}/send-receipt/{operation}") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val operation = call.parameters["operation"].toUuid("send operation")
-            call.respond(mapOf("accepted" to chatService.receivedWebSend(uuid, operation)))
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            val accepted = chatService.receivedWebSend(uuid, operation)
+            val phase = if (accepted) conversationRepo.sendPhase(uuid, operation) else null
+            call.respond(buildJsonObject {
+                put("accepted", accepted)
+                phase?.let { put("phase", it) }
+            })
+        }
+
+        delete("/{id}/send-receipt/{operation}") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val operation = call.parameters["operation"].toUuid("send operation")
+            val runId = call.request.queryParameters["expectedRunId"]?.toUuid("run id")
+            try {
+                call.respond(mapOf("cancelled" to chatService.cancelWebSend(uuid, operation, expectedRunId = runId)))
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("ATTACHED_SEND_STALE")
+            }
         }
 
         post("/{id}/messages") {
@@ -515,31 +549,38 @@ fun Route.conversationRoutes(
             val request = JsonObject(body - "expectedFreehand").decodeConversationMutation(SendMessageRequest.serializer())
             val operation = request.webOperation?.toUuid("send operation")
             if (operation != null && chatService.receivedWebSend(uuid, operation)) {
-                call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+                call.respondToSend(conversationRepo, uuid, operation)
                 return@post
             }
+            request.checkWorkspaceFields(expectedFreehand)
             if (request.previewToken != null) {
                 call.response.header(HttpHeaders.CacheControl, "no-store")
                 if (!conversationRepo.existsConversationById(uuid)) throw NotFoundException("Conversation not found")
                 if (!request.answer || request.previewToken.isBlank()) throw BadRequestException("Invalid preview")
                 val parts = filesManager.contextDraftParts(request.parts)
                 try {
-                    chatService.sendPreview(uuid, parts, request.previewToken, call.planPermit(uuid),
-                        scriptVisit = request.scriptVisit?.toUuid("script visit"), webOperation = operation)
+                    chatService.sendPreview(
+                        uuid, parts, request.previewToken, call.planPermit(uuid),
+                        scriptVisit = request.scriptVisit?.toUuid("script visit"), webOperation = operation,
+                        expectedWorkspace = request.expectedWorkspace, historyChoice = request.historyChoice,
+                    )
+                } catch (conflict: MutationConflictException) {
+                    if (operation == null || conflict.message != "SEND_CANCELLED") conflict.sendConflict("CONTEXT_CHANGED")
                 } catch (_: IllegalArgumentException) {
                     throw CodedApiException(HttpStatusCode.Conflict, "CONTEXT_CHANGED", "Refresh the preview")
                 }
-                call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+                call.respondToSend(conversationRepo, uuid, operation)
                 return@post
             }
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
             val expectedAssistantId = request.expectedAssistantId?.toUuid("assistant id")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid, preferredAssistantId = expectedAssistantId)
             if (expectedAssistantId != null && chatService.getConversationFlow(uuid).value.assistantId != expectedAssistantId) {
                 throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
             }
             val current = chatService.getConversationFlow(uuid).value
+            val target = request.captureWorkspace(chatService, current, settingsStore.settingsFlow.value)
             if (expectedFreehand != null && expectedFreehand != (current.cliSession?.isFreehandAgy == true) ||
                 current.cliSession?.isFreehandAgy == true && expectedFreehand == null
             ) throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
@@ -562,28 +603,99 @@ fun Route.conversationRoutes(
             request.initialTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { title ->
                 chatService.updateDraftConversationTitle(uuid, title)
             }
+            val skipAttachedId = request.skipAttachedMessageId?.takeIf { it.isNotBlank() }?.toUuid("skipAttachedMessageId")
             try {
-                chatService.sendMessage(
-                    uuid, request.parts, answer = request.answer,
-                    siwcPermit = if (request.answer) call.planPermit(uuid) else null,
-                    expectedCliAgentId = request.expectedCliAgentId,
-                    expectedFreehand = expectedFreehand,
-                    expectedBranch = request.expectedBranch,
-                    scriptVisit = request.scriptVisit?.toUuid("script visit"),
-                    webOperation = operation,
-                )
-            } catch (_: MutationConflictException) {
-                if (request.expectedBranch != null && request.expectedBranch != chatService.getConversationFlow(uuid).value.selectedBranch) {
-                    throw CodedApiException(HttpStatusCode.Conflict, "BRANCH_CHANGED", "The selected answer changed")
+                if (skipAttachedId != null) {
+                    chatService.skipAttachedAndSend(
+                        uuid, skipAttachedId, request.parts, answer = request.answer,
+                        siwcPermit = if (request.answer) call.planPermit(uuid) else null,
+                        expectedCliAgentId = request.expectedCliAgentId,
+                        expectedFreehand = expectedFreehand,
+                        expectedBranch = request.expectedBranch,
+                        scriptVisit = request.scriptVisit?.toUuid("script visit"),
+                        webOperation = operation,
+                        expectedWorkspace = target,
+                        historyChoice = request.historyChoice,
+                        expectedRunId = request.expectedRunId?.toUuid("run id"),
+                    )?.await()
+                } else {
+                    chatService.sendMessage(
+                        uuid, request.parts, answer = request.answer,
+                        siwcPermit = if (request.answer) call.planPermit(uuid) else null,
+                        expectedCliAgentId = request.expectedCliAgentId,
+                        expectedFreehand = expectedFreehand,
+                        expectedBranch = request.expectedBranch,
+                        scriptVisit = request.scriptVisit?.toUuid("script visit"),
+                        webOperation = operation,
+                        expectedWorkspace = target,
+                        historyChoice = request.historyChoice,
+                    )?.await()
                 }
-                throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
+            } catch (blocked: ChatService.AttachedSendBlockingException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_PENDING", blocked.message.orEmpty(),
+                    messageId = blocked.messageId.toString())
+            } catch (conflict: MutationConflictException) {
+                if (operation == null || conflict.message != "SEND_CANCELLED") {
+                    conflict.sendConflict(when {
+                        skipAttachedId != null -> "ATTACHED_SEND_EXCLUDE_FAILED"
+                        request.expectedBranch != null && request.expectedBranch != chatService.getConversationFlow(uuid).value.selectedBranch ->
+                            "BRANCH_CHANGED"
+                        else -> "CLI_CHANGED"
+                    })
+                }
             }
 
-            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+            call.respondToSend(conversationRepo, uuid, operation)
+        }
+
+        // POST /api/conversations/{id}/messages/{messageId}/continue-send - Continue an attached HELD question
+        post("/{id}/messages/{messageId}/continue-send") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val messageId = call.parameters["messageId"].toUuid("message id")
+            val request = call.optionalSendBody().decodeConversationMutation(ContinueAttachedSendRequest.serializer())
+            val operation = request.operationId?.takeIf { it.isNotBlank() }?.toUuid("operation id")
+
+            chatService.prepareChat(uuid)
+            try {
+                val status = chatService.continueAttachedSend(
+                    conversationId = uuid,
+                    messageId = messageId,
+                    confirmChanged = request.confirmChanged,
+                    operationId = operation,
+                    siwcPermit = call.planPermit(uuid),
+                    expectedRunId = request.expectedRunId?.toUuid("run id"),
+                    expectedWorkspace = request.expectedWorkspace,
+                    historyChoice = request.historyChoice,
+                )
+                call.respond(HttpStatusCode.Accepted, mapOf("status" to status))
+            } catch (confirm: ChatService.AttachedSendNeedsConfirmationException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_CHANGED", confirm.message.orEmpty())
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("ATTACHED_SEND_STALE")
+            }
+        }
+
+        // POST /api/conversations/{id}/messages/{messageId}/cancel-send - Cancel an attached HELD send intent
+        post("/{id}/messages/{messageId}/cancel-send") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val messageId = call.parameters["messageId"].toUuid("message id")
+
+            val request = call.optionalSendBody().decodeConversationMutation(ContinueAttachedSendRequest.serializer())
+            val runId = (request.expectedRunId ?: call.request.queryParameters["expectedRunId"])?.toUuid("run id")
+            chatService.prepareChat(uuid)
+            try {
+                val cancelled = chatService.cancelAttachedSend(uuid, messageId, expectedRunId = runId)
+                if (!cancelled && runId != null) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_STALE", "Pending message changed")
+                }
+                call.respond(HttpStatusCode.OK, mapOf("status" to "cancelled"))
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("ATTACHED_SEND_STALE")
+            }
         }
 
         // GET /api/conversations/{id}/queue - Pending message queue state
-        // 只读探针：不 initializeConversation；session 未加载时返回空队列。
+        // 只读探针：无待发持久化项时不加载 session；冷启动库中有待发项时无副作用预加载。
         get("/{id}/queue") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             if (!conversationRepo.existsConversationById(uuid) &&
@@ -591,10 +703,13 @@ fun Route.conversationRoutes(
             ) {
                 throw NotFoundException("Conversation not found")
             }
+            if (chatService.getMessageQueueStateIfLoaded(uuid) == null && chatService.hasQueuedChatSends(uuid)) {
+                chatService.prepareChat(uuid)
+            }
 
             val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
-            call.respond(queueState.toDto())
+            call.respond(queueState.toDto(chatService.waitFor(uuid).first()?.toDto()))
         }
 
         // POST /api/conversations/{id}/queue/resume - Resume a paused queue (idempotent)
@@ -605,11 +720,40 @@ fun Route.conversationRoutes(
             ) {
                 throw NotFoundException("Conversation not found")
             }
+            if (chatService.getMessageQueueStateIfLoaded(uuid) == null && chatService.hasQueuedChatSends(uuid)) {
+                chatService.prepareChat(uuid)
+            }
 
             chatService.resumeMessageQueue(uuid, personalChat = call.canUseSiwc())
+            chatService.awaitQueueWrite(uuid)
             val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
-            call.respond(HttpStatusCode.OK, queueState.toDto())
+            call.respond(HttpStatusCode.OK, queueState.toDto(chatService.waitFor(uuid).first()?.toDto()))
+        }
+
+        post("/{id}/queue/{messageId}/continue-send") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val messageId = call.parameters["messageId"].toUuid("message id")
+            val request = call.receive<JsonObject>().decodeConversationMutation(ContinueAttachedSendRequest.serializer())
+            val runId = request.expectedRunId.toUuid("run id")
+            val target = request.expectedWorkspace ?: throw BadRequestException("Missing expectedWorkspace")
+            if (chatService.getMessageQueueStateIfLoaded(uuid) == null && !chatService.hasQueuedChatSends(uuid)) {
+                throw NotFoundException("Queued message not found")
+            }
+            chatService.prepareChat(uuid)
+            val queued = chatService.getMessageQueueStateIfLoaded(uuid)?.messages?.firstOrNull { it.id == messageId }
+                ?: throw NotFoundException("Queued message not found")
+            try {
+                chatService.continueQueuedSend(
+                    uuid, messageId, runId, target, request.historyChoice,
+                    siwcPermit = if (queued.answer) call.planPermit(uuid) else null,
+                )
+                chatService.awaitQueueWrite(uuid)
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("ATTACHED_SEND_STALE")
+            }
+            val state = chatService.getMessageQueueStateIfLoaded(uuid) ?: MessageQueueState()
+            call.respond(HttpStatusCode.OK, state.toDto(chatService.waitFor(uuid).first()?.toDto()))
         }
 
         // DELETE /api/conversations/{id}/queue/{messageId} - Withdraw a queued message
@@ -621,9 +765,17 @@ fun Route.conversationRoutes(
             ) {
                 throw NotFoundException("Conversation not found")
             }
+            if (chatService.getMessageQueueStateIfLoaded(uuid) == null && chatService.hasQueuedChatSends(uuid)) {
+                chatService.prepareChat(uuid)
+            }
 
             val recover = call.request.queryParameters["recover"] == "true"
-            val withdrawn = chatService.removeQueuedMessage(uuid, messageId, recover)
+            val runId = call.request.queryParameters["expectedRunId"]?.toUuid("run id")
+            val withdrawn = chatService.removeQueuedMessage(uuid, messageId, recover, expectedRunId = runId)
+            if (runId != null && withdrawn == null &&
+                chatService.getMessageQueueStateIfLoaded(uuid)?.messages?.any { it.id == messageId && it.queueRunId != runId } == true
+            ) throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_STALE", "Pending message changed")
+            chatService.awaitQueueWrite(uuid)
             if (recover && withdrawn != null) call.respond(withdrawn.toDto())
             else call.respond(HttpStatusCode.NoContent)
         }
@@ -633,22 +785,26 @@ fun Route.conversationRoutes(
         post("/{id}/queue/{messageId}/begin-edit") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
-            val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
-            if (!conversationRepo.existsConversationById(uuid) && queueState == null) {
+            if (!conversationRepo.existsConversationById(uuid) && chatService.getMessageQueueStateIfLoaded(uuid) == null) {
                 throw NotFoundException("Conversation not found")
             }
+            if (chatService.getMessageQueueStateIfLoaded(uuid) == null && chatService.hasQueuedChatSends(uuid)) {
+                chatService.prepareChat(uuid)
+            }
+            val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
 
             if (queueState?.messages?.none { it.id == messageId } != false) {
                 throw NotFoundException("Queued message not found")
             }
             val acquired = chatService.beginEditQueuedMessage(uuid, messageId)
+            chatService.awaitQueueWrite(uuid)
 
             val updatedState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
             if (acquired == null && updatedState.messages.none { it.id == messageId }) {
                 throw NotFoundException("Queued message not found")
             }
-            val dto = updatedState.toDto()
+            val dto = updatedState.toDto(chatService.waitFor(uuid).first()?.toDto())
             call.respond(
                 HttpStatusCode.OK,
                 BeginEditQueueResponse(
@@ -667,10 +823,13 @@ fun Route.conversationRoutes(
             val messageId = call.parameters["messageId"].toUuid("message id")
             val request = call.receive<QueueEditFinishRequest>()
             val expectedEditToken = request.editToken?.takeIf { it.isNotBlank() }?.toUuid("edit token")
-            val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
-            if (!conversationRepo.existsConversationById(uuid) && queueState == null) {
+            if (!conversationRepo.existsConversationById(uuid) && chatService.getMessageQueueStateIfLoaded(uuid) == null) {
                 throw NotFoundException("Conversation not found")
             }
+            if (chatService.getMessageQueueStateIfLoaded(uuid) == null && chatService.hasQueuedChatSends(uuid)) {
+                chatService.prepareChat(uuid)
+            }
+            val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
             if (queueState?.messages?.none { it.id == messageId } != false) {
                 throw NotFoundException("Queued message not found")
             }
@@ -705,9 +864,10 @@ fun Route.conversationRoutes(
                         "Edit lock changed",
                     )
             }
+            chatService.awaitQueueWrite(uuid)
             val updatedState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
-            call.respond(HttpStatusCode.OK, updatedState.toDto())
+            call.respond(HttpStatusCode.OK, updatedState.toDto(chatService.waitFor(uuid).first()?.toDto()))
         }
 
         // POST /api/conversations/{id}/messages/{messageId}/edit - Edit a message as a new branch version
@@ -716,36 +876,69 @@ fun Route.conversationRoutes(
             val messageId = call.parameters["messageId"].toUuid("message id")
             val body = call.receive<JsonObject>()
             val request = body.decodeConversationMutation(EditMessageRequest.serializer())
-            if (request.parts.isEmptyInputMessage()) throw BadRequestException("Empty message")
+            val partial = request.textSlots != null || request.removedAttachmentSlots.isNotEmpty()
+            if (partial) {
+                if (request.textSlots?.size?.let { it != request.parts.size } == true ||
+                    request.parts.any { it !is UIMessagePart.Text } ||
+                    request.parts.isEmpty() && request.removedAttachmentSlots.isEmpty()
+                ) throw BadRequestException("Invalid message slots")
+            } else if (request.parts.isEmptyInputMessage()) throw BadRequestException("Empty message")
 
-            chatService.initializeConversation(uuid)
-            val expectedNodeId = request.expectedNodeId?.toUuid("message node id")
-            if (expectedNodeId != null) {
-                val conversation = chatService.getConversationIfLoaded(uuid) ?: throw ConflictException("Conversation changed")
-                val original = conversation.messageNodes.firstOrNull { it.id == expectedNodeId }?.currentMessage
-                if (original?.id != messageId || original.isSynthetic || CompanionRevision.of(original)?.complete == false ||
-                    conversation.isAgyLocalCommand(messageId)
-                ) throw ConflictException("Conversation changed")
+            chatService.prepareChat(uuid)
+            val conversation = chatService.getConversationFlow(uuid).value
+            conversation.checkReplyPath(request.expectedReplyEpoch, request.expectedPathStamp)
+            val originalNode = conversation.getMessageNodeByMessageId(messageId) ?: conversationRepo.missingReply(uuid, messageId)
+            val original = originalNode.messages.first { it.id == messageId }
+            if (partial && (!chatService.usesAgyRevision(conversation) || originalNode.currentMessage.isContextCheckpoint)) {
+                historyChanged()
             }
-            val parts = request.parts
+            val expectedNodeId = request.expectedNodeId?.toUuid("message node id")
+            val expectedCurrent = request.expectedCurrentId?.toUuid("current message id") ?: messageId
+            if (originalNode.currentMessage.id != expectedCurrent) historyChanged()
+            if (expectedNodeId != null) {
+                if (originalNode.id != expectedNodeId || original.isSynthetic || CompanionRevision.of(original)?.complete == false || conversation.isAgyLocalCommand(messageId)
+                ) throw CodedApiException(HttpStatusCode.Conflict, "HISTORY_EDIT_CHANGED", "Message version changed")
+            }
+            // Old clients echo the visible tools. Compare their projection and retain the original private receipts.
+            val parts = if (chatService.usesAgyRevision(conversation) && request.parts.any { it is UIMessagePart.Tool }) {
+                val stored = original.parts.filterIsInstance<UIMessagePart.Tool>()
+                val visible = sanitizeToolPartsForWeb(stored)
+                var index = 0
+                request.parts.map { part ->
+                    if (part !is UIMessagePart.Tool) return@map part
+                    if (part != visible.getOrNull(index) && part != stored.getOrNull(index)) historyChanged()
+                    stored[index++]
+                }
+            } else request.parts
             val receipt = mutableMapOf("status" to "accepted")
+            val returnBranch = request.expectedBranch != null || request.expectedReplyEpoch != null
             try {
                 chatService.editMessage(
                     uuid, messageId, parts,
                     revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
                     failIfMissing = true,
                     expectedNodeId = expectedNodeId,
+                    expectedCurrentId = expectedCurrent,
                     expectedAgySessionId = null,
                     expectedSummary = request.expectedSummary,
                     expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
                     expectedBranch = request.expectedBranch,
-                    onSavedBranch = if (request.expectedBranch == null) null else { branch -> receipt["branch"] = branch },
+                    textSlots = request.textSlots,
+                    removedAttachmentSlots = request.removedAttachmentSlots,
+                    expectedReplyEpoch = conversation.replyEpoch,
+                    expectedPathStamp = request.expectedPathStamp,
+                    onUndo = { receipt["undo"] = it.toString() },
+                    onSavedBranch = if (returnBranch) { branch -> receipt["branch"] = branch } else null,
                 )
+            } catch (_: MutationConflictException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "HISTORY_EDIT_CHANGED", "Message version changed")
             } catch (_: AgyHistoryRewriter.CoveredBySummary) {
                 call.respond(HttpStatusCode.Conflict, mapOf("errorCode" to "AGY_NATIVE_SUMMARY"))
                 return@post
             }
 
+            val saved = chatService.getConversationFlow(uuid).value
+            if (receipt["branch"] == saved.selectedBranch) receipt["replyPathKey"] = saved.replyPathKey
             call.respond(HttpStatusCode.Accepted, receipt)
         }
 
@@ -754,28 +947,36 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid)
             try {
                 val chat = chatService.regenerationSource(uuid) ?: chatService.getConversationFlow(uuid).first()
                 val operation = call.request.queryParameters["operationId"]?.toUuid("operation id")
+                conversationRepo.regenerationStatus(uuid, operation, messageId)?.let { status ->
+                    call.respond(HttpStatusCode.Accepted, mapOf("status" to status))
+                    return@post
+                }
+                call.checkReplyPath(chat)
+                val following = (call.request.queryParameters.getAll("expectedFollowing")
+                    ?: call.request.queryParameters.getAll("confirmedFollowing"))?.let { ids ->
+                    if (ids == listOf("")) emptyList() else ids.map { it.toUuid("following message id") }
+                }
+                val message = conversationRepo.regenerationTarget(chat, messageId)
                 if (chat.cliSession?.agentId == CliAgent.AGY && operation != null) {
-                    val prior = conversationRepo.operationReceipt("agy:$uuid:$operation")
-                    if (prior != null) {
-                        if (prior.beforeToken != messageId.toString()) throw ConflictException("Reroll target changed")
-                        call.respond(HttpStatusCode.Accepted, mapOf("status" to
-                            if (prior.phase == "APPLIED") "completed" else prior.phase.lowercase()))
-                        return@post
-                    }
-                    val message = chat.currentMessages.singleOrNull { it.id == messageId }
-                        ?: throw ConflictException("Reroll target changed")
                     val replacements = call.request.queryParameters.getAll("file").orEmpty().associate { item ->
                         val index = item.substringBefore(':').toIntOrNull() ?: throw BadRequestException("Invalid attachment slot")
                         val file = item.substringAfter(':').toLongOrNull() ?: throw BadRequestException("Invalid upload")
                         index to file
                     }
                     chatService.submitAgyRequest(chat, message, operation, includeOnce = false, reroll = true,
-                        replacementFiles = replacements)
-                } else chatService.rerollDice(uuid, messageId, call.planPermit(uuid))
+                        replacementFiles = replacements, expectedFollowing = following, expectedReplyEpoch = chat.replyEpoch,
+                        expectedPathStamp = call.request.queryParameters["expectedPathStamp"])
+                } else chatService.rerollDice(
+                    uuid, messageId, call.planPermit(uuid), operationId = operation,
+                    expectedFollowing = following, expectedReplyEpoch = chat.replyEpoch,
+                    expectedPathStamp = call.request.queryParameters["expectedPathStamp"],
+                )
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("HISTORY_EDIT_CHANGED")
             } catch (missing: MissingAgyFile) {
                 throw CodedApiException(HttpStatusCode.Conflict, "AGY_FILE_${missing.index}", missing.name)
             } catch (e: IllegalArgumentException) {
@@ -790,13 +991,42 @@ fun Route.conversationRoutes(
         // POST /api/conversations/{id}/fork - Create a forked conversation up to message
         post("/{id}/fork") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            val request = call.receive<ForkConversationRequest>()
+            val request = call.receive<JsonObject>().decodeConversationMutation(ForkConversationRequest.serializer())
             val messageId = request.messageId.toUuid("message id")
+            val operation = request.operationId?.toUuid("fork operation") ?: Uuid.random()
+            try {
+                val fork = chatService.forkConversationAtMessage(
+                    uuid, messageId, operationId = operation, expectedGeneration = request.expectedGeneration,
+                    expectedPath = request.expectedPath, expectedPrefix = request.expectedPrefix,
+                )
+                call.respond(HttpStatusCode.Created, ForkConversationResponse(fork.id.toString()))
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("FORK_PREFIX_CHANGED")
+            }
+        }
 
-            chatService.initializeConversation(uuid)
-            val fork = chatService.forkConversationAtMessage(uuid, messageId)
+        get("/{id}/fork/{operationId}") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            val operation = call.parameters["operationId"].toUuid("fork operation")
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            try {
+                val child = chatService.forkResult(id, operation) ?: throw NotFoundException("Fork not found")
+                call.respond(ForkConversationResponse(child.toString()))
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("FORK_OPERATION_CHANGED")
+            }
+        }
 
-            call.respond(HttpStatusCode.Created, ForkConversationResponse(conversationId = fork.id.toString()))
+        post("/{id}/fork/retry") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
+            chatService.prepareChat(id)
+            try {
+                chatService.retryFork(id)
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("FORK_PREFIX_CHANGED")
+            }
+            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
         if (creatorSkill != null) {
@@ -834,7 +1064,10 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid)
+            val current = chatService.getConversationFlow(uuid).value
+            call.checkReplyPath(current)
+            val node = current.getMessageNodeByMessageId(messageId) ?: conversationRepo.missingReply(uuid, messageId)
             val undo = try {
                 chatService.deleteMessage(
                     uuid, messageId,
@@ -844,14 +1077,18 @@ fun Route.conversationRoutes(
                         null -> null
                         else -> throw BadRequestException("Unknown deletion intent")
                     },
-                    expectedSelection = call.request.queryParameters["selected"]?.toUuid("selected message"),
-                    expectedAffectedCheckpoints = call.request.queryParameters["checkpoints"]?.split(',')?.map {
-                        it.toUuid("affected checkpoint")
+                    expectedSelection = call.request.queryParameters["selected"]?.toUuid("selected message")
+                        ?: node.currentMessage.id,
+                    expectedAffectedCheckpoints = call.request.queryParameters["checkpoints"]?.let { ids ->
+                        if (ids.isEmpty()) emptyList() else ids.split(',').map { it.toUuid("affected checkpoint") }
                     },
                     revokeAffectedCheckpoints = call.request.queryParameters["revokeAffectedCheckpoints"] == "true",
+                    expectedReplyEpoch = current.replyEpoch,
+                    expectedPathStamp = call.request.queryParameters["expectedPathStamp"],
+                    expectedDeletionImpact = call.request.queryParameters["expectedDeletionImpact"],
                 )
             } catch (changed: MutationConflictException) {
-                throw changed
+                changed.sendConflict("HISTORY_EDIT_CHANGED")
             }
 
             call.respond(HttpStatusCode.OK, buildMap {
@@ -862,9 +1099,38 @@ fun Route.conversationRoutes(
 
         post("/{id}/messages/restore/{token}") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            chatService.initializeConversation(uuid)
-            chatService.undoMessageDeletion(uuid, call.parameters["token"].toUuid("deletion id"))
+            chatService.prepareChat(uuid)
+            try {
+                chatService.undoMessageDeletion(uuid, call.parameters["token"].toUuid("deletion id"))
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("HISTORY_EDIT_CHANGED")
+            }
             call.respond(HttpStatusCode.OK, mapOf("status" to "restored"))
+        }
+
+        get("/{id}/nodes/{nodeId}/location") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            val requestedNode = call.parameters["nodeId"].toUuid("node id")
+            val messageId = call.request.queryParameters["messageId"]?.toUuid("message id")
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            val current = chatService.getConversationIfLoaded(id)
+                ?: conversationRepo.getConversationById(id, seedBaseline = false)
+                ?: throw NotFoundException("Conversation not found")
+            val nodeId = if (messageId == requestedNode) {
+                conversationRepo.originalNodeId(id, requestedNode) ?: throw NotFoundException("Message not found")
+            } else requestedNode
+            val target = conversationRepo.replyPath(id, nodeId, messageId) ?: throw NotFoundException("Message not found")
+            if (target.generation != current.generation || target.replyEpoch != current.replyEpoch) historyChanged()
+            val index = target.messageNodes.indexOfFirst { it.id == nodeId }
+            val node = target.messageNodes[index]
+            val dto = node.toDto(target.forkPrefixStamps()[nodeId])
+            call.respond(MessageLocationDto(
+                visible = current.messageNodes.any { it.id == nodeId && it.currentMessage.id == node.currentMessage.id },
+                node = displayProjector?.projectNode(dto, target, index) ?: dto,
+                path = target.messageNodes.take(index + 1).map { HistoryRef(it.id, it.currentMessage.id) },
+                replyEpoch = current.replyEpoch,
+                pathStamp = current.replyPathStamp,
+            ))
         }
 
         // POST /api/conversations/{id}/nodes/{nodeId}/select - Switch branch selection for a message node
@@ -880,15 +1146,40 @@ fun Route.conversationRoutes(
                 request.expectedAffectedCheckpoints != null && request.expectedCurrentId == null
             ) throw BadRequestException("A confirmed selection requires both versions and the affected checkpoints")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid)
             try {
-                chatService.selectMessageNode(
-                    uuid, nodeId, request.selectIndex,
-                    expectedCurrentId = request.expectedCurrentId?.toUuid("current message id"),
-                    expectedTargetId = request.expectedTargetId?.toUuid("target message id"),
-                    revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
-                    expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
-                )
+                val current = chatService.getConversationFlow(uuid).value
+                current.checkReplyPath(request.expectedReplyEpoch, request.expectedPathStamp)
+                val node = current.messageNodes.singleOrNull { it.id == nodeId } ?: run {
+                    if (conversationRepo.locateReplyPath(uuid, nodeId) != null) historyChanged()
+                    throw NotFoundException("Message node not found")
+                }
+                val from = request.expectedCurrentId?.toUuid("current message id") ?: node.currentMessage.id
+                val to = request.expectedTargetId?.toUuid("target message id")
+                    ?: node.messages.getOrNull(request.selectIndex)?.id ?: historyChanged()
+                val locate = request.locate
+                if (locate != null) {
+                    val path = conversationRepo.locateReplyPath(uuid, locate.nodeId, locate.messageId)
+                        ?: throw NotFoundException("Message not found")
+                    val selected = current.messageNodes.associate { it.id to it.currentMessage.id }
+                    val firstChange = path.firstOrNull { selected[it.nodeId] != it.messageId }
+                    if (node.currentMessage.id != from || firstChange != HistoryRef(nodeId, to)) {
+                        historyChanged()
+                    }
+                    chatService.selectReplyPath(uuid, locate.nodeId, locate.messageId, expectedReplyEpoch = current.replyEpoch)
+                } else {
+                    chatService.selectMessageNode(
+                        uuid, nodeId, request.selectIndex,
+                        expectedCurrentId = from,
+                        expectedTargetId = to,
+                        revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
+                        expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
+                        expectedReplyEpoch = current.replyEpoch,
+                        expectedPathStamp = request.expectedPathStamp,
+                    )
+                }
+            } catch (_: MutationConflictException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "HISTORY_EDIT_CHANGED", "Message version changed")
             } catch (_: AgyHistoryRewriter.CoveredBySummary) {
                 call.respond(HttpStatusCode.Conflict, mapOf("errorCode" to "AGY_NATIVE_SUMMARY"))
                 return@post
@@ -903,7 +1194,7 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val nodeId = call.parameters["nodeId"].toUuid("node id")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid)
             val conversation = chatService.getConversationFlow(uuid).first()
             val node = conversation.messageNodes.firstOrNull { it.id == nodeId }
                 ?: throw NotFoundException("Message node not found")
@@ -950,7 +1241,7 @@ fun Route.conversationRoutes(
             }.getOrNull()?.takeIf { it.language.isNotBlank() }
                 ?: throw BadRequestException("Invalid language tag")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid)
             val conversation = chatService.getConversationFlow(uuid).first()
             val node = conversation.getMessageNodeByMessageId(messageId)
             val message = node?.messages?.find { it.id == messageId }
@@ -966,7 +1257,7 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid)
             chatService.clearTranslationField(uuid, messageId)
 
             call.respond(HttpStatusCode.NoContent)
@@ -975,26 +1266,21 @@ fun Route.conversationRoutes(
         // POST /api/conversations/{id}/regenerate - Regenerate message
         post("/{id}/regenerate") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            val request = call.receive<RegenerateRequest>()
+            val request = call.receive<JsonObject>().decodeConversationMutation(RegenerateRequest.serializer())
             val messageId = request.messageId.toUuid("message id")
 
-            chatService.initializeConversation(uuid)
+            chatService.prepareChat(uuid)
             val conversation = chatService.regenerationSource(uuid) ?: chatService.getConversationFlow(uuid).first()
             val operation = request.operationId?.toUuid("operation id")
-            if (operation != null && conversation.cliSession?.agentId == CliAgent.AGY) {
-                val receipt = conversationRepo.operationReceipt("agy:$uuid:$operation")
-                if (receipt != null) {
-                    if (receipt.beforeToken != messageId.toString()) throw ConflictException("Regeneration target changed")
-                    call.respond(HttpStatusCode.Accepted, mapOf("status" to
-                        if (receipt.phase == "APPLIED") "completed" else receipt.phase.lowercase()))
-                    return@post
-                }
+            conversationRepo.regenerationStatus(uuid, operation, messageId)?.let { status ->
+                call.respond(HttpStatusCode.Accepted, mapOf("status" to status))
+                return@post
             }
-            val node = conversation.getMessageNodeByMessageId(messageId)
-            val message = node?.messages?.find { it.id == messageId }
-                ?: throw NotFoundException("Message not found")
+            conversation.checkReplyPath(request.expectedReplyEpoch, request.expectedPathStamp)
+            val expectedFollowing = request.followingIds()
+            val message = conversationRepo.regenerationTarget(conversation, messageId)
             if (conversation.cliSession?.agentId == CliAgent.AGY) {
-                if (node.currentMessage.id != messageId || conversation.isAgyLocalCommand(messageId)) {
+                if (conversation.isAgyLocalCommand(messageId)) {
                     throw ConflictException("No model question at this position")
                 }
                 val question = conversation.agyQuestion(message)
@@ -1015,14 +1301,59 @@ fun Route.conversationRoutes(
             if (conversation.cliSession?.agentId == CliAgent.AGY) {
                 try {
                     val status = chatService.submitAgyRequest(conversation, message, operation ?: Uuid.random(), request.includeOnce,
-                        reroll = false, replacementFiles = request.replacementFiles)
+                        reroll = false, replacementFiles = request.replacementFiles, unanswered = request.unanswered,
+                        expectedRunId = request.expectedRunId?.toUuid("run id"), expectedWorkspace = request.expectedWorkspace,
+                        historyChoice = request.historyChoice,
+                        // Older confirmations above excluded local commands. Freeze the actual tail at admission.
+                        expectedFollowing = expectedFollowing.takeIf { request.expectedFollowing != null },
+                        expectedReplyEpoch = conversation.replyEpoch,
+                        expectedPathStamp = request.expectedPathStamp,
+                    )
                     call.respond(HttpStatusCode.Accepted, mapOf("status" to status))
                     return@post
                 } catch (missing: MissingAgyFile) {
                     throw CodedApiException(HttpStatusCode.Conflict, "AGY_FILE_${missing.index}", missing.name)
+                } catch (conflict: MutationConflictException) {
+                    conflict.sendConflict("HISTORY_EDIT_CHANGED")
+                } catch (confirm: ChatService.AttachedSendNeedsConfirmationException) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_CHANGED", confirm.message.orEmpty())
                 }
-            } else chatService.regenerateAtMessage(uuid, message, siwcPermit = call.planPermit(uuid),
-                operationId = operation, includeOnce = request.includeOnce, scriptVisit = request.scriptVisit?.toUuid("script visit"))
+            } else {
+                val permit = call.planPermit(uuid)
+                val visitId = request.scriptVisit?.toUuid("script visit")
+                if (!request.includeOnce && message.role == me.rerere.ai.core.MessageRole.USER) {
+                    try {
+                        val attachedStatus = chatService.trySubmitAttachedSend(
+                            conversationId = uuid,
+                            messageId = messageId,
+                            operationId = operation,
+                            confirmChanged = false,
+                            siwcPermit = permit,
+                            scriptVisit = visitId,
+                            unanswered = request.unanswered,
+                            expectedRunId = request.expectedRunId?.toUuid("run id"),
+                            expectedWorkspace = request.expectedWorkspace,
+                            historyChoice = request.historyChoice,
+                        )
+                        if (attachedStatus != null) {
+                            call.respond(HttpStatusCode.Accepted, mapOf("status" to attachedStatus))
+                            return@post
+                        }
+                    } catch (confirm: ChatService.AttachedSendNeedsConfirmationException) {
+                        throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_CHANGED", confirm.message.orEmpty())
+                    } catch (conflict: MutationConflictException) {
+                        conflict.sendConflict("ATTACHED_SEND_STALE")
+                    }
+                }
+                try {
+                    chatService.regenerateAtMessage(uuid, message, siwcPermit = permit,
+                        operationId = operation, includeOnce = request.includeOnce, scriptVisit = visitId,
+                        expectedFollowing = expectedFollowing, expectedReplyEpoch = conversation.replyEpoch,
+                        expectedPathStamp = request.expectedPathStamp)
+                } catch (conflict: MutationConflictException) {
+                    conflict.sendConflict("HISTORY_EDIT_CHANGED")
+                }
+            }
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
@@ -1035,14 +1366,39 @@ fun Route.conversationRoutes(
             call.respond(HttpStatusCode.OK, mapOf("status" to "stopped"))
         }
 
-        // POST /api/conversations/{id}/tool-approval - Handle tool approval (sync 200 / 409)
+        post("/{id}/tool-result") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            val body = call.receive<JsonObject>()
+            if (body.keys.any { it !in toolResultFields }) throw BadRequestException("Invalid result request")
+            val request = body.decodeConversationMutation(ResultRequest.serializer())
+            if (request.action !in setOf("inspect", "page", "find") || request.partIndex < 0 ||
+                request.offset < 0 || request.limit <= 0 || request.action == "find" && request.needle.isNullOrEmpty()
+            ) throw BadRequestException("Invalid result request")
+            if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
+            try {
+                call.respond(chatService.toolResults.query(id, request))
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("TOOL_RESULT_CHANGED")
+            } catch (_: IllegalArgumentException) {
+                throw BadRequestException("Invalid result request")
+            }
+        }
+
+        post("/{id}/tool-change") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            val request = call.receive<ToolChangeRequest>()
+            call.respond(chatService.toolChanges.review(id, request))
+        }
+
         post("/{id}/tool-approval") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             if (chatService.getConversationIfLoaded(uuid) == null && !conversationRepo.existsConversationById(uuid)) {
                 throw NotFoundException("Conversation not found")
             }
-            chatService.initializeConversation(uuid)
-            val request = call.receive<ToolApprovalRequest>()
+            chatService.prepareChat(uuid)
+            val request = call.receive<JsonObject>().decodeConversationMutation(ToolApprovalRequest.serializer())
             val parsedMessageId = request.messageId?.takeIf { it.isNotBlank() }?.toUuid("message id")
             when (
                 chatService.submitToolApproval(
@@ -1213,8 +1569,11 @@ fun Route.conversationRoutes(
                 HttpStatusCode.OK,
                 CliAgyPreviewDto(
                     conversationId = uuid.toString(),
-                    preview = preview,
-                    trace = trace,
+                    preview = preview.copy(
+                        agentProfileHash = "",
+                        runtimeAlignment = preview.runtimeAlignment.copy(acpSessionId = null, activeSessionId = null),
+                    ),
+                    trace = trace.copy(sessionId = null),
                     limited = false,
                 ),
             )
@@ -1233,6 +1592,17 @@ fun Route.conversationRoutes(
             call.respond(HttpStatusCode.OK, mapOf("status" to "restarted"))
         }
 
+        suspend fun cliActionTarget(id: Uuid, expected: WorkspaceTarget?): WorkspaceTarget {
+            if (expected != null) return expected
+            // Older clients omit the target. Freeze the actual selection before resolving files or opening a channel.
+            val settings = settingsStore.settingsFlow.value
+            val chat = chatService.getConversationIfLoaded(id)
+                ?: conversationRepo.getConversationById(id, seedBaseline = false)
+                ?: throw NotFoundException("Conversation not found")
+            return chatService.workspaceSnapshot(chat, settings).workspaceTarget(settings)
+                ?: throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
+        }
+
         // POST /api/conversations/{id}/cli/shell - Run one-off shell command in CLI workspace
         post("/{id}/cli/shell") {
             val uuid = call.parameters["id"].toUuid("conversation id")
@@ -1242,7 +1612,10 @@ fun Route.conversationRoutes(
                 throw BadRequestException("command must not be blank")
             }
             try {
-                chatService.runCliShellCommand(uuid, command)
+                val target = cliActionTarget(uuid, request.expectedWorkspace)
+                chatService.runCliShellCommand(uuid, command, expectedWorkspace = target)
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: CliRemoteWorkspaceUnsupportedException) {
@@ -1266,18 +1639,22 @@ fun Route.conversationRoutes(
         suspend fun cliRuntime(id: Uuid): CliRuntimeSnapshotDto {
             val conversation = cliConversation(id)
             val cli = conversation.cliSession
-            val process = acpSessionManager?.state?.value?.takeIf {
+            val process = acpSessionManager?.processState(id)?.takeIf {
                 it.conversationId == id && it.agentId == cli?.agentId
             }
-            val runtime = process?.runtime?.value
+            val runtime = process?.let { acpSessionManager?.webRuntime(it, cli) }
             val cached = if (cli != null && runtime?.hasCatalogChoices != true) {
                 val host = cliHost(conversation)
                 val catalog = acpSessionManager?.catalogStore
                 catalog?.ensureLoaded()
-                catalog?.resolve(cli.agentId, host)?.takeIf { it.hostKey == host && it.hasChoices }?.let {
+                catalog?.resolveForSession(cli, host)?.takeIf {
+                    it.hostKey == host && it.hasChoices && (cli.agentId != CliAgent.AGY ||
+                        !AgyWorkspaceBinding.managedLoginChanged(cli.agyLoginSource, settingsStore.settingsFlow.value) &&
+                        (cli.runtimeGeneration == null || workspaceRepository?.cliHostGeneration(it.hostKey) == cli.runtimeGeneration))
+                }?.let {
                     AcpRuntimeInfo(
                         configOptions = it.configOptions.map { option ->
-                            val saved = when (option.category) {
+                            val saved = when (option.category ?: option.id) {
                                 "model" -> cli.modelId
                                 "mode" -> cli.modeId
                                 else -> null
@@ -1298,15 +1675,45 @@ fun Route.conversationRoutes(
                 busy = process?.busy == true,
                 runtime = runtime?.toDto(),
                 catalog = cached,
+                selected = cli?.let { CliAgentDefaultConfig(it.agentId, it.modelId, it.modeId, it.configValues) },
                 revision = conversation.revision,
                 effectiveProfileMode = if (cli?.agentId == CliAgent.AGY) chatService.resolveCliProfileMode(conversation) else null,
                 canEditAgyHistory = chatService.canEditAgyHistory(conversation),
-                compactSupported = cli?.agentId == CliAgent.AGY && runtime?.commands?.any { it.name == "compact" } == true &&
+                compactSupported = cli?.agentId == CliAgent.AGY && process?.busy == false &&
+                    runtime?.commands?.any { it.name == "compact" } == true &&
                     !cli.needsHistorySeed && chatService.buildAgyContextPreview(id)?.first?.runtimeAlignment?.configSyncStatus == "SYNCED",
             )
         }
 
+        @OptIn(ExperimentalCoroutinesApi::class)
+        fun runtimeEvents(id: Uuid): Flow<ConversationStreamPayload.Feedback> {
+            val active = acpSessionManager?.processFor(id)?.flatMapLatest { process ->
+                process?.runtime?.map { Unit } ?: flowOf(Unit)
+            } ?: flowOf(Unit)
+            val selection = chatService.getConversationFlow(id).map { chat ->
+                chat.cliSession?.let { it to chat.revision }
+            }.distinctUntilChanged()
+            val catalog = acpSessionManager?.catalogStore?.catalogs?.map { catalogs ->
+                val cli = chatService.getConversationIfLoaded(id)?.cliSession
+                if (cli == null || acpSessionManager?.processState(id)?.runtime?.value?.hasCatalogChoices == true) null
+                else catalogs.entries.filter { it.agentId == cli.agentId && (cli.hostKey == null || it.hostKey == cli.hostKey) }
+            }?.distinctUntilChanged() ?: flowOf(null)
+            return combine(active, selection, catalog) { _, _, _ -> Unit }.mapLatest {
+                try {
+                    cliRuntime(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // An unavailable host or preview must not interrupt the message stream.
+                    CliRuntimeSnapshotDto(active = false, conversationId = id.toString())
+                }
+            }.distinctUntilChanged().map {
+                ConversationStreamPayload.Feedback("cli_runtime", JsonInstant.encodeToString(it))
+            }
+        }
+
         get("/{id}/cli/runtime") {
+            call.response.header(HttpHeaders.CacheControl, "no-store")
             val id = call.parameters["id"].toUuid("conversation id")
             if (chatService.getConversationIfLoaded(id) == null && !conversationRepo.existsConversationById(id)) {
                 call.respond(CliRuntimeSnapshotDto(active = false, conversationId = id.toString()))
@@ -1349,21 +1756,33 @@ fun Route.conversationRoutes(
         post("/{id}/cli/option") {
             val id = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<JsonObject>().decodeConversationMutation(CliOptionRequest.serializer())
-            chatService.initializeConversation(id)
+            chatService.prepareChat(id)
             val snapshot = cliRuntime(id)
             if (snapshot.agentId != request.agentId || snapshot.revision != request.expectedRevision ||
                 snapshot.busy || cliOptionsBusy(id)
             ) {
                 throw ConflictException("CLI session changed or busy")
             }
-            val info = snapshot.catalog ?: snapshot.runtime ?: throw ConflictException("CLI options unavailable")
-            val options = when (request.kind) {
-                "config" -> info.configOptions.firstOrNull { it.id == request.optionId }?.options
-                "model" -> info.models
-                "mode" -> info.modes
+            val info = snapshot.catalog ?: snapshot.runtime
+            val saved = snapshot.selected
+            val (options, selected) = when (request.kind) {
+                "config" -> {
+                    val option = info?.configOptions?.firstOrNull { it.id == request.optionId }
+                    val value = saved?.configValues?.get(request.optionId) ?: when (option?.category ?: request.optionId) {
+                        "model" -> saved?.modelId
+                        "mode" -> saved?.modeId
+                        else -> null
+                    }
+                    option?.options to value
+                }
+                "model" -> info?.models to saved?.modelId
+                "mode" -> info?.modes to saved?.modeId
                 else -> throw BadRequestException("Invalid option kind")
             }
-            if (options == null || options.none { it.id == request.value }) throw ConflictException("CLI option changed")
+            val reselect = request.agentId == CliAgent.AGY && selected == request.value && request.value.isNotBlank()
+            if (request.optionId.isBlank() || request.kind != "config" && request.optionId != request.kind ||
+                !reselect && options.orEmpty().none { it.id == request.value }
+            ) throw ConflictException("CLI option changed")
             try {
                 when (request.kind) {
                     "config" -> chatService.setCliConfigOption(id, request.optionId, request.value, request.expectedRevision, request.agentId)
@@ -1372,6 +1791,8 @@ fun Route.conversationRoutes(
                 }
             } catch (_: IllegalArgumentException) {
                 throw ConflictException("CLI option unavailable")
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict("CLI_CHANGED")
             }
             call.respond(cliRuntime(id))
         }
@@ -1390,11 +1811,12 @@ fun Route.conversationRoutes(
                 throw BadRequestException("Attachments require a follow-up task")
             }
             if (request.fileIds.distinct().size != request.fileIds.size) throw BadRequestException("Duplicate upload")
+            val target = cliActionTarget(id, request.expectedWorkspace)
+            if (target.cliAgentId != CliAgent.AGY) throw ConflictException("CLI session changed")
             val followUp = buildList {
                 if (request.followUp.isNotBlank()) add(UIMessagePart.Text(request.followUp))
                 for (fileId in request.fileIds) add(filesManager.uploadedPart(fileId))
             }
-            if (cliConversation(id).cliSession?.agentId != CliAgent.AGY) throw ConflictException("CLI session changed")
             val state = try {
                 chatService.startCliCompact(
                     conversationId = id,
@@ -1405,7 +1827,10 @@ fun Route.conversationRoutes(
                     followUp = followUp,
                     review = request.review,
                     confirmMultiple = request.confirmMultiple,
+                    expectedWorkspace = target,
                 )
+            } catch (conflict: MutationConflictException) {
+                conflict.sendConflict()
             } catch (e: CompressRejectedException) {
                 val status = when (e.code) {
                     CompressErrorCodes.NOTHING_TO_COMPRESS, CompressErrorCodes.NOT_ENOUGH_MESSAGES -> HttpStatusCode.BadRequest
@@ -1443,6 +1868,10 @@ fun Route.conversationRoutes(
                 try {
                     val knownErrorIds = chatService.errors.value.map { it.id }.toMutableSet()
 
+                    val history = combine(
+                        chatService.getAttachedSendFlow(uuid).map { it?.holdReason }.distinctUntilChanged(),
+                        ContextJournal.changes.map { ContextJournal.policy(uuid) }.distinctUntilChanged(),
+                    ) { hold, policy -> hold to policy }
                     val conversationEvents = combine(
                         chatService.getConversationFlow(uuid),
                         chatService
@@ -1450,8 +1879,15 @@ fun Route.conversationRoutes(
                             .map { it != null }
                             .distinctUntilChanged(),
                         chatService.getReplyMessageIdFlow(uuid),
-                    ) { conversation, isGenerating, replyId ->
-                        ConversationStreamPayload.Conversation(conversation, isGenerating, replyId?.takeIf { isGenerating }?.toString())
+                        settingsStore.settingsFlow,
+                        history,
+                    ) { conversation, isGenerating, replyId, settings, (holdReason, policy) ->
+                        val view = chatService.workspaceView(conversation, settings)
+                        val (status, canRetry) = historyState(view, holdReason)
+                        ConversationStreamPayload.Conversation(
+                            view, isGenerating, replyId?.takeIf { isGenerating }?.toString(),
+                            view.workspaceTarget(settings), status, policy, canRetry,
+                        )
                     }
 
                     val errorEvents = chatService.errors.map { errors ->
@@ -1460,6 +1896,7 @@ fun Route.conversationRoutes(
                             .filter { it.conversationId == uuid && knownErrorIds.add(it.id) }
                             .map { chatError ->
                                 ErrorEvent(
+                                    errorCode = chatError.replySaveCode,
                                     message = chatError.error.message?.takeIf { it.isNotBlank() }
                                         ?: chatError.error.toString(),
                                     solution = chatError.solution?.takeIf { it == ChatErrorSolution.CompressAndRetry }
@@ -1476,8 +1913,14 @@ fun Route.conversationRoutes(
                         .conversationErrorsFlow(uuid)
                         .map { ConversationStreamPayload.ErrorsState(it) }
 
-                    val queueEvents = chatService.getMessageQueueFlow(uuid).map { queueState ->
-                        ConversationStreamPayload.Queue(queueState)
+                    val queueEvents = combine(
+                        chatService.getMessageQueueFlow(uuid), chatService.waitFor(uuid),
+                    ) { queueState, wait ->
+                        ConversationStreamPayload.Queue(queueState, wait?.toDto())
+                    }
+
+                    val attachedSendEvents = chatService.getAttachedSendFlow(uuid).map { attachedSend ->
+                        ConversationStreamPayload.AttachedSend(attachedSend)
                     }
 
                     // claudelife：会话缓存保活状态 → `cache_warm` 事件（Web 输入框提示区）
@@ -1503,15 +1946,18 @@ fun Route.conversationRoutes(
                         uuid = uuid,
                         displayProjector = displayProjector,
                         queueStateProvider = { chatService.getMessageQueueStateIfLoaded(uuid) },
+                        attachedSendProvider = { chatService.getAttachedSendIfLoaded(uuid) },
                         cacheWarmNowMs = { chatService.cacheWarmNowMs() },
                         upstreamEvents = merge(
                             conversationEvents,
                             errorEvents,
                             errorsStateEvents,
                             queueEvents,
+                            attachedSendEvents,
                             cacheWarmEvents,
                             compressEvents,
                             suggestionEvents,
+                            runtimeEvents(uuid),
                             feedback,
                         ),
                         emitEvent = { event, data -> send(data = data, event = event) },
@@ -1524,11 +1970,27 @@ fun Route.conversationRoutes(
     }
 }
 
+private val toolResultFields = setOf(
+    "messageId", "partIndex", "toolCallId", "receiptId", "expectedWorkspace", "action", "offset", "limit", "needle", "stream",
+)
+
+private fun ChatService.Wait.toDto() = ConversationWaitDto(
+    reason, operationId?.toString(), runId?.toString(), messageId?.toString(), replyId?.toString(),
+)
+
 private const val MAX_NODE_UPDATES_PER_EVENT = 8
 internal const val SSE_NODE_COALESCE_MS = 30L
 
+private val ChatError.replySaveCode: String?
+    get() = when ((error as? ChatService.PendingReplySave)?.durable) {
+        true -> "HISTORY_REPLY_PENDING_SAVE"
+        false -> "HISTORY_REPLY_MEMORY_ONLY"
+        null -> null
+    }
+
 internal fun ChatError.toConversationErrorDto(): ConversationErrorDto = ConversationErrorDto(
     id = id.toString(),
+    errorCode = replySaveCode,
     message = error.message?.takeIf { it.isNotBlank() } ?: error.toString(),
     title = title?.takeIf { it.isNotBlank() },
     solution = solution?.takeIf { it == ChatErrorSolution.CompressAndRetry }?.let { "compress_and_retry" },
@@ -1565,6 +2027,10 @@ internal sealed interface ConversationStreamPayload {
         val conversation: me.rerere.rikkihub.data.model.Conversation,
         val isGenerating: Boolean,
         val replyMessageId: String? = null,
+        val workspaceTarget: WorkspaceTarget? = null,
+        val historyStatus: String? = null,
+        val policy: ContextPolicy = ContextJournal.policy(conversation.id),
+        val canRetryFork: Boolean = false,
     ) : ConversationStreamPayload
 
     data object FlushPendingConversation : ConversationStreamPayload
@@ -1575,7 +2041,9 @@ internal sealed interface ConversationStreamPayload {
 
     data class ErrorsState(val event: ConversationErrorsEvent) : ConversationStreamPayload
 
-    data class Queue(val queueState: MessageQueueState) : ConversationStreamPayload
+    data class Queue(val queueState: MessageQueueState, val wait: ConversationWaitDto? = null) : ConversationStreamPayload
+
+    data class AttachedSend(val attachedSend: me.rerere.rikkihub.service.AttachedSendState?) : ConversationStreamPayload
 
     data class CacheWarm(val status: me.rerere.ai.claudelife.CacheWarmStatus) : ConversationStreamPayload
 
@@ -1592,12 +2060,20 @@ internal suspend fun emitConversationStream(
     upstreamEvents: Flow<ConversationStreamPayload>,
     timeSource: TimeSource = TimeSource.Monotonic,
     coalesceMs: Long = SSE_NODE_COALESCE_MS,
+    attachedSendProvider: () -> me.rerere.rikkihub.service.AttachedSendState? = { null },
     emitEvent: suspend (event: String, data: String) -> Unit,
 ) = coroutineScope {
     var sequence = 0L
     var emittedConversation: me.rerere.rikkihub.data.model.Conversation? = null
     var emittedIsGenerating = false
     var replyMessageId: String? = null
+    var workspaceTarget: WorkspaceTarget? = null
+    var historyStatus: String? = null
+    var canRetryFork = false
+    var policy = ContextJournal.policy(uuid)
+    var pathStamp: String? = null
+    var replyPathKey = ""
+    var prefixes = emptyMap<Uuid, String>()
     var pendingConversationPayload: ConversationStreamPayload.Conversation? = null
     var lastEmitMark: TimeMark? = null
     var flushTimerJob: Job? = null
@@ -1609,11 +2085,23 @@ internal suspend fun emitConversationStream(
         isGenerating: Boolean,
     ) {
         val queueState = queueStateProvider()
+        prefixes = conversation.forkPrefixStamps(policy)
+        if (isGenerating && replyMessageId != null) {
+            val draft = conversation.messageNodes.lastOrNull { it.currentMessage.id.toString() == replyMessageId }
+            if (draft != null) prefixes = prefixes - draft.id
+        }
         val dto = conversation.toDto(
             isGenerating = isGenerating,
             queueSize = queueState?.messages?.size ?: 0,
             queuePaused = queueState?.paused ?: false,
+            attachedSend = attachedSendProvider()?.toDto(),
+            workspaceTarget = workspaceTarget,
+            historyStatus = historyStatus,
+            forkPrefixes = prefixes,
+            canRetryFork = canRetryFork,
         ).copy(replyMessageId = replyMessageId)
+        pathStamp = dto.pathStamp
+        replyPathKey = dto.replyPathKey
         val json = JsonInstant.encodeToString(
             ConversationSnapshotEvent(
                 seq = seq,
@@ -1630,7 +2118,8 @@ internal suspend fun emitConversationStream(
         nodeIndex: Int,
         isGenerating: Boolean,
     ) {
-        val nodeDto = node.toDto().let {
+        val streaming = isGenerating && node.currentMessage.id.toString() == replyMessageId
+        val nodeDto = node.toDto(prefixes[node.id].takeUnless { streaming }).let {
             displayProjector?.projectNode(it, conversation, nodeIndex, isGenerating = isGenerating) ?: it
         }
         val json = JsonInstant.encodeToString(
@@ -1643,6 +2132,9 @@ internal suspend fun emitConversationStream(
                 updateAt = conversation.updateAt.toEpochMilli(),
                 isGenerating = isGenerating,
                 replyMessageId = replyMessageId,
+                replyEpoch = conversation.replyEpoch,
+                pathStamp = pathStamp,
+                replyPathKey = replyPathKey,
             )
         )
         emitEvent("node_update", json)
@@ -1657,6 +2149,12 @@ internal suspend fun emitConversationStream(
         val isGenerating = payload.isGenerating
         val replyChanged = replyMessageId != payload.replyMessageId
         replyMessageId = payload.replyMessageId
+        val targetChanged = workspaceTarget != payload.workspaceTarget ||
+            historyStatus != payload.historyStatus || policy != payload.policy || canRetryFork != payload.canRetryFork
+        policy = payload.policy
+        canRetryFork = payload.canRetryFork
+        workspaceTarget = payload.workspaceTarget
+        historyStatus = payload.historyStatus
         val emitted = emittedConversation
 
         if (emitted == null) {
@@ -1673,10 +2171,14 @@ internal suspend fun emitConversationStream(
             }
             val depthShifted = emitted.messageNodes.size != conversation.messageNodes.size &&
                 displayProjector?.dependsOnDepth(conversation) == true
-            val sendSnapshot = metadataChanged ||
+            val sendSnapshot = metadataChanged || targetChanged ||
                 depthShifted ||
                 changedIndices == null ||
                 changedIndices.size > MAX_NODE_UPDATES_PER_EVENT ||
+                changedIndices.any { index ->
+                    index < emitted.messageNodes.lastIndex &&
+                        emitted.messageNodes[index].currentMessage !== conversation.messageNodes[index].currentMessage
+                } ||
                 // Reordering/index churn is ambiguous for index-based
                 // client updates; a snapshot is the safe fallback.
                 (changedIndices.size > 1 && changedIndices.first() < emitted.messageNodes.size)
@@ -1689,6 +2191,13 @@ internal suspend fun emitConversationStream(
                 }
 
                 changedIndices.isNotEmpty() -> {
+                    if (conversation.messageNodes.size != emitted.messageNodes.size) {
+                        pathStamp = conversation.replyPathStamp
+                        replyPathKey = conversation.replyPathKey
+                    }
+                    if (!isGenerating || conversation.messageNodes.size != emitted.messageNodes.size) {
+                        prefixes = conversation.forkPrefixStamps(policy)
+                    }
                     for (index in changedIndices) {
                         sequence += 1
                         emitNodeUpdate(
@@ -1712,6 +2221,7 @@ internal suspend fun emitConversationStream(
                 conversation.messageNodes.isNotEmpty() &&
                     (replyChanged || isGenerating != emittedIsGenerating || emitted.updateAt != conversation.updateAt) -> {
                     val lastIndex = conversation.messageNodes.lastIndex
+                    if (!isGenerating && emittedIsGenerating) prefixes = conversation.forkPrefixStamps(policy)
                     sequence += 1
                     emitNodeUpdate(
                         sequence,
@@ -1747,10 +2257,17 @@ internal suspend fun emitConversationStream(
             when (payload) {
                 is ConversationStreamPayload.Conversation -> {
                     val baseline = emittedConversation
+                    if (baseline != null && baseline.generation == payload.conversation.generation &&
+                        baseline.replyEpoch > payload.conversation.replyEpoch
+                    ) return@collect
                     val emitMark = lastEmitMark
                     val immediateBarrier = baseline == null ||
                         payload.isGenerating != emittedIsGenerating ||
                         payload.replyMessageId != replyMessageId ||
+                        payload.workspaceTarget != workspaceTarget ||
+                        payload.historyStatus != historyStatus ||
+                        payload.policy != policy ||
+                        payload.canRetryFork != canRetryFork ||
                         !payload.isGenerating ||
                         payload.conversation.messageNodes.size != baseline.messageNodes.size ||
                         !baseline.sameMetadataAs(payload.conversation) ||
@@ -1818,10 +2335,21 @@ internal suspend fun emitConversationStream(
                     val json = JsonInstant.encodeToString(
                         ConversationQueueEvent(
                             conversationId = uuid.toString(),
-                            queue = payload.queueState.toDto(),
+                            queue = payload.queueState.toDto(payload.wait),
                         )
                     )
                     emitEvent("queue_update", json)
+                }
+
+                is ConversationStreamPayload.AttachedSend -> {
+                    flushPendingIfPresent()
+                    val json = JsonInstant.encodeToString(
+                        ConversationAttachedSendEvent(
+                            conversationId = uuid.toString(),
+                            attachedSend = payload.attachedSend?.toDto(),
+                        )
+                    )
+                    emitEvent("attached_send", json)
                 }
             }
         }
@@ -1917,6 +2445,7 @@ private data class CliCompactRequest(
     val fileIds: List<Long> = emptyList(),
     val review: Boolean = false,
     val confirmMultiple: Boolean = false,
+    val expectedWorkspace: WorkspaceTarget? = null,
 )
 
 @Serializable
@@ -1931,6 +2460,7 @@ private data class CliOptionRequest(
 @Serializable
 private data class CliShellCommandRequest(
     val command: String,
+    val expectedWorkspace: WorkspaceTarget? = null,
 )
 
 @Serializable
@@ -1984,6 +2514,7 @@ private data class CliRuntimeSnapshotDto(
     val canEditAgyHistory: Boolean = false,
     val agyHistoryCheckAvailable: Boolean = false,
     val optionControl: Boolean = true,
+    val selected: CliAgentDefaultConfig? = null,
 )
 
 @Serializable
@@ -2007,7 +2538,7 @@ private fun AcpRuntimeInfo.toDto(): CliRuntimeInfoDto = CliRuntimeInfoDto(
     models = models.map { CliChoiceDto(it.id, it.name, it.description) },
     currentModelId = effectiveModelId,
     modes = modes.map { CliChoiceDto(it.id, it.name, it.description) },
-    currentModeId = configOptions.firstOrNull { it.category == "mode" }?.currentValue ?: currentModeId,
+    currentModeId = configOptions.firstOrNull { it.category == "mode" }?.currentValue?.takeIf { it.isNotBlank() } ?: currentModeId,
     commands = commands.map { CliCommandDto(it.name, it.description, it.inputHint) },
     commandsReady = commandsReady,
     usedTokens = usedTokens,

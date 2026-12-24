@@ -61,6 +61,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.pages.chat.ReplyResult
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.toLocalDateTime
@@ -181,40 +182,44 @@ fun FavoritePage(vm: FavoriteVM = koinViewModel()) {
             modifier = Modifier.fillMaxSize(),
         ) {
             items(favorites, key = { it.id }) { item ->
-                SwipeableFavoriteCard(
-                    item = item,
-                    onClick = { navController.result(item.conversationId, item.nodeId) },
-                    onDelete = {
-                        // Keep the operation alive when the deleted row leaves composition.
-                        scope.launch {
-                            try {
-                                deleteFavoriteWithUndo(
-                                    load = { vm.getEntityByRefKey(item.refKey) },
-                                    remove = { vm.removeFavorite(item.refKey) },
-                                    offerUndo = {
-                                        snackbarHostState.showSnackbar(
-                                            message = favoriteRemovedText,
-                                            actionLabel = undoText,
-                                            withDismissAction = true,
-                                        ) == SnackbarResult.ActionPerformed
-                                    },
-                                    restore = vm::restoreFavorite,
-                                )
-                            } catch (error: CancellationException) {
-                                throw error
-                            } catch (error: Exception) {
-                                toaster.show(
-                                    error.message?.let { "$operationFailedText: $it" } ?: operationFailedText,
-                                    type = ToastType.Error,
-                                )
+                ReplyResult(item.conversationId, item.nodeId, message = null, open = { selected ->
+                    navController.result(item.conversationId, item.nodeId, selected?.toString())
+                }) { select ->
+                    SwipeableFavoriteCard(
+                        item = item,
+                        onClick = select,
+                        onDelete = {
+                            // Keep the operation alive when the deleted row leaves composition.
+                            scope.launch {
+                                try {
+                                    deleteFavoriteWithUndo(
+                                        load = { vm.getEntityByRefKey(item.refKey) },
+                                        remove = { vm.removeFavorite(item.refKey) },
+                                        offerUndo = {
+                                            snackbarHostState.showSnackbar(
+                                                message = favoriteRemovedText,
+                                                actionLabel = undoText,
+                                                withDismissAction = true,
+                                            ) == SnackbarResult.ActionPerformed
+                                        },
+                                        restore = vm::restoreFavorite,
+                                    )
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    toaster.show(
+                                        error.message?.let { "$operationFailedText: $it" } ?: operationFailedText,
+                                        type = ToastType.Error,
+                                    )
+                                }
                             }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp)
-                        .animateItem(),
-                )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp)
+                            .animateItem(),
+                    )
+                }
             }
         }
     }

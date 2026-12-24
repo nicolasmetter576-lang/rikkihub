@@ -30,7 +30,7 @@ export type ToolApprovalHandler = (
   reason: string,
   answer?: string,
   options?: ToolApprovalTargetOptions,
-) => void | Promise<void>;
+) => void | Promise<boolean | void>;
 
 export type CodemodeDrawerTab = "steps" | "script" | "output";
 

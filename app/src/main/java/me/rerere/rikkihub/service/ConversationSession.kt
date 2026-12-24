@@ -3,6 +3,7 @@ package me.rerere.rikkihub.service
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -27,12 +28,33 @@ import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.mutation.MutationConflictException
+import me.rerere.rikkihub.data.repository.ChatSendStore
+import me.rerere.rikkihub.data.repository.ReplyPlan
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import me.rerere.rikkihub.data.cli.AgyDispatch
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
 
 private const val TAG = "ConversationSession"
 private const val IDLE_TIMEOUT_MS = 5_000L
+
+internal class ReplyAttempt(val conversationId: Uuid, val answerId: Uuid) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ReplyAttempt>
+}
+
+data class AttachedSendState(
+    val messageId: Uuid,
+    val operationId: Uuid,
+    val runId: Uuid,
+    val canContinueDirectly: Boolean,
+    val canContinueWithConfirm: Boolean,
+    val targetChanged: Boolean = false,
+    val reason: String? = null,
+    val workspace: WorkspaceTarget? = null,
+    val holdReason: String? = null,
+)
 
 class ConversationSession(
     val id: Uuid,
@@ -49,11 +71,32 @@ class ConversationSession(
 ) {
     // 会话状态
     val state = MutableStateFlow(initial)
+    @Volatile internal var replyPlan: ReplyPlan? = null
+    @Volatile internal var savingReply: Uuid? = null
+    @Volatile internal var appliedWorkspaceBinding: String? = null
     internal var tavernChat: TavernChat? = null
     internal var tavernContinuation: Job? = null
     internal var webResults: Pair<String, me.rerere.rikkihub.data.ai.tavern.TavernScriptEdits>? = null
     internal val leftScriptVisits = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
     internal val acceptedWebSends = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
+    internal val commandWait = MutableStateFlow<Pair<Job, ChatService.Wait>?>(null)
+    @Volatile internal var commandAction: Job? = null
+    internal val dispatch = MutableStateFlow<AgyDispatch?>(null)
+    internal val claimingQueueItems = mutableSetOf<Uuid>()
+    internal val queuedSends = java.util.concurrent.ConcurrentHashMap<Uuid, Deferred<ChatSendStore.Target?>>()
+    internal val acceptingWebSends = mutableMapOf<Uuid, Deferred<*>>()
+    @Volatile internal var queueWrite: Deferred<*>? = null
+    internal val mutableAttachedSend = MutableStateFlow<AttachedSendState?>(null)
+    val attachedSend: StateFlow<AttachedSendState?> = mutableAttachedSend.asStateFlow()
+    @Volatile internal var attachedSendTarget: ChatSendStore.Target? = null
+    @Volatile internal var inFlightAttachedId: Uuid? = null
+    @Volatile internal var unconfirmedAttachedId: Uuid? = null
+
+    internal fun setAttachedSend(state: AttachedSendState?, target: ChatSendStore.Target?) {
+        attachedSendTarget = if (state != null) target else null
+        mutableAttachedSend.value = state
+    }
+
     private val initializationMutex = Mutex()
     private val persistenceMutex = Mutex()
     internal val cliChoiceMutex = Mutex()
@@ -62,6 +105,9 @@ class ConversationSession(
     internal var pendingCliChoices = 0
     @Volatile
     private var initialized = false
+    @Volatile
+    internal var isRestoring = false
+        private set
     private var cleanedUp = false
     private var lastPendingApproval: Boolean = initial.hasPendingApproval
     val messageQueue = MessageQueue()
@@ -81,8 +127,12 @@ class ConversationSession(
         }
     }
 
-    /** Load once. A delayed DB read may not replace state edited while it was suspended. */
-    suspend fun initialize(load: suspend () -> Conversation) {
+    /**
+     * Load once. A delayed DB read may not replace state edited while it was suspended.
+     * [restore] runs on the loaded state before anyone waiting here continues; if it fails, the next call loads again.
+     * It holds the initialization lock, so it may start jobs but must not wait for one.
+     */
+    suspend fun initialize(restore: suspend () -> Unit = {}, load: suspend () -> Conversation) {
         initializationMutex.withLock {
             if (initialized) return
             val before = state.value
@@ -95,8 +145,19 @@ class ConversationSession(
                     }
                     state.value = loaded
                 }
+                isRestoring = true
                 initialized = true
                 syncPendingApprovalLocked()
+            }
+            var restored = false
+            try {
+                restore()
+                restored = true
+            } finally {
+                synchronized(this) {
+                    if (!restored) initialized = false
+                    isRestoring = false
+                }
             }
         }
     }
@@ -126,6 +187,7 @@ class ConversationSession(
             subagents = current.subagents,
             revision = current.revision,
             generation = current.generation,
+            replyEpoch = current.replyEpoch,
         ) else conversation
         onReplace(updated, current)
         state.value = updated
@@ -134,8 +196,8 @@ class ConversationSession(
         return updated
     }
 
-    /** False until the DB load (or a first in-memory write) has populated [state]. */
-    internal val isInitialized: Boolean get() = initialized
+    /** False until the DB load (or a first in-memory write) has populated [state] and pending sends are restored. */
+    internal val isInitialized: Boolean get() = initialized && !isRestoring
 
     @Synchronized
     internal fun updateState(update: (Conversation) -> Conversation): Conversation {
@@ -295,6 +357,64 @@ class ConversationSession(
     // 生成期间那个节点还可能被切到别的分支，只能按 id 找；生成结束后保留到下一轮开始
     val replyMessageId = MutableStateFlow<Uuid?>(null)
 
+    private var publishedBy: Job? = null
+    private var stoppedJob: Job? = null
+    private var completedJob: Job? = null
+    private var stoppedReply: UIMessage? = null
+
+    @Synchronized
+    internal fun noteReply(job: Job?, message: UIMessage) {
+        val plan = replyPlan
+        if (plan != null && plan.current.cliSession == null && message.id !in plan.attempts &&
+            message.role == MessageRole.ASSISTANT && message.parts.isNotEmpty() &&
+            state.value.getMessageNodeByMessageId(message.id)?.id == plan.point.anchor &&
+            plan.current.getMessageNodeByMessageId(message.id) == null
+        ) {
+            replyPlan = plan.copy(attempts = plan.attempts + message.id)
+        }
+        publishedBy = job
+        replyMessageId.value = message.id
+    }
+
+    @Synchronized
+    internal fun markStopped(expectedReply: Uuid?): Boolean {
+        val owner = getJob()?.takeIf { it.isActive && it !== completedJob } ?: return false
+        val visible = replyMessageId.value.takeIf { publishedBy === owner }
+        if (expectedReply != null && visible != expectedReply) return false
+        if (stoppedJob === owner) return true
+        stoppedJob = owner
+        stoppedReply = visible?.let { id ->
+            state.value.getMessageNodeByMessageId(id)?.currentMessage
+                ?.takeIf { it.id == id && it.role == MessageRole.ASSISTANT }?.freezeAgyStop()
+        }
+        val frozen = stoppedReply ?: return true
+        updateState { current ->
+            current.copy(messageNodes = current.messageNodes.map { node ->
+                if (node.currentMessage.id != frozen.id) node else node.copy(
+                    messages = node.messages.toMutableList().apply { set(node.selectIndex, frozen) },
+                )
+            })
+        }
+        return true
+    }
+
+    @Synchronized
+    internal fun stopped(job: Job?): Boolean = job != null && stoppedJob === job
+
+    @Synchronized
+    internal fun finishReply(job: Job?): UIMessage? {
+        completedJob = job
+        return stoppedReply.takeIf { stopped(job) }
+    }
+
+    @Synchronized
+    internal fun frozenReply(job: Job?): UIMessage? = stoppedReply.takeIf { stopped(job) }
+
+    @Synchronized
+    internal fun updateStoppedReply(job: Job?, message: UIMessage) {
+        if (stopped(job) && stoppedReply?.id == message.id) stoppedReply = message
+    }
+
     // 最近一次生成任务开始的时间，用来认出这一轮报的错。在任务启动前同步记下，任务里报的错不会早于它
     val generationStartedAt = MutableStateFlow<Long?>(null)
     val assistiveReplyStartedAt = MutableStateFlow<Long?>(null)
@@ -327,8 +447,8 @@ class ConversationSession(
         }
     }
     val isInUse: Boolean
-        get() = refCount.get() > 0 || _generationJob.value != null ||
-                messageQueue.state.value.messages.isNotEmpty() ||
+        get() = refCount.get() > 0 || _generationJob.value != null || commandAction != null || savingReply != null ||
+                messageQueue.state.value.messages.isNotEmpty() || queueWrite?.isActive == true ||
                 cacheWarmer?.isActive == true || isCompressing ||
                 hasPendingToolApprovals()
 
@@ -414,7 +534,7 @@ class ConversationSession(
 
     @Synchronized
     internal fun tryResumeWork(job: Job, isolatedHistory: Boolean = false): Boolean {
-        if (getJob() != null || isCompressing || pendingCliChoices > 0 ||
+        if (getJob() != null || commandAction != null || savingReply != null || isCompressing || pendingCliChoices > 0 ||
             !isolatedHistory && state.value.hasPendingApproval) return false
         replyMessageId.value = null
         setJob(job)
@@ -431,6 +551,12 @@ class ConversationSession(
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
                 activeJobs.remove(job)
+                if (stoppedJob === job) {
+                    stoppedJob = null
+                    stoppedReply = null
+                }
+                if (publishedBy === job) publishedBy = null
+                if (completedJob === job) completedJob = null
                 if (tavernContinuation === job) tavernContinuation = null
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
@@ -454,7 +580,7 @@ class ConversationSession(
      */
     @Synchronized
     fun cancelJobs(cause: CancellationException? = null): List<Job> =
-        activeJobs.toList().also { jobs ->
+        (activeJobs.toList() + listOfNotNull(commandAction)).also { jobs ->
             // Cancel waiters first so a predecessor finishing cannot start the next approval.
             jobs.asReversed().forEach { it.cancel(cause) }
         }
@@ -505,6 +631,8 @@ class ConversationSession(
 
     @Synchronized
     fun cleanup() {
+        messageQueue.cancelWait()
+        commandAction?.cancel()
         cleanedUp = true
         tavernChat?.close()
         tavernChat = null

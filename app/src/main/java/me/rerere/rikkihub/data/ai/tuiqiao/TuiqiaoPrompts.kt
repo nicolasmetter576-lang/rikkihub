@@ -101,6 +101,16 @@ object TuiqiaoPrompts {
         else -> "原文里的 Markdown 标记（如 **、*、~~、`、[文字](链接)）必须全部保留；新增的标记要成对。"
     }
 
+    internal fun selectionPrefix(fileName: String, before: String): String = buildString {
+        appendLine("你是一位文字编辑，正在帮作者推敲字句。下面是作者正在写的文档，需要推敲的部分用 <selection> 标出。")
+        appendLine()
+        appendLine("<document name=\"${fileName.replace("\"", "'")}\">")
+        append(before)
+        append("<selection>")
+    }
+
+    internal fun selectionOffset(fileName: String, before: String): Int = selectionPrefix(fileName, before).length
+
     private fun compose(
         fileName: String,
         context: TuiqiaoContext,
@@ -112,11 +122,7 @@ object TuiqiaoPrompts {
         markupRule: String,
         extraRules: List<String>,
     ): String = buildString {
-        appendLine("你是一位文字编辑，正在帮作者推敲字句。下面是作者正在写的文档，需要推敲的部分用 <selection> 标出。")
-        appendLine()
-        appendLine("<document name=\"${fileName.replace("\"", "'")}\">")
-        append(context.before)
-        append("<selection>")
+        append(selectionPrefix(fileName, context.before))
         append(context.selection)
         append("</selection>")
         append(context.after)

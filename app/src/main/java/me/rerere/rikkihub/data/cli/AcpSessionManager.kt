@@ -12,33 +12,49 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import me.rerere.rikkihub.data.cli.ReopenResult.Step
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleToken
 import me.rerere.rikkihub.data.workspace.WorkspaceOperationKind
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds
+import me.rerere.rikkihub.service.WorkCoordinator
 import me.rerere.rikkihub.utils.activeDnsServers
 import me.rerere.workspace.RootfsPatchOptionsSpec
 import me.rerere.workspace.WorkspaceBindMount
-import me.rerere.workspace.WorkspaceStorageArea
+import me.rerere.workspace.WorkspaceSafeDelete
 import me.rerere.workspace.WorkspaceSubprocess
 import me.rerere.workspace.WorkspaceSubprocessRequest
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.uuid.Uuid
 
 /** Everything needed to run (or reuse) the agent process of one conversation. */
@@ -64,7 +80,7 @@ data class CliLaunch(
     val exposedTargetsOverride: Set<String> = emptySet(),
     /** Whether to bind the conversation's folders (`CliHistory` at `/.antihistory`, `CliSkills` at `/.rkskills`); off for ephemeral catalog probes. */
     val mountConversationFolders: Boolean = true,
-    /** Explicit isolated `/workspace` directory for ephemeral probes so shared pure-chat workspace is never touched. */
+    /** Optional caller-owned isolated `/workspace`; otherwise a pure-chat process gets a private temporary directory. */
     val explicitWorkspaceDir: java.io.File? = null,
     /** Shell run in the guest before a managed `agy` starts (the board agent's agy process copies shared login/settings there); null = none. */
     val setupScript: String? = null,
@@ -80,7 +96,7 @@ data class CliLaunch(
     val agyRevisionProof: String? = null,
 )
 
-/** Another conversation's CLI is running a turn; only one agent process is kept (memory). */
+/** The requested channel is already in use or cannot be safely replaced. */
 class CliBusyException(val conversationId: Uuid) : IllegalStateException("Another CLI conversation is running")
 
 /** The agent's executable is missing in the workspace (exit 127). */
@@ -98,8 +114,8 @@ class CliRemoteWorkspaceUnsupportedException(message: String) : IllegalStateExce
 
 /** How the user answered a CLI permission card. */
 sealed interface CliApprovalDecision {
-    data class Approve(val always: Boolean = false) : CliApprovalDecision
-    data class Deny(val reason: String = "") : CliApprovalDecision
+    data object Approve : CliApprovalDecision
+    data class Deny(val reason: String = "", val byUser: Boolean = false) : CliApprovalDecision
 }
 
 /** The live agent process as the UI sees it. */
@@ -112,10 +128,8 @@ data class CliProcessState(
 )
 
 /**
- * Owns the workspace CLI agent processes: at most one at a time ([withAgent] reuses it for the
- * same conversation and settings, retires an idle one for another conversation, refuses while
- * another conversation's turn runs). Processes are gate handles of class
- * [WorkspaceHandleClass.CLI_SESSION]: structural workspace changes close them; tool toggles do not.
+ * Owns active conversations and retains one idle process for reuse. Structural workspace
+ * changes close the matching [WorkspaceHandleClass.CLI_SESSION] handles.
  * Idle processes go after [IDLE_TIMEOUT_MS] or when the system trims memory; the next turn
  * resumes the saved ACP session.
  */
@@ -162,9 +176,16 @@ class AcpSessionManager internal constructor(
         private val scope: CoroutineScope,
     ) {
         internal var profileMount = launch.agyProfileMountSource
+        internal var emptyWorkspace: File? = null
         internal var revisionPrefix: AgyRevisionStore.Replay? = null
+        @Volatile internal var verifiedRevisionChannel: AcpSession.Channel? = null
+            private set
         internal var token: WorkspaceHandleToken? = null
         internal var catalogObserver: Job? = null
+        internal var retireJob: Job? = null
+        internal var retireGeneration = 0L
+        internal var claimSession: ((String) -> Unit)? = null
+        internal val writes = mutableSetOf<WorkspaceRuntimeGate.WriteLease>()
         private var runtimeMirror: Job? = null
         private val _runtime = MutableStateFlow(AcpRuntimeInfo())
 
@@ -175,7 +196,28 @@ class AcpSessionManager internal constructor(
         @Volatile var mainChannel: AcpSession.Channel? = null
             private set
 
+        internal fun agyMcpServers(): JsonArray {
+            val endpoint = bridge ?: return JsonArray(emptyList())
+            if (endpoint.exposedToolNames().isEmpty()) return JsonArray(emptyList())
+            check(session.agent.mcpHttp) { "Antigravity 无法连接本轮工具，本轮未发送。" }
+            return JsonArray(listOf(endpoint.toAcpMcpServerJson()))
+        }
+
+        internal fun requireAgyTarget(channel: AcpSession.Channel) {
+            val endpoint = bridge?.takeIf { it.exposedToolNames().isNotEmpty() }
+            if (!channel.isOpen || session.channel(channel.sessionId) !== channel) {
+                throw AcpClosedException("Antigravity 原会话已关闭，本轮未发送。")
+            }
+            check(channel.cwd == launch.cwd && channel.mcpEndpoint == endpoint?.mcpEndpointUrl &&
+                channel.mcpName == endpoint?.let { AcpLocalBridge.SERVER_NAME } &&
+                (launch.agyRevisionSession == null || launch.agyRevisionSession == channel.sessionId)
+            ) { "Antigravity 会话配置已变化，本轮未发送。" }
+        }
+
         @Synchronized fun useMainChannel(channel: AcpSession.Channel) {
+            if (launch.agyRevisionLinux != null) requireAgyTarget(channel)
+            claimSession?.invoke(channel.sessionId)
+            if (revisionPrefix != null) verifiedRevisionChannel = channel
             mainChannel = channel
             runtimeMirror?.cancel()
             runtimeMirror = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -219,32 +261,208 @@ class AcpSessionManager internal constructor(
         @Volatile internal var lastUsedMonoMs = initialMonoMs
     }
 
-    private class PendingStart(
+    private data class Directory(val path: String, val key: Any?) {
+        fun same(other: Directory) = path == other.path || key != null && key == other.key
+    }
+
+    private data class NativeSession(val directory: Directory?, val sid: String) {
+        fun same(other: NativeSession): Boolean = sid == other.sid &&
+            (directory == null || other.directory == null || directory.same(other.directory))
+    }
+
+    private class Turn(val chat: Uuid, val sessions: MutableSet<NativeSession>) :
+        AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<Turn>
+        var admitted = false
+        var cancelled = false
+        var childPrefix: NativeSession? = null
+        fun conflicts(other: Turn) = chat == other.chat || sessions.any { key -> other.sessions.any(key::same) }
+    }
+
+    private enum class Purpose { CHAT, CANDIDATE, PROBE }
+
+    /** The reservation survives detachment until the gate actually observes process exit. */
+    private class Connection(
         val launch: CliLaunch,
-        @Volatile var cancelled: Boolean = false,
-        @Volatile var startJob: Job? = null,
+        val purpose: Purpose,
+        val directory: Directory?,
+        val revision: Directory?,
+        val sharedProfile: Directory?,
+        var turn: Turn?,
     ) {
-        fun cancelStart() {
-            cancelled = true
-            startJob?.cancel(CancellationException("CLI session closed while starting"))
-        }
+        val chat = launch.conversationId
+        val sessions = mutableSetOf<NativeSession>()
+        var live: Live? = null
+        var registered = false
+        var finishing = false
+        var retiring = false
+        var failed = false
+        var cancelled = false
+        var startJob: Job? = null
     }
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Start commit and explicit close are serialized. No operation waits for a process under either lock.
     private val mutex = Mutex()
-    private val timerLock = Any()
-    @Volatile
-    private var live: Live? = null
-    private val finishing = java.util.concurrent.ConcurrentHashMap<AcpSession, Live>()
-    private var starting: PendingStart? = null
-    private var retireJob: Job? = null
-    private var retireGeneration: Long = 0L
-    private var appInBackground: Boolean = false
-    private val pendingApprovals = java.util.concurrent.ConcurrentHashMap<Triple<Uuid, Uuid, String>, CompletableDeferred<CliApprovalDecision>>()
+    private val connections = linkedSetOf<Connection>()
+    private val waitingConnections = linkedSetOf<Connection>()
+    private val turns = linkedSetOf<Turn>()
+    private val changes = MutableStateFlow(0L)
+    private var limit = 1
+    private var appInBackground = false
+    private val pendingApprovals = ConcurrentHashMap<Triple<Uuid, Uuid, String>, CompletableDeferred<CliApprovalDecision>>()
 
+    private val processes = MutableStateFlow<Map<Uuid, CliProcessState>>(emptyMap())
     private val _state = MutableStateFlow<CliProcessState?>(null)
     val state: StateFlow<CliProcessState?> = _state.asStateFlow()
+
+    fun processFor(chat: Uuid): Flow<CliProcessState?> = processes.map { it[chat] }.distinctUntilChanged()
+    fun processState(chat: Uuid): CliProcessState? = processes.value[chat]
+
+    internal fun observeLimit(limits: Flow<Int>) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            limits.distinctUntilChanged().collect {
+                synchronized(connections) { limit = it }
+                changes.update { version -> version + 1 }
+            }
+        }
+    }
+
+    private fun currentLocked(chat: Uuid): Live? = connections.firstOrNull {
+        it.chat == chat && it.purpose == Purpose.CHAT && it.registered && !it.finishing && !it.retiring
+    }?.live
+
+    private fun registered(live: Live) = synchronized(connections) {
+        connections.any { it.live === live && it.registered && !it.finishing && !it.retiring }
+    }
+
+    private fun directory(file: File): Directory {
+        val canonical = file.canonicalFile
+        val key = try {
+            Files.readAttributes(canonical.toPath(), BasicFileAttributes::class.java).fileKey()
+        } catch (_: IOException) {
+            null
+        }
+        return Directory(canonical.path, key)
+    }
+
+    private suspend fun storage(host: String?) = host?.let { workspaceRepository.localLinuxDir(it) }
+        ?.let { withContext(Dispatchers.IO) { directory(AgyProfileStore.cliDataDir(it)) } }
+
+    private suspend fun waitForChange(version: Long) {
+        val slot = currentCoroutineContext()[WorkCoordinator.Slot]
+        if (slot == null) changes.first { it != version }
+        else slot.awaitDecision("connection") { changes.first { it != version } }
+    }
+
+    /** Retain the source and any adopted SID across both candidates, commit, and the business prompt. */
+    internal suspend fun <T> withAgyTurn(
+        conversationId: Uuid,
+        cli: ConversationCliSession,
+        block: suspend () -> T,
+    ): T {
+        val inherited = currentCoroutineContext()[Turn]
+        if (inherited?.chat == conversationId) {
+            synchronized(connections) {
+                if (inherited !in turns || inherited.cancelled) throw CancellationException("CLI turn ended")
+            }
+            return block()
+        }
+        val turn = Turn(conversationId, mutableSetOf())
+        cli.acpSessionId?.let { sid ->
+            // The child already owns a private, sealed copy. Its pre-fork SID is the parent's text only.
+            val source = if (cli.agyForkFromSid == sid && cli.agyRevision != null && cli.agyRevisionProof != null) {
+                val copy = withContext(Dispatchers.IO) {
+                    val linux = AgyRevisionStore(appContext.noBackupFilesDir).linux(conversationId, cli)
+                    directory(AgyProfileStore.cliDataDir(linux))
+                }
+                NativeSession(copy, sid).also { turn.childPrefix = it }
+            } else NativeSession(storage(cli.hostKey), sid)
+            turn.sessions.add(source)
+        }
+        try {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val version = changes.value
+                var victim: Live? = null
+                synchronized(connections) {
+                    turns.add(turn)
+                    if (turn.cancelled) throw CancellationException("CLI conversation closed")
+                    if (turns.takeWhile { it !== turn }.none(turn::conflicts)) {
+                        val conflict = connections.firstOrNull { entry ->
+                            val sameChat = entry.chat == conversationId
+                            val sameSession = turn.sessions.any { key -> entry.sessions.any(key::same) }
+                            if (!sameChat && !sameSession) return@firstOrNull false
+                            if (sameChat && entry.live?.mainChannel?.runningCommands == true && !entry.retiring) {
+                                // The receipt may be waiting for this chat's Job. Queue before assigning that Job.
+                                if (sameSession || turn.sessions.isEmpty()) throw CliBusyException(conversationId)
+                                return@firstOrNull entry.live?.busy == true
+                            }
+                            !sameChat || entry.retiring || !entry.registered || entry.live?.busy == true
+                        }
+                        if (conflict == null) {
+                            // A late command on an older selected version retains its own channel and mounts.
+                            connections.firstOrNull { it.chat == conversationId && !it.finishing &&
+                                it.live?.mainChannel?.runningCommands == true
+                            }?.let {
+                                it.finishing = true
+                                publishStateLocked()
+                            }
+                            turn.admitted = true
+                        } else {
+                            check(!conflict.failed) { "Antigravity 上一进程尚未退出，本轮未发送。" }
+                            victim = conflict.live?.takeIf { !conflict.retiring && idleLocked(it) }
+                            victim?.let { detachLocked(it) }
+                        }
+                    }
+                }
+                if (turn.admitted) break
+                val retire = victim
+                if (retire != null) retireHandle(retire) else waitForChange(version)
+            }
+            return withContext(turn) { block() }
+        } finally {
+            val victim = synchronized(connections) {
+                turns.remove(turn)
+                connections.filter { it.turn === turn }.forEach { it.turn = null }
+                currentLocked(conversationId)?.takeIf { idleLocked(it) }?.let { armTimerLocked(it) }
+                excessIdleLocked()
+            }
+            changes.update { it + 1 }
+            if (victim != null) retireHandle(victim)
+        }
+    }
+
+    /** Called synchronously before a new channel becomes visible or a fork can be adopted. */
+    internal fun claimAgySession(live: Live, sid: String) {
+        synchronized(connections) {
+            val connection = connections.firstOrNull { it.live === live && it.registered && !it.retiring }
+                ?: throw AcpClosedException("Antigravity 连接已关闭。")
+            val key = connection.turn?.childPrefix?.takeIf { it.sid == sid } ?: NativeSession(connection.directory, sid)
+            if (connections.any { it !== connection && it.sessions.any(key::same) } ||
+                turns.any { it !== connection.turn && it.admitted && it.sessions.any(key::same) }
+            ) {
+                connection.cancelled = true
+                throw CliBusyException(connection.chat)
+            }
+            connection.sessions.add(key)
+            connection.turn?.sessions?.add(key)
+        }
+    }
+
+    internal fun trackNativeWrite(acp: AcpSession, lease: WorkspaceRuntimeGate.WriteLease) {
+        synchronized(connections) {
+            val live = connections.firstOrNull { it.live?.session === acp && it.registered && !it.retiring }?.live
+            if (live != null && live.busy && !acp.isClosed) {
+                live.writes.removeAll { it.isClosed }
+                live.writes.add(lease)
+                return
+            }
+        }
+        lease.close()
+        throw AcpClosedException("Antigravity 连接已关闭。")
+    }
 
     init {
         // No legacy session closer: structural changes reach the process as a gate victim (its handle),
@@ -267,19 +485,11 @@ class AcpSessionManager internal constructor(
 
     fun onAppBackgroundChanged(inBackground: Boolean) {
         background.value = inBackground
-        synchronized(timerLock) {
+        synchronized(connections) {
             appInBackground = inBackground
-            val existing = live
-            if (existing == null || existing.busy) {
-                cancelRetireLocked()
-                return
-            }
-            if (inBackground) {
-                scheduleRetireLocked(existing, backgroundIdleTimeoutMs, backgroundIdleTimeoutMs)
-            } else {
-                val elapsed = (nowMonoMs() - existing.lastUsedMonoMs).coerceAtLeast(0L)
-                val remaining = (idleTimeoutMs - elapsed).coerceAtLeast(0L)
-                scheduleRetireLocked(existing, remaining, idleTimeoutMs)
+            for (entry in connections) {
+                val live = entry.live ?: continue
+                if (entry.registered && !entry.retiring && idleLocked(live)) armTimerLocked(live)
             }
         }
     }
@@ -288,45 +498,113 @@ class AcpSessionManager internal constructor(
         @Suppress("DEPRECATION")
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
-                scope.launch { retireIdleImmediate() }
-            }
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
-                synchronized(timerLock) {
-                    // Ignore late UI_HIDDEN after returning to foreground; ProcessLifecycleOwner
-                    // ON_START/ON_STOP is authoritative for foreground/background mode transitions.
-                    if (!appInBackground) return
-                    val existing = live
-                    if (existing != null && !existing.busy && retireJob?.isActive != true) {
-                        scheduleRetireLocked(existing, backgroundIdleTimeoutMs, backgroundIdleTimeoutMs)
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> scope.launch { retireIdleImmediate() }
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> synchronized(connections) {
+                if (appInBackground) for (entry in connections) {
+                    val live = entry.live ?: continue
+                    if (entry.registered && !entry.retiring && idleLocked(live) && live.retireJob?.isActive != true) {
+                        armTimerLocked(live)
                     }
                 }
             }
         }
     }
 
-    private fun cancelRetireLocked() {
-        retireGeneration++
-        retireJob?.cancel()
-        retireJob = null
+    private fun cancelTimerLocked(live: Live) {
+        live.retireGeneration++
+        live.retireJob?.cancel()
+        live.retireJob = null
     }
 
-    private fun scheduleRetireLocked(target: Live, delayMs: Long, minIdleMs: Long) {
-        retireGeneration++
-        val gen = retireGeneration
-        retireJob?.cancel()
-        retireJob = scope.launch {
-            if (delayMs > 0L) delay(delayMs)
-            retireIdleForGeneration(target, gen, minIdleMs)
+    private fun armTimerLocked(live: Live) {
+        cancelTimerLocked(live)
+        val generation = live.retireGeneration
+        val timeout = if (appInBackground) backgroundIdleTimeoutMs else idleTimeoutMs
+        val elapsed = if (appInBackground) 0L else (nowMonoMs() - live.lastUsedMonoMs).coerceAtLeast(0L)
+        live.retireJob = scope.launch {
+            delay((timeout - elapsed).coerceAtLeast(0L))
+            val victim = synchronized(connections) {
+                if (currentLocked(live.launch.conversationId) === live && generation == live.retireGeneration &&
+                    idleLocked(live) && nowMonoMs() - live.lastUsedMonoMs >= timeout
+                ) detachLocked(live) else null
+            }
+            if (victim != null) retireHandle(victim)
         }
     }
 
-    /**
-     * Runs [block] with the conversation's agent process, started and initialized if needed,
-     * inside a gate GENERATION operation so workspace changes wait for (or cancel) the turn.
-     */
     suspend fun <T> withAgent(launch: CliLaunch, block: suspend (Live) -> T): T =
-        withAgent(launch, null, block)
+        withAgent(launch, null, Purpose.CHAT, block)
+
+    /** The fork's new identity can still be in its WAL when the RPC returns. Close before adoption. */
+    internal suspend fun <T> withAgyCandidate(launch: CliLaunch, block: suspend (Live) -> T): T {
+        check(launch.agent.id == CliAgent.AGY && launch.agyRevisionLinux != null)
+        return withAgent(launch, null, Purpose.CANDIDATE, block)
+    }
+
+    internal fun currentAgyChannel(live: Live, id: String, meta: JsonObject?): AcpSession.Channel? {
+        val current = live.mainChannel?.takeIf { it.isOpen } ?: return null
+        if (!registered(live) || !active(live) || current.sessionId != id ||
+            current.systemAppend != meta?.obj("antigravity")?.obj("systemPrompt")?.str("append")
+        ) throw AcpClosedException("Antigravity 会话配置已变化，本轮未发送。")
+        live.requireAgyTarget(current)
+        return current
+    }
+
+    internal suspend fun reopenAgy(live: Live, id: String, meta: JsonObject?): ReopenResult {
+        val launch = live.launch
+        check(launch.agent.id == CliAgent.AGY && launch.agyRevisionLinux == null)
+        if (runningCommands(launch.conversationId, id)) {
+            return ReopenResult.Unavailable(Step.BUSY, Step.NOT_ATTEMPTED, CliBusyException(launch.conversationId))
+        }
+        if (!registered(live) || !active(live)) throw AcpClosedException("Antigravity 连接已关闭。")
+        suspend fun storage() = withContext(Dispatchers.IO) {
+            try {
+                workspaceRepository.localLinuxDir(launch.workspaceId)?.let { AgyProfileStore.sessionStorage(it, id) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+        }
+        claimAgySession(live, id)
+        val before = storage()
+        val result = try {
+            live.session.reopenAgy(id, launch.cwd, live.agyMcpServers(), meta)
+        } catch (cancel: CancellationException) {
+            // The agent may still finish a cancelled load. A later turn must not inherit that session.
+            withContext(NonCancellable) {
+                retireHandle(live)
+            }
+            throw cancel
+        }
+        if (result is ReopenResult.Opened) {
+            if (!registered(live) || !active(live)) {
+                throw AcpClosedException("Antigravity 原会话已关闭，本轮未发送。")
+            }
+            live.requireAgyTarget(result.opened.channel)
+            return result
+        }
+        if (result !is ReopenResult.Unavailable || live.session.channel(id) != null) return result
+        val missing = result.resume in setOf(Step.MISSING, Step.UNREADABLE, Step.CORRUPT) &&
+            result.load in setOf(Step.MISSING, Step.UNREADABLE, Step.CORRUPT, Step.EMPTY_REPLAY)
+        // A load of an unknown id can leave a blank session open in this process. Never reuse it.
+        val canVerify = missing && registered(live) && active(live)
+        retireHandle(live)
+        if (!canVerify || before == null || !live.process.awaitClosed(CLOSE_AWAIT_MS) ||
+            before != storage() || runningCommands(launch.conversationId, id)
+        ) return result
+        val lost = withContext(Dispatchers.IO) {
+            try {
+                before.lost(id)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        return result.copy(storageLost = lost && before == storage())
+    }
 
     internal suspend fun prepareFreehand(
         process: Live,
@@ -336,6 +614,7 @@ class AcpSessionManager internal constructor(
         current: suspend () -> Boolean,
         previousProfileHash: String? = null,
         legacyProfileHashes: Collection<String> = emptyList(),
+        adopted: ConversationCliSession? = null,
     ): FreehandPrompt? {
         val bridge = checkNotNull(process.bridge)
         val id = channel.sessionId
@@ -345,11 +624,20 @@ class AcpSessionManager internal constructor(
         val hash = checkNotNull(launch.agyProfileHash)
         // SessionStart may arrive either before session/new returns or during the first prompt.
         val earlyStart = bridge.guardStarted(id)
+        // A freshly adopted fork may not emit SessionStart on load. Its sealed local prefix only
+        // admits the prompt; FreehandPrompt still requires this turn's PreInvocation to execute.
+        val acceptedFork = adopted != null && adopted.isFreehandAgy &&
+            adopted.agyRestoreStamp == null && adopted.agyForkFromSid == null &&
+            adopted.acpSessionId == id && adopted.localBinding == binding && adopted.hostKey == launch.workspaceId &&
+            adopted.agentProfileHash == hash && launch.agyRevisionSession == id && process.verifiedRevisionChannel === channel &&
+            adopted.agyRevision != null && adopted.agyRevision == launch.agyRevisionLinux?.parentFile?.name &&
+            launch.agyRevisionLinux?.parentFile?.parentFile?.name == launch.conversationId.toString() &&
+            adopted.agyRevisionProof != null && adopted.agyRevisionProof == launch.agyRevisionProof
         suspend fun ready(): Boolean = withContext(Dispatchers.IO) {
-            process.mainChannel === channel && channel.isOpen && process.process.isAlive &&
+            registered(process) && process.mainChannel === channel && channel.isOpen && process.process.isAlive &&
                 process.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true &&
                 store.freehandHookCurrent(profile, bridge) &&
-                (!restored || earlyStart || store.hasOrMigrateFreehandOrigin(
+                (!restored || earlyStart || acceptedFork || store.hasOrMigrateFreehandOrigin(
                     launch.conversationId, id, binding, hash, previousProfileHash, legacyProfileHashes,
                 ))
         }
@@ -358,10 +646,13 @@ class AcpSessionManager internal constructor(
         return bridge.prepareFreehand(
             sessionId = id,
             restored = restored,
+            needsOrigin = !restored || acceptedFork || earlyStart,
             current = { ready() && current() },
             persistOrigin = {
                 withContext(Dispatchers.IO) {
-                    store.rememberFreehandOrigin(launch.conversationId, id, binding, hash)
+                    if (!store.hasFreehandOrigin(launch.conversationId, id, binding, hash)) {
+                        store.rememberFreehandOrigin(launch.conversationId, id, binding, hash)
+                    }
                 }
             },
         )
@@ -373,10 +664,10 @@ class AcpSessionManager internal constructor(
         sessionId: String,
         block: suspend (AcpSession.Channel) -> T,
     ): T {
-        val current = live?.takeIf { it.launch.conversationId == conversationId }
+        val current = synchronized(connections) { currentLocked(conversationId) }
         val channel = current?.mainChannel?.takeIf { it.sessionId == sessionId }
             ?: throw AcpClosedException("CLI session is no longer active")
-        return withAgent(current.launch, channel) { process ->
+        return withAgent(current.launch, channel, Purpose.CHAT) { process ->
             if (process.mainChannel !== channel || !channel.isOpen) throw AcpClosedException("CLI session closed")
             block(channel)
         }
@@ -385,124 +676,211 @@ class AcpSessionManager internal constructor(
     private suspend fun <T> withAgent(
         launch: CliLaunch,
         requiredChannel: AcpSession.Channel?,
+        purpose: Purpose,
         block: suspend (Live) -> T,
     ): T {
-        val callerJob = currentCoroutineContext()[Job]
-        var acquired: Live? = null
+        val chat = launch.conversationId
+        val parent = currentCoroutineContext()[Turn]?.takeIf { it.chat == chat }
+        val agy = launch.agent.id == CliAgent.AGY && purpose != Purpose.PROBE
+        if (agy && parent == null && requiredChannel == null) {
+            val cli = ConversationCliSession(
+                agentId = launch.agent.id, hostKey = launch.workspaceId,
+                acpSessionId = launch.agyRevisionSession ?: liveChannel(chat)?.sessionId,
+            )
+            return withAgyTurn(chat, cli) { withAgent(launch, null, purpose, block) }
+        }
+        val source = if (agy) storage(launch.workspaceId) else null
+        val revision = launch.agyRevisionLinux?.let { withContext(Dispatchers.IO) { directory(it) } }
+        val sharedProfile = launch.agyProfileMountSource?.takeUnless { launch.freehandMountIsolation }?.let { profile ->
+            withContext(Dispatchers.IO) {
+                val owned = launch.agyProfileHash != null && profile.name == "v-${launch.agyProfileHash}" &&
+                    profile.parentFile?.canonicalFile == profileStore?.profileDir(chat.toString())?.canonicalFile
+                if (owned) null else directory(profile)
+            }
+        }
+        val request = Connection(launch, purpose, source, revision, sharedProfile, parent)
+        if (agy) launch.agyRevisionSession?.let { sid ->
+            request.sessions.add(parent?.childPrefix?.takeIf { it.sid == sid } ?: NativeSession(source, sid))
+        }
+        val entry = try {
+            reserveConnection(request, requiredChannel)
+        } finally {
+            if (synchronized(connections) { waitingConnections.remove(request) }) changes.update { it + 1 }
+        }
         try {
-            var pending: PendingStart? = null
-            var victimToRetire: Live? = null
-            val reused = mutex.withLock {
-                val existing = live
-                if (requiredChannel != null && (existing?.mainChannel !== requiredChannel || !requiredChannel.isOpen)) {
-                    throw AcpClosedException("CLI session changed")
-                }
-                if (existing != null && reusable(existing, launch) && (requiredChannel != null || existing.mainChannel?.runningCommands != true)) {
-                    existing.busy = true
-                    acquired = existing
-                    synchronized(timerLock) { cancelRetireLocked() }
-                    publishStateLocked()
-                    return@withLock existing
-                }
-                if (existing?.busy == true) throw CliBusyException(existing.launch.conversationId)
-                if (requiredChannel != null) throw AcpClosedException("CLI session expired")
-                if (existing != null) victimToRetire = detachOrFinishLocked(existing)
-                starting?.let { active ->
-                    if (active.launch.conversationId != launch.conversationId) {
-                        throw CliBusyException(active.launch.conversationId)
-                    }
-                    active.cancelStart()
-                }
-                pending = PendingStart(launch).also { starting = it }
-                null
-            }
-            val current = reused ?: run {
-                val activePending = pending!!
-                val started = try {
-                    if (victimToRetire != null) {
-                        withContext(NonCancellable) { retireHandle(victimToRetire) }
-                    }
-                    currentCoroutineContext().ensureActive()
-                    coroutineScope {
-                        val job = async { start(launch) }
-                        activePending.startJob = job
-                        if (activePending.cancelled) {
-                            job.cancel(CancellationException("CLI session closed while starting"))
-                        }
-                        job.await()
-                    }
-                } catch (error: Throwable) {
-                    withContext(NonCancellable) {
-                        mutex.withLock {
-                            if (starting === activePending) starting = null
-                        }
-                    }
-                    throw error
-                }
-                val registered = withContext(NonCancellable) {
-                    val accepted = mutex.withLock {
-                        if (starting === activePending) starting = null
-                        if (activePending.cancelled || live != null || callerJob?.isActive == false) {
-                            false
-                        } else {
-                            started.busy = true
-                            live = started
-                            acquired = started
-                            synchronized(timerLock) { cancelRetireLocked() }
-                            publishStateLocked()
-                            true
-                        }
-                    }
-                    if (!accepted) {
-                        retireHandle(started)
-                    }
-                    accepted
-                }
-                if (!registered) {
-                    currentCoroutineContext().ensureActive()
-                    throw CancellationException("CLI session closed while starting")
-                }
-                started
-            }
+            val live = if (entry === request) startReserved(entry) else checkNotNull(entry.live)
             currentCoroutineContext().ensureActive()
-            val gateId = workspaceRepository.cliHostGateId(launch.workspaceId)
             return workspaceRepository.runtimeGate.withOperation(
-                workspaceId = gateId,
+                workspaceId = workspaceRepository.cliHostGateId(launch.workspaceId),
                 kind = WorkspaceOperationKind.GENERATION,
                 handleClass = WorkspaceHandleClass.CLI_SESSION,
             ) {
-                if (launch.usesSharedWorkspace) {
-                    block(current)
-                } else {
-                    block(current)
-                }
+                if (!registered(live) || !active(live)) throw AcpClosedException("CLI session closed")
+                block(live)
             }
         } finally {
-            val finished = acquired
-            if (finished != null) {
-                withContext(NonCancellable) {
-                    mutex.withLock {
-                        // Update lastUsedMonoMs BEFORE clearing busy so concurrent retire checks never see stale idle time.
-                        finished.lastUsedMonoMs = nowMonoMs()
-                        finished.busy = false
-                        publishStateLocked()
-                        synchronized(timerLock) {
-                            if (live === finished) {
-                                val timeoutMs = if (appInBackground) backgroundIdleTimeoutMs else idleTimeoutMs
-                                scheduleRetireLocked(finished, timeoutMs, timeoutMs)
+            withContext(NonCancellable) {
+                val released = mutableListOf<WorkspaceRuntimeGate.WriteLease>()
+                val victim = synchronized(connections) {
+                    val live = entry.live
+                    when {
+                        live == null -> {
+                            if (!entry.failed) connections.remove(entry)
+                            null
+                        }
+                        entry !in connections -> {
+                            // An explicit close can beat the turn's final write verification.
+                            released.addAll(live.writes)
+                            live.writes.clear()
+                            null
+                        }
+                        else -> {
+                            live.lastUsedMonoMs = nowMonoMs()
+                            live.busy = false
+                            live.writes.removeAll { it.isClosed }
+                            when {
+                                entry.retiring -> live.takeIf { purpose == Purpose.CANDIDATE }
+                                !entry.registered || entry.cancelled || purpose != Purpose.CHAT || !active(live) ||
+                                    live.writes.isNotEmpty() && live.mainChannel?.runningCommands != true -> detachLocked(live)
+                                else -> {
+                                    if (idleLocked(live)) armTimerLocked(live)
+                                    publishStateLocked()
+                                    excessIdleLocked()
+                                }
                             }
                         }
+                    }
+                }
+                released.forEach { it.close() }
+                if (victim != null) retireHandle(victim)
+                changes.update { it + 1 }
+                if (purpose == Purpose.CANDIDATE) {
+                    check(synchronized(connections) { entry !in connections }) {
+                        "Antigravity 尚未保存新会话，本轮未发送。"
                     }
                 }
             }
         }
     }
 
-    /**
-     * Starts a separate process for [launch] that never becomes a conversation's live one (the board process). It is not
-     * counted against the one-process limit; its owner runs work in it with [withSideOperation] and closes it with [retireSide].
-     * Workspace changes close it as they close any CLI process.
-     */
+    private fun blockerLocked(request: Connection): Connection? = connections.firstOrNull { entry ->
+        entry.chat == request.chat && !entry.finishing ||
+            request.revision != null && entry.revision?.same(request.revision) == true ||
+            request.sharedProfile != null && entry.sharedProfile?.same(request.sharedProfile) == true ||
+            request.sessions.any { key -> entry.sessions.any(key::same) }
+    }
+
+    private suspend fun reserveConnection(request: Connection, required: AcpSession.Channel?): Connection {
+        val chat = request.chat
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val version = changes.value
+            var victim: Live? = null
+            val granted = mutex.withLock {
+                synchronized(connections) {
+                    if (request.cancelled || request.turn?.let { it.cancelled || it !in turns } == true) {
+                        throw CancellationException("CLI session closed before startup")
+                    }
+                    val current = currentLocked(chat)
+                    if (required != null && (current?.mainChannel !== required || !required.isOpen)) {
+                        throw AcpClosedException("CLI session changed")
+                    }
+                    if (turns.any { it.admitted && it.chat == chat && it !== request.turn } ||
+                        current?.busy == true || current?.mainChannel?.runningCommands == true
+                    ) throw CliBusyException(chat)
+                    if (request.purpose == Purpose.CHAT && current != null && reusable(current, request.launch)) {
+                        val entry = connections.first { it.live === current }
+                        entry.turn = request.turn
+                        current.busy = true
+                        cancelTimerLocked(current)
+                        publishStateLocked()
+                        return@synchronized entry
+                    }
+                    if (required != null) throw AcpClosedException("CLI session expired")
+                    if (turns.any { owner ->
+                            owner.admitted && owner !== request.turn &&
+                                request.sessions.any { key -> owner.sessions.any(key::same) }
+                        }
+                    ) throw CliBusyException(chat)
+                    waitingConnections.add(request)
+                    val conflict = blockerLocked(request)
+                    when {
+                        conflict != null -> {
+                            check(!conflict.failed) { "CLI 上一进程尚未退出，本轮未发送。" }
+                            if (conflict.chat == chat && (conflict.finishing || conflict.live?.busy == true)) {
+                                throw CliBusyException(chat)
+                            }
+                            val old = conflict.live
+                            if (old != null && conflict.registered && !conflict.retiring &&
+                                (conflict.chat == chat || idleLocked(old))
+                            ) victim = detachLocked(old)
+                        }
+                        connections.size < limit + 1 -> {
+                            val earlier = waitingConnections.takeWhile { it !== request }.any {
+                                !it.cancelled && it.turn?.cancelled != true && blockerLocked(it) == null
+                            }
+                            if (!earlier) {
+                                connections.add(request)
+                                request.turn?.sessions?.addAll(request.sessions)
+                                return@synchronized request
+                            }
+                        }
+                        request.purpose == Purpose.PROBE -> throw CliBusyException(chat)
+                        else -> {
+                            val idle = connections.firstOrNull { it.registered && !it.retiring && it.live?.let(::idleLocked) == true }
+                            victim = idle?.live?.let { detachLocked(it) }
+                        }
+                    }
+                    null
+                }
+            }
+            if (granted != null) return granted
+            val retire = victim
+            if (retire != null) retireHandle(retire) else waitForChange(version)
+        }
+    }
+
+    private suspend fun startReserved(entry: Connection): Live = coroutineScope {
+        val job = currentCoroutineContext().job
+        synchronized(connections) {
+            if (entry.cancelled || entry.turn?.cancelled == true) throw CancellationException("CLI session closed while starting")
+            entry.startJob = job
+        }
+        try {
+            val started = start(entry.launch, entry)
+            mutex.withLock {
+                synchronized(connections) {
+                    job.ensureActive()
+                    if (entry.cancelled || entry.turn?.cancelled == true || entry !in connections || entry.retiring || !active(started)) {
+                        throw CancellationException("CLI session closed while starting")
+                    }
+                    entry.registered = true
+                    started.busy = true
+                    if (entry.launch.agent.id == CliAgent.AGY && entry.purpose != Purpose.PROBE) {
+                        started.claimSession = { claimAgySession(started, it) }
+                    }
+                    publishStateLocked()
+                }
+            }
+            started.session.closed.invokeOnCompletion {
+                scope.launch {
+                    val victim = synchronized(connections) {
+                        if (entry in connections && !entry.retiring && !started.busy) detachLocked(started) else null
+                    }
+                    if (victim != null) retireHandle(victim)
+                }
+            }
+            started
+        } catch (failure: Throwable) {
+            val orphan = synchronized(connections) { entry.live?.takeIf { !entry.retiring && entry in connections } }
+            if (orphan != null) retireHandle(orphan)
+            throw failure
+        } finally {
+            synchronized(connections) { entry.startJob = null }
+        }
+    }
+
+    /** Board and provider processes have their own queues and lifecycle. */
     suspend fun startSide(launch: CliLaunch): Live = start(launch)
 
     /** Runs [block] on [side] as a generation, so workspace changes wait for it (or cancel it) as they do for a chat turn. */
@@ -531,7 +909,6 @@ class AcpSessionManager internal constructor(
     suspend fun probeCatalog(workspaceId: String, agent: CliAgent): AcpRuntimeInfo {
         catalogStore?.ensureLoaded()
         val probeId = Uuid.random()
-        val probeDir = java.io.File(appContext.cacheDir, "cli-probe-$probeId")
         val probeLaunch = CliLaunch(
             conversationId = probeId,
             agent = agent,
@@ -545,128 +922,59 @@ class AcpSessionManager internal constructor(
             usesSharedWorkspace = true,
             exposedTargetsOverride = emptySet(),
             mountConversationFolders = false,
-            explicitWorkspaceDir = probeDir,
         )
-        var victimToRetire: Live? = null
-        var pending: PendingStart? = null
-        val reusedRuntime: AcpRuntimeInfo? = mutex.withLock {
-            val existing = live
-            if (existing != null) {
-                if (existing.busy) throw CliBusyException(existing.launch.conversationId)
-                val freshToken = existing.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true
-                if (!existing.session.isClosed && existing.process.isAlive && freshToken) {
-                    if (existing.launch.agent == agent && existing.launch.workspaceId == workspaceId &&
-                        existing.runtime.value.hasCatalogChoices
-                    ) return@withLock existing.runtime.value
-                    if (existing.launch.agent.id == CliAgent.AGY && existing.mainChannel?.isOpen == true) {
-                        // A catalogue lookup must not replace an idle conversation. Do not refresh the cache timestamp here.
-                        val cached = catalogStore?.resolve(agent.id, workspaceId)
-                            ?.takeIf { it.hostKey == workspaceId && it.hasChoices }
-                            ?: throw CliBusyException(existing.launch.conversationId)
-                        return AcpRuntimeInfo(
-                            configOptions = cached.configOptions,
-                            models = cached.models,
-                            currentModelId = cached.defaultModelId,
-                            modes = cached.modes,
-                            currentModeId = cached.defaultModeId,
-                        )
-                    }
-                }
-            }
-            starting?.let { active -> throw CliBusyException(active.launch.conversationId) }
-            if (existing != null) {
-                victimToRetire = detachOrFinishLocked(existing)
-            }
-            pending = PendingStart(probeLaunch).also { starting = it }
-            null
+        val existing = synchronized(connections) {
+            connections.firstOrNull { !it.retiring && (!it.registered || it.live?.busy == true) }
+                ?.let { throw CliBusyException(it.chat) }
+            connections.filter { it.purpose == Purpose.CHAT && it.registered && !it.finishing && !it.retiring }
+                .mapNotNull { it.live }.filter(::active)
         }
-        if (reusedRuntime != null) {
-            catalogStore?.record(agent.id, workspaceId, reusedRuntime)
-            return reusedRuntime
+        existing.firstOrNull {
+            it.launch.agent == agent && it.launch.workspaceId == workspaceId && it.runtime.value.hasCatalogChoices
+        }?.let { return it.runtime.value }
+        existing.firstOrNull { it.launch.agent.id == CliAgent.AGY && it.mainChannel?.isOpen == true }?.let {
+            // A cached catalogue from another observation is not a fresh receipt.
+            val cached = catalogStore?.resolve(agent.id, workspaceId)
+                ?.takeIf { item -> item.hostKey == workspaceId && item.hasChoices }
+                ?: throw CliBusyException(it.launch.conversationId)
+            return AcpRuntimeInfo(
+                configOptions = cached.configOptions,
+                models = cached.models,
+                currentModelId = cached.defaultModelId,
+                modes = cached.modes,
+                currentModeId = cached.defaultModeId,
+            )
         }
-        val activePending = pending!!
-        return try {
-            coroutineScope {
-                val job = async {
-                    var started: Live? = null
-                    try {
-                        if (victimToRetire != null) {
-                            withContext(NonCancellable) { retireHandle(victimToRetire) }
-                        }
-                        currentCoroutineContext().ensureActive()
-                        withContext(Dispatchers.IO) { probeDir.mkdirs() }
-                        val canonicalProbeLaunch = probeLaunch.copy(explicitWorkspaceDir = probeDir.canonicalFile)
-                        val gateId = workspaceRepository.cliHostGateId(workspaceId)
-                        val liveProbe = withTimeout(PROBE_TIMEOUT_MS) {
-                            start(canonicalProbeLaunch)
-                        }.also { started = it }
-                        workspaceRepository.runtimeGate.withOperation(
-                            workspaceId = gateId,
-                            kind = WorkspaceOperationKind.GENERATION,
-                            handleClass = WorkspaceHandleClass.CLI_SESSION,
-                        ) {
-                            val opened = withTimeout(PROBE_TIMEOUT_MS) {
-                                liveProbe.session.open(
-                                    savedSessionId = null,
-                                    cwd = me.rerere.workspace.WorkspaceManager.ROOTFS_WORKSPACE_DIR,
-                                    newSessionMeta = null,
-                                )
-                            }
-                            val captured = opened.channel.runtime.value
-                            withTimeoutOrNull(PROBE_CLOSE_SESSION_MS) {
-                                opened.channel.close()
-                            }
-                            captured
-                        }
-                    } finally {
-                        withContext(NonCancellable) {
-                            started?.let { retireHandle(it) }
-                            if (probeDir.exists()) {
-                                runCatching {
-                                    me.rerere.workspace.WorkspaceSafeDelete.deleteTreeNoFollow(probeDir)
-                                }
-                            }
-                        }
-                    }
-                }
-                activePending.startJob = job
-                if (activePending.cancelled) {
-                    job.cancel(CancellationException("CLI catalog probe cancelled"))
-                }
-                job.await()
-            }.also { runtime ->
-                catalogStore?.record(agent.id, workspaceId, runtime)
-            }
-        } finally {
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    if (starting === activePending) starting = null
-                }
-                if (probeDir.exists()) {
-                    runCatching {
-                        me.rerere.workspace.WorkspaceSafeDelete.deleteTreeNoFollow(probeDir)
-                    }
-                }
+        val runtime = withTimeout(PROBE_TIMEOUT_MS) {
+            withAgent(probeLaunch, null, Purpose.PROBE) { live ->
+                val opened = live.session.open(savedSessionId = null, cwd = probeLaunch.cwd, newSessionMeta = null)
+                val captured = opened.channel.runtime.value
+                withTimeoutOrNull(PROBE_CLOSE_SESSION_MS) { opened.channel.close() }
+                captured
             }
         }
+        catalogStore?.record(agent.id, workspaceId, runtime)
+        return runtime
     }
 
-    /** The conversation's agent process while it is alive. */
-    fun liveSession(conversationId: Uuid): AcpSession? =
-        live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed }?.session
+    private fun current(chat: Uuid): Live? = synchronized(connections) {
+        currentLocked(chat)?.takeUnless { it.session.isClosed }
+    }
 
-    /** The conversation's current agent session while its process is alive and one is open. */
-    fun liveChannel(conversationId: Uuid): AcpSession.Channel? =
-        live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed }?.mainChannel
+    fun liveSession(conversationId: Uuid): AcpSession? = current(conversationId)?.session
 
-    /** The conversation's process-scoped local bridge while its process is alive. */
-    fun liveBridge(conversationId: Uuid): AcpLocalBridge? =
-        live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed }?.bridge
+    fun liveChannel(conversationId: Uuid): AcpSession.Channel? = current(conversationId)?.mainChannel
 
-    /** Any live local bridge attached to [workspaceId] (for live container hook self-tests). */
-    fun liveBridgeForWorkspace(workspaceId: String): Pair<Uuid, AcpLocalBridge>? =
-        live?.takeIf { it.launch.workspaceId == workspaceId && !it.session.isClosed && it.bridge != null }
-            ?.let { it.launch.conversationId to it.bridge!! }
+    fun liveBridge(conversationId: Uuid): AcpLocalBridge? = current(conversationId)?.bridge
+
+    /** A workspace-only diagnostic cannot pick an arbitrary conversation's route. */
+    fun liveBridgeForWorkspace(workspaceId: String): Pair<Uuid, AcpLocalBridge>? = synchronized(connections) {
+        connections.filter {
+            it.launch.workspaceId == workspaceId && it.purpose == Purpose.CHAT && it.registered && !it.finishing && !it.retiring
+        }.mapNotNull { entry ->
+            entry.live?.takeUnless { it.session.isClosed }?.bridge?.let { entry.chat to it }
+        }.singleOrNull()
+    }
 
     data class LivePreviewSnapshot(
         val processAlive: Boolean,
@@ -678,9 +986,9 @@ class AcpSessionManager internal constructor(
         val systemAppend: String? = null,
     )
 
-    /** Non-blocking read-only snapshot of the conversation's live process without starting or locking it. */
+    /** Read-only snapshot without starting a process. */
     fun livePreviewSnapshot(conversationId: Uuid, acpSessionId: String?): LivePreviewSnapshot? {
-        val current = live?.takeIf { it.launch.conversationId == conversationId && !it.session.isClosed } ?: return null
+        val current = current(conversationId) ?: return null
         val activeId = current.mainChannel?.sessionId
         val dedupSession = acpSessionId ?: activeId
         return LivePreviewSnapshot(
@@ -694,14 +1002,21 @@ class AcpSessionManager internal constructor(
         )
     }
 
-    fun isRunning(conversationId: Uuid): Boolean = live?.let { it.launch.conversationId == conversationId && it.busy } == true
+    fun isRunning(conversationId: Uuid): Boolean = synchronized(connections) {
+        connections.any { it.chat == conversationId && !it.retiring && (!it.registered || it.live?.busy == true) }
+    }
 
     /** Registers the wait for the user's answer to a permission card; see [tryDeliverPermissionDecision]. */
     fun awaitApproval(conversationId: Uuid, messageId: Uuid, toolCallId: String): CompletableDeferred<CliApprovalDecision>? {
         val key = Triple(conversationId, messageId, toolCallId)
         val waiter = CompletableDeferred<CliApprovalDecision>()
         if (pendingApprovals.putIfAbsent(key, waiter) != null) return null
-        waiter.invokeOnCompletion { pendingApprovals.remove(key, waiter) }
+        val close = liveSession(conversationId)?.closed?.invokeOnCompletion { waiter.cancel() }
+        waiter.invokeOnCompletion {
+            close?.dispose()
+            pendingApprovals.remove(key, waiter)
+            changes.update { it + 1 }
+        }
         return waiter
     }
 
@@ -709,171 +1024,233 @@ class AcpSessionManager internal constructor(
     fun tryDeliverPermissionDecision(conversationId: Uuid, messageId: Uuid, toolCallId: String, decision: CliApprovalDecision): Boolean =
         pendingApprovals[Triple(conversationId, messageId, toolCallId)]?.complete(decision) == true
 
-    /** Closes the conversation's process (restart, CLI switched off, conversation deleted). */
     internal suspend fun retireForRevision(conversationId: Uuid, id: String) {
+        val owner = currentCoroutineContext()[Turn]
         val victim = mutex.withLock {
-            check(starting?.launch?.conversationId != conversationId)
-            check(!runningCommands(conversationId)) { "Background commands are still running for $conversationId" }
-            live?.takeIf { it.launch.conversationId == conversationId }?.let {
-                // A rejected revision load leaves an idle authenticated process with no main channel.
-                check(!it.busy && ((it.mainChannel?.sessionId ?: it.launch.agyRevisionSession) == id ||
-                    it.mainChannel == null && !it.process.isAlive))
-                detachLiveLocked(it)
+            synchronized(connections) {
+                check(turns.none { it.admitted && it.chat == conversationId && it !== owner })
+                check(connections.none { it.chat == conversationId && !it.registered })
+                check(!runningCommands(conversationId, id)) { "Background commands are still running for $conversationId" }
+                connections.firstOrNull { it.chat == conversationId && !it.finishing }?.live?.let {
+                    // A rejected revision load can leave an authenticated process without a main channel.
+                    check(!it.busy && ((it.mainChannel?.sessionId ?: it.launch.agyRevisionSession) == id ||
+                        it.mainChannel == null && !it.process.isAlive))
+                    detachLocked(it)
+                }
             }
         } ?: return
-        withContext(NonCancellable) {
-            retireHandle(victim)
-            check(victim.process.awaitClosed(CLOSE_AWAIT_MS))
+        retireHandle(victim)
+        check(synchronized(connections) { connections.none { it.live === victim } }) {
+            "Antigravity 原会话尚未退出，本轮未发送。"
         }
     }
 
     suspend fun closeConversation(conversationId: Uuid) {
-        finishing.values.filter { it.launch.conversationId == conversationId }.forEach {
-            if (finishing.remove(it.session, it)) retireHandle(it)
+        val owner = currentCoroutineContext()[Turn]
+        synchronized(connections) {
+            turns.filter { it.chat == conversationId && it !== owner }.forEach { it.cancelled = true }
         }
-        val victim = mutex.withLock {
-            starting?.takeIf { it.launch.conversationId == conversationId }?.cancelStart()
-            live?.takeIf { it.launch.conversationId == conversationId }?.let { detachLiveLocked(it) }
-        }
-        if (victim != null) {
-            withContext(NonCancellable) { retireHandle(victim) }
-        }
+        closeMatching { it.chat == conversationId }
     }
 
-    suspend fun closeWorkspace(workspaceId: String) {
-        finishing.values.filter { it.launch.workspaceId == workspaceId }.forEach {
-            if (finishing.remove(it.session, it)) retireHandle(it)
-        }
-        var pendingJob: Job? = null
-        val victim = mutex.withLock {
-            starting?.takeIf { it.launch.workspaceId == workspaceId }?.let {
-                it.cancelStart()
-                pendingJob = it.startJob
+    internal suspend fun closeConversation(conversationId: Uuid, expected: AcpSession) =
+        closeMatching { it.chat == conversationId && it.live?.session === expected }
+
+    suspend fun closeWorkspace(workspaceId: String) = closeMatching { it.launch.workspaceId == workspaceId }
+
+    private suspend fun closeMatching(matches: (Connection) -> Boolean) {
+        val (jobs, victims) = mutex.withLock {
+            synchronized(connections) {
+                waitingConnections.filter(matches).forEach { it.cancelled = true }
+                val closing = connections.filter(matches)
+                closing.forEach { it.cancelled = true }
+                closing.mapNotNull { it.startJob } to closing.mapNotNull { entry ->
+                    entry.live?.takeIf { entry.registered }?.let { detachLocked(it) }
+                }
             }
-            live?.takeIf { it.launch.workspaceId == workspaceId }?.let { detachLiveLocked(it) }
         }
+        changes.update { it + 1 }
         withContext(NonCancellable) {
-            runCatching { pendingJob?.join() }
-            if (victim != null) retireHandle(victim)
+            jobs.forEach { it.cancel(CancellationException("CLI session closed while starting")) }
+            victims.forEach { retireHandle(it) }
+            jobs.forEach { it.join() }
         }
     }
 
-    private fun reusable(existing: Live, launch: CliLaunch): Boolean {
-        val token = existing.token
-        return !existing.busy && existing.launch == launch && !existing.session.isClosed && existing.process.isAlive &&
-            token != null && workspaceRepository.runtimeGate.isHandleFresh(token)
+    private fun active(process: Live): Boolean =
+        !process.session.isClosed && process.process.isAlive &&
+            process.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true
+
+    private fun reusable(existing: Live, launch: CliLaunch): Boolean =
+        !existing.busy && existing.launch == launch && active(existing) &&
+            (launch.agyRevisionLinux == null || existing.mainChannel?.isOpen == true)
+
+    internal fun mountedRevisions(id: Uuid): Set<String> = synchronized(connections) {
+        (connections.asSequence() + waitingConnections.asSequence()).mapNotNullTo(mutableSetOf()) { entry ->
+            entry.launch.agyRevisionLinux?.parentFile?.name?.takeIf { entry.chat == id }
+        }
     }
 
-    private fun detachOrFinishLocked(existing: Live): Live? {
-        detachLiveLocked(existing)
-        if (existing.mainChannel?.runningCommands != true || existing.session.isClosed) return existing
-        finishing[existing.session] = existing
-        existing.session.closed.invokeOnCompletion {
-            scope.launch {
-                if (finishing.remove(existing.session, existing)) retireHandle(existing)
-            }
-        }
-        return null
-    }
-
-    internal fun mountedRevisions(id: Uuid): Set<String> =
-        (listOfNotNull(live) + finishing.values).mapNotNullTo(mutableSetOf()) {
-            it.launch.agyRevisionLinux?.parentFile?.name?.takeIf { _ -> it.launch.conversationId == id }
-        }
-
-    internal fun runningCommands(id: Uuid, sid: String? = null): Boolean =
-        (listOfNotNull(live).asSequence() + finishing.values.asSequence()).any { process ->
-            process.launch.conversationId == id && !process.session.isClosed && process.mainChannel?.let {
+    internal fun runningCommands(id: Uuid, sid: String? = null): Boolean = synchronized(connections) {
+        connections.any { entry ->
+            entry.chat == id && entry.live?.mainChannel?.let {
                 it.runningCommands && (sid == null || it.sessionId == sid)
             } == true
         }
+    }
+
+    internal suspend fun awaitCommands(chat: Uuid, sid: String?) {
+        changes.first { !runningCommands(chat, sid) }
+    }
 
     internal suspend fun finishCommands(acp: AcpSession, channel: AcpSession.Channel) {
-        val victim = mutex.withLock {
+        val released = mutableListOf<WorkspaceRuntimeGate.WriteLease>()
+        val victim = synchronized(connections) {
+            val entry = connections.firstOrNull { it.live?.session === acp && it.live?.mainChannel === channel }
+                ?: return
+            if (!channel.runningCommands || entry.retiring || acp.isClosed) return
             channel.runningCommands = false
-            finishing.remove(acp)
+            val live = checkNotNull(entry.live)
+            live.writes.filterTo(released) { it.command }
+            live.writes.removeAll { it.command }
+            if (!live.busy) {
+                live.lastUsedMonoMs = nowMonoMs()
+                if (entry.finishing || live.writes.any { !it.isClosed }) {
+                    detachLocked(live)
+                } else {
+                    if (idleLocked(live)) armTimerLocked(live)
+                    excessIdleLocked()
+                }
+            } else null
         }
+        released.forEach { it.close() }
+        changes.update { it + 1 }
         if (victim != null) retireHandle(victim)
     }
 
-    private fun detachLiveLocked(existing: Live): Live {
-        if (live === existing) {
-            live = null
-            synchronized(timerLock) { cancelRetireLocked() }
+    private fun idleLocked(live: Live, owner: Turn? = null): Boolean =
+        !live.busy && live.mainChannel?.runningCommands != true &&
+            pendingApprovals.keys.none { it.first == live.launch.conversationId } &&
+            turns.none { it !== owner && it.admitted && it.chat == live.launch.conversationId }
+
+    private fun excessIdleLocked(): Live? {
+        val idle = connections.filter { it.registered && !it.retiring && it.purpose == Purpose.CHAT }
+            .mapNotNull { it.live }.filter(::idleLocked)
+        return if (idle.size > 1) detachLocked(idle.minBy { it.lastUsedMonoMs }) else null
+    }
+
+    private fun detachLocked(live: Live): Live {
+        connections.firstOrNull { it.live === live }?.let {
+            it.retiring = true
+            cancelTimerLocked(live)
             publishStateLocked()
         }
-        return existing
+        return live
     }
 
     internal suspend fun retireIdleImmediate(expected: AcpSession? = null) {
-        val victim = mutex.withLock {
-            val existing = live ?: return@withLock null
-            if (expected != null && existing.session !== expected) return@withLock null
-            val hasPendingApproval = pendingApprovals.keys.any { it.first == existing.launch.conversationId }
-            if (existing.busy || hasPendingApproval || existing.mainChannel?.runningCommands == true) return@withLock null
-            detachLiveLocked(existing)
+        val owner = if (expected == null) null else currentCoroutineContext()[Turn]
+        val victims = synchronized(connections) {
+            connections.filter { it.registered && !it.retiring }
+                .mapNotNull { it.live }
+                .filter { (expected == null || it.session === expected) && idleLocked(it, owner) }
+                .map { detachLocked(it) }
         }
-        if (victim != null) {
-            withContext(NonCancellable) { retireHandle(victim) }
-        }
-    }
-
-    private suspend fun retireIdleForGeneration(target: Live, expectedGen: Long, minIdleMs: Long) {
-        val victim = mutex.withLock {
-            val existing = live ?: return@withLock null
-            if (existing !== target) return@withLock null
-            val stillCurrent = synchronized(timerLock) { retireGeneration == expectedGen }
-            if (!stillCurrent) return@withLock null
-            val hasPendingApproval = pendingApprovals.keys.any { it.first == existing.launch.conversationId }
-            if (existing.busy || hasPendingApproval || existing.mainChannel?.runningCommands == true) return@withLock null
-            if (nowMonoMs() - existing.lastUsedMonoMs < minIdleMs) return@withLock null
-            detachLiveLocked(existing)
-        }
-        if (victim != null) {
-            withContext(NonCancellable) { retireHandle(victim) }
-        }
+        victims.forEach { retireHandle(it) }
     }
 
     private suspend fun retireHandle(existing: Live) {
         withContext(NonCancellable) {
+            synchronized(connections) { detachLocked(existing) }
             existing.stopObservers()
             val token = existing.token
-            runCatching {
+            try {
                 if (token != null) {
                     workspaceRepository.runtimeGate.releaseHandle(token)
                 } else {
                     existing.session.close()
-                    existing.process.awaitClosed(CLOSE_AWAIT_MS)
-                    withTimeoutOrNull(CLOSE_AWAIT_MS) { existing.session.awaitReaders() }
+                    existing.bridge?.close()
+                    awaitExit(existing)
                 }
-            }.onFailure { Log.w(TAG, "closing CLI process failed", it) }
-            runCatching { existing.bridge?.close() }
-            if (token == null) existing.profileMount?.let { profileStore?.clearRuntimeEnv(it, existing.bridge) }
-            deletePromptFileQuietly(existing.launch.workspaceId, existing.promptFile, existing.promptHostFile)
+            } catch (error: Exception) {
+                synchronized(connections) { connections.firstOrNull { it.live === existing }?.failed = true }
+                changes.update { it + 1 }
+                Log.w(TAG, "closing CLI process failed", error)
+            }
         }
     }
 
-    private suspend fun deletePromptFileQuietly(
-        workspaceId: String,
+    private suspend fun awaitExit(live: Live) {
+        if (!live.process.awaitClosed(CLOSE_AWAIT_MS)) {
+            val watch = synchronized(connections) {
+                val entry = connections.firstOrNull { it.live === live }
+                if (entry == null || entry.failed) false else {
+                    entry.failed = true
+                    true
+                }
+            }
+            changes.update { it + 1 }
+            if (watch) scope.launch {
+                live.process.awaitExit()
+                // Retry through the gate's per-handle cleanup lock. A late exit cannot clear a newer mount.
+                if (synchronized(connections) { connections.any { it.live === live } }) retireHandle(live)
+            }
+            error("CLI process did not exit within ${CLOSE_AWAIT_MS}ms")
+        }
+        withTimeoutOrNull(CLOSE_AWAIT_MS) { live.session.awaitReaders() }
+        live.stopObservers()
+        releaseLaunchFiles(live.launch, live.bridge, live.profileMount, live.emptyWorkspace, live.promptFile, live.promptHostFile)
+        val released = synchronized(connections) {
+            connections.removeAll { it.live === live }
+            cancelTimerLocked(live)
+            publishStateLocked()
+            if (live.busy) emptyList() else live.writes.toList().also { live.writes.clear() }
+        }
+        released.forEach { it.close() }
+        changes.update { it + 1 }
+    }
+
+    private suspend fun releaseLaunchFiles(
+        launch: CliLaunch,
+        bridge: AcpLocalBridge?,
+        profile: File?,
+        emptyWorkspace: File?,
         promptFile: String?,
-        promptHostFile: java.io.File? = null,
-    ) {
-        if (promptHostFile != null) {
-            runCatching { java.nio.file.Files.deleteIfExists(promptHostFile.toPath()) }
-            return
+        promptHostFile: File?,
+    ) = withContext(Dispatchers.IO) {
+        runCatching { bridge?.releaseHookExchange() }
+        if (profile != null) {
+            // Versioned profiles use an exclusive runtime copy. Original caller-owned directories
+            // still require the matching bridge token before removing anything.
+            profileStore?.clearRuntimeEnv(profile, bridge.takeIf { profile == launch.agyProfileMountSource })
         }
-        val path = promptFile ?: return
+        emptyWorkspace?.let { runCatching { WorkspaceSafeDelete.deleteTreeNoFollow(it) } }
+        launch.historyViewId?.let { view -> runCatching { history.releaseView(launch.conversationId, view) } }
         runCatching {
-            workspaceRepository.deleteRootfsFile(workspaceId, path)
+            if (promptHostFile != null) Files.deleteIfExists(promptHostFile.toPath())
+            else if (promptFile != null) workspaceRepository.deleteRootfsFile(launch.workspaceId, promptFile)
         }
+        Unit
     }
 
     private fun remoteCliUnsupportedMessage(): String =
         runCatching { appContext.resources.getString(me.rerere.rikkihub.R.string.cli_error_remote_workspace) }
             .getOrElse { "CLI mode is not supported for direct PC (remote SSH) workspaces." }
 
-    private suspend fun start(launch: CliLaunch): Live {
-        val isStandaloneShared = launch.workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
+    private fun freehandReadback(linux: File, profile: File): WorkspaceBindMount? {
+        var target = linux.canonicalFile
+        for (part in RESULTS_DIR.trimStart('/').split('/')) {
+            target = target.resolve(part)
+            if (!target.mkdir() && !Files.isDirectory(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+        }
+        if (target.list()?.isEmpty() != true) return null
+        val source = profile.resolve("readback")
+        if (!source.mkdir()) return null
+        return WorkspaceBindMount(source, RESULTS_DIR, required = true)
+    }
+
+    private suspend fun start(launch: CliLaunch, entry: Connection? = null): Live {
+        val isStandaloneShared = launch.workspaceId == WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
         if (!isStandaloneShared && workspaceRepository.getById(launch.workspaceId)?.remoteEnabled == true) {
             throw CliRemoteWorkspaceUnsupportedException(remoteCliUnsupportedMessage())
         }
@@ -894,37 +1271,28 @@ class AcpSessionManager internal constructor(
             workspaceId = gateId,
             handleClass = WorkspaceHandleClass.CLI_SESSION,
             close = { it: Live ->
+                synchronized(connections) { detachLocked(it) }
                 it.stopObservers()
                 it.session.close()
                 runCatching { it.bridge?.close() }
             },
-            awaitClosed = { it: Live ->
-                try {
-                    check(it.process.awaitClosed(CLOSE_AWAIT_MS)) { "CLI process did not exit within ${CLOSE_AWAIT_MS}ms" }
-                    withTimeoutOrNull(CLOSE_AWAIT_MS) { it.session.awaitReaders() }
-                } finally {
-                    it.stopObservers()
-                    runCatching { it.bridge?.close() }
-                    it.profileMount?.let { dir -> profileStore?.clearRuntimeEnv(dir, it.bridge) }
-                    it.launch.historyViewId?.let { view ->
-                        runCatching { history.releaseView(it.launch.conversationId, view) }
-                    }
-                    deletePromptFileQuietly(it.launch.workspaceId, it.promptFile, it.promptHostFile)
-                }
-            },
+            awaitClosed = ::awaitExit,
             spawn = {
-                if (!isStandaloneShared && workspaceRepository.getById(launch.workspaceId)?.remoteEnabled == true) {
-                    throw CliRemoteWorkspaceUnsupportedException(remoteCliUnsupportedMessage())
-                }
+                val workspace = if (isStandaloneShared) null else workspaceRepository.getById(launch.workspaceId)
+                if (workspace?.remoteEnabled == true) throw CliRemoteWorkspaceUnsupportedException(remoteCliUnsupportedMessage())
                 val bridge = if (launch.useLocalBridge || hasAgyProfile) {
                     AcpLocalBridge().start()
                 } else null
                 var promptFile: String? = null
                 var promptHostFile: java.io.File? = null
                 var profileMount = launch.agyProfileMountSource
+                var spawned: WorkspaceSubprocess? = null
+                var emptyWorkspace: File? = null
                 try {
                     if (launch.freehandMountIsolation) {
                         profileMount = checkNotNull(profileStore).freehandMount(checkNotNull(profileMount), checkNotNull(launch.agyAgentName))
+                    } else if (hasAgyProfile && entry != null && entry.sharedProfile == null && profileStore != null) {
+                        profileMount = profileStore.runtimeMount(checkNotNull(profileMount))
                     }
                     if (hasAgyProfile && bridge != null) {
                         profileStore?.writeRuntimeEnv(
@@ -964,6 +1332,26 @@ class AcpSessionManager internal constructor(
                     }
                     val inbox = revision?.let { AgyRevisionStore.inbox(it, checkNotNull(revisionId)) }
                     val extraBinds = buildList {
+                        val privateWorkspace = launch.usesSharedWorkspace && launch.explicitWorkspaceDir == null
+                        if (privateWorkspace || hasAgyProfile && launch.useLocalBridge) {
+                            val runtime = workspace?.let(workspaceRepository::runtimeKeyOf) ?: WorkspaceRuntimeIds.RUNTIME_KEY_SHARED
+                            // Creating nested guest bind points also writes the rootfs. Respect maintenance here.
+                            workspaceRepository.runtimeCoordinator?.acquireLease(runtime).use {
+                                if (privateWorkspace) {
+                                    // The shared host otherwise clears the preceding chat's /workspace on startup.
+                                    emptyWorkspace = Files.createTempDirectory(
+                                        appContext.cacheDir.canonicalFile.toPath(), "cli-workspace-",
+                                    ).toFile()
+                                }
+                                if (hasAgyProfile && launch.useLocalBridge && bridge != null) {
+                                    val linux = workspaceRepository.localLinuxDir(launch.workspaceId)
+                                    bridge.openHookExchange(appContext.noBackupFilesDir, linux)?.let { add(it) }
+                                    if (launch.freehandMountIsolation && linux != null) {
+                                        freehandReadback(linux, checkNotNull(profileMount))?.let { add(it) }
+                                    }
+                                }
+                            }
+                        }
                         if (revision != null) addAll(AgyRevisionStore.mounts(revision, checkNotNull(revisionId)))
                         if (launch.mountConversationFolders) {
                             add(
@@ -991,26 +1379,30 @@ class AcpSessionManager internal constructor(
                             )
                         }
                     }
-                    val process = workspaceRepository.openSubprocess(
-                        launch.workspaceId,
-                        WorkspaceSubprocessRequest(
-                            command = buildLaunchCommand(agent.executable, args, hasAgyProfile, launch.setupScript),
-                            cwd = launch.cwd,
-                            env = env,
-                            mounts = if (launch.usesSharedWorkspace || hasAgyProfile) {
-                                me.rerere.workspace.WorkspaceMountSelection(exposedTargets = launch.exposedTargetsOverride)
-                            } else {
-                                me.rerere.workspace.WorkspaceMountSelection()
-                            },
-                            patchOptions = RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
-                            extraBinds = extraBinds,
-                            isolatedEmptyWorkspace = launch.usesSharedWorkspace,
-                            freehandMountIsolation = launch.freehandMountIsolation,
-                            explicitWorkspaceDir = launch.explicitWorkspaceDir,
-                            agyRevisionInbox = inbox,
-                        ),
-                        filesScope = if (launch.usesSharedWorkspace) null else launch.filesScope,
+                    currentCoroutineContext().ensureActive()
+                    val request = WorkspaceSubprocessRequest(
+                        command = buildLaunchCommand(agent.executable, args, hasAgyProfile, launch.setupScript),
+                        cwd = launch.cwd,
+                        env = env,
+                        mounts = if (launch.usesSharedWorkspace || hasAgyProfile) {
+                            me.rerere.workspace.WorkspaceMountSelection(exposedTargets = launch.exposedTargetsOverride)
+                        } else {
+                            me.rerere.workspace.WorkspaceMountSelection()
+                        },
+                        patchOptions = RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
+                        extraBinds = extraBinds,
+                        isolatedEmptyWorkspace = launch.usesSharedWorkspace,
+                        freehandMountIsolation = launch.freehandMountIsolation,
+                        explicitWorkspaceDir = launch.explicitWorkspaceDir ?: emptyWorkspace,
+                        agyRevisionInbox = inbox,
                     )
+                    // Do not lose a just-spawned process to prompt cancellation while crossing IO dispatchers.
+                    val process = withContext(NonCancellable) {
+                        workspaceRepository.openSubprocess(
+                            launch.workspaceId, request, filesScope = if (launch.usesSharedWorkspace) null else launch.filesScope,
+                        )
+                    }
+                    spawned = process
                     Live(
                         launch = launch,
                         session = AcpSession(process.stdout, process.stdin, process.stderr, scope, process::close),
@@ -1023,12 +1415,28 @@ class AcpSessionManager internal constructor(
                     ).also {
                         it.revisionPrefix = prefix
                         it.profileMount = profileMount
+                        it.emptyWorkspace = emptyWorkspace
+                        synchronized(connections) { entry?.live = it }
                     }
                 } catch (t: Throwable) {
                     withContext(NonCancellable) {
                         runCatching { bridge?.close() }
-                        if (hasAgyProfile) profileMount?.let { profileStore?.clearRuntimeEnv(it, bridge) }
-                        deletePromptFileQuietly(launch.workspaceId, promptFile, promptHostFile)
+                        val process = spawned
+                        process?.close()
+                        if (process == null || process.awaitClosed(CLOSE_AWAIT_MS)) {
+                            releaseLaunchFiles(launch, bridge, profileMount, emptyWorkspace, promptFile, promptHostFile)
+                        } else {
+                            synchronized(connections) {
+                                entry?.failed = true
+                                entry?.retiring = true
+                            }
+                            scope.launch {
+                                process.awaitExit()
+                                releaseLaunchFiles(launch, bridge, profileMount, emptyWorkspace, promptFile, promptHostFile)
+                                synchronized(connections) { if (entry != null) connections.remove(entry) }
+                                changes.update { it + 1 }
+                            }
+                        }
                     }
                     throw t
                 }
@@ -1044,7 +1452,7 @@ class AcpSessionManager internal constructor(
             env.keys.firstNotNullOfOrNull { agent.apiKeyAuth[it] }
                 ?.takeIf { method -> started.session.agent.authMethods.any { it.id == method } }
                 ?.let { started.session.authenticate(it) }
-            if (catalogStore != null && launch.mountConversationFolders) {
+            if (catalogStore != null && launch.mountConversationFolders && entry?.purpose == Purpose.CHAT) {
                 started.catalogObserver = scope.launch {
                     started.runtime
                         .map { Triple(it.configOptions, it.models, it.modes) }
@@ -1081,20 +1489,20 @@ class AcpSessionManager internal constructor(
     }
 
     private fun publishStateLocked() {
-        val current = live
-        _state.value = current?.let {
-            CliProcessState(
-                conversationId = it.launch.conversationId,
-                agentId = it.launch.agent.id,
-                agent = runCatching { it.session.agent }.getOrNull(),
-                runtime = it.runtime,
-                busy = it.busy,
-            )
+        val next = buildMap {
+            for (entry in connections) {
+                if (entry.purpose != Purpose.CHAT || !entry.registered || entry.finishing || entry.retiring) continue
+                val live = entry.live ?: continue
+                put(entry.chat, CliProcessState(entry.chat, entry.launch.agent.id, live.session.agent, live.runtime, live.busy))
+            }
         }
+        processes.value = next
+        _state.value = _state.value?.let { next[it.conversationId] } ?: next.values.firstOrNull()
     }
 
     companion object {
         private const val TAG = "AcpSessionManager"
+        private const val RESULTS_DIR = "/run/rikkihub/results"
         const val IDLE_TIMEOUT_MS = 5 * 60_000L
         internal const val BACKGROUND_IDLE_TIMEOUT_MS = 60_000L
         private const val CLOSE_AWAIT_MS = 4_000L

@@ -5,6 +5,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
@@ -16,16 +17,18 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANT_ID
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.Tag
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.web.BadRequestException
-import me.rerere.rikkihub.web.ConflictException
+import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.projectAssistantForWeb
 import me.rerere.rikkihub.web.projectAssistantListForWeb
@@ -45,13 +48,19 @@ fun Route.assistantRoutes(
     memoryScheduler: MemoryConsolidationScheduler? = null,
 ) {
     route("/assistants") {
+        fun createdAssistant(id: Uuid): JsonObject {
+            val settings = settingsStore.settingsFlow.value
+            val assistant = settings.assistants.firstOrNull { it.id == id } ?: throw NotFoundException("Assistant not found")
+            return projectAssistantForWeb(assistant, settings.workspaceBinding(id), settings.workspaceBindingOperation(id))
+        }
+
         post {
             val request = call.receive<CreateAssistantRequest>()
             val assistant = Assistant(name = request.name?.trim().orEmpty())
             settingsStore.update { settings ->
                 settings.copy(assistants = settings.assistants + assistant)
             }
-            call.respond(HttpStatusCode.Created, projectAssistantForWeb(assistant))
+            call.respond(HttpStatusCode.Created, createdAssistant(assistant.id))
         }
 
         put("/order") {
@@ -60,43 +69,81 @@ fun Route.assistantRoutes(
             settingsStore.update { settings ->
                 settings.copy(assistants = reorderByIds(settings.assistants, ids) { it.id })
             }
-            call.respond(
-                HttpStatusCode.OK,
-                projectAssistantListForWeb(settingsStore.settingsFlow.value.assistants)
-            )
+            val settings = settingsStore.settingsFlow.value
+            call.respond(HttpStatusCode.OK, projectAssistantListForWeb(settings.assistants, settings))
         }
 
-        suspend fun ApplicationCall.saveAssistant(body: JsonObject, removed: Assistant? = null) {
+        suspend fun bindWorkspace(
+            id: Uuid,
+            workspaceId: Uuid?,
+            request: JsonObject,
+            editRequest: JsonObject? = null,
+            edit: (Settings, Assistant) -> Assistant,
+        ): SettingsStore.WorkspaceCommit {
+            fun string(key: String) = request[key]?.let { value ->
+                (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw BadRequestException("Invalid $key")
+            }
+            val bindingId = string("expectedWorkspaceBindingId")
+            val expected = request["expectedWorkspaceId"]?.let {
+                SettingsStore.WorkspaceExpectation(parseAssistantWorkspaceId(JsonObject(mapOf("workspaceId" to it))), bindingId)
+            }
+            if (bindingId != null && expected == null) throw BadRequestException("Missing expectedWorkspaceId")
+            val operation = string("bindingOperation")?.toUuid("bindingOperation")
+            val assistant = settingsStore.settingsFlow.value.assistants.firstOrNull { it.id == id }
+                ?: throw NotFoundException("Assistant not found")
+            if (workspaceId != null && workspaceExists != null &&
+                (editRequest == null || assistant.workspaceId != workspaceId) && !workspaceExists(workspaceId.toString())
+            ) throw NotFoundException("Workspace not found")
+            return try {
+                settingsStore.changeWorkspace(id, workspaceId, expected, operation, editRequest, edit)
+            } catch (_: MutationConflictException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "WORKSPACE_CHANGED", "Workspace changed")
+            }
+        }
+
+        suspend fun ApplicationCall.saveAssistant(request: JsonObject, removed: Assistant? = null) {
             val id = parameters["id"].toUuid("assistantId")
+            val changes = if (removed != null) request["changes"] as? JsonObject
+                ?: throw BadRequestException("Missing assistant changes") else request
+            val body = JsonObject(changes - "expectedWorkspaceId" - "expectedWorkspaceBindingId" - "bindingOperation" -
+                "workspaceBindingId" - "workspaceBindingOperation")
             val (incoming, localTools) = parseAssistantUpdate(body)
-            // Names deleted meanwhile are dropped rather than rejected (the same race the app prunes).
             val enabledSkills = parseEnabledSkillsField(body)?.let { requested ->
                 val available = availableSkillNames?.invoke() ?: return@let requested
                 requested.filterTo(LinkedHashSet()) { it in available }
             }
-            lateinit var existing: Assistant
-            lateinit var stored: Assistant
-            settingsStore.update { current ->
-                existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
+            var memoryChange: Pair<Assistant, Assistant>? = null
+            fun edit(current: Settings, existing: Assistant): Assistant {
                 val merged = mergeAssistant(
                     existing, incoming, localTools, presentKeys = body.keys, enabledSkills = enabledSkills, removed = removed,
                 )
                 body.effortFor(current, merged.chatModelId, existing.chatModelId, existing.chatCliEffort, "chatCliEffort")
-                // PATCH contains only edited values and newly selected members. Old, unrelated
-                // references must not block an edit, including when an extension was removed.
+                // PATCH only includes edited fields. Older, unrelated references must remain writable.
                 validateAssistantWritable(if (removed == null) merged else incoming, current)
-                // 原样带回已存的值不算重新选择：模板删掉后引用仍保留，不能因此挡住别的字段的保存
-                stored = withPromptTemplateChoice(merged, incoming, existing, body.keys)
+                val stored = withPromptTemplateChoice(merged, incoming, existing, body.keys)
                 val chosenTemplate = stored.promptTemplateId
                 if (chosenTemplate != null && chosenTemplate != existing.promptTemplateId &&
                     findPromptTemplate(current, chosenTemplate) == null
                 ) throw BadRequestException("Unknown prompt template")
-                current.copy(assistants = current.assistants.map { if (it.id == id) stored else it })
+                if (existing.useGlobalMemory != stored.useGlobalMemory || existing.enableMemory != stored.enableMemory) {
+                    memoryChange = existing to stored
+                }
+                return stored
             }
-            if (existing.useGlobalMemory != stored.useGlobalMemory || existing.enableMemory != stored.enableMemory) {
-                memoryScheduler?.onAssistantMemoryScopeChanged(id, existing.memoryId, stored.memoryId)
+            val result = if ("workspaceId" in body) {
+                bindWorkspace(id, parseAssistantWorkspaceId(body), request, request, ::edit)
+            } else {
+                lateinit var commit: SettingsStore.WorkspaceCommit
+                settingsStore.update { current ->
+                    val existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
+                    val stored = edit(current, existing)
+                    commit = SettingsStore.WorkspaceCommit(stored, current.workspaceBinding(id), current.workspaceBindingOperation(id))
+                    current.copy(assistants = current.assistants.map { if (it.id == id) stored else it })
+                }
+                commit
             }
-            respond(HttpStatusCode.OK, projectAssistantForWeb(stored))
+            memoryChange?.let { (old, next) -> memoryScheduler?.onAssistantMemoryScopeChanged(id, old.memoryId, next.memoryId) }
+            respond(HttpStatusCode.OK, projectAssistantForWeb(result.assistant, result.bindingId, result.bindingOperation))
         }
 
         put("/{id}") {
@@ -112,9 +159,8 @@ fun Route.assistantRoutes(
 
         patch("/{id}") {
             val patch = call.receive<JsonObject>()
-            val changes = patch["changes"] as? JsonObject ?: throw BadRequestException("Missing assistant changes")
             val removed = patch["removed"] as? JsonObject ?: throw BadRequestException("Missing removed selections")
-            call.saveAssistant(changes, parseAssistantUpdate(removed).first)
+            call.saveAssistant(patch, parseAssistantUpdate(removed).first)
         }
 
         // Chat-page skill picker: only enabledSkills changes, applied to the latest stored assistant
@@ -188,22 +234,8 @@ fun Route.assistantRoutes(
             } catch (e: Exception) {
                 throw BadRequestException("Invalid payload")
             }
-            val workspaceId = parseAssistantWorkspaceId(rawBody)
-            val expected = rawBody["expectedWorkspaceId"]?.let { parseAssistantWorkspaceId(JsonObject(mapOf("workspaceId" to it))) }
-            if (workspaceId != null && workspaceExists != null && !workspaceExists(workspaceId.toString())) {
-                throw NotFoundException("Workspace not found")
-            }
-            if (settingsStore.settingsFlow.value.assistants.none { it.id == id }) throw NotFoundException("Assistant not found")
-            var updated: Assistant? = null
-            settingsStore.update { current ->
-                if ("expectedWorkspaceId" in rawBody && current.assistants.firstOrNull { it.id == id }?.workspaceId != expected) {
-                    throw ConflictException("Workspace changed")
-                }
-                val assistants = withWorkspaceId(current.assistants, id, workspaceId) ?: return@update current
-                updated = assistants.first { it.id == id }
-                current.copy(assistants = assistants)
-            }
-            call.respond(HttpStatusCode.OK, projectAssistantForWeb(updated ?: throw NotFoundException("Assistant not found")))
+            val result = bindWorkspace(id, parseAssistantWorkspaceId(rawBody), rawBody) { _, bound -> bound }
+            call.respond(HttpStatusCode.OK, projectAssistantForWeb(result.assistant, result.bindingId, result.bindingOperation))
         }
 
         delete("/{id}") {
@@ -245,7 +277,7 @@ fun Route.assistantRoutes(
                 )
                 current.copy(assistants = current.assistants + cloned)
             }
-            call.respond(HttpStatusCode.Created, projectAssistantForWeb(cloned))
+            call.respond(HttpStatusCode.Created, createdAssistant(cloned.id))
         }
     }
 

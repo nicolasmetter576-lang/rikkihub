@@ -1,17 +1,30 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.respond
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.CodedApiException
+import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
+import me.rerere.rikkihub.web.dto.RegenerateRequest
+import me.rerere.rikkihub.web.dto.SendMessageRequest
 import kotlin.uuid.Uuid
 
 @Serializable
@@ -33,19 +46,139 @@ internal data class NewChatDraft(
 }
 
 private val privateCliBindings = setOf(
-    "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive", "agyPreviousSid", "agyFirstNode", "agyHistoryCopies", "agyQuestionByAnswer", "agyCarried", "agyCarriedByQuestion", "agyPartlyCarried", "agyOmitted", "agyPendingTurn", "agyVariableChange", "agyRestoreStamp", "agyUnsettled", "agyForkFromSid",
+    "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive", "agyPreviousSid", "agyFirstNode", "agyHistoryCopies", "agyFragmentCopies", "agyQuestionByAnswer", "agyCarried", "agyCarriedByQuestion", "agyPartlyCarried", "agyOmitted", "agyPendingTurn", "agyVariableChange", "agyRestoreStamp", "agyUnsettled", "agyForkFromSid",
     "localBinding", "hostKey", "runtimeGeneration", "agyVersion",
+    "agyBindingId", "agyLoginSource", "agySelectionHash", "agyBindingSource", "agyBindingStatus", "permissionModeExplicit",
+    "agyAppliedProfile", "agyProfileSource", "agyProjectionBase", "acpSessionId", "agentProfileHash",
+    "systemPromptHash", "historyFingerprint", "cliChoiceHash", "forkStamp", "stopped", "cliInput", "cliNotices",
 )
 
 internal fun JsonObject.rejectPrivateCliBindings() {
     if (keys.any { it in privateCliBindings }) throw BadRequestException("CLI history bindings are managed by the app")
 }
 
+private val sendErrors = mapOf(
+    "CLI_CHANGED" to "CLI selection changed",
+    "BRANCH_CHANGED" to "The selected answer changed",
+    "ASSISTANT_CHANGED" to "The active assistant changed",
+    "WORKSPACE_CHANGED" to "Workspace changed",
+    "WORKSPACE_CWD_CHANGED" to "Workspace directory changed",
+    "HISTORY_CHOICE" to "Choose the conversation history to include",
+    "CONTEXT_CHANGED" to "Refresh the preview",
+    "ATTACHED_SEND_CHANGED" to "Send target changed",
+    "ATTACHED_SEND_STALE" to "Pending message changed",
+    "HISTORY_EDIT_CHANGED" to "Message version changed",
+    "FORK_PREFIX_CHANGED" to "The selected history changed",
+    "FORK_OPERATION_CHANGED" to "The fork request changed",
+    "TOOL_RESULT_CHANGED" to "Tool result changed",
+)
+
+internal fun MutationConflictException.sendConflict(fallback: String? = null): Nothing {
+    if (message == "FORK_DELETED") {
+        throw CodedApiException(HttpStatusCode.Gone, "FORK_DELETED", "The fork was deleted")
+    }
+    val code = message?.takeIf { it in sendErrors } ?: fallback ?: throw this
+    throw CodedApiException(HttpStatusCode.Conflict, code, sendErrors[code] ?: message.orEmpty())
+}
+
+internal fun historyChanged(): Nothing =
+    throw CodedApiException(HttpStatusCode.Conflict, "HISTORY_EDIT_CHANGED", "Message version changed")
+
+internal fun Conversation.checkReplyPath(expectedReplyEpoch: Long?, expectedPathStamp: String?) {
+    if (expectedReplyEpoch != null && expectedReplyEpoch != replyEpoch ||
+        expectedPathStamp != null && expectedPathStamp != replyPathStamp
+    ) historyChanged()
+}
+
+internal fun ApplicationCall.checkReplyPath(chat: Conversation) {
+    val query = request.queryParameters
+    val epoch = query["expectedReplyEpoch"]?.let {
+        it.toLongOrNull() ?: throw BadRequestException("Invalid reply epoch")
+    }
+    chat.checkReplyPath(epoch, query["expectedPathStamp"])
+}
+
+internal fun RegenerateRequest.followingIds(): List<Uuid>? {
+    if (expectedFollowing != null && confirmedFollowing != null && expectedFollowing != confirmedFollowing) {
+        throw BadRequestException("Inconsistent following messages")
+    }
+    return (expectedFollowing ?: confirmedFollowing)?.map { it.toUuid("following message id") }
+}
+
+internal suspend fun ConversationRepository.regenerationStatus(id: Uuid, operation: Uuid?, messageId: Uuid): String? {
+    if (operation == null) return null
+    val prior = operationReceipt("agy:$id:$operation") ?: operationReceipt("reply:$id:$operation") ?: return null
+    if (prior.beforeToken != messageId.toString()) historyChanged()
+    return if (prior.phase == "APPLIED") "completed" else prior.phase.lowercase()
+}
+
+internal suspend fun ConversationRepository.regenerationTarget(chat: Conversation, messageId: Uuid): UIMessage {
+    val node = chat.getMessageNodeByMessageId(messageId) ?: missingReply(chat.id, messageId)
+    return node.currentMessage.takeIf { it.id == messageId } ?: historyChanged()
+}
+
+internal suspend fun ConversationRepository.missingReply(id: Uuid, messageId: Uuid): Nothing {
+    if (hasOriginalMessage(id, messageId)) historyChanged()
+    throw NotFoundException("Message not found")
+}
+
+internal suspend fun ConversationRepository.sendPhase(id: Uuid, operation: Uuid): String? {
+    val phase = operationReceipt(chatSends.key(id, operation))?.phase
+    if (phase != null && phase != "CANCELLED") return phase
+    // Ordinary API sends commit the node under a separate key. A committed question must not be offered for resubmission.
+    return if (operationReceipt("web-send:$id:$operation")?.phase == "APPLIED") "APPLIED" else phase
+}
+
+internal suspend fun ApplicationCall.respondToSend(repository: ConversationRepository, id: Uuid, operation: Uuid?) {
+    // A cancellation may have reached Room while this request was waiting for admission.
+    val cancelled = operation != null && repository.sendPhase(id, operation) == "CANCELLED"
+    respond(HttpStatusCode.Accepted, mapOf("status" to if (cancelled) "cancelled" else "accepted"))
+}
+
+internal fun SendMessageRequest.captureWorkspace(chat: ChatService, conversation: Conversation, settings: Settings) =
+    try {
+        chat.requireWorkspace(conversation, settings, expectedWorkspace)
+    } catch (conflict: MutationConflictException) {
+        conflict.sendConflict()
+    }
+
+internal fun SendMessageRequest.checkWorkspaceFields(expectedFreehand: Boolean?) {
+    val target = expectedWorkspace ?: return
+    if (expectedAssistantId != null && expectedAssistantId.toUuid("assistant id") != target.assistantId ||
+        expectedCliAgentId != null && expectedCliAgentId != target.cliAgentId ||
+        expectedFreehand != null && expectedFreehand != target.freehand ||
+        expectedBranch != null && expectedBranch != target.branch
+    ) throw BadRequestException("Inconsistent expectedWorkspace")
+}
+
+internal suspend fun ApplicationCall.optionalSendBody(): JsonObject {
+    val text = receiveText()
+    if (text.isBlank()) return JsonObject(emptyMap())
+    return try {
+        JsonInstant.decodeFromString(JsonObject.serializer(), text)
+    } catch (_: IllegalArgumentException) {
+        throw BadRequestException("Invalid send request")
+    }
+}
+
 internal fun <T> JsonObject.decodeConversationMutation(serializer: DeserializationStrategy<T>): T {
     rejectPrivateCliBindings()
+    if (get("expectedWorkspace") is JsonNull) throw BadRequestException("Invalid expectedWorkspace")
+    get("historyChoice")?.takeUnless { it is JsonNull }?.let { choice ->
+        val fields = choice as? JsonObject ?: throw BadRequestException("Invalid historyChoice")
+        val selected = fields["selected"] as? JsonArray
+        if (get("expectedWorkspace") !is JsonObject) throw BadRequestException("Missing expectedWorkspace")
+        val valid = when (fields["mode"]) {
+            JsonPrimitive("SELECTED") -> !selected.isNullOrEmpty() &&
+                !(fields["selectionStamp"] as? JsonPrimitive)?.takeIf { it.isString }?.content.isNullOrBlank()
+            JsonPrimitive("CURRENT_ONLY") -> selected.isNullOrEmpty()
+            else -> false
+        }
+        if (!valid) throw BadRequestException("Invalid historyChoice")
+    }
     return try {
         JsonInstant.decodeFromJsonElement(serializer, this)
-    } catch (_: SerializationException) {
+    } catch (_: IllegalArgumentException) {
         throw BadRequestException("Invalid conversation request")
     }
 }

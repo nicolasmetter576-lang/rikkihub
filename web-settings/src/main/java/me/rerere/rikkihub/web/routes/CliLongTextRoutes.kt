@@ -6,11 +6,15 @@ import io.ktor.server.sse.ServerSSESession
 import io.ktor.util.AttributeKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
@@ -28,7 +32,7 @@ internal typealias EventWriter = suspend (String, String) -> Unit
 
 internal class LongTextStreams(private val scope: CoroutineScope) {
     private data class Event(val sequence: Long, val name: String, val data: String, val branch: String?)
-    private class Work(val signature: String) {
+    private class Work(val signature: String, val standaloneTranslation: Boolean) {
         val events = MutableStateFlow<List<Event>>(emptyList())
         var subscribers = 0
         var expiry: Job? = null
@@ -48,7 +52,9 @@ internal class LongTextStreams(private val scope: CoroutineScope) {
         }
     }
 
+    private enum class Retirement { STOPPED, DISCARDED }
     private val jobs = mutableMapOf<String, Work>()
+    private val retired = mutableMapOf<String, Retirement>()
     private val drafts = linkedMapOf<String, Pair<Long, String>>()
 
     @Synchronized
@@ -63,41 +69,71 @@ internal class LongTextStreams(private val scope: CoroutineScope) {
         return drafts[id]?.second ?: throw BadRequestException("底稿已失效，请重新选择")
     }
 
-    suspend fun discard(owner: String, id: String) {
-        val key = longTextKey(owner, id)
-        val removed = synchronized(jobs) { jobs.remove(key) }
+    private suspend fun retire(key: String, reason: Retirement) {
+        val removed = synchronized(jobs) {
+            if (reason == Retirement.STOPPED && jobs[key]?.standaloneTranslation == false) return
+            // Stop can overtake the first POST or a reconnect. Keep only the owner-scoped key.
+            if (key !in retired) scope.launch {
+                delay(TRANSLATOR_STREAM_TIMEOUT)
+                synchronized(jobs) { retired.remove(key) }
+            }
+            if (retired[key] != Retirement.DISCARDED) retired[key] = reason
+            jobs.remove(key)
+        }
         removed?.expiry?.cancel()
         removed?.upstream?.cancelAndJoin()
+    }
+
+    suspend fun stopTranslation(owner: String, id: String) = retire(longTextKey(owner, id), Retirement.STOPPED)
+
+    suspend fun ensureTranslationOwner(task: LongTextTask) {
+        val key = longTextKey(task.owner, task.taskId)
+        val producer = currentCoroutineContext().job
+        synchronized(jobs) {
+            if (jobs[key]?.upstream !== producer) throw CancellationException()
+            producer.ensureActive()
+        }
+    }
+
+    suspend fun discard(owner: String, id: String) {
+        val key = longTextKey(owner, id)
+        retire(key, Retirement.DISCARDED)
         synchronized(this) { drafts.keys.removeAll { it.startsWith("$key-") } }
     }
 
     suspend fun collect(
-        key: String, signature: String, write: EventWriter, resume: Boolean = false, produce: suspend (EventWriter) -> Unit,
+        key: String, signature: String, write: EventWriter, resume: Boolean = false,
+        standaloneTranslation: Boolean = false, resumeKey: String? = null, produce: suspend (EventWriter) -> Unit,
     ) {
         val work = synchronized(jobs) {
-            val existing = jobs[key]?.takeUnless { old ->
-                val retry = resume && old.events.value.lastOrNull()?.name == "error"
-                if (retry) old.expiry?.cancel()
-                retry
-            }
+            val previous = jobs[key]
+            val existing = previous?.takeUnless { resume && it.events.value.lastOrNull()?.name == "error" }
             if (existing != null && existing.signature != signature) throw ConflictException("任务材料已变更，请重新开始")
-            val job = existing ?: Work(signature).also { task ->
+            // A stopped translation can be resumed explicitly with a new ID. A discarded checkpoint cannot.
+            if (standaloneTranslation && existing == null &&
+                (key in retired || resumeKey?.let { retired[it] } == Retirement.DISCARDED)
+            ) return@synchronized null
+            val job = existing ?: Work(signature, standaloneTranslation).also { task ->
+                previous?.expiry?.cancel()
                 jobs[key] = task
-                task.upstream = scope.launch {
+                task.upstream = scope.launch(start = CoroutineStart.LAZY) {
                     try {
                         produce { name, data -> task.publish(name, data) }
                     } catch (e: CancellationException) {
-                        task.publish("error", """{"code":"CANCELLED","message":"任务已停止"}""")
                         throw e
                     } catch (e: Exception) {
                         task.publish("error", JsonInstant.encodeToString(TranslatorErrorEvent(sanitizePublicError(e.message))))
                     }
                 }
+                task.upstream.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) task.publish("error", CANCELLED)
+                }
             }
             job.expiry?.cancel()
             job.subscribers++
             job
-        }
+        } ?: return write("error", CANCELLED)
+        work.upstream.start()
         try {
             var sequence = 0L
             while (true) {
@@ -120,6 +156,10 @@ internal class LongTextStreams(private val scope: CoroutineScope) {
             }
         }
     }
+
+    private companion object {
+        const val CANCELLED = """{"code":"CANCELLED","message":"任务已停止"}"""
+    }
 }
 
 private val streamsKey = AttributeKey<LongTextStreams>("cli-longtext")
@@ -136,6 +176,7 @@ internal fun Settings.isCli(model: Model?) = model?.findProvider(providers) is P
 
 internal suspend fun ServerSSESession.longTextStream(
     cli: Boolean, taskId: String?, resumeFromTaskId: String?, signature: String, sourceVersion: String? = null,
+    standaloneTranslation: Boolean = false,
     run: suspend (LongTextTask, EventWriter) -> Unit,
 ) {
     val writer: EventWriter = { name, json -> send(data = json, event = name) }
@@ -152,7 +193,8 @@ internal suspend fun ServerSSESession.longTextStream(
     try {
         if (taskId == null) producer(writer)
         else call.longStreams.collect(longTextKey(owner, id), longTextKey(path, signature), writer,
-            resume = id == resumeFromTaskId, produce = producer)
+            resume = id == resumeFromTaskId, standaloneTranslation = standaloneTranslation,
+            resumeKey = resumeFromTaskId?.let { longTextKey(owner, it) }, produce = producer)
     } catch (conflict: ConflictException) {
         writer("error", JsonInstant.encodeToString(TuiqiaoErrorEvent("TASK_CHANGED", conflict.message.orEmpty())))
     }

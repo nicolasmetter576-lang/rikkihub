@@ -2,6 +2,7 @@ package me.rerere.rikkihub.ui.pages.extensions.workspace
 
 import me.rerere.rikkihub.ui.components.ai.LongTextRun
 import me.rerere.rikkihub.ui.components.ai.LongTextActions
+import me.rerere.rikkihub.ui.components.ai.LongTextDeliveryNotice
 import me.rerere.rikkihub.ui.components.ai.PendingLongText
 import me.rerere.rikkihub.ui.components.ai.cliRuntime
 import me.rerere.rikkihub.ui.components.ai.cliFor
@@ -183,6 +184,7 @@ internal fun WorkspaceTranslationSheet(
                 sensitiveContent = selected.providers.cliFor(modelId) == null,
                 task = run.work.task,
                 requireComplete = true,
+                allowGlobalArchive = true,
             ).conflate().collect { run.text = it }
             if (run.text.isBlank()) run.error = R.string.floating_translate_empty_result
         } catch (_: Exception) {
@@ -300,6 +302,8 @@ internal fun WorkspaceTranslationSheet(
                 LongTextActions(progress, if (!loading && blocked == null && run.work.owner == owner) {
                     { start(progress.taskId) }
                 } else null)
+            } else if (progress?.inputDelivery != null) {
+                LongTextDeliveryNotice(progress.inputDelivery)
             }
             AnimatedVisibility(preview != null, enter = enter, exit = exit) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {

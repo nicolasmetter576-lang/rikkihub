@@ -10,7 +10,8 @@ import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { usePickerPopover } from "~/hooks/use-picker-popover";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
+import { commitWorkspace, useWorkspaceBinding, workspaceTarget, type BindingFields } from "~/lib/workspace-binding";
 import type { AssistantProfile, ConversationDto } from "~/types";
 import { Button } from "~/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
@@ -37,8 +38,8 @@ export interface WorkspacePickerButtonProps {
 }
 
 /** Request body of `PUT /api/assistants/{id}/workspace`. */
-export function assistantWorkspaceBody(workspaceId: string | null): { workspaceId: string | null } {
-  return { workspaceId };
+export function assistantWorkspaceBody(workspaceId: string | null, fields?: BindingFields) {
+  return { workspaceId, ...fields };
 }
 
 export function WorkspaceTerminalButton({ disabled = false }: { disabled?: boolean }) {
@@ -89,7 +90,11 @@ export function WorkspacePickerButton({
   labelClassName = "sm:inline",
 }: WorkspacePickerButtonProps) {
   const { t } = useTranslation("input");
-  const { settings, currentAssistant } = useCurrentAssistant();
+  const { settings, currentAssistant: activeAssistant } = useCurrentAssistant();
+  const currentAssistant = conversation
+    ? settings?.assistants.find(item => item.id === conversation.assistantId) : activeAssistant;
+  const binding = useWorkspaceBinding(currentAssistant?.id);
+  const expectedWorkspace = React.useMemo(() => workspaceTarget(currentAssistant, conversation), [currentAssistant, conversation]);
   const queryClient = useQueryClient();
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const { error, setError, popoverProps, setOpen } = usePickerPopover(canUse);
@@ -114,37 +119,42 @@ export function WorkspacePickerButton({
     async (patch: Record<string, unknown>) => {
       if (!conversation) return;
       // Confirmation only: the stream projects metadata and messages from the live session.
-      await api.put(`conversations/${conversation.id}`, patch);
+      await api.put(`conversations/${conversation.id}`, patch, { retry: 0 });
     },
     [conversation],
   );
 
-  const bindMutation = useMutation({
-    mutationFn: async (workspaceId: string | null) => {
-      const assistant = currentAssistant!;
-      const updated = await api.put<AssistantProfile>(
+  const lastBinding = React.useRef<Promise<AssistantProfile> | null>(null);
+  const choose = (workspaceId: string | null) => {
+    const assistant = currentAssistant!;
+    const result = commitWorkspace(assistant, workspaceId, fields =>
+      api.put<AssistantProfile>(
         `assistants/${assistant.id}/workspace`,
-        assistantWorkspaceBody(workspaceId),
-      );
-      // Same as the App: the old working directory belongs to the old workspace.
-      if (conversation?.workspaceCwd) await updateConversation({ workspaceCwd: null });
-      return updated;
-    },
-    onSuccess: () => {
-      setError(null);
+        assistantWorkspaceBody(workspaceId, fields),
+        { retry: 0 },
+      ));
+    lastBinding.current = result;
+    setError(null);
+    void result.then(() => {
       void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
-    },
-    onError: (caught) => setError(extractErrorMessage(caught, t("workspace.update_failed"))),
-  });
+    }, caught => {
+      if (lastBinding.current !== result) return;
+      setError(caught instanceof ApiError && caught.errorCode === "WORKSPACE_CHANGED"
+        ? t("workspace.changed") : extractErrorMessage(caught, t("workspace.update_failed")));
+    });
+  };
 
   const scopeMutation = useMutation({
-    mutationFn: (scoped: boolean) => updateConversation({ workspaceCwdScoped: scoped }),
+    networkMode: "always",
+    mutationFn: (save: () => Promise<void>) => save(),
     onSuccess: () => setError(null),
-    onError: (caught) => setError(extractErrorMessage(caught, t("workspace.update_failed"))),
+    onError: (caught) => setError(caught instanceof ApiError && caught.code === 409
+      ? t("workspace.cwd_changed") : extractErrorMessage(caught, t("workspace.update_failed"))),
   });
 
-  const busy = bindMutation.isPending || scopeMutation.isPending;
+  const busy = !!binding || scopeMutation.isPending;
   const showCwd = Boolean(conversation && bound && isWorkspaceFilesReady(bound));
+  const cwd = expectedWorkspace ? expectedWorkspace.workspaceCwd : conversation?.workspaceCwd;
 
   return (
     <>
@@ -156,7 +166,7 @@ export function WorkspacePickerButton({
             title={boundLabel ? t("workspace.bound_to", { name: boundLabel }) : t("workspace.title")}
             variant="ghost"
             size="sm"
-            disabled={!canUse || busy}
+            disabled={!canUse || scopeMutation.isPending}
             data-testid="workspace-picker"
             className={cn(
               "h-8 max-w-40 rounded-full px-2 text-muted-foreground hover:text-foreground",
@@ -189,21 +199,21 @@ export function WorkspacePickerButton({
             {[null, ...workspaces].map((item) => {
               const id = item?.id ?? null;
               const selected = id === boundId;
-              const switching = bindMutation.isPending && bindMutation.variables === id;
+              const switching = binding?.workspaceId === id;
               return (
                 <button
                   key={id ?? "none"}
                   type="button"
                   role="option"
                   aria-selected={selected}
-                  disabled={busy}
+                  disabled={scopeMutation.isPending || switching}
                   className={cn(
                     "flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-sm transition hover:bg-muted disabled:opacity-60",
                     selected && "bg-primary/5",
                   )}
                   onClick={() => {
-                    if (selected) return;
-                    bindMutation.mutate(id);
+                    if (selected && !binding) return;
+                    choose(id);
                   }}
                 >
                   <span className="flex size-4 shrink-0 items-center justify-center">
@@ -249,18 +259,19 @@ export function WorkspacePickerButton({
               >
                 <Folder className="size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate font-mono text-xs">
-                  {conversation.workspaceCwd ?? "/workspace"}
+                  {cwd ?? "/workspace"}
                 </span>
               </button>
               <label className="flex items-center justify-between gap-2 px-2 text-sm">
-                <span className={cn(!conversation.workspaceCwd && "text-muted-foreground")}>
+                <span className={cn(!cwd && "text-muted-foreground")}>
                   {t("workspace.scoped")}
                 </span>
                 <Switch
                   size="sm"
-                  checked={conversation.workspaceCwdScoped !== false}
+                  checked={expectedWorkspace?.workspaceCwdScoped ?? conversation.workspaceCwdScoped !== false}
                   disabled={busy}
-                  onCheckedChange={(checked) => scopeMutation.mutate(checked)}
+                  onCheckedChange={checked => scopeMutation.mutate(() =>
+                    updateConversation({ workspaceCwdScoped: checked, expectedWorkspace }))}
                 />
               </label>
               <p className="px-2 text-[11px] text-muted-foreground">{t("workspace.scoped_hint")}</p>
@@ -285,13 +296,13 @@ export function WorkspacePickerButton({
         </PopoverContent>
       </Popover>
 
-      {showCwd && conversation && bound ? (
+      {cwdOpen && showCwd && conversation && bound ? (
         <WorkspaceCwdDialog
           open={cwdOpen}
           workspaceId={bound.id}
-          currentCwd={conversation.workspaceCwd}
+          currentCwd={cwd}
           onOpenChange={setCwdOpen}
-          onSave={(cwd) => updateConversation({ workspaceCwd: cwd })}
+          onSave={(cwd) => updateConversation({ workspaceCwd: cwd, expectedWorkspace })}
         />
       ) : null}
     </>

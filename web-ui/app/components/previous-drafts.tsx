@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { resolveFileUrl } from "~/lib/files";
+import { insertAtCursor } from "~/lib/draft-insertion";
 import { useChatInputStore } from "~/stores";
 
 export function PreviousDrafts({ draftKey, retryPaste }: {
@@ -32,10 +33,12 @@ export function PreviousDrafts({ draftKey, retryPaste }: {
         id === "previous:" + original.operation &&
         !original.replaced &&
         target.text.startsWith(source.text);
-      const text =
-        included || !source.text
-          ? target.text
-          : [target.text, source.text].filter(Boolean).join("\n");
+      const cursor = state.draftPositions[draftKey];
+      const insert = restore && !included && source.text && target.text
+        ? insertAtCursor(target.text, cursor?.start ?? target.text.length, cursor?.end ?? target.text.length,
+            source.text, target.insertUndos, "none", source.insertUndos?.flatMap(op => op.stoppedQuotes ?? []))
+        : undefined;
+      const text = insert?.text ?? (target.text || source.text);
       const parts = [...target.parts];
       for (const part of source.parts) {
         if (
@@ -52,7 +55,10 @@ export function PreviousDrafts({ draftKey, retryPaste }: {
           ...target,
           text,
           parts,
+          ...(source.history && !target.history && { history: { ...source.history, review: true, operation: undefined } }),
+          ...(source.workspaceNotice && { workspaceNotice: source.workspaceNotice }),
           webAttempt: attempt,
+          insertUndos: insert?.undos ?? (target.text ? target.insertUndos : source.insertUndos),
           suggestionUndo: text === target.text ? target.suggestionUndo : undefined,
         };
       } else if (attempt !== original) {
@@ -65,7 +71,8 @@ export function PreviousDrafts({ draftKey, retryPaste }: {
       }
       const draftPositions = { ...state.draftPositions };
       if (restore) {
-        const position = !target.text ? draftPositions[id] : draftPositions[draftKey];
+        const position = insert ? { start: insert.caret, end: insert.caret, offset: cursor?.offset ?? 0 }
+          : !target.text ? draftPositions[id] : draftPositions[draftKey];
         if (position) draftPositions[draftKey] = { ...position };
       }
       delete drafts[id];
@@ -125,7 +132,7 @@ export function PreviousDrafts({ draftKey, retryPaste }: {
                   {t("input:chat.retry_paste")}
                 </Button>}
                 <Button onClick={() => settle(id, true)}>
-                  {t(hasDraft ? "scripts.appendDraft" : "scripts.restoreDraft")}
+                  {t(hasDraft ? "input:workspace.insert" : "scripts.restoreDraft")}
                 </Button>
                 <Button variant="ghost" onClick={() => settle(id, false)}>
                   {t("scripts.discardPrevious")}

@@ -55,6 +55,7 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
     private var invocation = -1
     private var terminating: Long? = null
     private var problem: String? = null
+    private var emptyRetryTerminated = false
     private var pending = 0
     private var sealed = false
     val hasCalls: Boolean
@@ -144,7 +145,11 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
                 invocation = number ?: -1
                 if (invocation != 0 || problem != null) {
                     val valid = validEntries()
-                    if (invocation != 1 || pending != 0 ||
+                    if (invocation == 1 && pending == 0 && problem == null &&
+                        entries.isEmpty() && order.isEmpty() && failedCalls.isEmpty()
+                    ) {
+                        emptyRetryTerminated = true
+                    } else if (invocation != 1 || pending != 0 ||
                         (valid.isEmpty() && failedCalls.isEmpty()) ||
                         valid.values.any { !it.posted }
                     ) {
@@ -215,6 +220,7 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
             if (sealed) throw CliHandoffException("Batch already issued")
             sealed = true
             problem?.let { throw CliHandoffException(it) }
+            if (emptyRetryTerminated) throw CliSourceException("本机 CLI 未返回完整答复")
             val valid = validEntries()
             val ordered = validOrder()
             if (valid.isEmpty()) {

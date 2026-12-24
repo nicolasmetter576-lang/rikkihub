@@ -15,6 +15,7 @@ export function attemptRecords(all: Operation[], attempt: number) {
   for (const op of all) {
     if (op.attempt !== attempt) continue;
     const { name, scope } = op;
+    if (name === "AGY_DELIVERY") continue;
     if (name !== "CONTEXT" && name !== "SUBAGENT_LOG") operations.push(op);
     else if (op.stage === "PROCESSED" && isUuid(scope)) records.set(`${name}/${scope}`, { name, scope });
   }

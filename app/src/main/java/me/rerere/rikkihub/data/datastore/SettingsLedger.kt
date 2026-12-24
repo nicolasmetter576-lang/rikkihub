@@ -1,11 +1,13 @@
 package me.rerere.rikkihub.data.datastore
 
-import me.rerere.rikkihub.data.model.regexScripts
 import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.data.mutation.ExpectedVersions
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.mutation.MutationDomain
 import me.rerere.rikkihub.data.mutation.VersionToken
+import kotlin.uuid.Uuid
 
 /** Trusted host read snapshot; private settings never become a model DTO. */
 internal data class SettingsReadSnapshot(
@@ -13,6 +15,7 @@ internal data class SettingsReadSnapshot(
     val epoch: Long,
     val objects: Map<String, VersionToken>,
     val collections: Map<String, Long>,
+    val workspaceChanges: Map<String, SettingsLedger.WorkspaceChange>,
 )
 
 /** Lives in the SAME Preferences transaction as the business data. */
@@ -22,7 +25,89 @@ internal data class SettingsLedger(
     val collections: Map<String, Long> = emptyMap(),
     val commitRevision: Long = 0,
     val receipts: Map<String, SettingsOperationReceipt> = emptyMap(),
+    val workspaceBindings: Map<String, WorkspaceChange> = emptyMap(),
+    val agyAuthGeneration: String? = null,
 ) {
+    enum class WorkspaceOrigin { MANUAL, SKILL, UNDO, DELETE, IMPORT, RESTORE, CREATE, OTHER }
+
+    @Serializable
+    data class WorkspaceChange(
+        val id: String,
+        val from: Uuid?,
+        val to: Uuid?,
+        val sharedHost: String?,
+        val firstBinding: Boolean,
+        val previousId: String? = null,
+        val origin: String? = null,
+        val bindingOperation: String? = null,
+        val legacyUnbound: Boolean = false,
+        val legacyPickerCleanup: Boolean = false,
+        val resetsUnmarkedDirectory: Boolean = previousId != null && from != to && origin != WorkspaceOrigin.CREATE.name,
+    ) {
+        val replacesSettings: Boolean get() = origin == WorkspaceOrigin.RESTORE.name || origin == WorkspaceOrigin.IMPORT.name
+    }
+
+    fun withWorkspaceChanges(
+        before: Settings?,
+        after: Settings,
+        origin: WorkspaceOrigin = WorkspaceOrigin.OTHER,
+        bindingOperation: String? = null,
+        legacyPickerCleanup: Boolean = false,
+    ): SettingsLedger {
+        val replacing = origin == WorkspaceOrigin.RESTORE || origin == WorkspaceOrigin.IMPORT
+        if (!replacing && before != null && before.assistants === after.assistants) return this
+        val previous = before?.assistants?.associateBy { it.id }
+        val bindings = buildMap {
+            for (assistant in after.assistants) {
+                val id = assistant.id.toString()
+                val old = previous?.get(assistant.id)
+                if (!replacing && old != null && old.workspaceId == assistant.workspaceId) {
+                    workspaceBindings[id]?.let { put(id, it) }
+                    continue
+                }
+                val prior = workspaceBindings[id]
+                val source = if (!replacing && before != null && old == null && origin != WorkspaceOrigin.UNDO) {
+                    WorkspaceOrigin.CREATE
+                } else origin
+                // A never-bound new assistant is eligible. An empty value after undo, restore or recreation isn't.
+                val firstCandidate = old != null && old.workspaceId == null && assistant.workspaceId != null &&
+                    (source == WorkspaceOrigin.MANUAL || source == WorkspaceOrigin.SKILL) &&
+                    (objects["assistant:$id"]?.generation ?: 0L) == 0L && prior?.from == null && prior?.to == null
+                put(id, WorkspaceChange(
+                    id = Uuid.random().toString(),
+                    from = old?.workspaceId,
+                    to = assistant.workspaceId,
+                    sharedHost = before?.sharedCliWorkspaceId,
+                    firstBinding = firstCandidate && (prior == null || prior.origin == WorkspaceOrigin.CREATE.name),
+                    previousId = before?.let { prior?.id.orEmpty() },
+                    origin = source.name,
+                    bindingOperation = bindingOperation.takeIf { source == WorkspaceOrigin.MANUAL },
+                    legacyUnbound = firstCandidate && prior != null && prior.origin == null,
+                    legacyPickerCleanup = legacyPickerCleanup && source == WorkspaceOrigin.MANUAL,
+                    // A settings replay can precede the first load of a pre-DB62 conversation.
+                    resetsUnmarkedDirectory = before != null && source != WorkspaceOrigin.CREATE &&
+                        (old?.workspaceId != assistant.workspaceId || prior?.resetsUnmarkedDirectory == true),
+                ))
+            }
+        }
+        return if (bindings == workspaceBindings) this else copy(workspaceBindings = bindings)
+    }
+
+    // Top-bar launches use the first built-in override and the last value of each name.
+    // Compare the existing settings entries in memory. Only a random generation is persisted.
+    fun withAgyAuth(before: Settings?, after: Settings): SettingsLedger {
+        fun Settings.authOverride() = builtInCliEnvOverrides.firstOrNull { it.id == CliAgent.AGY }
+            ?.envVars?.lastOrNull { it.name == "GEMINI_API_KEY" }?.takeIf { it.value.isNotBlank() }
+
+        val active = after.authOverride()
+        val generation = when {
+            active == null -> null
+            agyAuthGeneration != null && before?.authOverride() == active -> agyAuthGeneration
+            else -> Uuid.random().toString()
+        }
+        return if (generation == agyAuthGeneration) this else copy(agyAuthGeneration = generation)
+    }
+
     fun token(key: String, epoch: Long): VersionToken? = objects[key]
         ?.takeUnless { it.deleted }
         ?.let { VersionToken(MutationDomain.SETTINGS, key, epoch, it.generation, it.revision) }
@@ -42,10 +127,14 @@ internal data class SettingsLedger(
 
     fun seed(settings: Settings): SettingsLedger {
         val missingObjects = settingsObjects(settings).keys.filterNot(objects::containsKey)
+        // Older installations may have only deletedAssistantIds as evidence of reuse.
+        val missingDeleted = settings.deletedAssistantIds.map { "assistant:$it" }.filterNot(objects::containsKey)
         val missingCollections = settingsCollections(settings).keys.filterNot(collections::containsKey)
-        if (missingObjects.isEmpty() && missingCollections.isEmpty()) return this
-        return copy(
-            objects = if (missingObjects.isEmpty()) objects else objects + missingObjects.associateWith { SettingsLedgerEntry() },
+        val seeded = withAgyAuth(settings, settings)
+        if (missingObjects.isEmpty() && missingDeleted.isEmpty() && missingCollections.isEmpty()) return seeded
+        return seeded.copy(
+            objects = objects + missingDeleted.associateWith { SettingsLedgerEntry(deleted = true) } +
+                missingObjects.associateWith { SettingsLedgerEntry() },
             collections = if (missingCollections.isEmpty()) collections else collections + missingCollections.associateWith { 0L },
         )
     }
@@ -94,6 +183,7 @@ internal data class SettingsLedgerEntry(
     val deleted: Boolean = false,
 )
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 internal data class SettingsOperationReceipt(
     val operationId: String,
@@ -102,6 +192,10 @@ internal data class SettingsOperationReceipt(
     val epoch: Long,
     val afterTokens: Map<String, String>,
     val afterCollections: Map<String, Long> = emptyMap(),
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val workspaceBindingId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val workspaceEditKeys: Set<String> = emptySet(),
 )
 
 internal const val SHARED_CLI_WORKSPACE_KEY = "setting:sharedCliWorkspaceId"

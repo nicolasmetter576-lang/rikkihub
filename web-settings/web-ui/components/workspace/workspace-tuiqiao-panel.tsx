@@ -2,7 +2,7 @@ import type { ModelChoice } from "@overlay/types/settings";
 import { useSettingsStore } from "~/stores";
 import { chatChoice, isCliModel } from "~/lib/cli-models";
 import { ModelPicker } from "~/components/input/model-list";
-import { Checkpoints, LongProgressView, ProgressLabel } from "./long-progress";
+import { Checkpoints, InputDeliveryNotice, LongProgressView, ProgressLabel } from "./long-progress";
 import { newTask } from "@overlay/lib/translator";
 import * as React from "react";
 
@@ -246,6 +246,8 @@ export function WorkspaceTuiqiaoPanel({
 
           {latest && (loading || latest.failedSegment) && !prepared?.slots?.some(s => s.slot === latest.slot) &&
             <LongProgressView progress={latest} retry={!loading ? () => rerun({}, undefined, latest.taskId) : undefined} />}
+          {latest && !loading && !latest.failedSegment && !prepared?.slots?.some(s => s.slot === latest.slot) &&
+            <InputDeliveryNotice delivery={latest.inputDelivery} />}
           {(overall.kind === "loading" ? [] : prepared?.slots ?? []).map(slot => {
             const slotItems = items.filter(item => item.slot === slot.slot);
             const state: TuiqiaoStatus = slotStatus[slot.slot] ?? { kind: "done" };
@@ -255,6 +257,9 @@ export function WorkspaceTuiqiaoPanel({
                 {parts.filter(p => p.slot === slot.slot && (p.failedSegment || (state.kind !== "done" && !slotItems.some(i => i.candidate.text === p.completedText)))).map(p => (
                   <LongProgressView key={p.candidate ?? "background"} progress={p}
                     retry={state.kind !== "loading" ? () => rerun({ mode: prepared?.mode }, slot.slot, p.taskId) : undefined} />
+                ))}
+                {state.kind === "done" && parts.filter(p => p.slot === slot.slot && p.inputDelivery && p.inputDelivery.status.toLowerCase() !== "full").slice(0, 1).map(p => (
+                  <InputDeliveryNotice key={`delivery-${p.candidate ?? slot.slot}`} delivery={p.inputDelivery} />
                 ))}
                 {slotItems.map(item => {
                   const index = items.indexOf(item);

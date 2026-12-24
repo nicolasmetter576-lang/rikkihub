@@ -1,11 +1,14 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import kotlinx.coroutines.currentCoroutineContext
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.workspace.WorkspaceEpochs
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
 import me.rerere.rikkihub.data.workspace.WorkspaceOperationKind
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
+import me.rerere.rikkihub.service.WorkCoordinator
+import me.rerere.rikkihub.service.WorkRun
 
 /**
  * [WorkspaceToolRunner] 的 WorkspaceRuntimeGate 适配实现（T1 守卫 ↔ T0 准入桥）。
@@ -48,15 +51,24 @@ class WorkspaceGateToolRunner(
                     true
                 },
             ) { _ ->
+                if (admission.writesFiles && currentCoroutineContext()[WorkRun]?.approvalCurrent() == false) {
+                    throw WorkspaceToolUnavailableException(admission.identity, WorkspaceToolUnavailableException.Reason.GATE_DENIED)
+                }
                 operation()
             }
+        suspend fun runTool() = if (admission.writesFiles) {
+            gate.withWorkspaceWriteAdmission(admission.identity.workspaceId, admission.writeTargets) { executeAdmitted() }
+        } else {
+            executeAdmitted()
+        }
         return try {
-            // 先排队，再复核授权和读取原文，整个读改写只占一次许可。
-            if (admission.writesFiles) {
-                gate.withWorkspaceWriteAdmission(admission.identity.workspaceId) { executeAdmitted() }
-            } else {
-                executeAdmitted()
-            }
+            // WorkRun.operation already owns this call's branch. A nested branch would keep the
+            // outer one active while this tool waits for a writer, pinning the last execution slot.
+            val context = currentCoroutineContext()
+            val slot = context[WorkCoordinator.Slot]
+            if (slot == null || context[WorkRun]?.slot === slot ||
+                admission.identity.stableId == BuiltinToolIds.SUBAGENT || admission.identity.stableId == BuiltinToolIds.CODEMODE
+            ) runTool() else slot.branch { runTool() }
         } catch (denied: WorkspaceUnavailableException) {
             throw WorkspaceToolUnavailableException(
                 identity = admission.identity,

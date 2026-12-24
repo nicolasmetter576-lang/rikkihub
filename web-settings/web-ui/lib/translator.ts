@@ -51,7 +51,7 @@ export class TranslatorStreamError extends Error {
 
 export type TranslatorStreamEvent =
   | { type: "text"; text: string }
-  | { type: "done"; text: string; keepsMarkup?: boolean }
+  | { type: "done"; text: string; keepsMarkup?: boolean; inputDelivery?: LongInputDelivery | null }
   | { type: "error"; message: string; code?: TranslatorStreamErrorCode };
 
 export type TranslatorErrorInput = Error | Extract<TranslatorStreamEvent, { type: "error" }>;
@@ -112,6 +112,28 @@ export function isTranslatorTextAcceptable(text: string): boolean {
   return text.trim().length > 0 && translatorTextByteLength(text) <= TRANSLATOR_MAX_TEXT_BYTES;
 }
 
+function parseInputDelivery(raw: unknown): LongInputDelivery | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const retainedBytes = typeof obj.retainedBytes === "number" ? obj.retainedBytes : null;
+  const totalBytes = typeof obj.totalBytes === "number" ? obj.totalBytes : null;
+  const segment = typeof obj.segment === "number" ? obj.segment : null;
+  const kind = typeof obj.kind === "string" ? obj.kind : undefined;
+  let status: string | undefined;
+  if (typeof obj.status === "string" && obj.status) {
+    status = obj.status.toLowerCase();
+  } else if (typeof obj.coverage === "string" && obj.coverage) {
+    const cov = obj.coverage.toUpperCase();
+    status = cov === "FULL" ? "full"
+      : cov === "REFERENCE" ? "reference"
+      : cov === "PARTIAL" ? (retainedBytes === 0 ? "missing" : "partial")
+      : cov === "UNAVAILABLE" ? "missing"
+      : "unknown";
+  }
+  if (!status) return undefined;
+  return { status, kind, retainedBytes, totalBytes, segment };
+}
+
 /** 解析一个 SSE 事件的 data JSON；未知事件 / 非法 JSON 返回 undefined。 */
 export function parseTranslatorEventData(event: string, data: string): TranslatorStreamEvent | undefined {
   try {
@@ -119,11 +141,16 @@ export function parseTranslatorEventData(event: string, data: string): Translato
     switch (event) {
       case "text":
         return typeof parsed.text === "string" ? { type: "text", text: parsed.text } : undefined;
-      case "done":
+      case "done": {
         if (typeof parsed.text !== "string") return undefined;
-        return typeof parsed.keepsMarkup === "boolean"
-          ? { type: "done", text: parsed.text, keepsMarkup: parsed.keepsMarkup }
-          : { type: "done", text: parsed.text };
+        const inputDelivery = parseInputDelivery(parsed.inputDelivery);
+        return {
+          type: "done",
+          text: parsed.text,
+          ...(typeof parsed.keepsMarkup === "boolean" ? { keepsMarkup: parsed.keepsMarkup } : {}),
+          ...(inputDelivery ? { inputDelivery } : {}),
+        };
+      }
       case "error": {
         const message = typeof parsed.message === "string" ? parsed.message : "";
         const code = parseTranslatorStreamErrorCode(parsed.code, message);
@@ -321,6 +348,14 @@ export interface LongTask {
   cliEffort?: string | null;
 }
 
+export interface LongInputDelivery {
+  status: string;
+  kind?: string;
+  retainedBytes?: number | null;
+  totalBytes?: number | null;
+  segment?: number | null;
+}
+
 export interface LongProgress {
   taskId: string;
   stage: string;
@@ -332,6 +367,7 @@ export interface LongProgress {
   candidate?: number | null;
   failedSegment?: number | null;
   reason?: string | null;
+  inputDelivery?: LongInputDelivery | null;
 }
 
 export interface StreamTranslateOptions {

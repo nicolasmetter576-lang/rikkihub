@@ -51,7 +51,8 @@ import {
   toggleLocalToolOption,
 } from "@overlay/lib/settings";
 import { safeStringArray } from "~/lib/type-guards";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
+import { commitWorkspace, workspaceExpectation } from "~/lib/workspace-binding";
 import { useSettingsStore } from "~/stores";
 import type { AssistantProfile, AssistantTag, ModelChoice, ReasoningLevel } from "@overlay/types/settings";
 
@@ -68,6 +69,7 @@ function asIdList(value: unknown): string[] {
 interface FieldEdit {
   value: unknown;
   removed?: unknown[];
+  workspace?: ReturnType<typeof workspaceExpectation>;
 }
 
 export function buildAssistantSavePatch(
@@ -163,6 +165,9 @@ function AssistantEditor({ id }: { id?: string }) {
   const cliModel = isCliModel(settings, modelChoice.modelId);
   const modelContextLength = chatModels.find(({ model }) => model.id === modelChoice.modelId)?.model.contextLength ?? null;
   const defaultLocked = isDefaultAssistant(assistant.id);
+  const baseline = edits.workspaceId?.workspace;
+  const workspaceChanged = baseline && (baseline.expectedWorkspaceBindingId !== assistant.workspaceBindingId ||
+    baseline.expectedWorkspaceId !== (assistant.workspaceId ?? null));
 
   const updateDraft = (patch: Partial<AssistantProfile>) => {
     setHeld(assistant);
@@ -176,6 +181,8 @@ function AssistantEditor({ id }: { id?: string }) {
           else next[key] = change;
         } else if ((value ?? null) === (base ?? null) && !saving) {
           delete next[key];
+        } else if (key === "workspaceId") {
+          next[key] = { value, workspace: current[key]?.workspace ?? workspaceExpectation(assistant) };
         } else {
           next[key] = { value: value ?? null };
         }
@@ -188,7 +195,7 @@ function AssistantEditor({ id }: { id?: string }) {
 
   const dirty = Object.keys(edits).length > 0 || (rename?.value !== undefined && rename.value !== draft.name);
   const save = async () => {
-    if (savingRef.current) return false;
+    if (saving || savingRef.current) return false;
     savingRef.current = true;
     setSaving(true);
     try {
@@ -200,17 +207,29 @@ function AssistantEditor({ id }: { id?: string }) {
         }
         return true;
       }
-      const saved = await api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed });
-      useSettingsStore.setState((state) => {
-        const settings = state.settings;
-        if (!settings?.assistants.includes(assistant)) return state;
-        return { settings: { ...settings, assistants: settings.assistants.map((item) => item === assistant ? saved : item) } };
-      });
+      const editingWorkspace = "workspaceId" in changes;
+      let saved: AssistantProfile;
+      if (editingWorkspace) {
+        saved = await commitWorkspace(
+          assistant,
+          draft.workspaceId ?? null,
+          (fields) => api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed, ...fields }, { retry: 0 }),
+          baseline ?? null,
+        );
+      } else {
+        saved = await api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed }, { retry: 0 });
+        useSettingsStore.setState((state) => {
+          const settings = state.settings;
+          if (!settings?.assistants.includes(assistant)) return state;
+          return { settings: { ...settings, assistants: settings.assistants.map((item) => item === assistant ? saved : item) } };
+        });
+      }
       setEdits((current) => Object.fromEntries(
         Object.entries(current).filter(([key, edit]) => {
           if (key === "name" && pendingRename !== undefined && edit.value === pendingRename) return false;
           return edit !== edits[key];
-        }),
+        }).map(([key, edit]) => key === "workspaceId" && editingWorkspace
+          ? [key, { ...edit, workspace: workspaceExpectation(saved) }] : [key, edit]),
       ));
       if (pendingRename !== undefined) {
         setRename((current) => current?.value === pendingRename ? null : current);
@@ -218,7 +237,9 @@ function AssistantEditor({ id }: { id?: string }) {
       toast.success(t("common.saved"));
       return true;
     } catch (error) {
-      reportSettingsError(error, t("common.save_failed"));
+      if (error instanceof ApiError && error.errorCode === "WORKSPACE_CHANGED") {
+        toast.error(t("input:workspace.changed"));
+      } else reportSettingsError(error, t("common.save_failed"));
       return false;
     } finally {
       savingRef.current = false;
@@ -413,6 +434,19 @@ function AssistantEditor({ id }: { id?: string }) {
             })),
           ]}
         />}
+        {workspaceChanged && !saving && (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+            <span>{t("input:workspace.settings_changed", { name: assistant.workspaceId
+              ? workspaces.find(item => item.id === assistant.workspaceId)?.name ?? t("assistants.workspace_unknown")
+              : t("input:workspace.unbound") })}</span>
+            <Button size="sm" variant="outline" onClick={() => setEdits(current => ({
+              ...current, workspaceId: { ...current.workspaceId, workspace: workspaceExpectation(assistant) },
+            }))}>{t("input:workspace.keep_edit")}</Button>
+            <Button size="sm" variant="outline" onClick={() => updateDraft({ workspaceId: assistant.workspaceId ?? null })}>
+              {t("input:workspace.use_current")}
+            </Button>
+          </div>
+        )}
         </div>
         {draft.enableTimeReminder ? (
           <SettingsField

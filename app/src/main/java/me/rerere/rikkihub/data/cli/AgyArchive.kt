@@ -17,6 +17,7 @@ import kotlin.uuid.Uuid
 internal object AgyArchive {
     private const val MAX_FILE_BYTES = 64L * 1024 * 1024
     private const val MAX_PAYLOAD_BYTES = 12 * 1024 * 1024
+    private const val MAX_GEN_METADATA_ROWS = 512
     private const val CHUNK = 256 * 1024
 
     data class Prior(val sequence: Long, val boundary: String, val digest: String)
@@ -54,7 +55,8 @@ internal object AgyArchive {
             }
         }
 
-        fun copyOrVerify(target: File?, buffer: ByteArray): ByteArray {
+        fun copyOrVerify(target: File?, buffer: ByteArray, active: () -> Boolean): ByteArray {
+            require(active())
             verify()
             if (stat == null || size == 0L) return byteArrayOf()
             val fd = Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
@@ -66,6 +68,7 @@ internal object AgyArchive {
                 target?.let(::FileOutputStream).use { output ->
                     var offset = 0L
                     while (offset < size) {
+                        require(active())
                         val n = Os.pread(fd, buffer, 0, minOf(size - offset, buffer.size.toLong()).toInt(), offset)
                         require(n > 0)
                         output?.write(buffer, 0, n)
@@ -90,7 +93,15 @@ internal object AgyArchive {
         steps: List<JsonObject>,
         fork: Boolean,
         prior: (session: String, trajectory: String, fork: Boolean) -> Prior?,
-    ): Result {
+    ): Result = withSnapshot(scratch, filesDir, dataDir, sessionId) { db ->
+        db.extract(sessionId, after, steps, fork, prior)
+    }
+
+    private fun <T> withSnapshot(
+        scratch: File, filesDir: File, dataDir: File, sessionId: String,
+        active: () -> Boolean = { true },
+        block: (SQLiteDatabase) -> T,
+    ): T {
         require(Uuid.parse(sessionId).toString() == sessionId)
         require(dataDir.name == "antigravity-cli")
         // Android can alias the application data directory. Resolve only that trusted prefix,
@@ -110,101 +121,148 @@ internal object AgyArchive {
         require(scratch.mkdir())
         try {
             val buffer = ByteArray(CHUNK)
-            val dbHash = main.copyOrVerify(copy, buffer)
-            val walHash = wal.copyOrVerify(File(scratch, "archive.db-wal"), buffer)
-            require(dbHash.contentEquals(main.copyOrVerify(null, buffer)))
-            require(walHash.contentEquals(wal.copyOrVerify(null, buffer)))
-            require(!File(dir, "$sessionId.db-journal").exists())
+            val dbHash = main.copyOrVerify(copy, buffer, active)
+            val walHash = wal.copyOrVerify(File(scratch, "archive.db-wal"), buffer, active)
+            require(dbHash.contentEquals(main.copyOrVerify(null, buffer, active)))
+            require(walHash.contentEquals(wal.copyOrVerify(null, buffer, active)))
+            require(active() && !File(dir, "$sessionId.db-journal").exists())
             return SQLiteDatabase.openDatabase(copy.path, null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS, { }).use { db ->
-                db.extract(sessionId, after, steps, fork, prior)
-            }
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS, { }).use(block)
         } finally {
             scratch.deleteRecursively()
         }
     }
 
-    /** Read-only local check of the latest turn's gen_metadata vs full step_payload in a disposable copy. */
-    fun inspectLatestUserDelivery(
+    fun inspectDelivery(
         scratch: File,
-        filesDir: File,
+        root: File,
         dataDir: File,
         sessionId: String,
-        afterStep: Int,
-    ): AgyGenerationEvidence.PartialUserDelivery? {
-        if (runCatching { Uuid.parse(sessionId).toString() == sessionId }.getOrDefault(false).not()) return null
-        if (dataDir.name != "antigravity-cli") return null
-        val app = filesDir.canonicalFile
-        val path = dataDir.absoluteFile
-        val local = if (path.startsWith(filesDir)) app.resolve(path.relativeTo(filesDir)) else path
-        if (!local.startsWith(app)) return null
-        val dir = File(local, "conversations")
-        if (!dir.isDirectory || dir.canonicalFile != dir) return null
-        val main = Source(dir, "$sessionId.db")
-        val wal = Source(dir, "$sessionId.db-wal")
-        if (main.size <= 0L || File(dir, "$sessionId.db-journal").exists()) return null
-        if (main.size > MAX_FILE_BYTES || wal.size > MAX_FILE_BYTES - main.size) return null
-        val copy = File(scratch, "archive.db")
-        if (!scratch.mkdir()) return null
-        return try {
-            val buffer = ByteArray(CHUNK)
-            val dbHash = main.copyOrVerify(copy, buffer)
-            val walHash = wal.copyOrVerify(File(scratch, "archive.db-wal"), buffer)
-            if (!dbHash.contentEquals(main.copyOrVerify(null, buffer)) ||
-                !walHash.contentEquals(wal.copyOrVerify(null, buffer)) ||
-                File(dir, "$sessionId.db-journal").exists()
-            ) return null
-            SQLiteDatabase.openDatabase(
-                copy.path, null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS, { },
-            ).use { db ->
-                val okSession = db.rawQuery("SELECT cascade_id FROM trajectory_meta LIMIT 2", null).use {
-                    it.moveToFirst() && it.count == 1 && it.getString(0) == sessionId
+        after: Int,
+        expected: String,
+        trace: List<JsonObject>?,
+        allowMissingConversationId: Boolean = false,
+        media: List<String> = emptyList(),
+        active: () -> Boolean,
+    ): AgyGenerationEvidence.Scan? = withSnapshot(scratch, root, dataDir, sessionId, active) { db ->
+        val trajectory = db.rawQuery("SELECT trajectory_id,cascade_id FROM trajectory_meta LIMIT 2", null).use {
+            if (!it.moveToFirst() || it.count != 1 || it.getString(1) != sessionId) return@withSnapshot null
+            Uuid.parse(it.getString(0)).toString()
+        }
+        var remaining = MAX_PAYLOAD_BYTES
+        fun payload(index: Int, kind: Int, format: Int, size: Long): AgyProto {
+            if (!active() || format != 0 || size !in 1L..remaining.toLong()) throw Limit()
+            remaining -= size.toInt()
+            val body = AgyProto(db.readPayload("steps", "step_payload", index, size.toInt()))
+            val ref = requireNotNull(body.message(5)?.message(20))
+            require(body.number(1) == kind.toLong() && ref.text(1) == trajectory && ref.text(4) == sessionId &&
+                (ref.number(2) ?: 0L) == index.toLong())
+            return body
+        }
+
+        val steps = mutableListOf<AgyHistoryRewriter.Step>()
+        var nextGeneration = Long.MAX_VALUE
+        db.rawQuery(
+            """SELECT idx,step_type,step_format,length(step_payload) FROM steps
+               WHERE idx > ? ORDER BY idx LIMIT 4097""", arrayOf(after.toString()),
+        ).use { rows ->
+            while (rows.moveToNext()) {
+                val index = rows.getInt(0)
+                val kind = rows.getInt(1)
+                if (rows.position >= 4096 || index != after + 1 + rows.position) return@withSnapshot null
+                val row = trace?.getOrNull(rows.position)
+                if (row != null && ((row["step_index"] ?: row["stepIndex"]) as? JsonPrimitive)?.intOrNull != index) {
+                    return@withSnapshot null
                 }
-                if (!okSession) return@use null
-                var userIndex: Int? = null
-                var userSize = 0L
-                var plannerIndex: Int? = null
-                db.rawQuery(
-                    """SELECT idx,step_type,step_format,length(step_payload) FROM steps
-                       WHERE idx > ? AND step_type IN (14,15) ORDER BY idx""",
-                    arrayOf(afterStep.toString()),
-                ).use { rows ->
-                    while (rows.moveToNext()) {
-                        if (rows.getInt(2) != 0) continue
-                        val idx = rows.getInt(0)
-                        val type = rows.getInt(1)
-                        if (type == 14) {
-                            userIndex = idx
-                            userSize = rows.getLong(3)
-                        } else if (type == 15 && userIndex != null) {
-                            plannerIndex = idx
+                val body = payload(index, kind, rows.getInt(2), rows.getLong(3))
+                val meta = requireNotNull(body.message(5))
+                val explicit = kind == 14 && meta.number(3) == 4L
+                if (row != null && explicit != (row.str("type") == "USER_INPUT" && row.str("source") == "USER_EXPLICIT")) {
+                    return@withSnapshot null
+                }
+                if (row?.str("type") == "PLANNER_RESPONSE" && kind != 15) return@withSnapshot null
+                if (explicit) {
+                    if (steps.isNotEmpty()) {
+                        nextGeneration = meta.message(20)?.number(3) ?: 0L
+                        break
+                    }
+                    val input = body.message(19) ?: return@withSnapshot null
+                    if (meta.text(12).isNullOrBlank() || body.number(4) != 3L || input.text(2).orEmpty() != expected ||
+                        row != null && (row.str("status") != "DONE" || !AgyGenerationEvidence.matchesUserLog(row, expected))
+                    ) return@withSnapshot null
+                    val attachments = input.messages(9)
+                    if (attachments.size != media.size) return@withSnapshot null
+                    if (attachments.isNotEmpty()) {
+                        val dir = File(dataDir.canonicalFile, "brain/$sessionId/.user_uploaded")
+                        if (!dir.startsWith(root.canonicalFile) || dir.canonicalFile != dir) return@withSnapshot null
+                        val buffer = ByteArray(CHUNK)
+                        for ((position, part) in attachments.withIndex()) {
+                            val name = part.text(5)?.substringAfterLast('/') ?: return@withSnapshot null
+                            if (!name.startsWith("uploaded_media_") || !active()) return@withSnapshot null
+                            val source = Source(dir, name)
+                            if (source.size !in 1..MAX_FILE_BYTES ||
+                                source.copyOrVerify(null, buffer, active).toHexString() != media[position]
+                            ) return@withSnapshot null
                         }
                     }
-                }
-                val uIdx = userIndex ?: return@use null
-                val pIdx = plannerIndex ?: return@use null
-                if (userSize !in 1L..MAX_PAYLOAD_BYTES.toLong()) return@use null
-                val stepBytes = db.readPayload("steps", "step_payload", uIdx, userSize.toInt())
-                val savedUserText = AgyProto(stepBytes).message(19)?.text(2).orEmpty()
-                if (savedUserText.isEmpty()) return@use null
-                db.rawQuery("SELECT idx,length(data) FROM gen_metadata ORDER BY idx DESC LIMIT 4", null).use { rows ->
-                    while (rows.moveToNext()) {
-                        val genIdx = rows.getInt(0)
-                        val genSize = rows.getLong(1)
-                        if (genSize !in 1L..MAX_PAYLOAD_BYTES.toLong()) continue
-                        val genBytes = db.readPayload("gen_metadata", "data", genIdx, genSize.toInt())
-                        val genUserText = AgyGenerationEvidence.extractUserInputText(sessionId, pIdx, uIdx, genBytes)
-                            ?: continue
-                        return@use AgyGenerationEvidence.detectTruncatedUserInput(genUserText, uIdx, savedUserText)
+                } else if (steps.isEmpty()) continue
+                if (kind == 15 && meta.text(12).isNullOrBlank()) return@withSnapshot null
+                steps += AgyHistoryRewriter.Step(index, kind, row ?: JsonObject(emptyMap()), body)
+            }
+        }
+        val user = steps.firstOrNull() ?: return@withSnapshot null
+        val start = user.payload.message(5)?.message(20)?.number(3) ?: 0L
+        val answers = steps.filter { it.kind == 15 }.associateBy { it.index }
+        val records = mutableMapOf<Int, AgyProto?>()
+        // The step reference is the generation cursor before this user input. Index all calls
+        // once, including ambiguous ones, while the transient generation bodies still exist.
+        val latest = runCatching {
+            var latest = -1
+            db.rawQuery(
+                """SELECT idx,length(data) FROM gen_metadata WHERE idx >= ? AND idx < ? ORDER BY idx
+                   LIMIT ${MAX_GEN_METADATA_ROWS + 1}""", arrayOf(start.toString(), nextGeneration.toString()),
+            ).use { rows ->
+                if (rows.count > MAX_GEN_METADATA_ROWS) throw Limit()
+                while (rows.moveToNext()) {
+                    val size = rows.getLong(1)
+                    if (!active() || size !in 1L..remaining.toLong()) throw Limit()
+                    remaining -= size.toInt()
+                    latest = rows.getInt(0)
+                    val row = AgyProto(db.readPayload("gen_metadata", "data", latest, size.toInt()))
+                    for (number in row.numbers(2)) {
+                        if (number !in 0L..Int.MAX_VALUE.toLong()) throw Limit()
+                        val index = number.toInt()
+                        val answer = answers[index] ?: continue
+                        val generation = answer.payload.message(5)?.message(20)?.number(3) ?: 0L
+                        records[index] = row.takeIf { index !in records && generation == latest.toLong() }
                     }
-                    null
                 }
             }
-        } catch (_: Exception) {
-            null
-        } finally {
-            scratch.deleteRecursively()
+            latest
+        }.getOrNull()
+        if (latest == null) records.clear()
+        if (!active()) return@withSnapshot null
+        AgyGenerationEvidence.scan(sessionId, expected, steps, records, latest, allowMissingConversationId) { requests ->
+            // Bind numbered entries to the ordered suffix of actual explicit steps, including
+            // repeated requests. A label or a string match in the prose summary proves nothing.
+            runCatching {
+                var position = requests.lastIndex
+                db.rawQuery(
+                    """SELECT idx,step_format,length(step_payload) FROM steps
+                       WHERE step_type=14 AND idx<=? ORDER BY idx DESC LIMIT 4096""",
+                    arrayOf(user.index.toString()),
+                ).use { rows ->
+                    while (position >= 0 && rows.moveToNext()) {
+                        val index = rows.getInt(0)
+                        val body = if (index == user.index) user.payload else payload(index, 14, rows.getInt(1), rows.getLong(2))
+                        if (body.message(5)?.number(3) != 4L) continue
+                        val text = requests[position].text(1) ?: break
+                        if (body.number(4) != 3L || text != body.message(19)?.text(2)) break
+                        position--
+                    }
+                }
+                position < 0
+            }.getOrDefault(false)
         }
     }
 

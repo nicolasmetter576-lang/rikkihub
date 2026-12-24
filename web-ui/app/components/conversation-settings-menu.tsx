@@ -42,7 +42,8 @@ import {
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
-import api from "~/services/api";
+import { useWorkspaceBinding, workspaceTarget } from "~/lib/workspace-binding";
+import api, { ApiError } from "~/services/api";
 import { workspaceApi, parentWorkspacePath } from "@overlay/lib/workspace";
 import type { WorkspaceFileEntry } from "@overlay/types/workspace";
 import type { AssistantProfile, ConversationDto } from "~/types";
@@ -257,12 +258,8 @@ export function WorkspaceCwdDialog({
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
-
-  React.useEffect(() => {
-    if (open) {
-      setBrowsePath(fromAbsoluteWorkspacePath(currentCwd));
-    }
-  }, [currentCwd, open]);
+  // A later snapshot must not redirect a folder already being browsed.
+  const [opened] = React.useState({ workspaceId, currentCwd, onSave });
 
   React.useEffect(() => {
     if (!open) return;
@@ -270,7 +267,7 @@ export function WorkspaceCwdDialog({
     setLoading(true);
     setLoadError(false);
     workspaceApi
-      .listFiles(workspaceId, "FILES", browsePath)
+      .listFiles(opened.workspaceId, "FILES", browsePath)
       .then((result) => {
         if (!mounted) return;
         setEntries(result.entries.filter((entry) => entry.isDirectory));
@@ -286,24 +283,25 @@ export function WorkspaceCwdDialog({
     return () => {
       mounted = false;
     };
-  }, [browsePath, open, workspaceId]);
+  }, [browsePath, open, opened]);
 
   const submit = React.useCallback(
     async (cwd: string | null) => {
       if (saving) return;
       setSaving(true);
       try {
-        await onSave(cwd);
+        await opened.onSave(cwd);
         onOpenChange(false);
       } catch (saveError) {
         toast.error(
-          saveError instanceof Error ? saveError.message : t("conversations.settings.save_failed"),
+          saveError instanceof ApiError && saveError.code === 409 ? t("input:workspace.cwd_changed")
+            : saveError instanceof Error ? saveError.message : t("conversations.settings.save_failed"),
         );
       } finally {
         setSaving(false);
       }
     },
-    [onOpenChange, onSave, saving, t],
+    [onOpenChange, opened, saving, t],
   );
 
   return (
@@ -368,7 +366,7 @@ export function WorkspaceCwdDialog({
             type="button"
             variant="ghost"
             className="text-destructive hover:text-destructive"
-            disabled={saving || !currentCwd}
+            disabled={saving || !opened.currentCwd}
             onClick={() => void submit(null)}
           >
             {t("conversations.settings.cwd_reset")}
@@ -428,11 +426,15 @@ export function ConversationSettingsMenu({
 
   const allowSystemPrompt = assistant?.allowConversationSystemPrompt === true;
   const hasWorkspace = Boolean(workspaceId);
+  const binding = useWorkspaceBinding(assistant?.id);
+  const expectedWorkspace = React.useMemo(() => workspaceTarget(assistant, conversation), [assistant, conversation]);
+  const cwd = expectedWorkspace ? expectedWorkspace.workspaceCwd : conversation.workspaceCwd;
+  const scoped = expectedWorkspace?.workspaceCwdScoped ?? conversation.workspaceCwdScoped !== false;
 
   const updateConversation = React.useCallback(
     async (patch: Record<string, unknown>) => {
       // The acknowledgement may contain an older database tree; only SSE updates the view.
-      await api.put(`conversations/${conversation.id}`, patch);
+      await api.put(`conversations/${conversation.id}`, patch, { retry: 0 });
     },
     [conversation.id],
   );
@@ -443,8 +445,8 @@ export function ConversationSettingsMenu({
   );
 
   const handleSaveCwd = React.useCallback(
-    (cwd: string | null) => updateConversation({ workspaceCwd: cwd }).then(() => {}),
-    [updateConversation],
+    (cwd: string | null) => updateConversation({ workspaceCwd: cwd, expectedWorkspace }),
+    [expectedWorkspace, updateConversation],
   );
   const [scopedSaving, setScopedSaving] = React.useState(false);
 
@@ -496,6 +498,7 @@ export function ConversationSettingsMenu({
 
           {hasWorkspace ? (
             <DropdownMenuItem
+              disabled={!!binding}
               onSelect={() => {
                 setCwdDialogOpen(true);
               }}
@@ -507,10 +510,10 @@ export function ConversationSettingsMenu({
               <span
                 className={cn(
                   "shrink-0 text-xs",
-                  conversation.workspaceCwd ? "text-primary" : "text-muted-foreground",
+                  cwd ? "text-primary" : "text-muted-foreground",
                 )}
               >
-                {conversation.workspaceCwd ?? WORKSPACE_PREFIX}
+                {cwd ?? WORKSPACE_PREFIX}
               </span>
             </DropdownMenuItem>
           ) : null}
@@ -518,11 +521,12 @@ export function ConversationSettingsMenu({
             <DropdownMenuItem
               // 开关项：点击切换，不关菜单
               onSelect={(event) => event.preventDefault()}
-              disabled={scopedSaving}
+              disabled={scopedSaving || !!binding}
               onClick={() => {
                 setScopedSaving(true);
-                updateConversation({ workspaceCwdScoped: conversation.workspaceCwdScoped === false })
-                  .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)))
+                updateConversation({ workspaceCwdScoped: !scoped, expectedWorkspace })
+                  .catch((error: unknown) => toast.error(error instanceof ApiError && error.code === 409
+                    ? t("input:workspace.cwd_changed") : error instanceof Error ? error.message : String(error)))
                   .finally(() => setScopedSaving(false));
               }}
             >
@@ -530,7 +534,7 @@ export function ConversationSettingsMenu({
               <span className="min-w-0 flex-1 truncate">{t("conversations.settings.cwd_scoped")}</span>
               <Switch
                 size="sm"
-                checked={conversation.workspaceCwdScoped !== false}
+                checked={scoped}
                 className="pointer-events-none"
                 aria-hidden
                 tabIndex={-1}
@@ -605,11 +609,11 @@ export function ConversationSettingsMenu({
         />
       ) : null}
 
-      {hasWorkspace && workspaceId ? (
+      {cwdDialogOpen && hasWorkspace && workspaceId ? (
         <WorkspaceCwdDialog
           open={cwdDialogOpen}
           workspaceId={workspaceId}
-          currentCwd={conversation.workspaceCwd}
+          currentCwd={cwd}
           onOpenChange={setCwdDialogOpen}
           onSave={handleSaveCwd}
         />

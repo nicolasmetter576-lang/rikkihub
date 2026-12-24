@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -45,8 +46,30 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatErrorSolution
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.utils.copyMessageToClipboard
 import kotlin.uuid.Uuid
+
+internal fun workspaceErrorResource(message: String?): Int? = when (message) {
+    "WORKSPACE_CHANGED" -> R.string.workspace_send_changed
+    "WORKSPACE_CWD_CHANGED" -> R.string.workspace_directory_changed
+    "ATTACHED_SEND_CHANGED", "ATTACHED_SEND_STALE" -> R.string.workspace_review_changed
+    "CONTEXT_CHANGED", "HISTORY_CHOICE" -> R.string.context_preview_stale
+    "ASSISTANT_CHANGED", "BRANCH_CHANGED", "CLI_CHANGED", "CLI selection changed" -> R.string.agy_queue_target_changed
+    "Antigravity 未回放原会话的消息，本轮未发送。请稍后重试。" -> R.string.workspace_replay_empty
+    "Antigravity 返回的工作目录不一致，本轮未发送。", "Antigravity 返回的会话或目录不一致，本轮未发送。" ->
+        R.string.workspace_session_mismatch
+    "原会话已关闭，本轮未发送。", "Antigravity 原会话已关闭，本轮未发送。" -> R.string.workspace_session_closed
+    "原会话仍在使用，请等待当前操作完成。", "原会话仍在使用，请稍后重试。" -> R.string.workspace_session_busy
+    "Antigravity 暂不支持恢复原会话，本轮未发送。", "原会话缺少已核验的历史，本轮未发送。" ->
+        R.string.workspace_resume_unavailable
+    "暂时无法确认 Antigravity 登录状态。" -> R.string.workspace_login_unknown
+    "原来的 Antigravity 安装暂不可用。" -> R.string.workspace_install_unavailable
+    "本次内容无法放入模型的上下文，未收到答复。请精简前文或减少本次材料后再试。" -> R.string.workspace_input_too_large
+    "当前 Antigravity 无法连接工作区工具。" -> R.string.workspace_tools_unavailable
+    else -> null
+}
 
 @Composable
 fun ErrorCardsDisplay(
@@ -119,14 +142,17 @@ fun ErrorCard(
     onCompressAndRetry: (() -> Unit)? = null,
 ) {
     val clipboard = LocalClipboard.current
+    val context = LocalContext.current
+    val pending = error.error as? ChatService.PendingReplySave
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
     val checkFastModelSettings = stringResource(R.string.chat_page_check_fast_model_settings)
     val linkColor = MaterialTheme.colorScheme.primary
+    val message = workspaceErrorResource(error.error.message)?.let { stringResource(it) }
+        ?: error.error.message ?: stringResource(R.string.error_unknown)
 
-    // 5 秒后自动消失；带「压缩后重试」的超限错误留着，等用户决定
     LaunchedEffect(error.id) {
-        if (error.solution == ChatErrorSolution.CompressAndRetry) return@LaunchedEffect
+        if (pending != null || error.solution == ChatErrorSolution.CompressAndRetry) return@LaunchedEffect
         delay(5000)
         onDismiss()
     }
@@ -153,12 +179,12 @@ fun ErrorCard(
                         text = error.title,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer,
-                        maxLines = 1,
+                        maxLines = if (pending != null) Int.MAX_VALUE else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Text(
-                    text = error.error.message ?: "Unknown error",
+                    text = message,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
                     overflow = TextOverflow.Ellipsis,
@@ -244,10 +270,12 @@ fun ErrorCard(
             }
             IconButton(
                 onClick = {
-                    scope.launch {
+                    if (pending != null) {
+                        context.copyMessageToClipboard(pending.reply)
+                    } else scope.launch {
                         clipboard.setClipEntry(
                             ClipEntry(
-                                clipData = ClipData.newPlainText("Error", error.error.message ?: "Unknown error")
+                                clipData = ClipData.newPlainText("Error", message)
                             )
                         )
                     }
@@ -256,7 +284,7 @@ fun ErrorCard(
             ) {
                 Icon(
                     imageVector = HugeIcons.Copy01,
-                    contentDescription = "Copy error message",
+                    contentDescription = if (pending != null) stringResource(R.string.history_reply_copy) else "Copy error message",
                     tint = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.size(18.dp),
                 )

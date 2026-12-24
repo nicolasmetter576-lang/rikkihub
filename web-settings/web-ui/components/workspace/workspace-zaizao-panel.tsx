@@ -1,4 +1,4 @@
-import { Checkpoints, LongProgressView, ProgressLabel } from "./long-progress";
+import { Checkpoints, InputDeliveryNotice, LongProgressView, ProgressLabel } from "./long-progress";
 import { chatChoice, isCliModel } from "~/lib/cli-models";
 import { ModelPicker } from "~/components/input/model-list";
 import type { ModelChoice } from "@overlay/types/settings";
@@ -441,6 +441,9 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
       </div>
       {draft.progress && status.kind !== "done" && <div className="px-3">
         <LongProgressView progress={draft.progress} retry={canRetry ? onRetry : undefined} />
+      </div>}
+      {draft.progress?.inputDelivery && status.kind === "done" && <div className="px-3 pt-1">
+        <InputDeliveryNotice delivery={draft.progress.inputDelivery} />
       </div>}
       {draft.progress && status.kind !== "done" ? null : draft.result ? (
         selecting ? <p className="rw-body select-text whitespace-pre-wrap break-words px-3 pt-1 text-sm">{draft.result}</p> :

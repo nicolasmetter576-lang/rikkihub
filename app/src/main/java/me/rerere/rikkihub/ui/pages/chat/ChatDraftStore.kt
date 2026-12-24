@@ -12,15 +12,19 @@ import me.rerere.rikkihub.ui.components.ai.MediaFileInputRow
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
@@ -28,14 +32,19 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -61,8 +70,15 @@ import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.service.HistoryRef
+import me.rerere.rikkihub.service.HistoryChoice
+import me.rerere.rikkihub.service.WorkspaceTarget
+import me.rerere.rikkihub.service.agyFileUrl
+import me.rerere.rikkihub.service.agyBodyParts
 import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.ui.pages.chat.ChatDraft.PendingSend.Unconfirmed
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.web.routes.sendPhase
 import me.rerere.workspace.WorkspaceSafeDelete
 import java.io.File
 import kotlin.uuid.Uuid
@@ -90,7 +106,7 @@ internal suspend fun FilesManager.maintainDraftLeases(attachments: () -> List<St
     }
 }
 
-internal val Conversation.draftOwner get() = ChatDraft.Owner(id, assistantId, generation, selectedBranch)
+internal val Conversation.draftOwner get() = ChatDraft.Owner(id, assistantId, generation, replyPathKey)
 
 internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
     @Serializable
@@ -100,6 +116,9 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
 
     @Serializable
     data class BranchDraft(val input: ChatInputState.Draft?, val edit: Edit?)
+
+    @Serializable
+    data class HeldEdit(val branch: String, val paused: Boolean = false)
 
     @Serializable
     data class Saved(
@@ -116,18 +135,96 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         val otherBranches: Map<String, BranchDraft> = emptyMap(),
         val withdrawn: Map<Uuid, ChatInputState.Draft> = emptyMap(),
         val blankGenericSubagentEnabled: Boolean? = null,
+        val heldEdit: HeldEdit? = null,
+        val pendingBindingSend: List<PendingSend> = emptyList(),
+        val nextHistory: Pair<WorkspaceTarget, HistoryChoice>? = null,
+        val pendingFork: Fork? = null,
+        val deletions: Map<Uuid, Deletion> = emptyMap(),
+        val positions: Map<String, Position> = emptyMap(),
+        val pendingCancellations: Set<Uuid> = emptySet(),
     )
+
+    @Serializable
+    data class Fork(val operation: Uuid, val message: Uuid, val path: List<HistoryRef>, val prefix: String)
+
+    @Serializable
+    data class Deletion(val expires: Long, val attachment: Boolean)
+
+    @Serializable
+    data class Position(
+        val node: Uuid,
+        val message: Uuid,
+        val offset: Int,
+        val atBottom: Boolean,
+        val text: TextAnchor? = null,
+    )
+
+    @Serializable
+    data class TextAnchor(
+        val part: Int,
+        val paragraph: Int,
+        val sourceHash: Int,
+        val textHash: Int,
+        val length: Int,
+        val lineStart: Int,
+        val fraction: Float,
+        val viewportWidth: Int,
+        val width: Int,
+        val height: Int,
+        val fontScale: Float,
+        val density: Float,
+    )
+
+    var pendingFork by mutableStateOf<Fork?>(null)
+    var forking by mutableStateOf(false)
+    val deletions = mutableStateMapOf<Uuid, Deletion>()
+    val positions = mutableStateMapOf<String, Position>()
+
+    @Serializable
+    data class PendingSend(
+        val id: Uuid,
+        val input: ChatInputState.Draft,
+        val answer: Boolean,
+        val target: WorkspaceTarget,
+        val bindingOperation: Uuid?,
+        val workspaceId: Uuid?,
+        val pathKey: String = target.branch,
+    ) {
+        var submitting by mutableStateOf(false)
+        var cancelling by mutableStateOf(false)
+        enum class Unconfirmed { SUBMISSION, CANCELLATION }
+        var unconfirmed by mutableStateOf<Unconfirmed?>(null)
+        var checking by mutableStateOf(false)
+        var historyDecision by mutableStateOf<CompletableDeferred<HistoryChoice?>?>(null)
+        @kotlinx.serialization.Transient
+        var resolved: WorkspaceTarget? = null
+    }
+
+    val pending = mutableStateListOf<PendingSend>()
+    var submissionTail: Job? = null
+    var targetChanged by mutableStateOf(false)
+    var nextHistory by mutableStateOf<Pair<WorkspaceTarget, HistoryChoice>?>(null)
+
+    fun recover(send: PendingSend) {
+        val original = branches.getOrPut(send.pathKey) { Branch() }.main
+        if (original.draftValue() == null && !original.savingSketch) original.restoreDraft(send.input)
+        else withdrawn[send.id] = send.input
+    }
 
     @Serializable
     data class Edit(
         val message: Uuid, val parts: List<UIMessagePart>,
         val node: Uuid? = null, val session: String? = null, val summary: String? = null,
         val selections: List<Pair<Int, Int>> = emptyList(), val field: Int = 0,
+        val textSlots: List<Int>? = null,
+        val removedAttachments: List<Int> = emptyList(),
+        val hasAttachments: Boolean = false,
         val reasoningSelection: Pair<Int, Int>? = null,
     )
 
     var saved: Saved? = null
-    var saving: Job? = null
+    var saving: Deferred<Boolean>? = null
+    var writeError by mutableStateOf<Int?>(null)
     var deleted = false
     var owner by mutableStateOf(owner)
         private set
@@ -140,12 +237,21 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         fragments: List<String> = emptyList(),
         val originalSummary: String? = null,
         parts: List<UIMessagePart>? = null,
+        val textSlots: List<Int>? = null,
+        removedAttachments: List<Int> = emptyList(),
+        hasAttachments: Boolean = false,
     ) {
+        var removed by mutableStateOf(removedAttachments)
         // Decoupled from acpSessionId: session changes must never invalidate an active edit draft.
         val sessionId: String? = null
         val input = ChatInputState(
-            agyHistoryLabel = if (sessionId != null) R.string.history_edit_body else R.string.history_edit_local,
+            agyHistoryLabel = when {
+                hasAttachments -> R.string.history_edit_mixed
+                sessionId != null -> R.string.history_edit_body
+                else -> R.string.history_edit_local
+            },
         ).apply {
+            historyHasAttachments = hasAttachments
             editingMessage = messageId
             val initialParts = when {
                 parts != null -> parts
@@ -169,7 +275,9 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
             val edit = editing.editingMessage?.let {
                 Edit(it, editing.getContents(), history?.nodeId, null, history?.originalSummary,
                     editing.historyFields.map { field -> field.selection.run { start to end } }, editing.historyIndex,
-                    editing.editingReasoning?.selection?.run { start to end })
+                    textSlots = history?.textSlots, removedAttachments = history?.removed.orEmpty(),
+                    hasAttachments = editing.historyHasAttachments,
+                    reasoningSelection = editing.editingReasoning?.selection?.run { start to end })
             }
             val input = main.draftValue()
             if (input == null && edit == null) null else BranchDraft(input, edit)
@@ -186,6 +294,9 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
                     nodeId = edit.node,
                     messageId = edit.message,
                     originalSummary = edit.summary,
+                    textSlots = edit.textSlots,
+                    removedAttachments = edit.removedAttachments,
+                    hasAttachments = edit.hasAttachments,
                     parts = edit.parts,
                 )
             }
@@ -203,14 +314,59 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
 
     private val branches = mutableStateMapOf(owner.branch.orEmpty() to Branch())
     private val branch get() = branches.getValue(owner.branch.orEmpty())
+    private var held by mutableStateOf<HeldEdit?>(null)
+    private val heldEdit get() = held?.takeIf { branches[it.branch]?.active?.isEditing() == true }
+    val pausedEdit get() = heldEdit?.paused == true
+    val editBranch get() = heldEdit?.takeUnless { it.paused }?.branch ?: owner.branch.orEmpty()
+    private val editing get() = branches.getValue(editBranch)
     val main get() = branch.main
     val ordinaryEdit get() = branch.ordinaryEdit
-    val historyEdit get() = branch.history
-    val activeInput get() = branch.active
+    val historyEdit get() = editing.history?.takeIf { it.input === activeInput }
+    val activeInput get() = if (pausedEdit && heldEdit?.branch == owner.branch) main else editing.active
+
+    // A remote selection changes the active timeline but must not replace a live editor.
+    fun holdEdit() {
+        if (heldEdit == null && activeInput.isEditing()) held = owner.branch?.let { HeldEdit(it) }
+    }
+
+    fun pauseEdit() {
+        held = HeldEdit(editBranch, paused = true)
+    }
+
+    fun resumeEdit() {
+        held = heldEdit?.copy(paused = false)
+    }
+
+    var displayed: Conversation? = null
+    private var movedAnchor: Pair<String, String>? = null
+
+    fun savePosition(key: String, index: Int, position: Position) {
+        val target = movedAnchor?.takeIf { it.first == key }?.second ?: key
+        anchors[target] = index to position.offset
+        if (target == "main/" && position.atBottom) positions.remove(target)
+        else positions[target] = position
+    }
+
+    private fun moveBranch(previous: String, next: String) {
+        if (previous == next || next in branches) return
+        val source = branches.remove(previous) ?: return
+        branches[next] = source
+        if (held?.branch == previous) held = held?.copy(branch = next)
+        movedAnchor = "main/$previous" to "main/$next"
+        anchors.remove("main/$previous")?.let { anchors["main/$next"] = it }
+        positions.remove("main/$previous")?.let { positions["main/$next"] = it }
+    }
 
     fun select(chat: Conversation) {
         val next = chat.draftOwner
         if (next == owner) return
+        nextHistory = null
+        movedAnchor = null
+        // A new fork adds the old selection to the path key, even for version zero.
+        displayed?.takeIf { it.draftOwner == owner && it.replyAnchorIds != chat.replyAnchorIds }?.let { previous ->
+            val original = previous.copy(replyAnchorIds = previous.replyAnchorIds + chat.replyAnchorIds)
+            moveBranch(previous.replyPathKey, original.replyPathKey)
+        }
         // Earlier versions stored one unbound draft. Adopt it once on the restored
         // selection, or on the recorded message version when an edit identifies it.
         if (owner.branch == null) {
@@ -220,32 +376,38 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
             val key = if (edited != null && edited.currentMessage.id != message) {
                 chat.copy(messageNodes = chat.messageNodes.map { node ->
                     if (node.id == edited.id) node.copy(selectIndex = node.messages.indexOfFirst { it.id == message }) else node
-                }).selectedBranch
-            } else chat.selectedBranch
+                }).replyPathKey
+            } else chat.replyPathKey
             if (key.isNotEmpty()) {
                 branches.remove("")
                 branches[key] = legacy
             }
         }
-        branches.getOrPut(chat.selectedBranch) { Branch() }
+        val path = chat.replyPathKey
+        // Adopt a pre-fork draft only when its original selection is visible again.
+        if (path != chat.selectedBranch) moveBranch(chat.selectedBranch, path)
+        branches.getOrPut(path) { Branch() }
+        if (heldEdit?.branch == path) held = null
         owner = next
     }
 
     // A successful local edit appends one version and selects it. This is the one
     // branch change that should return the unsent main draft to the composer.
-    fun followEdit(before: Conversation, after: Conversation, message: Uuid) {
+    fun followEdit(before: Conversation, after: Conversation, message: Uuid, expectedCurrent: Uuid = message) {
         if (before.draftOwner != owner || after.draftOwner.chat != owner.chat ||
-            before.selectedBranch == after.selectedBranch || branches[after.selectedBranch]?.snapshot != null
+            before.replyPathKey == after.replyPathKey || branches[after.replyPathKey]?.snapshot != null
         ) return
         val node = before.getMessageNodeByMessageId(message) ?: return
         val updated = after.getMessageNodeByMessageId(message) ?: return
-        if (node.currentMessage.id != message || updated.id != node.id || updated.selectIndex != node.messages.size ||
+        if (node.currentMessage.id != expectedCurrent || updated.id != node.id || updated.selectIndex != node.messages.size ||
             updated.messages.size != node.messages.size + 1 ||
             updated.messages.dropLast(1).map { it.id } != node.messages.map { it.id }
         ) return
         val expected = before.copy(messageNodes = before.messageNodes.map { if (it.id == node.id) updated else it })
-        if (expected.selectedBranch != after.selectedBranch) return
-        branches[after.selectedBranch] = branches.remove(before.selectedBranch)!!
+        if (expected.replyPathKey != after.replyPathKey) return
+        nextHistory = null
+        branches[after.replyPathKey] = branches.remove(editBranch)!!
+        held = null
         owner = after.draftOwner
     }
 
@@ -256,9 +418,11 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
 
     val withdrawn = mutableStateMapOf<Uuid, ChatInputState.Draft>()
 
-    fun attachmentUrls() = withdrawn.values.flatMap { it.attachments.localFileUrls() } + branches.values.flatMap {
-        it.main.draftAttachmentFileUrls() + it.ordinaryEdit.draftAttachmentFileUrls() + it.history?.input?.draftAttachmentFileUrls().orEmpty()
-    } + companions.values.flatMap { it.draftAttachmentFileUrls() } + material.input.draftAttachmentFileUrls()
+    fun attachmentUrls() = pending.flatMap { it.input.attachments.localFileUrls() } +
+        withdrawn.values.flatMap { it.attachments.localFileUrls() } + branches.values.flatMap {
+            it.main.draftAttachmentFileUrls() + it.ordinaryEdit.draftAttachmentFileUrls() +
+                it.history?.input?.draftAttachmentFileUrls().orEmpty()
+        } + companions.values.flatMap { it.draftAttachmentFileUrls() } + material.input.draftAttachmentFileUrls()
 
     val material = CompanionMaterialDraft(scope)
     private val companions = mutableStateMapOf<String, ChatInputState>()
@@ -277,14 +441,25 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         val chats = companions.mapNotNull { (key, value) -> value.draftValue()?.let { key to it } }.toMap()
         val direct = material.input.draftValue()
         if (active == null && others.isEmpty() && chats.isEmpty() && direct == null &&
-            material.instructions.isBlank() && material.skipped.isEmpty() && withdrawn.isEmpty()) return null
+            material.instructions.isBlank() && material.skipped.isEmpty() && withdrawn.isEmpty() &&
+            pending.isEmpty() && nextHistory == null && pendingFork == null && deletions.isEmpty() && positions.isEmpty()
+        ) return null
         return Saved(owner, active?.input, blank, chats, direct, material.instructions, material.skipped,
             material.destination, active?.edit, anchors.toMap(), others, withdrawn.toMap(),
-            blankGenericSubagentEnabled = blank?.subagents?.genericToolEnabled)
+            blankGenericSubagentEnabled = blank?.subagents?.genericToolEnabled, heldEdit = heldEdit,
+            pendingBindingSend = pending.toList(), nextHistory = nextHistory,
+            pendingFork = pendingFork, deletions = deletions.toMap(), positions = positions.toMap(),
+            pendingCancellations = pending.filter { it.cancelling || it.unconfirmed == Unconfirmed.CANCELLATION }
+                .mapTo(mutableSetOf()) { it.id },
+        )
     }
 
     fun restore(entry: Saved) {
         owner = entry.owner
+        pendingFork = entry.pendingFork
+        deletions.putAll(entry.deletions.filterValues { it.expires > System.currentTimeMillis() })
+        positions.putAll(entry.positions)
+        held = entry.heldEdit
         entry.otherBranches.forEach { (key, state) -> branches[key] = Branch().apply { restore(state) } }
         branches.getOrPut(owner.branch.orEmpty()) { Branch() }.restore(BranchDraft(entry.input, entry.edit))
         entry.companions.forEach { (key, input) -> companions[key] = ChatInputState().apply { restoreDraft(input) } }
@@ -294,15 +469,137 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         material.destination = entry.recipient
         anchors.putAll(entry.anchors)
         withdrawn.putAll(entry.withdrawn)
+        nextHistory = entry.nextHistory
     }
 
-    fun hasContent(): Boolean = withdrawn.isNotEmpty() || branches.values.any { it.snapshot != null || it.main.savingSketch } ||
+    fun hasContent(): Boolean = nextHistory != null || pending.isNotEmpty() || withdrawn.isNotEmpty() ||
+        pendingFork != null || deletions.isNotEmpty() || positions.isNotEmpty() ||
+        branches.values.any { it.snapshot != null || it.main.savingSketch } ||
         companions.values.any { it.draftValue() != null } || material.hasContent() || material.busy || material.pickingDocuments
 
     fun summary(): String = main.textContent.text.takeIf { it.isNotBlank() }?.take(64)?.toString()
         ?: companions.values.firstOrNull { it.textContent.text.isNotBlank() }?.textContent?.text?.take(64)?.toString()
+        ?: pending.firstOrNull()?.input?.text?.take(64)
         ?: withdrawn.values.firstOrNull()?.text?.take(64)
         ?: material.instructions.take(64)
+}
+
+@Composable
+internal fun EditRecovery(
+    draft: ChatDraft,
+    conversation: Conversation,
+    onCopy: (String) -> Unit,
+    onDelete: (me.rerere.ai.ui.UIMessage) -> Unit,
+    saveVersion: (Uuid) -> Unit,
+) {
+    val input = draft.activeInput
+    fun draftText() = input.historyFields.joinToString("\n") { it.text }
+    val failure = input.editSaveError ?: draft.writeError?.let { stringResource(it) }
+    if (failure != null) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(failure, Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = { onCopy(draftText()) }) { Text(stringResource(R.string.copy)) }
+        }
+    }
+    if (draft.pausedEdit && !input.isEditing()) {
+        TextButton(onClick = draft::resumeEdit) { Text(stringResource(R.string.agy_edit_resume)) }
+    }
+    val message = input.editingMessage ?: return
+    val node = conversation.getMessageNodeByMessageId(message) ?: return
+    val current = node.currentMessage
+    val editor = draft.historyEdit
+    if (editor != null && input.historyHasAttachments) {
+        val original = node.messages.first { it.id == message }
+        val attachments = remember(original) { original.parts.indices.filter { original.parts[it].agyFileUrl != null } }
+        LazyRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+            items(attachments, key = { it }) { index ->
+                val onlyItem = attachments.size == 1 && original.parts.all {
+                    it.agyFileUrl != null || it is UIMessagePart.Text && it.text.isBlank()
+                } && input.historyFields.all { it.text.isBlank() } && message == current.id
+                val removed = index in editor.removed
+                val name = when (val part = original.parts[index]) {
+                    is UIMessagePart.Document -> part.fileName
+                    is UIMessagePart.Audio -> stringResource(R.string.audio)
+                    is UIMessagePart.Video -> stringResource(R.string.video)
+                    else -> stringResource(R.string.photo)
+                }
+                TextButton(enabled = !input.savingHistoryEdit, onClick = {
+                    if (onlyItem) {
+                        onDelete(original)
+                        return@TextButton
+                    }
+                    editor.removed = if (removed) editor.removed - index else (editor.removed + index).sorted()
+                    input.editSaveError = null
+                }) {
+                    val action = stringResource(when {
+                        onlyItem && node.messages.size == 1 -> R.string.history_delete_message
+                        onlyItem -> R.string.media_creation_page_delete_version
+                        removed -> R.string.history_page_undo
+                        else -> R.string.material_remove
+                    })
+                    Text("${index + 1} · $name", modifier = Modifier.widthIn(max = 152.dp),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(" · $action")
+                }
+            }
+        }
+    }
+    val summary = draft.historyEdit?.originalSummary
+    if (message == current.id && (summary == null || current.toRawText() == summary)) return
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.agy_edit_conflict), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = { input.compareEdit = true }) { Text(stringResource(R.string.agy_edit_compare)) }
+    }
+    if (!input.compareEdit) return
+    val mine = draftText()
+    val other = current.agyBodyParts().joinToString("\n")
+    val difference = remember(mine, other) {
+        var index = 0
+        while (index < mine.length && index < other.length && mine[index] == other[index]) index++
+        index
+    }
+    AlertDialog(
+        onDismissRequest = { input.compareEdit = false },
+        title = { Text(stringResource(R.string.agy_edit_conflict)) },
+        text = {
+            Column {
+                for ((label, text) in listOf(R.string.agy_edit_mine to mine, R.string.agy_edit_other to other)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(label), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                        TextButton(onClick = { onCopy(text) }) { Text(stringResource(R.string.copy)) }
+                    }
+                    key(label, current.id, difference) {
+                        val chunk = 128
+                        val count = (text.length + chunk - 1) / chunk
+                        val scroll = rememberLazyListState((difference / chunk).coerceAtMost((count - 1).coerceAtLeast(0)))
+                        fun boundary(index: Int) = if (index in 1 until text.length && text[index].isLowSurrogate()) index - 1 else index
+                        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 152.dp), state = scroll) {
+                            items(count) { index ->
+                                val start = boundary(index * chunk)
+                                val end = boundary(minOf((index + 1) * chunk, text.length))
+                                SelectionContainer { Text(text.substring(start, end), style = MaterialTheme.typography.bodySmall) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!current.isContextCheckpoint) TextButton(
+                enabled = !input.savingHistoryEdit,
+                onClick = {
+                    input.compareEdit = false
+                    saveVersion(current.id)
+                },
+            ) { Text(stringResource(R.string.agy_edit_new_version)) }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                input.compareEdit = false
+                draft.pauseEdit()
+            }) { Text(stringResource(R.string.agy_edit_keep_other)) }
+        },
+    )
 }
 
 @Composable
@@ -345,9 +642,9 @@ internal fun WithdrawnDrafts(draft: ChatDraft, save: () -> Unit) {
 
 internal class ChatDraftStore(
     private val files: FilesManager,
-    repository: ConversationRepository,
+    private val repository: ConversationRepository,
     application: Application,
-    private val appScope: AppScope,
+    internal val appScope: AppScope,
 ) : ViewModel() {
     private companion object {
         // A new Activity can open the same chat while the last one is still flushing its draft.
@@ -388,6 +685,28 @@ internal class ChatDraftStore(
             if (key in open || key in kept) continue
             kept[key] = ChatDraft(viewModelScope, key).apply {
                 restore(entry)
+                // Only the service queue can resume after process death. Unaccepted clicks become editable drafts.
+                for (send in entry.pendingBindingSend) {
+                    val cancellation = send.id in entry.pendingCancellations
+                    try {
+                        val phase = repository.sendPhase(key.id, send.id)
+                        when {
+                            phase == null || phase == "CANCELLED" -> recover(send)
+                            !cancellation || phase in setOf("WRITING", "APPLIED", "UNCONFIRMED") -> Unit
+                            else -> {
+                                send.submitting = true
+                                send.unconfirmed = Unconfirmed.CANCELLATION
+                                pending += send
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        send.submitting = true
+                        send.unconfirmed = if (cancellation) Unconfirmed.CANCELLATION else Unconfirmed.SUBMISSION
+                        pending += send
+                    }
+                }
                 if (row == null) blank = entry.blank?.copy(
                     newConversation = true, generation = key.generation,
                     subagents = SubagentPolicy(genericToolEnabled = entry.blankGenericSubagentEnabled),
@@ -400,9 +719,12 @@ internal class ChatDraftStore(
     init {
         viewModelScope.launch {
             repository.deletedConversationIds.collect { id ->
+                (open.values + kept.values).filter { it.owner.id == id }.forEach { draft ->
+                    draft.deleted = true
+                    draft.pending.forEach { it.historyDecision?.complete(null) }
+                }
                 kept.keys.removeAll { it.id == id }
                 role.removeAll { it.id == id }
-                open.values.filter { it.owner.id == id }.forEach { it.deleted = true }
                 appScope.launch(disk) { WorkspaceSafeDelete.deleteTreeNoFollow(directory.resolve(id.toString())) }
             }
         }
@@ -425,6 +747,7 @@ internal class ChatDraftStore(
         return open.getOrPut(key) { kept.remove(key) ?: ChatDraft(viewModelScope, chat.draftOwner) }.also { draft ->
             draft.owners++
             draft.blank = null
+            if (draft.owner != chat.draftOwner) draft.holdEdit()
             select(chat, draft)
         }
     }
@@ -438,6 +761,7 @@ internal class ChatDraftStore(
         val key = draft.owner.chat
         if (--draft.owners > 0) return
         open.remove(key)
+        draft.displayed = null
         if (draft.deleted || key.generation != chat.generation) return
         save(chat, draft)
         if (companion) role.add(key) else role.remove(key)
@@ -449,15 +773,24 @@ internal class ChatDraftStore(
         kept[key] = draft
     }
 
-    fun save(chat: Conversation, draft: ChatDraft): Job? {
+    fun save(chat: Conversation, draft: ChatDraft): Deferred<Boolean>? {
         if (draft.main.isEditing() || draft.owner.generation != chat.generation || chat.deletedAt != null || draft.deleted) return null
         val owner = draft.owner
+        if (draft.owners == 0 && kept[owner.chat] === draft) {
+            if (!draft.hasContent()) kept.remove(owner.chat)
+            else if (!chat.newConversation || chat.revision > 0) draft.blank = null
+        }
         val blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner == owner }
+        return persistSnapshot(draft, blank)
+    }
+
+    private fun persistSnapshot(draft: ChatDraft, blank: Conversation? = null): Deferred<Boolean>? {
+        val owner = draft.owner
         val next = draft.snapshot(blank)
         if (draft.saved == next) return draft.saving
         val previous = draft.saved
         draft.saved = next
-        return appScope.launch(disk) {
+        return appScope.async(disk) {
             val target = AtomicFile(file(owner))
             try {
                 if (next == null) {
@@ -474,11 +807,22 @@ internal class ChatDraftStore(
                         throw e
                     }
                 }
+                withContext(Dispatchers.Main.immediate) {
+                    if (draft.saved === next) draft.writeError = null
+                }
+                true
             } catch (e: Exception) {
                 withContext(Dispatchers.Main.immediate) {
-                    if (draft.saved === next) draft.saved = previous
+                    if (draft.saved === next) {
+                        draft.saved = previous
+                        draft.writeError = if (generateSequence<Throwable>(e) { it.cause }.any {
+                            it is android.system.ErrnoException && it.errno == android.system.OsConstants.ENOSPC ||
+                                it.message?.contains("ENOSPC") == true
+                        }) R.string.agy_edit_full else R.string.agy_edit_draft_failed
+                    }
                 }
                 Log.w("ChatDraft", "Could not save a draft: ${e.javaClass.simpleName}")
+                false
             }
         }.also { draft.saving = it }
     }
@@ -487,6 +831,44 @@ internal class ChatDraftStore(
 
     fun unsentFor(assistantId: Uuid): List<Pair<Uuid, String>> = kept.mapNotNull { (key, draft) ->
         if (key.assistant != assistantId || draft.blank == null) null else key.id to draft.summary()
+    }
+
+    suspend fun insertIntoMainDraft(conversationId: Uuid, text: String): Boolean {
+        if (text.isEmpty()) return false
+        restored.await()
+        if (repository.isSoftDeleted(conversationId)) return false
+        val summary = repository.getActiveConversationSummaries(listOf(conversationId.toString()))[conversationId.toString()]
+            ?: return false
+        val assistantId = Uuid.parseOrNull(summary.assistantId) ?: return false
+        return withContext(Dispatchers.Main.immediate) {
+            val active = open.entries.firstOrNull { it.key.id == conversationId }?.value
+                ?.takeUnless { it.deleted || it.owner.generation != summary.generation }
+            if (active != null) {
+                if (active.main.isEditing()) return@withContext false
+                val ok = active.main.insertIntoDraftAtCursor(text)
+                if (ok) persistSnapshot(active)
+                return@withContext ok
+            }
+            val key = ChatDraft.Owner(conversationId, assistantId, summary.generation)
+            val target = kept.getOrPut(key) { ChatDraft(viewModelScope, key) }
+            if (target.deleted || target.main.isEditing()) return@withContext false
+            val ok = target.main.insertIntoDraftAtCursor(text)
+            if (ok) persistSnapshot(target, target.blank)
+            ok
+        }
+    }
+
+    suspend fun undoMainDraftInsert(conversationId: Uuid): Boolean {
+        restored.await()
+        return withContext(Dispatchers.Main.immediate) {
+            val target = open.entries.firstOrNull { it.key.id == conversationId }?.value
+                ?: kept.entries.firstOrNull { it.key.id == conversationId }?.value
+                ?: return@withContext false
+            if (target.deleted || target.main.isEditing()) return@withContext false
+            val ok = target.main.undoLastDraftInsert()
+            if (ok) persistSnapshot(target, target.blank)
+            ok
+        }
     }
 }
 

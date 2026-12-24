@@ -32,10 +32,11 @@ import me.rerere.rikkihub.service.ChatRequestRecovery
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.ForbiddenException
-import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.canUseSiwc
+import me.rerere.rikkihub.web.dto.RegenerateRequest
 import me.rerere.rikkihub.web.dto.SendMessageRequest
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
@@ -78,8 +79,8 @@ internal fun JsonObject.chatRecovery(): ChatRequestRecovery {
 }
 
 internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: SettingsStore, repository: ConversationRepository) {
-    suspend fun ApplicationCall.prepare(id: Uuid): me.rerere.rikkihub.data.siwc.SiwcPermit? {
-        chat.initializeConversation(id)
+    suspend fun ApplicationCall.prepare(id: Uuid, assistantId: Uuid? = null): me.rerere.rikkihub.data.siwc.SiwcPermit? {
+        chat.prepareChat(id, preferredAssistantId = assistantId)
         val conversation = chat.getConversationFlow(id).value
         if (conversation.cliSession != null) throw ConflictException("请在普通助手会话中重试")
         val settings = settingsStore.settingsFlow.value
@@ -101,25 +102,100 @@ internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: Setti
             ) {
                 throw BadRequestException("仅支持普通会话发送")
             }
-            val permit = call.prepare(id)
-            if (request.expectedAssistantId != null &&
-                request.expectedAssistantId.toUuid() != chat.getConversationFlow(id).value.assistantId
-            ) throw ConflictException("The active assistant changed")
+            val operation = request.webOperation?.toUuid("send operation")
+            if (operation != null && chat.receivedWebSend(id, operation)) {
+                call.respondToSend(repository, id, operation)
+                return@post
+            }
+            request.checkWorkspaceFields(false)
+            val assistantId = request.expectedAssistantId?.toUuid("assistant id")
+            val permit = call.prepare(id, assistantId)
+            val current = chat.getConversationFlow(id).value
+            val target = request.captureWorkspace(chat, current, settingsStore.settingsFlow.value)
+            if (assistantId != null && assistantId != current.assistantId) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
+            }
             request.folderId?.takeIf { it.isNotBlank() }?.let { chat.updateDraftConversationFolder(id, it.toUuid()) }
             applyInitialConversationInjections(chat, settingsStore, id, request.modeInjectionIds, request.lorebookIds, request.diceIds)
             request.initialTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { chat.updateDraftConversationTitle(id, it) }
-            chat.sendMessage(id, request.parts, siwcPermit = permit, expectedCliAgentId = "", expectedFreehand = false, recovery = recovery)
-            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+            val skipAttachedId = request.skipAttachedMessageId?.takeIf { it.isNotBlank() }?.toUuid("skipAttachedMessageId")
+            try {
+                if (skipAttachedId != null) {
+                    chat.skipAttachedAndSend(
+                        id, skipAttachedId, request.parts, siwcPermit = permit,
+                        expectedCliAgentId = "", expectedFreehand = false, recovery = recovery,
+                        expectedBranch = request.expectedBranch, webOperation = operation,
+                        expectedWorkspace = target, historyChoice = request.historyChoice,
+                        expectedRunId = request.expectedRunId?.toUuid("run id"),
+                    )?.await()
+                } else {
+                    chat.sendMessage(
+                        id, request.parts, siwcPermit = permit, expectedCliAgentId = "", expectedFreehand = false, recovery = recovery,
+                        expectedBranch = request.expectedBranch, webOperation = operation,
+                        expectedWorkspace = target, historyChoice = request.historyChoice,
+                    )?.await()
+                }
+            } catch (blocked: ChatService.AttachedSendBlockingException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_PENDING", blocked.message.orEmpty(),
+                    messageId = blocked.messageId.toString())
+            } catch (conflict: me.rerere.rikkihub.data.mutation.MutationConflictException) {
+                if (operation == null || conflict.message != "SEND_CANCELLED") {
+                    conflict.sendConflict(if (skipAttachedId != null) "ATTACHED_SEND_EXCLUDE_FAILED" else "CLI_CHANGED")
+                }
+            }
+            call.respondToSend(repository, id, operation)
         }
         post("/regenerate") {
             val id = call.parameters["id"].toUuid()
             val body = call.receive<JsonObject>()
-            body.rejectPrivateCliBindings()
-            val messageId = (body["messageId"] as? JsonPrimitive)?.content.toUuid("messageId")
+            val request = body.decodeConversationMutation(RegenerateRequest.serializer())
+            val messageId = request.messageId.toUuid("messageId")
+            val operation = request.operationId?.takeIf { it.isNotBlank() }?.toUuid("operationId")
+            val retryOf = (body["errorId"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.toUuid("errorId")
+            repository.regenerationStatus(id, operation, messageId)?.let { status ->
+                call.respond(HttpStatusCode.Accepted, mapOf("status" to status))
+                return@post
+            }
             val permit = call.prepare(id)
-            val message = chat.getConversationFlow(id).value.getMessageNodeByMessageId(messageId)
-                ?.messages?.find { it.id == messageId } ?: throw NotFoundException("Message not found")
-            chat.regenerateAtMessage(id, message, siwcPermit = permit, recovery = body.chatRecovery())
+            val recovery = body.chatRecovery()
+            val current = chat.regenerationSource(id) ?: chat.getConversationFlow(id).value
+            current.checkReplyPath(request.expectedReplyEpoch, request.expectedPathStamp)
+            val following = request.followingIds()
+            val message = repository.regenerationTarget(current, messageId)
+            if (message.role == me.rerere.ai.core.MessageRole.USER) {
+                try {
+                    val attachedStatus = chat.trySubmitAttachedSend(
+                        conversationId = id,
+                        messageId = messageId,
+                        operationId = operation,
+                        confirmChanged = request.confirmChanged,
+                        siwcPermit = permit,
+                        recovery = recovery,
+                        retryOf = retryOf,
+                        unanswered = request.unanswered,
+                        expectedRunId = request.expectedRunId?.toUuid("run id"),
+                        expectedWorkspace = request.expectedWorkspace,
+                        historyChoice = request.historyChoice,
+                    )
+                    if (attachedStatus != null) {
+                        call.respond(HttpStatusCode.Accepted, mapOf("status" to attachedStatus))
+                        return@post
+                    }
+                } catch (confirm: ChatService.AttachedSendNeedsConfirmationException) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "ATTACHED_SEND_CHANGED", confirm.message.orEmpty())
+                } catch (conflict: me.rerere.rikkihub.data.mutation.MutationConflictException) {
+                    conflict.sendConflict("ATTACHED_SEND_STALE")
+                }
+            }
+            try {
+                chat.regenerateAtMessage(
+                    id, message, siwcPermit = permit, recovery = recovery, operationId = operation,
+                    expectedFollowing = following, expectedReplyEpoch = current.replyEpoch,
+                    expectedPathStamp = request.expectedPathStamp,
+                )
+            } catch (conflict: me.rerere.rikkihub.data.mutation.MutationConflictException) {
+                conflict.sendConflict("HISTORY_EDIT_CHANGED")
+            }
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
         post("/skip-qubagu-refine") {

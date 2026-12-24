@@ -66,7 +66,6 @@ import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalTTSState
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -86,14 +85,12 @@ fun ColumnScope.ChatMessageActionButtons(
     onUpdate: (MessageNode) -> Unit,
     onRegenerate: () -> Unit,
     onOpenActionSheet: () -> Unit,
-    confirmInChat: Boolean = false,
     onTranslate: ((UIMessage, Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
 ) {
     val context = LocalContext.current
     val settings = LocalSettings.current
     var showTranslateDialog by remember { mutableStateOf(false) }
-    var showRegenerateConfirm by remember { mutableStateOf(false) }
 
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -117,13 +114,7 @@ fun ColumnScope.ChatMessageActionButtons(
             contentDescription = stringResource(R.string.regenerate),
             modifier = Modifier
                 .clip(CircleShape)
-                .clickable {
-                    if (message.role == MessageRole.USER && !confirmInChat) {
-                        showRegenerateConfirm = true
-                    } else {
-                        onRegenerate()
-                    }
-                }
+                .clickable(onClick = onRegenerate)
                 .padding(8.dp)
                 .size(16.dp),
             tint = actionIconColor
@@ -232,19 +223,6 @@ fun ColumnScope.ChatMessageActionButtons(
         )
     }
 
-    // Regenerate confirmation dialog
-    RikkaConfirmDialog(
-        show = showRegenerateConfirm,
-        title = stringResource(R.string.regenerate),
-        confirmText = stringResource(R.string.confirm),
-        dismissText = stringResource(R.string.cancel),
-        onConfirm = {
-            showRegenerateConfirm = false
-            onRegenerate()
-        },
-        onDismiss = { showRegenerateConfirm = false },
-        text = { Text(stringResource(R.string.regenerate_confirm_message)) }
-    )
 }
 
 @Composable

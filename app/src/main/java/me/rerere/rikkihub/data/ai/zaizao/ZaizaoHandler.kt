@@ -22,6 +22,7 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.cli.AgyDraftSlice
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -54,10 +55,11 @@ class ZaizaoHandler(
         val provider = model.findProvider(settings.providers) ?: throw ZaizaoException(ZaizaoException.Reason.NO_MODEL)
         if (provider is ProviderSetting.AntigravityCli && prepared.request != null) {
             val params = params(model, config).copy(cliEffort = if (config.modelId == model.id) config.cliEffort else settings.chatEffort())
-            val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.ZAIZAO), provider, params, task, 600_000)
+            val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.ZAIZAO), provider, params, task, 600_000,
+                allowGlobalArchive = true)
             val request = prepared.request
             val base = request.history.lastOrNull()?.let {
-                if ("<result>" in it.output) checkedDraft(it.output, false).result else Zaizao.parse(it.output, true).result
+                if ("<result>" in it.output) checkedDraft(it.output).result else Zaizao.parse(it.output, true).result
             } ?: prepared.original
             check(base.isNotBlank()) { "底稿不完整" }
             val rewrite = request.round.type == ZaizaoType.REWRITE
@@ -66,13 +68,34 @@ class ZaizaoHandler(
                 val state = LongTextProgress(task.taskId, "改写", 1, 1, "")
                 task.onProgress(state)
                 try {
-                    val raw = cli.ask(prepared.messages) { output ->
+                    val slice = if (request.history.isEmpty()) {
+                        prepared.messages.firstOrNull()?.takeIf { prepared.original.isNotEmpty() }?.let { firstMsg ->
+                            AgyDraftSlice(
+                                firstMsg.id,
+                                ZaizaoPrompts.selectionOffset(request.fileName, request.source.substring(0, prepared.start)),
+                                prepared.original,
+                            )
+                        }
+                    } else {
+                        prepared.messages.getOrNull(prepared.messages.lastIndex - 1)?.let { draftMsg ->
+                            val rawOutput = draftMsg.toRawText()
+                            val tag = "<result>"
+                            val tagIdx = rawOutput.indexOf(tag)
+                            val start = if (tagIdx >= 0 && rawOutput.regionMatches(tagIdx + tag.length, base, 0, base.length)) {
+                                tagIdx + tag.length
+                            } else {
+                                rawOutput.indexOf(base)
+                            }
+                            if (start >= 0) AgyDraftSlice(draftMsg.id, start, base) else null
+                        }
+                    }
+                    val raw = cli.ask(prepared.messages, draftSlice = slice) { output ->
                         val part = Zaizao.parse(output, false)
                         task.onProgress(state.copy(preview = part.result))
                         emit(ZaizaoProgress("", part.plan, part.result, ""))
                     }
-                    val output = checkedDraft(raw, rewrite)
-                    task.onProgress(state.copy(completedText = output.result))
+                    val output = checkedDraft(raw)
+                    task.onProgress(state.copy(completedText = output.result, inputDelivery = cli.lastInputDelivery))
                     emit(ZaizaoProgress("", output.plan, output.result, raw, true))
                     return@flow
                 } catch (_: CliTruncated) {
@@ -80,7 +103,7 @@ class ZaizaoHandler(
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    task.onProgress(state.copy(failedSegment = 1, reason = e.message))
+                    task.onProgress(state.copy(failedSegment = 1, reason = e.message, inputDelivery = cli.lastInputDelivery))
                     throw e
                 }
             }
@@ -97,6 +120,9 @@ class ZaizaoHandler(
                 prompt = { part, _ -> listOf(UIMessage.system("按时间顺序归纳此前各轮的写作要求，保留仍适用的约束。"),
                     UIMessage.user(part.input)) },
                 decode = { _, raw -> raw.trim() + "\n" },
+                originalSlice = { part, messages ->
+                    if (part.original.isNotEmpty()) AgyDraftSlice(messages.last().id, part.prefix.length, part.original) else null
+                },
             )
             val avoid = request.avoid.takeLast(Zaizao.MAX_AVOID).map { prior ->
                 if (prior.length <= 1200) prior else {
@@ -109,9 +135,14 @@ class ZaizaoHandler(
             val outline = if (request.round.type == ZaizaoType.MODIFY) "" else cli.plan(signature) {
                 val goal = if (rewrite) "统筹整稿事件和呈现方式" else "安排增量插入位置，明确插入前后原句"
                 val material = reference(base)
-                cli.ask(listOf(UIMessage.system("$goal。只给出简短计划，不写正文。"),
-                    UIMessage.user("$before\n$material\n$after\n$requirements\n$instruction\n避开：$avoid")))
+                val userMsg = UIMessage.user("$before\n$material\n$after\n$requirements\n$instruction\n避开：$avoid")
+                val slice = if (material.isNotEmpty()) AgyDraftSlice(userMsg.id, before.length + 1, material) else null
+                val planned = cli.ask(listOf(UIMessage.system("$goal。只给出简短计划，不写正文。"), userMsg), draftSlice = slice)
                     .trim().removeSurrounding("<plan>", "</plan>")
+                cli.lastInputDelivery?.let { delivery ->
+                    task.onProgress(LongTextProgress(task.taskId, "构思", 1, 1, "", inputDelivery = delivery))
+                }
+                planned
             }
             val plan = outline.takeIf { rewrite }.orEmpty()
             val text = cli.run(base, signature, "改写", forceSplit = single, prompt = { part, done ->
@@ -119,8 +150,17 @@ class ZaizaoHandler(
                 val prompt = ZaizaoPrompts.first(config, request.fileName, section, prepared.format, request.round, avoid)
                 listOf(UIMessage.system("前轮要求：$requirements\n全稿计划：$outline\n已改末尾：${done.takeLast(400)}"),
                     UIMessage.user("$prompt\n仅处理第 ${part.number} 段，按既定计划只返回一个完整 <result>正文</result>，不再输出计划。"))
-            }, decode = { _, raw -> checkedDraft(raw, false).result },
-                display = { Zaizao.parse(it, false).result }, preview = { emit(ZaizaoProgress("", plan, it, "")) })
+            }, decode = { _, raw -> checkedDraft(raw).result },
+                display = { Zaizao.parse(it, false).result }, preview = { emit(ZaizaoProgress("", plan, it, "")) },
+                originalSlice = { part, messages ->
+                    if (part.original.isNotEmpty()) {
+                        AgyDraftSlice(
+                            messages.last().id,
+                            ZaizaoPrompts.selectionOffset(request.fileName, before) + part.prefix.length,
+                            part.original,
+                        )
+                    } else null
+                })
             val output = (if (rewrite) "<plan>$plan</plan>\n" else "") + "<result>$text</result>"
             emit(ZaizaoProgress("", plan, text, output, true))
             return@flow
@@ -146,15 +186,14 @@ class ZaizaoHandler(
         emit(final.copy(done = true))
     }.flowOn(Dispatchers.IO)
 
-    private fun checkedDraft(raw: String, rewrite: Boolean): ZaizaoOutput {
-        if ("<result>" in raw && "</result>" !in raw) throw CliTruncated()
-        val match = Regex("""\s*(?:<plan>([\s\S]*?)</plan>\s*)?<result>([\s\S]*?)</result>\s*""").matchEntire(raw)
-            ?: error("再造回复格式不完整")
-        val plan = match.groupValues[1].trim()
-        val result = match.groupValues[2]
-        check((!rewrite || plan.isNotEmpty()) && result.isNotBlank() &&
-            !Regex("""</?(?:plan|result)>""").containsMatchIn(result)) { "再造回复格式不完整" }
-        return ZaizaoOutput(plan, result)
+    private fun checkedDraft(raw: String): ZaizaoOutput {
+        val tagged = "<result>" in raw
+        if (tagged && "</result>" !in raw) throw CliTruncated()
+        val draft = Zaizao.parse(raw, true)
+        // 标签内的正文原样取用，整段代码的围栏属于原稿。
+        val result = if (tagged) raw.substringAfter("<result>").substringBefore("</result>") else draft.result
+        check(result.isNotBlank()) { "再造回复没有正文" }
+        return draft.copy(result = result)
     }
 
     private fun progressOf(message: UIMessage?, finished: Boolean): ZaizaoProgress {

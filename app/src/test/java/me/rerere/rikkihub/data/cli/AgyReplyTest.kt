@@ -82,12 +82,21 @@ class AgyReplyTest {
     }
 
     @Test fun executorFailuresIncludeConstructingAnExecutorThatStillEndsNormally() {
-        for (warning in listOf("\n⚠ agent executor error: cause", "\n⚠ failed to construct executor: missing tool")) {
+        for (warning in listOf(
+            "\n⚠ agent executor error: cause",
+            "\n⚠ failed to construct executor: missing tool",
+            "\n⚠ agent executor error: generating and executing: A response attempt was discarded because its combined reasoning and output exceeded the output token limit\nOutput retries exhausted after 4 attempts\n",
+        )) {
             val message = UIMessage.assistant(warning)
             assertEquals(AgyDelivery.INTERNAL_ERROR, message.agyDelivery(ended))
             assertNull(message.agyNotificationPreview())
             assertFalse(completedAgyTurn(ended, message))
         }
+        assertTrue(
+            "\n⚠ agent executor error: generating and executing: A response attempt was discarded because its combined reasoning and output exceeded the output token limit\nOutput retries exhausted after 4 attempts\n"
+                .isAgyOutputLimitError(),
+        )
+        assertFalse("\n⚠ agent executor error: generic failure".isAgyOutputLimitError())
         assertEquals(AgyDelivery.ANSWER, UIMessage.assistant("⚠ 正常提醒").agyDelivery(ended))
         assertEquals(AgyDelivery.ANSWER, UIMessage.assistant("正文\n⚠ failed to construct executor: missing tool").agyDelivery(ended))
         assertEquals(AgyDelivery.ANSWER, UIMessage.assistant("举例 ⚠ agent executor error: 说明").agyDelivery(ended))

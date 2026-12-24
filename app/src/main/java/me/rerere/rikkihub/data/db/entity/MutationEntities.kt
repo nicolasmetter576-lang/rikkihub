@@ -2,8 +2,29 @@ package me.rerere.rikkihub.data.db.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+
+@Entity(
+    tableName = "chat_send_input",
+    indices = [Index("conversation_id"), Index("operation_id", unique = true)],
+    foreignKeys = [ForeignKey(
+        entity = ConversationEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["conversation_id"],
+        onDelete = ForeignKey.CASCADE,
+    )],
+)
+data class ChatSendInputEntity(
+    @PrimaryKey(autoGenerate = true)
+    val position: Long = 0,
+    @ColumnInfo("conversation_id") val conversationId: String,
+    @ColumnInfo("operation_id") val operationId: String,
+    val target: String,
+    val parts: String,
+    val uploads: String,
+)
 
 /**
  * 操作 receipt：每个参与存储的最小非私有参与记录在 Room 域的落点。

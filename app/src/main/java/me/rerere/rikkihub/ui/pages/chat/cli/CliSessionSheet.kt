@@ -190,6 +190,7 @@ internal data class CliOptionGroup(
     val selectedId: String?,
     val choices: List<CliOptionChoice>,
     val matchesTarget: Boolean,
+    val saved: Boolean = false,
 )
 
 internal data class CliSessionOptionsProjection(
@@ -201,6 +202,7 @@ internal data class CliSessionOptionsProjection(
     val summaryModelLabel: String?,
     val summaryModelIconKey: String?,
     val summaryOtherLabels: List<String>,
+    val unlisted: Map<String, String> = emptyMap(),
 )
 
 internal data class CliDefaultDraft(
@@ -269,7 +271,7 @@ internal fun resolveCliSessionOptions(
 ): CliSessionOptionsProjection {
     val liveHasChoices = liveRuntime != null && liveRuntime.hasCatalogChoices
     val isCached: Boolean
-    val groups: List<CliOptionGroup>
+    val listed: List<CliOptionGroup>
 
     fun mapChoices(choices: List<me.rerere.rikkihub.data.cli.AcpChoice>, isModel: Boolean): List<CliOptionChoice> =
         choices.map { choice ->
@@ -282,7 +284,7 @@ internal fun resolveCliSessionOptions(
 
     if (liveHasChoices) {
         isCached = false
-        groups = if (liveRuntime.configOptions.isNotEmpty()) {
+        listed = if (liveRuntime.configOptions.isNotEmpty()) {
             val nonEmpty = liveRuntime.configOptions.filter { it.options.isNotEmpty() }
             val targetIndex = nonEmpty.indexOfFirst { it.matchesTarget(target) }
             nonEmpty.mapIndexed { index, option ->
@@ -380,13 +382,35 @@ internal fun resolveCliSessionOptions(
                 }
             }
         }
-        groups = rawGroups
+        listed = rawGroups
         isCached = rawGroups.isNotEmpty()
     } else {
-        groups = emptyList()
+        listed = emptyList()
         isCached = false
     }
 
+    val unlisted = mutableMapOf<String, String>()
+    val groups = if (cli.agentId != CliAgent.AGY) listed else {
+        unlisted.putAll(cli.configValues.filterValues { it.isNotBlank() })
+        cli.modelId?.takeIf { it.isNotBlank() }?.let { unlisted["model"] = it }
+        cli.modeId?.takeIf { it.isNotBlank() }?.let { unlisted["mode"] = it }
+        listed.map { group ->
+            val option = (if (liveHasChoices) liveRuntime?.configOptions else cachedCatalog?.configOptions)
+                ?.firstOrNull { it.id == group.id }
+            val key = when {
+                group.isModelGroup -> "model"
+                option?.isModeOption() == true -> "mode"
+                option?.isEffortOption() == true -> "thought_level"
+                else -> group.id
+            }
+            val explicit = unlisted.remove(group.id)
+            val fallback = unlisted.remove(key)
+            val saved = explicit ?: fallback ?: return@map group
+            val choices = if (group.choices.any { it.id == saved }) group.choices
+                else group.choices + CliOptionChoice(saved, saved, saved.takeIf { group.isModelGroup })
+            group.copy(selectedId = saved, choices = choices, saved = true)
+        }
+    }
     val missingTarget = isOptionTarget(target) && groups.none { it.matchesTarget }
     val hasLiveGroups = !isCached && groups.isNotEmpty()
     val hasCachedGroups = isCached && groups.isNotEmpty()
@@ -421,6 +445,7 @@ internal fun resolveCliSessionOptions(
         autoExpandSessionOptions = autoExpandSessionOptions,
         summaryModelLabel = summaryModelLabel,
         summaryModelIconKey = summaryModelIconKey,
+        unlisted = unlisted.filterKeys { it == "model" || it == "mode" || it in effortOptionKeys },
         summaryOtherLabels = summaryOtherLabels,
     )
 }
@@ -724,7 +749,7 @@ internal fun CliSessionSheet(
     val freehandPicker = boundFreehand || conversation.cliSession?.isFreehandAgy == true
     var installed by remember(workspaceId, workspace?.shellStatus, remoteWorkspace) { mutableStateOf<Set<String>?>(null) }
     var checkFailed by remember(workspaceId) { mutableStateOf(false) }
-    var curlAvailable by remember(workspaceId) { mutableStateOf<Boolean?>(null) }
+    var hooks by remember(workspaceId) { mutableStateOf<WorkspaceRepository.AgyHookCapabilities?>(null) }
     var guardConfig by remember(workspaceId) { mutableStateOf(AgyGuardConfig()) }
     var deniedCount by remember(workspaceId) { mutableIntStateOf(0) }
     var wsMainAgents by remember(workspaceId) { mutableStateOf<List<WorkspaceAgentDescriptor>>(emptyList()) }
@@ -735,15 +760,15 @@ internal fun CliSessionSheet(
         checkFailed = false
         if (!workspaceResolved) {
             installed = null
-            curlAvailable = null
+            hooks = null
             wsMainAgents = emptyList()
         } else if (workspaceId == null || remoteWorkspace) {
             installed = emptySet()
-            curlAvailable = null
+            hooks = null
             wsMainAgents = emptyList()
         } else if (boundFreehand) {
             installed = null
-            curlAvailable = null
+            hooks = null
             if (workspace.shellReady) {
                 val executable = agents.first { it.id == CliAgent.AGY }.executable
                 try {
@@ -751,7 +776,7 @@ internal fun CliSessionSheet(
                     if (dir != null) guardConfig = withContext(Dispatchers.IO) { agyGuardConfigStore.load(dir) }
                     val present = workspaceRepository.hasInstalledAgy(workspaceId) ||
                         executable in workspaceRepository.installedExecutables(workspaceId, listOf(executable))
-                    if (present) curlAvailable = workspaceRepository.hasRootfsCurl(workspaceId)
+                    if (present) hooks = workspaceRepository.agyHookCapabilities(workspaceId)
                     installed = if (present) setOf(executable) else emptySet()
                 } catch (e: CancellationException) {
                     throw e
@@ -762,7 +787,7 @@ internal fun CliSessionSheet(
         } else {
             installed = runCatching { workspaceRepository.installedExecutables(workspaceId, agents.map { it.executable }.distinct()) }
                 .getOrDefault(emptySet())
-            curlAvailable = runCatching { workspaceRepository.hasRootfsCurl(workspaceId) }.getOrNull()
+            hooks = workspaceRepository.agyHookCapabilities(workspaceId)
             val wsDir = workspaceRepository.localWorkspaceDir(workspaceId, createIfMissing = false)
             val filesDir = if (usesSharedWorkspace || freehandPicker) null else workspaceRepository.localFilesDir(workspaceId)
             if (wsDir != null) {
@@ -812,9 +837,14 @@ internal fun CliSessionSheet(
 
     val modelTitle = stringResource(R.string.cli_model)
     val modeTitle = stringResource(R.string.cli_mode)
-    val cachedCatalog = remember(catalogSnapshot, selected?.id, workspaceId, target) {
-        selected?.let { resolveCachedCatalogForSheet(catalogSnapshot, it.id, workspaceId, target) }
+    val cachedCatalog = remember(catalogSnapshot, cli, workspaceId, target) {
+        if (cli?.agentId == CliAgent.AGY) catalogSnapshot.resolveForSession(cli, workspaceId)
+        else selected?.let { resolveCachedCatalogForSheet(catalogSnapshot, it.id, workspaceId, target) }
     }
+    val manager = koinInject<me.rerere.rikkihub.data.cli.AcpSessionManager>()
+    val channel = if (live != null && cli?.agentId == CliAgent.AGY) manager.liveChannel(conversation.id)?.takeIf {
+        it.isOpen && it.sessionId == cli.acpSessionId && it.runtime.value == runtime && !cli.needsHistorySeed
+    } else null
     val projection = remember(cli, live, runtime, cachedCatalog, target, modelTitle, modeTitle, probeError, selected?.name) {
         if (cli != null && selected != null) {
             resolveCliSessionOptions(
@@ -1049,6 +1079,7 @@ internal fun CliSessionSheet(
                         formItem {
                             CliSessionOptionsContent(
                                 projection = projection,
+                                channel = channel,
                                 target = target,
                                 probeError = probeError,
                                 probing = probing,
@@ -1170,9 +1201,6 @@ internal fun CliSessionSheet(
                             R.string.freehand_check_off -> TextButton(onClick = { showAgyGuardSheet = true }) {
                                 Text(stringResource(R.string.cli_agy_guard_entry))
                             }
-                            R.string.freehand_curl_needed -> TextButton(
-                                enabled = !busy, onClick = { onOpenTerminal(CliAgent.INSTALL_CURL_COMMAND) },
-                            ) { Text(stringResource(R.string.cli_agy_install_curl)) }
                             R.string.freehand_agy_missing -> TextButton(
                                 enabled = !busy, onClick = { onOpenTerminal(agy.installCommand) },
                             ) { Text(stringResource(R.string.cli_terminal_install)) }
@@ -1332,6 +1360,7 @@ internal fun CliSessionSheet(
                                 formItem {
                                     CliSessionOptionsContent(
                                         projection = projection,
+                                        channel = channel,
                                         target = target,
                                         probeError = probeError,
                                         probing = probing,
@@ -1454,7 +1483,7 @@ internal fun CliSessionSheet(
                                     modifier = Modifier.testTag("cli_agy_open_guard"),
                                     trailingContent = {
                                         val statusBadge = when {
-                                            curlAvailable == false -> stringResource(R.string.cli_agy_guard_status_missing_curl)
+                                            guardConfig.enabled && hooks?.fileOnly == true -> stringResource(R.string.cli_guard_limited)
                                             guardConfig.enabled -> stringResource(R.string.cli_agy_guard_status_enabled, deniedCount)
                                             else -> stringResource(R.string.cli_agy_guard_status_disabled)
                                         }
@@ -1464,7 +1493,7 @@ internal fun CliSessionSheet(
                                         ) {
                                             Text(
                                                 text = statusBadge,
-                                                color = if (curlAvailable == false) colors.error else colors.onSurfaceVariant,
+                                                color = colors.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
@@ -1673,7 +1702,7 @@ internal fun CliSessionSheet(
             assistant = assistant,
             usesSharedWorkspace = usesSharedWorkspace,
             filesScope = activeFilesScope,
-            curlAvailable = curlAvailable,
+            hooks = hooks,
             onDismiss = {
                 showAgyGuardSheet = false
                 guardRefreshTick++
@@ -1987,6 +2016,7 @@ private fun CliCompactToolButton(
 
 @Composable
 private fun CliSessionOptionsContent(
+    channel: me.rerere.rikkihub.data.cli.AcpSession.Channel?,
     projection: CliSessionOptionsProjection,
     target: CliInput.Local?,
     probeError: String?,
@@ -2021,10 +2051,25 @@ private fun CliSessionOptionsContent(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        projection.unlisted.forEach { (key, saved) ->
+            val title = when (key) {
+                "model" -> stringResource(R.string.cli_model)
+                "mode" -> stringResource(R.string.cli_mode)
+                in effortOptionKeys -> stringResource(R.string.cli_effort)
+                else -> key
+            }
+            val applied = channel != null && !channel.isChoiceUnconfirmed(key) && when (key) {
+                "model" -> channel.runtime.value.matchesModel(saved)
+                "mode" -> channel.runtime.value.currentModeId == saved
+                else -> channel.runtime.value.configOptions.any { it.id == key && it.currentValue == saved }
+            }
+            val state = stringResource(if (applied) R.string.cli_choice_effective else R.string.cli_choice_pending)
+            Text("$title · $saved · $state", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+        }
         if (projection.groups.isNotEmpty()) {
             if (projection.isCached) {
                 Text(
-                    text = stringResource(R.string.cli_options_cached_hint),
+                    text = stringResource(R.string.cli_choice_cached),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant,
                 )
@@ -2039,8 +2084,21 @@ private fun CliSessionOptionsContent(
                         .then(anchorModifier),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    val selected = group.selectedId
+                    val applied = selected != null && channel != null && !channel.isChoiceUnconfirmed(group.id) &&
+                        when {
+                            group.isModelGroup -> channel.runtime.value.matchesModel(selected)
+                            group.kind == CliOptionKind.LEGACY_MODE -> channel.runtime.value.currentModeId == selected
+                            else -> channel.runtime.value.configOptions.any { it.id == group.id && it.currentValue == selected }
+                        }
+                    val state = when {
+                        applied -> R.string.cli_choice_effective
+                        group.saved && projection.isCached -> R.string.cli_choice_selected
+                        group.saved -> R.string.cli_choice_pending
+                        else -> null
+                    }
                     Text(
-                        text = group.title,
+                        text = if (state != null) "${group.title} · ${stringResource(state)}" else group.title,
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.onSurfaceVariant,
                     )

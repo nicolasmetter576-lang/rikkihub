@@ -1,0 +1,31 @@
+<resources>
+    <string name="agy_approval_expired">承認の有効期限が切れたか、権限が変更されました。操作は実行されませんでした。</string>
+    <string name="agy_approval_no_once">1回限りの承認を利用できません。操作は実行されませんでした。</string>
+    <string name="agy_approval_timeout">承認がタイムアウトしました。操作は実行されませんでした。</string>
+    <string name="agy_approval_allow_once">今回のみ許可</string>
+    <string name="agy_approval_target_changed">待機中に対象が変更されました。更新後の内容を確認してから承認してください。</string>
+    <string name="agy_approval_recipient">対象：%1$s</string>
+    <string name="agy_approval_path">パス：%1$s</string>
+    <string name="agy_approval_scope_once">許可範囲：今回のみ</string>
+    <string name="agy_approval_scope_dir">ディレクトリ範囲：%1$s</string>
+    <string name="agy_approval_title_edit_count">%1$s を編集 · %2$d 箇所</string>
+    <string name="agy_approval_title_edit_search">検索して置換 · %1$s</string>
+    <string name="agy_approval_title_create">%1$s を作成</string>
+    <string name="agy_approval_title_write">%1$s を上書き</string>
+    <string name="agy_approval_title_append">%1$s に追記</string>
+    <string name="agy_approval_title_read">%1$s を読み込み</string>
+    <string name="agy_approval_title_mcp">MCP · %1$s</string>
+    <string name="agy_approval_diff_excerpt">変更箇所の前後のみ表示</string>
+    <string name="agy_approval_edit_unlocated">一致箇所がまだ特定されていません。実行時に検索して置換します。</string>
+    <string name="agy_approval_verified">変更を確認済み</string>
+    <string name="agy_approval_unverified">ツールから応答を受け取りましたが、最終的なファイル状態は未確認です。</string>
+    <string name="agy_approval_undo">変更を元に戻す</string>
+    <string name="agy_approval_undone">元に戻しました。元のファイルを復元しました。</string>
+    <string name="agy_approval_external_changed">編集後にファイルが変更されたため、現在の内容を保持しました。</string>
+    <string name="agy_approval_view_diff">元の内容と差分を比較</string>
+    <string name="agy_approval_hide_diff">差分を隠す</string>
+    <string name="agy_approval_save_copy">元の内容を別名で保存</string>
+    <string name="agy_approval_copied">元の内容を %1$s に保存しました</string>
+    <string name="agy_approval_change_unknown">結果を確認できませんでした。再試行前にファイルを確認してください。</string>
+    <string name="agy_approval_undo_unavailable">ここでは元の内容に戻せません。</string>
+</resources>

@@ -32,6 +32,7 @@ import me.rerere.rikkihub.data.repository.WorkspaceTextWindow
 import me.rerere.rikkihub.data.workspace.UpstreamCaptureTruncation
 import me.rerere.rikkihub.utils.workspaceEditDiff
 import me.rerere.rikkihub.data.model.GenericSubagentDefaults
+import me.rerere.rikkihub.service.FileReadCoverage
 import me.rerere.rikkihub.service.WorkRun
 import java.io.OutputStream
 import java.security.DigestOutputStream
@@ -184,8 +185,38 @@ internal fun buildWorkspaceTools(
     // （无 runner，epoch/session=0/null）一律覆写为带 runner 读数的签发身份，
     // 否则 admission.expectedToolEpoch 与 binding 检查形同虚设。
     fun guard(identity: WorkspaceToolIdentity) = { tool: Tool ->
-        tool.copy(workspaceIdentity = identity)
-            .withWorkspaceExecutionGuard(identity, loadWorkspace, toolRunner, caller)
+        val reviewed = if (identity.stableId in setOf(
+                BuiltinToolIds.WORKSPACE_READ_FILE, BuiltinToolIds.WORKSPACE_WRITE_FILE, BuiltinToolIds.WORKSPACE_EDIT_FILE,
+                BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH,
+            ) && workspaceRepository != null
+        ) {
+            suspend fun verify(args: JsonElement) {
+                currentCoroutineContext()[ToolReview.Execution]?.check(
+                    workspaceRepository, workspace, identity.stableId, args.jsonObject, filesScope, cwd,
+                )
+            }
+            tool.copy(
+                prepareApprovalMetadata = { args ->
+                    val input = args as? JsonObject
+                    if (input == null) null else ToolReview.capture(
+                        workspaceRepository, workspace, identity.stableId, input, filesScope, cwd,
+                    )?.let { JsonObject(mapOf(TOOL_REVIEW to it.display)) }
+                },
+                execute = { args ->
+                    verify(args)
+                    tool.execute(args)
+                },
+                executeWithContext = tool.executeWithContext?.let { execute ->
+                    { args, execution ->
+                        verify(args)
+                        execute(args, execution)
+                    }
+                },
+            )
+        } else tool
+        reviewed.withWorkspaceExecutionGuard(
+            identity, loadWorkspace, toolRunner, caller, workspaceRepository = workspaceRepository, filesScope = filesScope,
+        )
     }
 
     if (workspace.mode == WorkspaceMode.FREEHAND) {
@@ -399,13 +430,23 @@ private fun createReadFileTool(
                 val maxChars = requestedMaxChars?.coerceAtMost(hardLimit.toLong())?.toInt()
                     ?: defaultMax
                 val start = offset?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: 0
-                val review = currentCoroutineContext()[WorkRun]?.takeIf { it.task.independent }
-                val digest = review?.let { MessageDigest.getInstance("SHA-256") }
+                val work = currentCoroutineContext()[WorkRun]
+                val review = work?.takeIf { it.task.independent }
+                val digest = MessageDigest.getInstance("SHA-256")
+                suspend fun identity() = if (inCodemode) null else FileReadCoverage.identity(
+                    repo, workspace, path, filesScope, work?.task?.conversationId,
+                )
+                val source = identity()
+                val read = source?.let { FileReadCoverage.TextRead(start) }
                 val window = repo.readRootfsTextWindow(
                     workspace.id, path, MAX_READ_FILE_BYTES, start, if (paginated) maxChars else hardLimit, filesScope, digest,
+                    observe = read?.let { it::observe },
                 )
-                if (review != null) review.checkReviewSource(workspace.id, path, checkNotNull(digest).digest().toHexString())
-                listOf(UIMessagePart.Text(formatReadFileJson(path, window, start, maxChars, allowWholeFile = !paginated, budget = hardLimit)))
+                val hash = digest.digest().toHexString()
+                review?.checkReviewSource(workspace.id, path, hash)
+                val json = formatReadFileJson(path, window, start, maxChars, allowWholeFile = !paginated, budget = hardLimit)
+                val receipt = if (source != null && source == identity()) read?.receipt(json, window, source, hash) else null
+                listOf(UIMessagePart.Text(json, metadata = receipt?.let { buildJsonObject { put("tool_result", it) } }))
             }
         } catch (e: WorkspaceFileReadLimitExceededException) {
             val latest = repo.getById(workspace.id) ?: workspace
@@ -582,7 +623,8 @@ private fun createEditFileTool(
         val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
         require(oldText.isNotEmpty()) { "old_text must not be empty" }
 
-        val original = try {
+        val reviewed = currentCoroutineContext()[ToolReview.Execution]?.target
+        val original = reviewed?.before ?: try {
             repo.readRootfsBytesBounded(workspace.id, path, MAX_READ_FILE_BYTES, filesScope)
                 .toString(Charsets.UTF_8)
         } catch (e: WorkspaceFileReadLimitExceededException) {
@@ -590,7 +632,7 @@ private fun createEditFileTool(
             error(oversizedFileReadMessage(latest, path, e.bytesRead, remotePath))
         }
         // 逐级尝试 exact -> line_trimmed -> block_anchor 替换器, 见 TextReplacers.kt
-        val result = try {
+        val result = reviewed?.edit ?: try {
             replaceText(original, oldText, newText, replaceAll)
         } catch (e: IllegalArgumentException) {
             error("${e.message} (path: $path)")
@@ -984,18 +1026,42 @@ private suspend fun WorkspaceRepository.writeToolText(
     filesScope: String?,
 ): WorkspaceFileEntry {
     val latest = getById(workspace.id) ?: workspace
-    if (latest.remoteEnabled) {
-        return writeRootfsText(latest.id, path, text, overwrite, filesScope)
+    val execution = currentCoroutineContext()[ToolReview.Execution]
+    val reviewed = execution?.target
+    if (execution != null && reviewed != null) {
+        check(execution.authorized() && reviewed.display["path"] == JsonPrimitive(path) &&
+            (reviewed.after == null || reviewed.after == text)
+        ) { "审批目标已变更，本次未写入。" }
+        val relative = reviewed.relative
+        val revision = reviewed.revision
+        if (relative != null && revision != null && overwrite && reviewed.before != null &&
+            !reviewed.before.startsWith('\uFEFF') && '\r' !in reviewed.before && '\r' !in text
+        ) {
+            require(!WorkspaceManager.isReservedFileToolPath(path))
+            check(filesRelativePath(latest.id, path, filesScope) == relative)
+            val written = writeApprovedText(latest, relative, text, revision, execution.authorized)
+                .copy(path = path)
+            execution.written = true
+            currentCoroutineContext()[WorkRun]?.files?.written(latest.id, path, text, filesScope, written)
+            return written
+        }
     }
-    require(!me.rerere.workspace.WorkspaceManager.isReservedFileToolPath(path)) {
-        "Path is reserved and cannot be accessed by file tools: $path"
+    val replace = overwrite && reviewed?.display?.get("operation") != JsonPrimitive("create")
+    val entry = when {
+        latest.remoteEnabled -> writeRootfsText(latest.id, path, text, replace, filesScope)
+        else -> {
+            require(!WorkspaceManager.isReservedFileToolPath(path)) {
+                "Path is reserved and cannot be accessed by file tools: $path"
+            }
+            if (!latest.shellReady) {
+                writeRootfsText(latest.id, path, text, replace, filesScope, createMissingParents = true)
+            } else writeTextInRootfs(latest.id, path, text, replace, filesScope).also { entry ->
+                currentCoroutineContext()[WorkRun]?.files?.written(latest.id, path, text, filesScope, entry)
+            }
+        }
     }
-    if (!latest.shellReady) {
-        return writeRootfsText(latest.id, path, text, overwrite, filesScope, createMissingParents = true)
-    }
-    return writeTextInRootfs(latest.id, path, text, overwrite, filesScope).also { entry ->
-        currentCoroutineContext()[WorkRun]?.files?.written(latest.id, path, text, filesScope, entry)
-    }
+    execution?.written = true
+    return entry
 }
 
 // Different tools and workspaces can mount the same FUSE directory under different aliases.

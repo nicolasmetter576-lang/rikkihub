@@ -1,8 +1,21 @@
-import type { Settings, UIMessagePart } from "~/types";
+import type { DraftEntry, DraftInsertUndo, StoppedQuote } from "~/lib/draft-insertion";
+import type { HistoryChoice, Settings, UIMessagePart, WorkspaceTarget } from "~/types";
 
 export interface Draft {
   suggestionUndo?: { text: string; start: number; end: number; offset: number };
+  insertUndos?: DraftInsertUndo[];
   materialAttempt?: { key: string; operation: string };
+  history?: { target: WorkspaceTarget; choice?: HistoryChoice; review?: boolean; operation?: string };
+  workspaceNotice?: { requested: string | null; changed: boolean };
+  pendingBindingSend?: {
+    owner: string;
+    bindingOperation?: string;
+    workspaceId: string | null;
+    target: WorkspaceTarget;
+    answer: boolean;
+    phase: "waiting" | "submitting" | "cancelling" | "unknown" | "cancel_unknown";
+    anchor?: { anchorId: string; offset: number };
+  };
   webAttempt?: {
     key: string; operation: string; conversation: string; text: string; parts: UIMessagePart[];
     replaced?: boolean; cleared?: boolean; handled?: boolean; position?: { start: number; end: number; offset: number };
@@ -18,12 +31,17 @@ export interface Draft {
 
 export interface EditingSession {
   branch?: string;
+  replyPathKey?: string;
+  paused?: boolean;
+  detached?: boolean;
+  originalSummary?: string;
   history?: {
     nodeId: string;
     assistantId: string;
     generation: number;
     sessionId: string | null;
     fragmentKeys?: string[];
+    textSlots?: number[];
     originalSummary?: string;
   };
   conversationId: string;
@@ -40,19 +58,38 @@ export interface SettingsSlice {
   setSettingsStatus: (status: SettingsSlice["settingsStatus"]) => void;
 }
 
+export interface PendingDraftInsert {
+  conversationId: string;
+  text: string;
+  fromConversationId?: string | null;
+  assistantId?: string | null;
+  taskId?: string;
+  taskAttempt?: number;
+}
+
 export interface ChatInputSlice {
   drafts: Record<string, Draft>;
   draftsReady: boolean;
+  draftStorageError: "full" | "failed" | null;
   editors: Record<string, EditingSession>;
-  draftPositions: Record<string, { start: number; end: number; offset: number }>;
+  draftPositions: Record<string, { start: number; end: number; offset: number; direction?: HTMLTextAreaElement["selectionDirection"] }>;
   homeDraftKeys: Record<string, string>;
   firstSends: Record<string, { assistantId: string; draft: Draft }>;
   chatPath: string;
   chatFolder: { assistantId: string; folderId: string } | null;
-  jump: { id: string; nodeId: string; messageId?: string; query?: string } | null;
-  readingPositions: Record<string, { anchorId: string; offset: number }>;
+  jump: { id: string; nodeId: string; messageId?: string; query?: string; afterEpoch?: number } | null;
+  pendingDraftInsert: PendingDraftInsert | null;
+  readingPositions: Record<string, { anchorId: string; nodeId?: string; offset: number }>;
   setDraftTitle: (key: string, title: string) => void;
   setText: (conversationId: string, text: string) => void;
+  insertIntoDraft: (
+    draftKey: string,
+    entry: DraftEntry,
+    caret?: { start: number; end: number; direction?: "forward" | "backward" | "none" },
+    stoppedQuotes?: StoppedQuote[],
+  ) => boolean;
+  undoDraftInsert: (draftKey: string) => boolean;
+  setPendingDraftInsert: (pending: PendingDraftInsert | null) => void;
   addParts: (conversationId: string, parts: UIMessagePart[]) => void;
   removePartAt: (conversationId: string, index: number) => void;
   setPromptInjectionIds: (

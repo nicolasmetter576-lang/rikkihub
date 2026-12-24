@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.creator
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.SettingsLedger.WorkspaceOrigin
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.management.adapters.SettingsCollectionInterpreter
 import me.rerere.rikkihub.data.management.ports.SettingsCollaborationOp
@@ -39,7 +40,7 @@ internal data class SettingsUndo private constructor(
         checkNotNull(delta).editedCreation(SettingsRecoverySnapshots.capture(current, targets))
 
     suspend fun restore(store: SettingsStore, id: String, confirmed: Boolean) {
-        store.mutate(operationId = "config:undo:$id", requestFingerprint = id) { current ->
+        store.mutate(workspaceOrigin = WorkspaceOrigin.UNDO, operationId = "config:undo:$id", requestFingerprint = id) { current ->
             val snapshot = SettingsRecoverySnapshots.capture(current, targets)
             val previous = checkNotNull(delta).restore(snapshot, confirmed) as JsonObject
             val restored = SettingsRecoverySnapshots.restore(current, previous)

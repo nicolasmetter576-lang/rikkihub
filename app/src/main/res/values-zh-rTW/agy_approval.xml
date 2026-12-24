@@ -1,0 +1,31 @@
+<resources>
+    <string name="agy_approval_expired">本次審批已失效或權限已變更，操作未執行。</string>
+    <string name="agy_approval_no_once">無法僅批准這一次，操作未執行。</string>
+    <string name="agy_approval_timeout">等待審批逾時，操作未執行。</string>
+    <string name="agy_approval_allow_once">僅允許這次</string>
+    <string name="agy_approval_target_changed">目標在等待期間已變化，請重新核對後再批准。</string>
+    <string name="agy_approval_recipient">接收方：%1$s</string>
+    <string name="agy_approval_path">路徑：%1$s</string>
+    <string name="agy_approval_scope_once">許可範圍：僅本次</string>
+    <string name="agy_approval_scope_dir">目錄範圍：%1$s</string>
+    <string name="agy_approval_title_edit_count">修改 %1$s · %2$d 處</string>
+    <string name="agy_approval_title_edit_search">尋找並取代 · %1$s</string>
+    <string name="agy_approval_title_create">新建 %1$s</string>
+    <string name="agy_approval_title_write">覆寫 %1$s</string>
+    <string name="agy_approval_title_append">附加 %1$s</string>
+    <string name="agy_approval_title_read">讀取 %1$s</string>
+    <string name="agy_approval_title_mcp">MCP · %1$s</string>
+    <string name="agy_approval_diff_excerpt">僅顯示改動附近片段</string>
+    <string name="agy_approval_edit_unlocated">尚未定位到具體改動，執行時按原文尋找並取代。</string>
+    <string name="agy_approval_verified">已核實修改</string>
+    <string name="agy_approval_unverified">已收到工具回執，最終檔案狀態未核實。</string>
+    <string name="agy_approval_undo">復原修改</string>
+    <string name="agy_approval_undone">已復原，原稿已還原。</string>
+    <string name="agy_approval_external_changed">檔案此後已被改動，未覆蓋現有內容。</string>
+    <string name="agy_approval_view_diff">檢視與原稿差異</string>
+    <string name="agy_approval_hide_diff">收起差異</string>
+    <string name="agy_approval_save_copy">另存原稿副本</string>
+    <string name="agy_approval_copied">原稿已另存至 %1$s</string>
+    <string name="agy_approval_change_unknown">結果未確認，重試前請先核對原檔案。</string>
+    <string name="agy_approval_undo_unavailable">目前無法復原，原稿不可用或權限已變化。</string>
+</resources>

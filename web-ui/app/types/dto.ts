@@ -1,7 +1,7 @@
 import type { TokenUsage } from "./core";
 import type { UIMessageAnnotation } from "./annotations";
 import type { ConversationCliSession } from "./conversation";
-import type { CliHistoryStatus, ContextCheckpointMetadata, MessageStopReason, ModelSnapshot } from "./message";
+import type { CliHistoryStatus, CliInputDto, CliNotice, ContextCheckpointMetadata, MessageStopReason, ModelSnapshot } from "./message";
 import type { UIMessagePart } from "./parts";
 
 export interface ConversationListDto {
@@ -122,6 +122,10 @@ export interface MessageDto {
   /** 异常结束原因（达到最大输出/内容拦截/工具步数上限/提前结束）；正常结束缺省为 null */
   stopReason?: MessageStopReason | null;
   cliHistoryStatus?: CliHistoryStatus | null;
+  cliInput?: CliInputDto[];
+  cliNotices?: CliNotice[];
+  editableTextSlots?: number[] | null;
+  stoppedBodySlots?: number[] | null;
   isSynthetic?: boolean;
   /** 应用侧观测耗时（毫秒）：流式从首 chunk 起，非流式含请求等待；不含工具/审批 */
   generationTimeMs?: number | null;
@@ -146,13 +150,50 @@ export interface MessageDto {
 
 export interface MessageNodeDto {
   id: string;
+  forkPrefix?: string | null;
   messages: MessageDto[];
   selectIndex: number;
   isFavorite?: boolean;
 }
 
+export interface WorkspaceTarget {
+  assistantId: string;
+  workspaceId: string | null;
+  bindingId: string;
+  workspaceCwd: string | null;
+  workspaceCwdScoped: boolean;
+  generation: number;
+  branch: string;
+  cliAgentId: string;
+  freehand: boolean;
+}
+
+export interface HistoryRef {
+  nodeId: string;
+  messageId: string;
+}
+
+export type HistoryChoice =
+  | { mode: "SELECTED"; selected: HistoryRef[]; selectionStamp: string }
+  | { mode: "CURRENT_ONLY" };
+
+export interface HistoryPreview {
+  selectionStamp: string;
+  selected: HistoryRef[];
+  target: WorkspaceTarget;
+  mayRepeat: boolean;
+}
+
+export interface MessageDeletionImpact {
+  count: number;
+  stamp: string;
+}
+
 export interface ConversationDto {
   id: string;
+  replyEpoch?: number;
+  pathStamp?: string;
+  replyPathKey?: string;
   linkedTavernSources?: string[];
   generation?: number;
   assistantId: string;
@@ -168,6 +209,9 @@ export interface ConversationDto {
   workspaceCwd?: string | null;
   /** 「仅此目录」：选了工作目录时模型只看得到该目录（服务端默认 true） */
   workspaceCwdScoped?: boolean;
+  workspaceTarget?: WorkspaceTarget | null;
+  historyStatus?: "WAITING_SOURCE" | "NEEDS_CHOICE" | "CONNECTED" | "PARTIAL" | "NOT_INCLUDED" | "UNKNOWN" | null;
+  canRetryFork?: boolean;
   folderId?: string | null;
   /** The character this conversation is with (a SillyTavern character card), if any. */
   characterId?: string | null;
@@ -180,6 +224,22 @@ export interface ConversationDto {
   replyMessageId?: string | null;
   queueSize?: number;
   queuePaused?: boolean;
+  attachedSend?: AttachedSendDto | null;
+}
+
+interface SendTarget {
+  runId?: string | null;
+  workspace?: WorkspaceTarget | null;
+  holdReason?: "WORKSPACE_CHANGED" | "HISTORY_CHOICE" | "IMPORTED" | "WAITING_SOURCE" | null;
+}
+
+export interface AttachedSendDto extends SendTarget {
+  messageId: string;
+  operationId: string;
+  canContinueDirectly: boolean;
+  canContinueWithConfirm: boolean;
+  targetChanged?: boolean;
+  reason?: string | null;
 }
 
 /**
@@ -189,11 +249,15 @@ export interface ConversationDto {
 export interface SendMessageRequest {
   scriptVisit?: string;
   webOperation?: string;
+  skipAttachedMessageId?: string;
+  expectedRunId?: string;
   initialTitle?: string;
   expectedAssistantId?: string;
   /** Empty string selects ordinary chat. Omitted by clients that do not check the route. */
   expectedCliAgentId?: string;
   expectedBranch?: string;
+  expectedWorkspace?: WorkspaceTarget;
+  historyChoice?: HistoryChoice;
   folderId?: string;
   previewToken?: string;
   parts: UIMessagePart[];
@@ -207,8 +271,9 @@ export interface SendMessageRequest {
  * Queued (pending, not yet dispatched) message
  * @see app/src/main/java/me/rerere/rikkihub/web/dto/WebDto.kt - QueuedMessageDto
  */
-export interface QueuedMessageDto {
+export interface QueuedMessageDto extends SendTarget {
   id: string;
+  operationId?: string | null;
   parts: UIMessagePart[];
   answer: boolean;
   isEditing: boolean;
@@ -221,6 +286,13 @@ export interface QueuedMessageDto {
 export interface MessageQueueDto {
   messages: QueuedMessageDto[];
   paused: boolean;
+  wait?: {
+    reason: string;
+    operationId?: string | null;
+    runId?: string | null;
+    messageId?: string | null;
+    replyId?: string | null;
+  } | null;
 }
 
 /**
@@ -234,6 +306,13 @@ export interface ConversationQueueEventDto {
   serverTime: number;
 }
 
+export interface ConversationAttachedSendEventDto {
+  type: "attached_send";
+  conversationId: string;
+  attachedSend?: AttachedSendDto | null;
+  serverTime: number;
+}
+
 export interface ConversationSnapshotEventDto {
   type: "snapshot";
   seq: number;
@@ -243,6 +322,9 @@ export interface ConversationSnapshotEventDto {
 
 export interface ConversationNodeUpdateEventDto {
   type: "node_update";
+  pathStamp?: string;
+  replyPathKey?: string;
+  replyEpoch?: number;
   seq: number;
   conversationId: string;
   nodeId: string;
@@ -264,6 +346,7 @@ export interface ConversationErrorEventDto {
 export interface ConversationErrorDto {
   id: string;
   message: string;
+  errorCode?: string | null;
   title?: string | null;
   /** "compress_and_retry": the reply overflowed the context window. */
   solution?: string | null;

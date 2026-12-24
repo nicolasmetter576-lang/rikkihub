@@ -44,25 +44,25 @@ internal data class ContextSourceLink(
 
 internal fun UIMessagePart.Tool.canProjectResult() =
     isExecuted && (approvalState == ToolApprovalState.Auto || approvalState == ToolApprovalState.Approved) &&
+        !AcpParts.hasPlaceholderOutput(this) && AcpParts.unconfirmedWorkspace(this) == null &&
         !toolName.endsWith("project_board") && !toolName.endsWith("work_vault")
 
 internal fun UIMessage.projectTemporary(policy: ContextPolicy): UIMessage? {
     if (policy.temporary.isEmpty() || isSynthetic || isContextCheckpoint || parts.any(AcpParts::isLocalCommand)) return this
     if (policy.temporary.none { it.key.startsWith("message/$id/") }) return this
+    val slots = sourceSlots
     val next = parts.mapIndexed { index, part ->
+        val slot = if (slots == null) index else slots.getOrNull(index) ?: return@mapIndexed part
         when (part) {
             is UIMessagePart.Text -> {
-                val text = policy.applyTemporary("message/$id/$index", part.text)
-                when {
-                    text == part.text -> part
-                    else -> part.copy(text = text)
-                }
+                val text = policy.applyTemporary("message/$id/$slot", part.text)
+                if (text == part.text) part else part.copy(text = text)
             }
             is UIMessagePart.Tool -> {
                 if (!part.canProjectResult()) return@mapIndexed part
                 val values = part.output.mapIndexed { offset, item ->
                     if (item !is UIMessagePart.Text) item else {
-                        val text = policy.applyTemporary(outputKey(index, part, offset), item.text)
+                        val text = policy.applyTemporary(outputKey(slot, part, offset), item.text)
                         if (text == item.text) item else item.copy(text = text)
                     }
                 }
@@ -77,6 +77,20 @@ internal fun UIMessage.projectTemporary(policy: ContextPolicy): UIMessage? {
 
 internal fun UIMessage.outputKey(index: Int, tool: UIMessagePart.Tool, offset: Int) =
     "message/$id/$index/${UUID.nameUUIDFromBytes(tool.toolCallId.toByteArray())}/$offset"
+
+internal fun UIMessage.hasTemporaryKey(key: String): Boolean {
+    val slot = key.removePrefix("message/$id/")
+    val index = slot.substringBefore('/').toIntOrNull() ?: return false
+    return when (val part = parts.getOrNull(index)) {
+        is UIMessagePart.Text -> slot == index.toString()
+        is UIMessagePart.Tool -> {
+            val offset = slot.substringAfterLast('/').toIntOrNull() ?: return false
+            part.canProjectResult() && part.output.getOrNull(offset) is UIMessagePart.Text &&
+                key == outputKey(index, part, offset)
+        }
+        else -> false
+    }
+}
 
 internal fun MemoryFile.temporaryKey(memoryId: String) = "memory/$memoryId/$path"
 

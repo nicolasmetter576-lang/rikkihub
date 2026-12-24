@@ -1,9 +1,12 @@
 import type { CacheWarmState } from "@overlay/lib/cache-keep-alive";
 import type { SSECallbacks } from "../services/api";
 import type { CliFailure, RefineProgress } from "./cli-recovery";
+import type { CliRuntimeSnapshot } from "./cli";
 import type {
+  AttachedSendDto,
   CompressStateDto,
   CompressSuggestionEventDto,
+  ConversationAttachedSendEventDto,
   ConversationErrorDto,
   ConversationErrorEventDto,
   ConversationErrorsEventDto,
@@ -28,11 +31,13 @@ export type ConversationSyncStatus =
   | "not-found";
 
 export interface ConversationStreamState {
+  cliRuntime: CliRuntimeSnapshot | null;
   cliErrors: CliFailure[];
   cliTitleFailures: string[] | null;
   refineProgress: RefineProgress | null;
   detail: ConversationDto | null;
   queue: MessageQueueDto | null;
+  attachedSend: AttachedSendDto | null;
   cacheWarm: CacheWarmState | null;
   compressState: CompressStateDto | null;
   /** "Notify only" hint: usage percent of the input budget, or null. */
@@ -63,7 +68,10 @@ export function applyNodeUpdates(
     messages[index] = event.node;
     indices.set(event.nodeId, index);
   }
-  return { ...detail, messages, updateAt: last.updateAt, isGenerating: last.isGenerating, replyMessageId: last.replyMessageId };
+  return { ...detail, messages, updateAt: last.updateAt, isGenerating: last.isGenerating, replyMessageId: last.replyMessageId,
+    ...(last.pathStamp != null && { pathStamp: last.pathStamp }),
+    ...(last.replyPathKey != null && { replyPathKey: last.replyPathKey }),
+    ...(last.replyEpoch != null && { replyEpoch: last.replyEpoch }) };
 }
 
 interface StreamDependencies {
@@ -80,11 +88,13 @@ interface StreamDependencies {
  */
 export function createConversationStream(id: string | null, deps: StreamDependencies) {
   const empty = {
+    cliRuntime: null,
     cliErrors: [] as CliFailure[],
     cliTitleFailures: null,
     refineProgress: null,
     detail: null,
     queue: null,
+    attachedSend: null,
     cacheWarm: null,
     compressState: null,
     compressSuggestion: null,
@@ -167,7 +177,7 @@ export function createConversationStream(id: string | null, deps: StreamDependen
     const attempt = generation;
     const current = () => running && generation === attempt;
     abort = new AbortController();
-    publish({ status: "connecting", error: null, cacheWarm: null, compressState: null, compressSuggestion: null });
+    publish({ status: "connecting", error: null, cacheWarm: null, compressState: null, compressSuggestion: null, cliRuntime: null });
 
     const schedule = (event: ConversationNodeUpdateEventDto) => {
       pending.set(event.nodeId, event);
@@ -203,6 +213,11 @@ export function createConversationStream(id: string | null, deps: StreamDependen
             return;
           }
           if (!data || typeof data !== "object") return;
+          if (event === "cli_runtime") {
+            const snapshot = data as CliRuntimeSnapshot;
+            if (snapshot.conversationId === id) publish({ cliRuntime: snapshot });
+            return;
+          }
           if (event === "cli_errors" && Array.isArray(data)) {
             publish({ cliErrors: data as CliFailure[] });
             return;
@@ -228,7 +243,12 @@ export function createConversationStream(id: string | null, deps: StreamDependen
               sequence = payload.seq;
               hasBaseline = true;
               retries = 0; // Opening HTTP alone isn't a successful connection; receiving a baseline is.
-              publish({ detail: payload.conversation, status: "live", error: null });
+              publish({
+                detail: payload.conversation,
+                attachedSend: payload.conversation.attachedSend ?? null,
+                status: "live",
+                error: null,
+              });
               deps.onClock(payload.serverTime);
               deps.onSummary(payload.conversation);
             } else {
@@ -245,6 +265,11 @@ export function createConversationStream(id: string | null, deps: StreamDependen
             const payload = data as ConversationQueueEventDto;
             if (payload.type === event && payload.conversationId === id)
               publish({ queue: payload.queue });
+          } else if (event === "attached_send") {
+            const payload = data as ConversationAttachedSendEventDto;
+            if (payload.type === event && payload.conversationId === id) {
+              publish({ attachedSend: payload.attachedSend ?? null });
+            }
           } else if (event === "compress_state") {
             const payload = data as CompressStateDto;
             if (payload.conversationId === id) publish({ compressState: payload });

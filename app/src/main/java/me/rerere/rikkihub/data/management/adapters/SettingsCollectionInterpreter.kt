@@ -10,6 +10,7 @@ import me.rerere.rikkihub.data.creator.definition.AssistantRegistry
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.DEFAULT_PROVIDERS
 import me.rerere.rikkihub.data.datastore.convertTo
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.management.ports.*
 import me.rerere.rikkihub.data.management.proposal.ProposalErrorCode
 import me.rerere.rikkihub.data.model.*
@@ -103,8 +104,13 @@ object SettingsCollectionInterpreter {
     fun providerType(provider: ProviderSetting): String =
         objectJson(ProviderSetting.serializer(), provider).getValue("type").jsonPrimitive.content
 
-    fun apply(settings: Settings, op: StoreOperation, authorizedImageUris: Set<String> = emptySet()): Settings = when (op) {
-        is SettingsCollectionOp -> applyCollection(settings, op, authorizedImageUris)
+    fun apply(
+        settings: Settings,
+        op: StoreOperation,
+        authorizedImageUris: Set<String> = emptySet(),
+        workspaceBaseline: Settings = settings,
+    ): Settings = when (op) {
+        is SettingsCollectionOp -> applyCollection(settings, op, authorizedImageUris, workspaceBaseline)
         is SettingsFieldOp -> applyField(settings, op)
         is SettingsCollaborationOp -> {
             val id = Uuid.parse(op.assistantId)
@@ -118,7 +124,7 @@ object SettingsCollectionInterpreter {
             require(op.operations.size in 1..64)
             op.operations.map(StoreOperationCodec::decode).fold(settings) { current, child ->
                 require(child is SettingsCollectionOp || child is SettingsFieldOp || child is SettingsCollaborationOp)
-                apply(current, child, authorizedImageUris)
+                apply(current, child, authorizedImageUris, workspaceBaseline)
             }
         }
         else -> rejectInvalid("Not a Settings operation")
@@ -196,7 +202,12 @@ object SettingsCollectionInterpreter {
         }
     }
 
-    private fun applyCollection(settings: Settings, op: SettingsCollectionOp, authorizedImageUris: Set<String>): Settings = when (op.collectionId) {
+    private fun applyCollection(
+        settings: Settings,
+        op: SettingsCollectionOp,
+        authorizedImageUris: Set<String>,
+        workspaceBaseline: Settings,
+    ): Settings = when (op.collectionId) {
         "settings.quickMessages" -> settings.copy(quickMessages = patchList(settings.quickMessages,
             QuickMessage.serializer(), setOf("title", "content"), op.patch, { QuickMessage(id = Uuid.parse(it)) }))
         DICE -> settings.copy(dice = patchList(settings.dice, Dice.serializer(), diceFields, op.patch,
@@ -205,7 +216,7 @@ object SettingsCollectionInterpreter {
             Assistant.serializer(), assistantFields, op.patch, { Assistant(id = Uuid.parse(it)) },
             validate = { next, previous -> validateAssistant(next, previous, settings, authorizedImageUris) },
             encode = ::assistantView,
-            decode = { current, json, _ -> assistantFrom(settings, current, json) },
+            decode = { current, json, _ -> assistantFrom(settings, current, json, workspaceBaseline) },
             normalize = { LenientEnums.normalize(it, Assistant.serializer().descriptor).jsonObject }))
         "settings.assistantTags" -> settings.copy(assistantTags = patchList(settings.assistantTags,
             Tag.serializer(), setOf("name"), op.patch, { Tag(id = Uuid.parse(it), name = "") }) { tag, _ ->
@@ -271,7 +282,7 @@ object SettingsCollectionInterpreter {
 
     private val ASSISTANT_VIEW_ONLY = setOf("modeInjectionIds", "promptOptions", "presetExtra", "systemPrompt", "copyFrom", "fromPreset")
 
-    private fun assistantFrom(settings: Settings, current: Assistant, json: JsonObject): Assistant {
+    private fun assistantFrom(settings: Settings, current: Assistant, json: JsonObject, workspaceBaseline: Settings): Assistant {
         val ids = strictJson.decodeFromJsonElement(
             kotlinx.serialization.builtins.SetSerializer(Uuid.serializer()), json["modeInjectionIds"] ?: JsonArray(emptyList()))
         var out = strictJson.decodeFromJsonElement(Assistant.serializer(), JsonObject(
@@ -279,9 +290,13 @@ object SettingsCollectionInterpreter {
                 "promptPreset" to strictJson.encodeToJsonElement(PromptPresetSerializer, current.promptPreset),
                 "libraryEntryIds" to JsonArray(ids.map { JsonPrimitive(it.toString()) }),
             ))).let { decoded ->
+            // Multiple changes in one transaction have only one effective workspace transition.
+            val bound = (workspaceBaseline.getAssistantById(current.id) ?: current).withWorkspace(decoded.workspaceId)
             decoded.copy(
                 collaboration = current.collaboration,
-                subagents = current.withWorkspace(decoded.workspaceId).subagents,
+                subagents = bound.subagents,
+                defaultCliAgentId = bound.defaultCliAgentId,
+                defaultCliPermissionMode = bound.defaultCliPermissionMode,
                 defaultGenericSubagentEnabled = current.defaultGenericSubagentEnabled,
                 localPresetFields = current.localPresetFields,
                 presetImportReceipt = current.presetImportReceipt,

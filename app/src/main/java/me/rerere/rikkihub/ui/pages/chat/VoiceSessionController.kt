@@ -23,6 +23,7 @@ import me.rerere.asr.ASRController
 import me.rerere.asr.ASRStatus
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.service.MessageQueuePausedException
+import me.rerere.rikkihub.service.WorkspaceTarget
 
 enum class VoicePhase { Off, Connecting, Listening, Transcribing, Waiting, Speaking, Error }
 
@@ -39,14 +40,14 @@ data class VoiceSessionState(
 class VoiceSessionController(
     private val scope: CoroutineScope,
     private val getString: (Int) -> String,
-    private val enqueueMessage: (String) -> Deferred<String?>,
+    private val enqueueMessage: WorkspaceTarget?.(String) -> Deferred<String?>,
 ) {
     private val mutableState = MutableStateFlow(VoiceSessionState())
     val state = mutableState.asStateFlow()
     private var job: Job? = null
 
     private sealed interface Event {
-        data class Utterance(val text: String) : Event
+        data class Utterance(val text: String, val target: WorkspaceTarget?) : Event
         data class Reply(val text: String?) : Event
         data class Failed(val error: Exception) : Event
     }
@@ -56,14 +57,16 @@ class VoiceSessionController(
         speak: (suspend (String) -> Unit)?,
         stopSpeaking: () -> Unit,
         listenWhileReplying: Boolean = true,
+        workspace: () -> WorkspaceTarget? = { null },
     ) {
         if (job?.isCompleted == false) return
+        val initialTarget = workspace()
         mutableState.value = VoiceSessionState(VoicePhase.Connecting)
         job = scope.launch {
             try {
                 stopSpeaking()
                 delay(200)
-                runSession(createAsr, speak, listenWhileReplying)
+                runSession(createAsr, speak, listenWhileReplying, initialTarget, workspace)
             } catch (e: Exception) {
                 if (e is CancellationException && !currentCoroutineContext().isActive) throw e
                 mutableState.update {
@@ -86,7 +89,10 @@ class VoiceSessionController(
         createAsr: () -> ASRController,
         speak: (suspend (String) -> Unit)?,
         listenWhileReplying: Boolean,
+        initialTarget: WorkspaceTarget?,
+        workspace: () -> WorkspaceTarget?,
     ) = coroutineScope {
+        var firstCapture = true
         val events = Channel<Event>(Channel.UNLIMITED)
         val submitted = Channel<Deferred<String?>>(Channel.UNLIMITED)
         val replies = ArrayDeque<String>()
@@ -120,11 +126,14 @@ class VoiceSessionController(
                     mutableState.update { it.copy(phase = VoicePhase.Waiting) }
                 } else if (capture == null) {
                     mutableState.update { it.copy(phase = VoicePhase.Connecting, transcript = "") }
+                    // Freeze before recording. The final transcript can arrive after a workspace change.
+                    val target = if (firstCapture) initialTarget else workspace()
+                    firstCapture = false
                     val recorder = createAsr()
                     asr = recorder
                     capture = launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
-                            events.send(Event.Utterance(listen(recorder)))
+                            events.send(Event.Utterance(listen(recorder), target))
                         } catch (e: Exception) {
                             if (e is CancellationException && !isActive) throw e
                             events.send(Event.Failed(e))
@@ -137,8 +146,9 @@ class VoiceSessionController(
                         capture = null
                         asr = null
                         if (event.text.isNotBlank()) {
-                            val reply = enqueueMessage(event.text)
-                            mutableState.update { it.copy(transcript = event.text, pendingReplies = it.pendingReplies + 1) }
+                            mutableState.update { it.copy(transcript = event.text) }
+                            val reply = enqueueMessage(event.target, event.text)
+                            mutableState.update { it.copy(pendingReplies = it.pendingReplies + 1) }
                             submitted.send(reply)
                         }
                     }

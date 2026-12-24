@@ -112,6 +112,8 @@ class StreamChunkHandler(private val model: Model? = null) {
     private var lastSnapshotList: List<UIMessage>? = null
     private var prefixMessages: List<UIMessage> = emptyList()
     private var assistantBase: UIMessage? = null
+    private var basePartCount = 0
+    private var baseAnnotationCount = 0
     private val workingParts = ArrayList<UIMessagePart>()
     private val workingAnnotations = ArrayList<UIMessageAnnotation>()
     private val dirtySlotByPartIndex = HashMap<Int, DirtySlot>()
@@ -158,6 +160,7 @@ class StreamChunkHandler(private val model: Model? = null) {
 
     private fun resyncIfNeeded(baseMessages: List<UIMessage>) {
         if (assistantBase != null && baseMessages === lastSnapshotList) return
+        val firstSync = assistantBase == null
         dirtySlotByPartIndex.clear()
         val last = baseMessages.last()
         if (last.role != MessageRole.ASSISTANT) {
@@ -165,6 +168,10 @@ class StreamChunkHandler(private val model: Model? = null) {
             assistantBase = UIMessage(modelId = model?.id, role = MessageRole.ASSISTANT, parts = emptyList())
             workingParts.clear()
             workingAnnotations.clear()
+            if (firstSync) {
+                basePartCount = 0
+                baseAnnotationCount = 0
+            }
         } else {
             prefixMessages = if (baseMessages.size == 1) {
                 emptyList()
@@ -176,6 +183,10 @@ class StreamChunkHandler(private val model: Model? = null) {
             workingParts.addAll(last.parts)
             workingAnnotations.clear()
             workingAnnotations.addAll(last.annotations)
+            if (firstSync) {
+                basePartCount = last.parts.size
+                baseAnnotationCount = last.annotations.size
+            }
         }
         lastSnapshotList = baseMessages
     }
@@ -689,6 +700,29 @@ class StreamChunkHandler(private val model: Model? = null) {
                 materializeAllDirty()
                 usageAccumulator.update(chunk.update)
                 assistantBase = checkNotNull(assistantBase).copy(usage = usageAccumulator.snapshot)
+            }
+
+            is StreamChunk.Reset -> {
+                dirtySlotByPartIndex.clear()
+                while (workingParts.size > basePartCount) {
+                    workingParts.removeAt(workingParts.lastIndex)
+                }
+                while (workingAnnotations.size > baseAnnotationCount) {
+                    workingAnnotations.removeAt(workingAnnotations.lastIndex)
+                }
+                textPartIndexes.clear()
+                reasoningPartIndexes.clear()
+                imagePartIndexes.clear()
+                toolCallPartIndexes.clear()
+                serverToolPartIndexes.clear()
+                textBuffers.clear()
+                reasoningBuffers.clear()
+                imageBuffers.clear()
+                toolInputBuffers.clear()
+                toolNameBuffers.clear()
+                serverToolInputBuffers.clear()
+                strictToolStreamKeys.clear()
+                toolCallEndedKeys.clear()
             }
 
             is StreamChunk.Finish -> {

@@ -45,6 +45,12 @@ let authFailed = false;
 let visibilityListenerInstalled = false;
 let settingsSubscribed: (() => void) | undefined;
 let retrySnapshot: (() => void) | undefined;
+let bindingRevision = 0;
+
+// A settings read started before a local commit can still be returning its old binding.
+export function workspaceBindingCommitted() {
+  bindingRevision++;
+}
 
 if (typeof window !== "undefined") {
   onWebAuthRequired(() => {
@@ -158,6 +164,7 @@ function startConnection() {
         changed = false;
         const subscribers = listeners.get(EVENT_SETTINGS);
         if (!subscribers?.size) return;
+        const revision = bindingRevision;
         const snapshot = await api.get("settings/snapshot", {
           signal: controller.signal,
           timeout: false,
@@ -165,6 +172,10 @@ function startConnection() {
           cache: "no-store",
         });
         if (!current()) return;
+        if (revision !== bindingRevision) {
+          changed = true;
+          continue;
+        }
         failures = 0;
         if (listeners.get(EVENT_SETTINGS) === subscribers) {
           dispatch(EVENT_SETTINGS, snapshot);

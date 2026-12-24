@@ -1,0 +1,31 @@
+<resources>
+    <string name="agy_approval_expired">Freigabe abgelaufen oder Berechtigungen geändert. Aktion wurde nicht ausgeführt.</string>
+    <string name="agy_approval_no_once">Einmalige Freigabe ist nicht verfügbar. Aktion wurde nicht ausgeführt.</string>
+    <string name="agy_approval_timeout">Zeitüberschreitung bei der Freigabe. Aktion wurde nicht ausgeführt.</string>
+    <string name="agy_approval_allow_once">Einmal erlauben</string>
+    <string name="agy_approval_target_changed">Das Ziel hat sich beim Warten geändert. Prüfe die aktualisierten Angaben vor der Freigabe.</string>
+    <string name="agy_approval_recipient">Ziel: %1$s</string>
+    <string name="agy_approval_path">Pfad: %1$s</string>
+    <string name="agy_approval_scope_once">Berechtigung: nur dieser Aufruf</string>
+    <string name="agy_approval_scope_dir">Verzeichnisbereich: %1$s</string>
+    <string name="agy_approval_title_edit_count">%1$s bearbeiten · %2$d</string>
+    <string name="agy_approval_title_edit_search">Suchen und ersetzen · %1$s</string>
+    <string name="agy_approval_title_create">%1$s erstellen</string>
+    <string name="agy_approval_title_write">%1$s überschreiben</string>
+    <string name="agy_approval_title_append">An %1$s anhängen</string>
+    <string name="agy_approval_title_read">%1$s lesen</string>
+    <string name="agy_approval_title_mcp">MCP · %1$s</string>
+    <string name="agy_approval_diff_excerpt">Ausschnitt rund um die Änderung</string>
+    <string name="agy_approval_edit_unlocated">Treffer noch nicht lokalisiert; wird beim Ausführen gesucht und ersetzt.</string>
+    <string name="agy_approval_verified">Änderung bestätigt</string>
+    <string name="agy_approval_unverified">Werkzeug hat geantwortet, der endgültige Dateistand ist jedoch unbestätigt.</string>
+    <string name="agy_approval_undo">Änderung rückgängig</string>
+    <string name="agy_approval_undone">Rückgängig gemacht. Originaldatei wiederhergestellt.</string>
+    <string name="agy_approval_external_changed">Die Datei wurde danach geändert. Aktueller Stand bleibt erhalten.</string>
+    <string name="agy_approval_view_diff">Mit Original vergleichen</string>
+    <string name="agy_approval_hide_diff">Unterschiede ausblenden</string>
+    <string name="agy_approval_save_copy">Original als Kopie sichern</string>
+    <string name="agy_approval_copied">Original gespeichert unter %1$s</string>
+    <string name="agy_approval_change_unknown">Ergebnis unbestätigt. Prüfe die Datei vor einem erneuten Versuch.</string>
+    <string name="agy_approval_undo_unavailable">Das Original steht hier nicht mehr zum Rückgängigmachen bereit.</string>
+</resources>

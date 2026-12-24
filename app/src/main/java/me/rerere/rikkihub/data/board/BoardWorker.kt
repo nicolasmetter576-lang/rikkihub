@@ -37,6 +37,7 @@ import me.rerere.rikkihub.data.ai.tools.isToolCapableChatModel
 import me.rerere.rikkihub.data.ai.tools.lastAssistantText
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.datastore.Settings
@@ -195,6 +196,7 @@ class BoardWorker(
 
     private suspend fun current(job: Job): Boolean {
         if (job.withdrawn() || !job.stillCurrent() ||
+            currentCoroutineContext()[WorkRun]?.approvalCurrent() == false ||
             repository.effectiveBoardId(job.conversationId, job.assistantId.toString()) != job.boardId ||
             repository.getBoard(job.boardId)?.locked != false
         ) return false
@@ -475,7 +477,16 @@ class BoardWorker(
                 check(current(job)) { collaborationStatus.boardStale }
                 val lock = Any()
                 val reply = AcpParts.Transcript()
-                val result = session.prompt(prompt, collaborationStatus.agyLimit) { update -> synchronized(lock) { reply.ingest(update) } }
+                val work = currentCoroutineContext()[WorkRun]?.takeIf { it.task.role == "board" }
+                val result = if (work?.resuming == true) {
+                    val incoming = session.deliveryBlock(work, context = prompt)
+                    session.prompt(listOf(incoming), directCommand = null, limitError = collaborationStatus.agyLimit) { update ->
+                        synchronized(lock) { reply.ingest(update) }
+                    }
+                } else {
+                    session.prompt(prompt, collaborationStatus.agyLimit) { update -> synchronized(lock) { reply.ingest(update) } }
+                }
+                work?.checkAgy(result)
                 result.tokenUsage()?.let { usage ->
                     usageRecorder?.recordCliUsage(
                         agentId = target.agent.id,
@@ -568,7 +579,7 @@ class BoardWorker(
             pathMessageIds = job.pathMessageIds,
             anchorMessageId = job.pathMessageIds.lastOrNull(),
             withdrawn = job.withdrawn,
-            stillCurrent = job.stillCurrent,
+            stillCurrent = { job.stillCurrent() && currentCoroutineContext()[WorkRun]?.approvalCurrent() != false },
             acceptsBase = { job.canRebase || it == job.baseRevisionId },
             stagedAssets = assets,
         ) { latestBase, latestSnapshot, latestBlobs ->

@@ -63,7 +63,10 @@ import me.rerere.rikkihub.data.repository.MediaCreationRepository
 val repositoryModule = module {
     single {
         val root = get<Context>().noBackupFilesDir
-        ConversationRepository(get(), get(), get(), get(), get(), get(), noBackupDir = root, agyProfiles = get()) { id ->
+        ConversationRepository(
+            get(), get(), get(), get(), get(), get(), noBackupDir = root, agyProfiles = get(),
+            settingsFlow = get<me.rerere.rikkihub.data.datastore.SettingsStore>().settingsFlow,
+        ) { id ->
             FreehandTranscriptStore.clear(root, id)
         }
     }

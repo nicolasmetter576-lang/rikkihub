@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.translator
 
 import me.rerere.rikkihub.ui.components.ai.LongTextActions
+import me.rerere.rikkihub.ui.components.ai.LongTextDeliveryNotice
 import me.rerere.rikkihub.ui.components.ai.PendingLongText
 import me.rerere.rikkihub.ui.components.ai.cliFor
 import me.rerere.rikkihub.ui.components.ai.translationOwner
@@ -162,6 +163,9 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
             }
             if (emptyResult) item(key = "empty") {
                 Text(stringResource(R.string.floating_translate_empty_result), Modifier.padding(8.dp))
+            }
+            if (longText == null && vm.lastInputDelivery != null) item(key = "cli-delivery") {
+                LongTextDeliveryNotice(vm.lastInputDelivery, Modifier.padding(horizontal = 4.dp))
             }
             if (translatedText.isNotBlank()) item(key = "result") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

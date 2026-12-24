@@ -24,6 +24,7 @@ import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.classifyProviderFinishReason
+import me.rerere.rikkihub.data.cli.AgyDraftSlice
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -80,6 +81,8 @@ class TranslationHandler(
         sensitiveContent: Boolean = false,
         requireComplete: Boolean = false,
         task: LongTextTask? = null,
+        conversationId: Uuid? = null,
+        allowGlobalArchive: Boolean = false,
         onStreamUpdate: ((String) -> Unit)? = null,
     ): Flow<String> = flow {
         fun checkFinish(reason: String?) {
@@ -99,7 +102,7 @@ class TranslationHandler(
         if (provider is ProviderSetting.AntigravityCli) {
             val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.TRANSLATION), provider,
                 TextGenerationParams(model = model, cliEffort = settings.translateCliEffort, sensitiveContent = sensitiveContent),
-                task, 120_000)
+                task, 120_000, conversationId = conversationId, allowGlobalArchive = allowGlobalArchive)
             val template = settings.translatePrompt
             var last = ""
             suspend fun show(value: String) {
@@ -110,7 +113,7 @@ class TranslationHandler(
                 }
             }
             val terms = linkedSetOf<String>()
-            val result = cli.run(sourceText, longTextKey(template, targetLanguage.toLanguageTag()), "翻译", preserveLines = true, notes = terms,
+            val result = cli.run(sourceText, longTextKey(template, targetLanguage.toLanguageTag()), "翻译", notes = terms,
                 prompt = { part, done ->
                     val prompt = template.applyPlaceholders("target_lang" to targetLanguage.toString(), "source_text" to part.input)
                     if (part.original.length == sourceText.length) listOf(UIMessage.user(prompt))
@@ -127,22 +130,26 @@ class TranslationHandler(
                         """.trimIndent()), UIMessage.user(prompt))
                     }
                 }, decode = { part, raw ->
-                    if (part.original.length == sourceText.length) raw else {
-                        val open = "<translation-${part.number}>"
-                        val close = "</translation-${part.number}>"
-                        check(raw.trimStart().startsWith(open)) { "译文段号错误" }
+                    val open = "<translation-${part.number}>"
+                    val close = "</translation-${part.number}>"
+                    if (part.original.length == sourceText.length || open !in raw) raw else {
                         if (close !in raw) throw CliTruncated()
-                        val tail = raw.substringAfter(close).trim()
-                        if (tail.isNotEmpty()) {
-                            check(tail.startsWith("<terms>") && tail.endsWith("</terms>")) { "译文混入额外内容" }
-                            terms += tail.removeSurrounding("<terms>", "</terms>").lines().filter { '=' in it && it.length <= 100 }
+                        val tail = raw.substringAfter(close)
+                        if ("<terms>" in tail) {
+                            terms += tail.substringAfter("<terms>").substringBefore("</terms>").lines().filter { '=' in it && it.length <= 100 }
                         }
                         raw.substringAfter(open).substringBefore(close)
                     }
                 }, display = { raw ->
                     if (raw.startsWith("<translation-")) raw.substringAfter(">", "").substringBefore("</translation-")
                     else raw
-                }, preview = ::show)
+                }, preview = ::show, originalSlice = { part, messages ->
+                    val rendered = template.replace("{target_lang}", targetLanguage.toString())
+                    val start = rendered.indexOf("{source_text}")
+                    if (start >= 0 && part.original.isNotEmpty()) {
+                        AgyDraftSlice(messages.last().id, start + part.prefix.length, part.original)
+                    } else null
+                })
             show(result)
             if (!requireComplete) cli.discard()
         } else if (!ModelRegistry.QWEN_MT.match(model.modelId)) {

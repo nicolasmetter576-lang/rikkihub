@@ -5,11 +5,16 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -22,6 +27,7 @@ import java.util.zip.DataFormatException
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 import java.util.zip.Inflater
+import kotlin.uuid.Uuid
 
 // 只在写消息节点时省略默认值。思考中的 finishedAt 必须保留显式 null，缺失会被解码成当前时间。
 internal val MessageNodeJson = Json(JsonInstant) {
@@ -29,13 +35,81 @@ internal val MessageNodeJson = Json(JsonInstant) {
     explicitNulls = true
 }
 
+private val strictNodeJson = Json(MessageNodeJson) { ignoreUnknownKeys = false }
+
+// Compare against a full encoding, including defaults. A known field cleared on the next
+// write must disappear even when the compact encoder omits it.
+private fun extraFields(raw: JsonElement, known: JsonElement): JsonElement? {
+    if (raw == known) return null
+    if (raw is JsonArray && known is JsonArray) {
+        val fields = raw.zip(known) { item, model -> extraFields(item, model) ?: JsonNull }
+        return if (fields.all { it == JsonNull }) null else JsonArray(fields)
+    }
+    if (raw !is JsonObject || known !is JsonObject) return null
+    val fields = mutableMapOf<String, JsonElement>()
+    for ((key, value) in raw) {
+        val model = known[key]
+        if (model == null) fields[key] = value
+        else extraFields(value, model)?.let { fields[key] = it }
+    }
+    if (fields.isEmpty()) return null
+    known["type"]?.let { fields["type"] = it }
+    known["toolCallId"]?.let { fields["toolCallId"] = it }
+    return JsonObject(fields)
+}
+
+private fun mergeFields(current: JsonElement, known: JsonElement, fields: JsonElement): JsonElement {
+    if (current is JsonArray && known is JsonArray && fields is JsonArray) {
+        return JsonArray(current.mapIndexed { index, item ->
+            fields.getOrNull(index)?.let { mergeFields(item, known[index], it) } ?: item
+        })
+    }
+    if (current !is JsonObject || known !is JsonObject || fields !is JsonObject) return current
+    if ("type" in known && "type" in fields && fields["type"] != current["type"] ||
+        "toolCallId" in known && "toolCallId" in fields && fields["toolCallId"] != current["toolCallId"]
+    ) return current
+    val merged = current.toMutableMap()
+    for ((key, value) in fields) {
+        val model = known[key]
+        if (model == null) merged[key] = value
+        else current[key]?.let { merged[key] = mergeFields(it, model, value) }
+    }
+    return JsonObject(merged)
+}
+
+private fun storedFields(raw: String, messages: List<UIMessage>): Map<Uuid, JsonObject> {
+    val originals = MessageNodeJson.parseToJsonElement(raw).jsonArray
+    return buildMap {
+        messages.forEachIndexed { index, message ->
+            val fields = extraFields(originals[index], JsonInstant.encodeToJsonElement(message))
+            if (fields is JsonObject) put(message.id, fields)
+        }
+    }
+}
+
+internal const val INLINE_NODE_BYTES = 1_200_000
 private const val PACKED_DIFF = "rikkihub.file_diff.v1"
 private const val DIFF_BUDGET = 8 * 1024 * 1024
 
 // Only the redundant file bodies are packed. Room scans the raw JSON for IDs, paths and pending approvals.
-internal fun encodeStoredMessages(messages: List<UIMessage>, maxBytes: Int): String {
-    val plain = MessageNodeJson.encodeToString(messages)
+internal fun encodeStoredMessages(
+    messages: List<UIMessage>,
+    maxBytes: Int,
+    original: String? = null,
+    extensions: Map<Uuid, JsonObject> = emptyMap(),
+): String {
+    val fields = if (original == null) extensions
+        else storedFields(original, MessageNodeJson.decodeFromString(original))
+    fun encode(items: List<UIMessage>): String {
+        if (fields.isEmpty()) return MessageNodeJson.encodeToString(items)
+        return JsonArray(items.map { message ->
+            val current = MessageNodeJson.encodeToJsonElement(message)
+            fields[message.id]?.let { mergeFields(current, JsonInstant.encodeToJsonElement(message), it) } ?: current
+        }).toString()
+    }
+    val plain = encode(messages)
     if (plain.length <= maxBytes / 3 || plain.utf8Size() <= maxBytes) return plain
+    if (!messages.any { it.hasPart<UIMessagePart.Tool>() }) return plain
     var remaining = DIFF_BUDGET
     val packed = messages.mapFileDiffs("diff") { tool, diff ->
         val fields = JsonObject(diff.filterKeys { it == "oldText" || it == "newText" })
@@ -59,11 +133,19 @@ internal fun encodeStoredMessages(messages: List<UIMessage>, maxBytes: Int): Str
             PACKED_DIFF to JsonArray(listOf(JsonPrimitive(body.size), JsonPrimitive(data))),
         ))
     }
-    return MessageNodeJson.encodeToString(packed)
+    return if (remaining == DIFF_BUDGET) plain else encode(packed)
 }
 
-internal fun decodeStoredMessages(raw: String): List<UIMessage> {
-    val messages = MessageNodeJson.decodeFromString<List<UIMessage>>(raw)
+internal fun decodeStoredMessages(
+    raw: String,
+    onExtensions: ((Map<Uuid, JsonObject>) -> Unit)? = null,
+): List<UIMessage> {
+    val messages = if (onExtensions == null) MessageNodeJson.decodeFromString<List<UIMessage>>(raw)
+    else try {
+        strictNodeJson.decodeFromString<List<UIMessage>>(raw)
+    } catch (_: SerializationException) {
+        MessageNodeJson.decodeFromString<List<UIMessage>>(raw).also { onExtensions(storedFields(raw, it)) }
+    }
     if (PACKED_DIFF !in raw) return messages
     var remaining = DIFF_BUDGET
     return messages.mapFileDiffs(PACKED_DIFF) { tool, diff ->

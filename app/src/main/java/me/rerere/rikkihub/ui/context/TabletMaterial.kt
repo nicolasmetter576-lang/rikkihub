@@ -19,7 +19,6 @@ import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import me.rerere.ai.ui.UIMessage
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Refresh01
@@ -38,7 +37,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.*
 import me.rerere.rikkihub.ui.pages.notes.TabletNotes
 import me.rerere.rikkihub.ui.theme.*
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
-import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
@@ -351,7 +350,7 @@ private fun Preview(
             val nodes = if (previous == null) dao.findNodesContaining(item.chat, item.message)
                 else listOfNotNull(dao.getNodeById(item.chat, previous.substringAfter(':')))
             val node = nodes.firstOrNull { row ->
-                val selected = JsonInstant.decodeFromString<List<UIMessage>>(row.messages).getOrNull(row.selectIndex)
+                val selected = decodeStoredMessages(row.messages).getOrNull(row.selectIndex)
                 selected != null && selected.id == messageId && (
                     item.fromLink || item.path in extractEditedFilePaths(selected.parts, item.cwd, item.scoped)
                 )

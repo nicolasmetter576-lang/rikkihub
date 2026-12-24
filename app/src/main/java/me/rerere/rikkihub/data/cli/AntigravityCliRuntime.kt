@@ -76,7 +76,8 @@ internal fun clearCliSession(profile: File, sessionId: String): Boolean {
     if (listOf(profile, data, conversations, brain).any { Files.isSymbolicLink(it.toPath()) }) return false
     val files = conversations.listFiles()
     if (files == null && conversations.exists()) return false
-    return files.orEmpty().filter { it.name.startsWith(sessionId) }.all { WorkspaceSafeDelete.deleteTreeNoFollow(it) } &&
+    val owned = setOf("$sessionId.db", "$sessionId.db-shm", "$sessionId.db-wal", "$sessionId.db-journal", "$sessionId.pb")
+    return files.orEmpty().filter { it.name in owned }.all { WorkspaceSafeDelete.deleteTreeNoFollow(it) } &&
         WorkspaceSafeDelete.deleteTreeNoFollow(File(brain, sessionId))
 }
 
@@ -87,13 +88,22 @@ internal fun chooseCliHost(hosts: List<CliHost>, restored: Boolean): String? {
         ?: hosts.firstOrNull { it != shared && it.installed }?.id ?: shared?.id ?: hosts.singleOrNull()?.id
 }
 
+// A saved catalogue describes an earlier process. Check actual support on the selected channel.
+internal fun Model.cliRequestModel(): Model {
+    if (Modality.IMAGE in inputModalities && ModelAbility.TOOL in abilities) return this
+    return copy(
+        inputModalities = (inputModalities + Modality.IMAGE).distinct(),
+        abilities = (abilities + ModelAbility.TOOL).distinct(),
+    )
+}
+
 internal fun AntigravityCli.withCatalog(discovered: Map<String, Pair<String, CliModelInfo>>): AntigravityCli {
     val old = models.associateBy { it.modelId }
     val ids = old.keys + discovered.keys
     val available = ids.associateWith { id ->
         discovered[id]?.second?.copy(unavailableReason = null)
             ?: catalog[id]?.copy(unavailableReason = null)
-            ?: CliModelInfo(toolHandoff = true)
+            ?: CliModelInfo()
     }
     return copy(
         refreshError = null,
@@ -105,12 +115,8 @@ internal fun AntigravityCli.withCatalog(discovered: Map<String, Pair<String, Cli
                 id = previous?.id ?: Uuid.random(),
                 modelId = id,
                 displayName = previous?.displayName ?: discovered.getValue(id).first.ifBlank { id },
-                inputModalities = listOf(Modality.TEXT, Modality.IMAGE),
-                abilities = buildList {
-                    if (info.efforts.isNotEmpty()) add(ModelAbility.REASONING)
-                    add(ModelAbility.TOOL)
-                },
-            )
+                abilities = if (info.efforts.isEmpty()) emptyList() else listOf(ModelAbility.REASONING),
+            ).cliRequestModel()
         },
     )
 }
@@ -127,20 +133,30 @@ private val AcpRuntimeInfo.thought get() = configOptions.firstOrNull { it.catego
 internal suspend fun AcpSession.Channel.selectCliModel(id: String, effort: String?): AcpConfigOption? {
     val original = runtime.value
     val model = original.configOptions.firstOrNull { it.category == "model" || it.id == "model" }
-    if (model == null) {
-        if (original.currentModelId != id) setModel(id)
-    } else if (model.currentValue != id) setConfigOption(model.id, id)
-    val selected = runtime.value
-    if (effort != null) {
-        val option = selected.thought
-        if (option == null) setConfigOption("thought_level", effort)
-        else if (option.currentValue != effort) setConfigOption(option.id, effort)
+    if (isChoiceUnconfirmed(model?.id) || !original.matchesModel(id)) {
+        val failure = confirmAgyChoice(model?.id, id) { it.matchesModel(id) }
+        check(failure == null) {
+            if (model == null) "ACP model change not confirmed" else "ACP option not confirmed: ${model.id}"
+        }
     }
+    if (effort != null) {
+        val option = runtime.value.thought
+        val key = option?.id ?: "thought_level"
+        if (isChoiceUnconfirmed(key) || option?.currentValue != effort) {
+            val failure = confirmAgyChoice(key, effort) { it.thought?.currentValue == effort }
+            check(failure == null) { "ACP option not confirmed: $key" }
+        }
+    }
+    return verifyCliModel(id, effort)
+}
+
+internal fun AcpSession.Channel.verifyCliModel(id: String, effort: String?): AcpConfigOption? {
     val actual = runtime.value
-    val actualModel = actual.configOptions.firstOrNull { it.category == "model" || it.id == "model" }?.currentValue
-        ?: actual.currentModelId
-    check(actualModel == id && (effort == null || actual.thought?.currentValue == effort)) { "CLI 未确认型号或思考档位" }
-    return actual.thought
+    val thought = actual.thought
+    check(isOpen && !modelUnconfirmed && actual.matchesModel(id) &&
+        (effort == null || thought != null && thought.currentValue == effort && !isChoiceUnconfirmed(thought.id))
+    ) { "CLI 未确认型号或思考档位" }
+    return thought
 }
 
 internal fun Settings.cliProvider() = providers.filterIsInstance<AntigravityCli>().single { it.id == AntigravityCli.ID }
@@ -171,9 +187,18 @@ class AntigravityCliRuntime(
     private data class Key(val host: String?, val generation: String?, val revision: String?, val agent: CliAgent?)
     private fun AntigravityCli.key(agent: CliAgent?) = Key(hostId, generation, sourceRevision, agent)
     private class Side(
-        val key: Key, val task: File, val live: AcpSessionManager.Live, val hooks: Set<String>,
+        val key: Key, val task: File, val live: AcpSessionManager.Live,
         var users: Int = 0,
-    )
+    ) {
+        // Read once per request. A late callback can only qualify its own process's next turn.
+        fun verifiedHooks(): Set<String> {
+            if (live.bridge?.providerVerified != true || !File(task, "profile/hook-ready").isFile) return emptySet()
+            return runCatching {
+                val config = Json.parseToJsonElement(File(task, "profile/config/hooks.json").readText()) as JsonObject
+                config.obj("rikkihub-guard").orEmpty().filterValues { it is JsonArray && it.isNotEmpty() }.keys
+            }.getOrDefault(emptySet())
+        }
+    }
 
     init {
         scope.launch(Dispatchers.IO) {
@@ -238,15 +263,6 @@ class AntigravityCliRuntime(
         }
     }
 
-    private suspend fun publish(change: (AntigravityCli) -> AntigravityCli): AntigravityCli {
-        settings.update { current ->
-            current.copy(providers = current.providers.map {
-                if (it is AntigravityCli && it.id == AntigravityCli.ID) change(it) else it
-            })
-        }
-        return (settings.settingsFlow.value.takeUnless { it.init } ?: settings.settingsFlow.first { !it.init }).cliProvider()
-    }
-
     suspend fun refresh(hostId: String? = null): AntigravityCli = withContext(Dispatchers.IO) {
         refreshLock.withLock { probe(hostId) }
     }
@@ -257,6 +273,15 @@ class AntigravityCliRuntime(
             val snapshot = settings.settingsFlow.first { !it.init }
             val original = snapshot.cliProvider()
             val agent = checkNotNull(CliAgent.find(snapshot, CliAgent.AGY))
+            val expected = original.key(agent)
+            suspend fun publish(change: (AntigravityCli) -> AntigravityCli): AntigravityCli {
+                settings.update { current ->
+                    val live = current.cliProvider()
+                    if (live.key(CliAgent.find(current, CliAgent.AGY)) != expected) return@update current
+                    current.copy(providers = current.providers.map { if (it === live) change(live) else it })
+                }
+                return settings.settingsFlow.first { !it.init }.cliProvider()
+            }
             val host = hostId ?: original.hostId ?: chooseCliHost(
                 hosts().filter { it.ready }.map { host ->
                     if (agent.envVars.any { it.name == "GEMINI_API_KEY" && it.value.isNotBlank() }) host.copy(hasLogin = true)
@@ -284,9 +309,7 @@ class AntigravityCliRuntime(
                 catalog = if (sameSource) original.catalog else emptyMap(),
             )
             if ((host == original.hostId || original.hostId == null) && original.refreshError != null) {
-                publish {
-                    if (it.sourceRevision == original.sourceRevision) it.copy(refreshError = null) else it
-                }
+                publish { it.copy(refreshError = null) }
             }
             try {
                 if (!workspaces.hasInstalledAgy(host)) throw CliSourceException("尚未安装 Antigravity CLI")
@@ -300,31 +323,23 @@ class AntigravityCliRuntime(
                             } else {
                                 val side = start(candidate, agent)
                                 probeSide = side
-                                val turn = Turn(side.live.session)
+                                val turn = Turn(side.live.session, side.task)
                                 try {
                                     manager.withSideOperation(side.live) {
                                         currentCoroutineContext().ensureActive()
-                                        turn.discoverModels(side.live.session, side.hooks, started)
+                                        turn.discoverModels(side.live.session, side::verifiedHooks, started)
                                     }
                                 } finally {
-                                    withContext(NonCancellable) {
-                                        val channel = turn.channel
-                                        probeClean = channel != null && runCatching {
-                                            val open = channel.isOpen
-                                            withTimeoutOrNull(3_000L) { channel.close() } != null && open &&
-                                                clearCliSession(File(side.task, "profile"), channel.sessionId)
-                                        }.getOrDefault(false)
-                                    }
+                                    withContext(NonCancellable) { probeClean = turn.close() }
                                 }
                             }
                         }
                     } ?: throw CliSourceException("本机 CLI 启动超时")
+                    if (this.generation(host) != generation || workspaces.resolveSharedCliWorkspaceId(host) != host) {
+                        throw CliSourceException("本机 CLI 环境已变更，请刷新并重新发送")
+                    }
                     val published = publish {
-                        val matchesOriginal = it.hostId == original.hostId &&
-                            it.generation == original.generation &&
-                            it.sourceRevision == original.sourceRevision
-                        if (!matchesOriginal) it
-                        else it.copy(
+                        it.copy(
                             hostId = host,
                             generation = generation,
                             sourceRevision = revision,
@@ -363,15 +378,13 @@ class AntigravityCliRuntime(
                 if (failure is CancellationException) throw failure
                 val message = when (failure) {
                     is CliSourceException -> failure.message!!
-                    is CliHookDependencyMissingException -> "请先安装 curl"
+                    is CliHookDependencyMissingException -> "本机 CLI 工具回调不可用"
                     is AcpException -> if (failure.code == -32000) "请登录 Antigravity CLI" else "请检查本机 CLI 登录并刷新"
                     else -> "请检查本机 CLI 环境并刷新"
                 }
                 withContext(NonCancellable) {
                     if (host == original.hostId || original.hostId == null) {
-                        publish {
-                            if (it.sourceRevision == original.sourceRevision) it.copy(refreshError = message) else it
-                        }
+                        publish { it.copy(refreshError = message) }
                     }
                 }
                 throw CliSourceException(message)
@@ -383,16 +396,18 @@ class AntigravityCliRuntime(
 
     private suspend fun Turn.discoverModels(
         session: AcpSession,
-        hooks: Set<String>,
+        hooks: () -> Set<String>,
         started: () -> Unit,
     ): Map<String, Pair<String, CliModelInfo>> {
         val channel = open(null, JsonArray(emptyList()))
         started()
-        val choices = channel.runtime.value.cliModels.distinctBy { it.id }
+        val choices = channel.runtime.value.cliModels.ifEmpty {
+            withTimeoutOrNull(1_000L) { channel.runtime.first { it.cliModels.isNotEmpty() }.cliModels }.orEmpty()
+        }.distinctBy { it.id }
         check(choices.isNotEmpty())
-        val handoff = session.agent.canHandoff(hooks)
-        return choices.associate { choice ->
-            val option = channel.selectCliModel(choice.id, null)
+        val selected = choices.map { it to channel.selectCliModel(it.id, null) }
+        val handoff = session.agent.canHandoff(hooks())
+        return selected.associate { (choice, option) ->
             choice.id to (choice.name to CliModelInfo(
                 efforts = option?.options.orEmpty().map { CliEffortOption(it.id, it.name) },
                 defaultEffortId = option?.currentValue,
@@ -416,24 +431,52 @@ class AntigravityCliRuntime(
         val live = snapshot.cliProvider()
         val host = source.hostId
         if (host == null || host != live.hostId || source.sourceRevision == null || source.sourceRevision != live.sourceRevision ||
+            source.generation != live.generation ||
             source.generation != generation(host) || workspaces.resolveSharedCliWorkspaceId(host) != host
         ) throw CliSourceException("本机 CLI 环境已变更，请刷新并重新发送")
         return checkNotNull(CliAgent.find(snapshot, CliAgent.AGY))
     }
 
-    internal class Turn(private val session: AcpSession) {
+    internal fun verifySource(source: AntigravityCli, agent: CliAgent) {
+        val snapshot = settings.settingsFlow.value
+        if (snapshot.init || snapshot.cliProvider().key(CliAgent.find(snapshot, CliAgent.AGY)) != source.key(agent)) {
+            throw CliSourceException("本机 CLI 登录配置已变更")
+        }
+    }
+
+    internal class Turn(private val session: AcpSession, val task: File) {
         var channel: AcpSession.Channel? = null
             private set
+        @Volatile private var ownershipActive = true
 
         suspend fun open(meta: JsonObject?, servers: JsonArray): AcpSession.Channel =
             session.open(null, CWD, meta, servers).channel.also { channel = it }
+
+        internal fun transientChannel(request: String, channel: AcpSession.Channel): AgyPromptSource.TransientChannel {
+            check(ownershipActive && this.channel === channel && channel.isOpen)
+            return AgyPromptSource.TransientChannel(
+                request = request,
+                sessionId = channel.sessionId,
+                dataDir = File(task, "profile/antigravity-cli"),
+                isActive = { ownershipActive && this.channel === channel },
+            )
+        }
+
+        internal suspend fun close(): Boolean {
+            ownershipActive = false
+            val owned = channel ?: return false
+            return runCatching {
+                owned.isOpen && withTimeoutOrNull(3_000L) { owned.close() } != null &&
+                    clearCliSession(File(task, "profile"), owned.sessionId)
+            }.getOrDefault(false)
+        }
     }
 
     internal suspend fun <T> process(
         source: AntigravityCli,
         agent: CliAgent,
         sensitiveContent: Boolean = false,
-        block: suspend Turn.(AcpSession, AcpLocalBridge, Set<String>) -> T,
+        block: suspend Turn.(AcpSession, AcpLocalBridge, () -> Set<String>) -> T,
     ): T {
         val key = source.key(agent)
         val side = if (sensitiveContent) {
@@ -445,20 +488,15 @@ class AntigravityCliRuntime(
             resident?.let { if (it.key != key || !manager.isSideAlive(it.live)) detach() }
             (resident ?: start(source, agent).also { resident = it }).also { it.users++ }
         }
-        val turn = Turn(side.live.session)
+        val turn = Turn(side.live.session, side.task)
         try {
             return manager.withSideOperation(side.live) {
                 currentCoroutineContext().ensureActive()
-                turn.block(side.live.session, checkNotNull(side.live.bridge), side.hooks)
+                turn.block(side.live.session, checkNotNull(side.live.bridge), side::verifiedHooks)
             }
         } finally {
             withContext(NonCancellable) {
-                val channel = turn.channel
-                val clean = channel != null && runCatching {
-                    val open = channel.isOpen
-                    withTimeoutOrNull(3_000L) { channel.close() } != null && open &&
-                        clearCliSession(File(side.task, "profile"), channel.sessionId)
-                }.getOrDefault(false)
+                val clean = turn.close()
                 if (sensitiveContent) retire(side)
                 else leases.withLock {
                     // TMPDIR belongs to the process. A concurrent channel may still be writing to it.
@@ -491,15 +529,13 @@ class AntigravityCliRuntime(
     }
 
     private suspend fun retire(side: Side) = withContext(NonCancellable) {
-        try {
-            manager.retireSide(side.live)
-        } finally {
-            files.release(side.task)
-        }
+        manager.retireSide(side.live)
+        if (!side.live.process.isAlive) files.release(side.task)
     }
 
     private suspend fun start(source: AntigravityCli, agent: CliAgent): Side {
         val task = files.create()
+        var side: Side? = null
         try {
             val profile = File(task, "profile").apply { mkdirs() }
             val workspace = File(task, "workspace").apply { mkdirs() }
@@ -521,21 +557,11 @@ class AntigravityCliRuntime(
                 setupScript = SETUP,
             )
             val live = manager.startSide(launch)
-            try {
-                val bridge = checkNotNull(live.bridge)
-                // Check the authenticated guest-to-host path even on runtimes without a SessionStart event.
-                val hooks = if (File(profile, "hook-ready").isFile) {
-                    val configuration = Json.parseToJsonElement(File(profile, "config/hooks.json").readText()) as JsonObject
-                    configuration.obj("rikkihub-guard")!!.keys
-                } else emptySet()
-                bridge.updateTurnContext(ActiveTurnContext(allowExecution = false))
-                return Side(source.key(agent), task, live, hooks)
-            } catch (failure: Throwable) {
-                withContext(NonCancellable) { manager.retireSide(live) }
-                throw failure
-            }
+            side = Side(source.key(agent), task, live)
+            checkNotNull(live.bridge).updateTurnContext(ActiveTurnContext(allowExecution = false))
+            return side
         } catch (failure: Throwable) {
-            files.release(task)
+            if (side == null) files.release(task) else retire(side)
             throw failure
         }
     }
@@ -550,9 +576,10 @@ class AntigravityCliRuntime(
             mkdir -p '$GUEST/home' || exit 1
             export PATH="/root/.local/bin:${'$'}PATH"
             export HOME='$GUEST/home'
-            if printf '%s' '{"hookEventName":"RikkiHubProviderCheck"}' |
-                /bin/sh '$GUEST/config/hooks/guard.sh' RikkiHubProviderCheck | grep -q '"verified":true'; then
-                touch '$GUEST/hook-ready'
+            if verified="${'$'}(printf '%s' '{"hookEventName":"RikkiHubProviderCheck"}' |
+                /bin/sh '$GUEST/config/hooks/guard.sh' RikkiHubProviderCheck)" &&
+                [ "${'$'}verified" = '{"verified":true}' ]; then
+                : > '$GUEST/hook-ready'
             fi
             src='${AgyProfileStore.CONTAINER_ANTIGRAVITY_CLI_DIR}'
             dst='$GUEST/antigravity-cli'
@@ -563,4 +590,4 @@ class AntigravityCliRuntime(
     }
 }
 
-class CliSourceException(message: String) : IllegalStateException(message)
+open class CliSourceException(message: String) : IllegalStateException(message)

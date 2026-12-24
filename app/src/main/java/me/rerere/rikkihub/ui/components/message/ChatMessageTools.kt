@@ -59,13 +59,16 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.ui.DiffMetadata
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.BubbleChatQuestion
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkihub.ui.pages.chat.LocalChatWait
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
@@ -75,14 +78,27 @@ import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
+import me.rerere.rikkihub.ui.components.message.tools.AcpToolUI
 import me.rerere.rikkihub.ui.components.message.tools.CommandToolUI
+import me.rerere.rikkihub.ui.components.message.tools.EditFileToolUI
+import me.rerere.rikkihub.ui.components.message.tools.ToolReviewApprovalButtons
+import me.rerere.rikkihub.ui.components.message.tools.ToolReviewChangeSection
+import me.rerere.rikkihub.ui.components.message.tools.ToolReviewDiffBlock
+import me.rerere.rikkihub.ui.components.message.tools.ToolReviewMetaBlock
 import me.rerere.rikkihub.ui.components.message.tools.commandStatus
+import me.rerere.rikkihub.ui.components.message.tools.localizedTitle
+import me.rerere.rikkihub.ui.components.message.tools.rememberToolChangeController
+import me.rerere.rikkihub.ui.components.message.tools.reviewInfo
 import me.rerere.rikkihub.ui.components.message.tools.ToolUIContext
 import me.rerere.rikkihub.ui.components.message.tools.ToolUIRegistry
+import me.rerere.rikkihub.data.cli.obj
+import me.rerere.rikkihub.data.cli.str
+import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkihub.ui.components.ui.DotLoading
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.ui.modifier.shimmer
 import me.rerere.rikkihub.utils.JsonInstant
 import kotlin.time.Clock
@@ -133,6 +149,9 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     memoryId: String? = null,
     conversationId: Uuid? = null,
     workspaceCwd: String? = null,
+    messageId: Uuid? = null,
+    partIndex: Int = -1,
+    onInsertDraft: ((String) -> Boolean)? = null,
 ) {
     val settings = LocalSettings.current
     val toolId = resolveBuiltinToolId(tool.toolName, settings.toolOverrides)
@@ -142,7 +161,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         return
     }
 
-    val renderer = remember(tool, settings.toolOverrides) {
+    val renderer = remember(tool, tool.metadata, settings.toolOverrides) {
         ToolUIRegistry.resolve(tool, settings.toolOverrides)
     }
     val outputJson = remember(tool) {
@@ -159,7 +178,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     var showResult by remember { mutableStateOf(false) }
     var showDenyDialog by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(true) }
-    val context = remember(tool, loading, memoryId, outputJson, onToolApproval, workspaceCwd) {
+    val context = remember(tool, tool.metadata, loading, memoryId, outputJson, onToolApproval, workspaceCwd) {
         ToolUIContext(
             tool = tool,
             // Arguments still streaming in are a JSON prefix; execution always parses them strictly.
@@ -176,6 +195,19 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     val running = command?.let { it == R.string.tool_ui_subagent_state_running } ?: loading
     val isPending = tool.isPending
     val isDenied = tool.approvalState is ToolApprovalState.Denied
+    val isNormallyExecuted = tool.isExecuted && !isDenied
+    val review = remember(tool.metadata) { tool.reviewInfo() }
+    val nonCommandReview = review?.takeUnless { it.isCommand }
+    val isAcp = AcpParts.isAcpTool(tool)
+    val acpDiff = remember(tool.metadata) {
+        if (isAcp) AcpParts.unifiedDiffOf(tool) else null
+    }
+    val reviewControlsAcpDiff = isAcp && !isNormallyExecuted && nonCommandReview != null &&
+        (nonCommandReview.diff != null || nonCommandReview.refreshed)
+    val effectiveAcpDiff = if (reviewControlsAcpDiff) null else acpDiff
+    val suppressAcpRendererSummary = reviewControlsAcpDiff && renderer === AcpToolUI
+    val changeController = rememberToolChangeController(conversationId, tool, review)
+    val reviewProvidesPendingActions = isPending && review != null && !renderer.rendersOwnPendingActions
     val images = tool.output.filterIsInstance<UIMessagePart.Image>()
     // 渲染器自带耗时（如子代理、脚本编排）时，外层不再重复显示
     val waiting = remember(tool, loading, conversationId) {
@@ -195,8 +227,16 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         else -> null
     }
     var selectedWork by remember { mutableStateOf<WorkTask?>(null) }
-    val hasExtraContent = renderer.hasSummary(context) || contact?.text != null || contact?.error != null ||
-        isDenied || images.isNotEmpty()
+    val result = tool.metadata?.obj("tool_result")?.takeIf {
+        it["v"] == JsonPrimitive(1) && isNormallyExecuted && messageId != null && conversationId != null
+    }
+    val receipt = result?.str("receiptId")?.let(Uuid::parseOrNull)
+    val commandResult = receipt != null && result?.str("kind") == "command"
+    val commandOutput = commandResult && result?.get("verified") == JsonPrimitive(true)
+    val fileCoverage = receipt != null && result?.str("kind") in setOf("read", "write")
+    val hasExtraContent = (!suppressAcpRendererSummary && renderer.hasSummary(context)) ||
+        review != null || contact?.text != null || contact?.error != null ||
+        isDenied || images.isNotEmpty() || commandOutput
 
     ControlledChainOfThoughtStep(
         expanded = expanded,
@@ -217,18 +257,35 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         },
         label = {
             if (waiting && conversationId != null) CompanionCallProgress(conversationId, tool)
-            else Text(
-                text = if (label != null) stringResource(label) else renderer.title(context),
-                style = MaterialTheme.typography.titleSmall,
-                color = if (command == R.string.freehand_command_unknown) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.shimmer(isLoading = running),
-                // 子代理摘要包含模型与统计，允许换行，不能把末尾的耗时/token 隐藏。
-                maxLines = if (renderer.rendersOwnDuration) Int.MAX_VALUE else 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            else {
+                val baseTitle = if (label != null) stringResource(label)
+                    else review?.takeUnless { it.isCommand }?.localizedTitle() ?: renderer.title(context)
+                val wait = LocalChatWait.current?.state?.takeIf { loading && messageId != null && it.replyId == messageId }
+                val waitLabel = when {
+                    wait?.reason == "approval" && isPending -> R.string.cli_wait_approval
+                    wait?.reason == "write" && !isPending && review?.operation in setOf("write", "edit") -> R.string.cli_wait_write
+                    wait?.reason == "capacity" && tool.approvalState == ToolApprovalState.Approved -> R.string.cli_wait_resume
+                    else -> null
+                }
+                val displayTitle = if (waitLabel != null) "${stringResource(waitLabel)} · $baseTitle"
+                else if (label == null && review != null && !review.isCommand &&
+                    AcpParts.status(tool) == "cancelled"
+                ) "${stringResource(R.string.cli_tool_cancelled)} · $baseTitle" else baseTitle
+                Text(
+                    text = displayTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (command == R.string.freehand_command_unknown) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.shimmer(isLoading = running),
+                    // 子代理摘要包含模型与统计，允许换行，不能把末尾的耗时/token 隐藏。
+                    maxLines = if (renderer.rendersOwnDuration) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         },
-        extra = if (isPending && onToolApproval != null && !renderer.rendersOwnPendingActions) {
+        extra = if (isPending && onToolApproval != null && !renderer.rendersOwnPendingActions &&
+            !(reviewProvidesPendingActions && expanded)
+        ) {
             {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -271,8 +328,45 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         content = if (hasExtraContent) {
             {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (contact == null) renderer.Summary(context)
-                    else ContactSummary(contact, conversationId, detail = false) { selectedWork = it }
+                    if (nonCommandReview != null) {
+                        ToolReviewMetaBlock(review = nonCommandReview, isPending = isPending)
+                        val rendererShowsDiff = renderer === EditFileToolUI ||
+                            (renderer === AcpToolUI && effectiveAcpDiff != null)
+                        if (nonCommandReview.diff != null && !rendererShowsDiff) {
+                            ToolReviewDiffBlock(diff = nonCommandReview.diff, excerpt = nonCommandReview.excerpt, maxLines = 10)
+                        } else if (isPending && nonCommandReview.operation == "edit" &&
+                            nonCommandReview.diff == null && effectiveAcpDiff == null
+                        ) {
+                            Text(
+                                text = stringResource(R.string.agy_approval_edit_unlocated),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (contact == null) {
+                        if (!suppressAcpRendererSummary) renderer.Summary(context)
+                    } else ContactSummary(contact, conversationId, detail = false) { selectedWork = it }
+                    if (commandOutput) {
+                        TextButton(onClick = { showResult = true }) {
+                            Text(stringResource(if (result?.str("preview") == "ends") R.string.tool_result_ends
+                                else R.string.tool_result_output))
+                        }
+                    }
+                    if (reviewProvidesPendingActions && onToolApproval != null) {
+                        ToolReviewApprovalButtons(
+                            onDeny = { showDenyDialog = true },
+                            onApprove = { onToolApproval(true, "") },
+                        )
+                    }
+                    if (review != null) {
+                        ToolReviewChangeSection(
+                            tool = tool,
+                            review = review,
+                            controller = changeController,
+                            full = false,
+                        )
+                    }
                     if (images.isNotEmpty()) {
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -323,6 +417,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     }
     if (showResult) {
         var raw by remember { mutableStateOf(false) }
+        var originalOutput by remember(receipt) { mutableStateOf(commandOutput) }
         ModalBottomSheet(
             sheetState = rememberBottomSheetState(
                 initialValue = SheetValue.Hidden,
@@ -330,6 +425,18 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             ),
             onDismissRequest = { showResult = false },
             content = {
+                if (receipt != null && conversationId != null && messageId != null) {
+                    if (fileCoverage || originalOutput) {
+                        ToolResultDetail(conversationId, messageId, partIndex, tool.toolCallId, receipt,
+                            commandOutput, onInsertDraft, preview = { originalOutput = false })
+                    } else if (commandOutput) {
+                        TextButton(onClick = { originalOutput = true }) { Text(stringResource(R.string.tool_result_output)) }
+                    } else if (commandResult) {
+                        Text(stringResource(R.string.tool_result_preview), Modifier.padding(horizontal = 12.dp),
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (originalOutput) return@ModalBottomSheet
                 if (contact != null && label != null && !raw) {
                     Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -339,6 +446,79 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                             selectedWork = it
                         }
                         TextButton(onClick = { raw = true }) { Text(stringResource(R.string.work_contact_raw)) }
+                    }
+                } else if (nonCommandReview != null &&
+                    !(nonCommandReview.operation == "read" && isNormallyExecuted)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 560.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = nonCommandReview.localizedTitle() ?: renderer.title(context),
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        ToolReviewMetaBlock(review = nonCommandReview, isPending = isPending)
+                        val executedDiff = if (isNormallyExecuted) tool.output.firstOrNull()?.metadataAs<DiffMetadata>()?.diff else null
+                        val fullDiff = effectiveAcpDiff ?: executedDiff ?: nonCommandReview.diff
+                        if (fullDiff != null) {
+                            ToolReviewDiffBlock(
+                                diff = fullDiff,
+                                excerpt = effectiveAcpDiff == null && executedDiff == null && nonCommandReview.excerpt,
+                                maxLines = Int.MAX_VALUE,
+                            )
+                        } else {
+                            if (isPending && nonCommandReview.operation == "edit") {
+                                Text(
+                                    text = stringResource(R.string.agy_approval_edit_unlocated),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (tool.input.isNotBlank() && tool.input != "{}") {
+                                SelectionContainer {
+                                    Text(
+                                        text = tool.input,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
+                        }
+                        if (isPending && onToolApproval != null) {
+                            ToolReviewApprovalButtons(
+                                onDeny = {
+                                    showResult = false
+                                    showDenyDialog = true
+                                },
+                                onApprove = {
+                                    showResult = false
+                                    onToolApproval(true, "")
+                                },
+                            )
+                        }
+                        ToolReviewChangeSection(
+                            tool = tool,
+                            review = nonCommandReview,
+                            controller = changeController,
+                            full = true,
+                        )
+                        if (tool.isExecuted && !isDenied) {
+                            val textOutput = tool.output.filterIsInstance<UIMessagePart.Text>()
+                                .joinToString("\n") { it.text }
+                                .trim()
+                            if (textOutput.isNotBlank() && !AcpParts.hasPlaceholderOutput(tool)) {
+                                SelectionContainer {
+                                    Text(
+                                        text = textOutput,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
+                        }
                     }
                 } else renderer.Preview(
                     context = context,
@@ -364,7 +544,7 @@ private fun ContactSummary(
     val asker = tasks.firstOrNull { it.id == event?.senderId }
     val recipient = tasks.firstOrNull { it.id == event?.targetId }
     if (contact.text != null) SelectionContainer {
-        Text(contact.text, maxLines = if (detail) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+        Text(rememberLongLineText(contact.text), maxLines = if (detail) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
             style = if (detail) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
     }
     if (contact.error != null) SelectionContainer {

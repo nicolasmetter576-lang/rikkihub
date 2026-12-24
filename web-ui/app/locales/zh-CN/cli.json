@@ -111,5 +111,17 @@
   "请检查本机 CLI 环境并刷新": "环境待核实",
   "本机 CLI 启动超时": "启动超时",
   "请先安装 curl": "如需执行检查，请在手机端安装 curl",
-  "CLI 响应超时，其余句子已保留本地改法": "CLI 响应超时，其余句子已保留本地改法"
+  "CLI 响应超时，其余句子已保留本地改法": "CLI 响应超时，其余句子已保留本地改法",
+  "deliveryPartial": "原文只到了一部分",
+  "deliveryMissing": "原文没送到模型",
+  "deliveryReference": "仅传了原文引用",
+  "deliveryUnknown": "原文送达情况未知",
+  "deliveryKindText": "原文",
+  "deliveryKindDocument": "文档",
+  "deliveryKindHistory": "历史",
+  "deliveryKindWork": "工作材料",
+  "deliveryKindTool": "工具回传",
+  "deliveryKindReference": "引用",
+  "deliveryKindRequest": "请求",
+  "deliveryKindOther": "输入"
 }

@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
@@ -34,6 +35,8 @@ import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkihub.ui.context.LocalASRState
 import me.rerere.rikkihub.ui.context.LocalTTSState
 import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
+import me.rerere.rikkihub.service.WorkspaceTarget
 import me.rerere.rikkihub.utils.extractQuotedContentAsText
 import me.rerere.rikkihub.utils.removeBracketedContent
 import me.rerere.rikkihub.utils.stripMarkdown
@@ -42,7 +45,8 @@ import org.koin.compose.koinInject
 
 /** Lives above adaptive drawer branches, so resizing does not recreate the voice session. */
 @Composable
-fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings): () -> Unit {
+fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings, target: WorkspaceTarget?): () -> Unit {
+    val displayedTarget by rememberUpdatedState(target)
     val context = LocalContext.current.applicationContext
     val client = koinInject<OkHttpClient>()
     val asr = LocalASRState.current
@@ -71,6 +75,8 @@ fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings): () -> Unit {
 
     val start: () -> Unit = {
         val blocked = when {
+            target == null || WorkspaceSelection.pendingFor(target.assistantId) != null ->
+                context.getString(R.string.workspace_binding_busy)
             provider == null -> context.getString(R.string.chat_page_voice_configure_asr)
             !provider.supportsServerVadVoiceMode -> context.getString(R.string.chat_page_voice_unsupported_asr)
             vm.currentChatModel.value == null -> context.getString(R.string.chat_page_voice_select_model)
@@ -110,6 +116,7 @@ fun rememberVoiceModeStarter(vm: ChatVM, settings: Settings): () -> Unit {
                 } else null,
                 stopSpeaking = tts::stop,
                 listenWhileReplying = settings.displaySetting.voiceModeListenWhileReplying,
+                workspace = { displayedTarget },
             )
         }
     }

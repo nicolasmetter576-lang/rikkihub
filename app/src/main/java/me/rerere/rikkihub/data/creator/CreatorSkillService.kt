@@ -26,6 +26,9 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionContext
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.ai.tools.toolHistory
+import me.rerere.rikkihub.service.WorkCoordinator
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.ToolIds
 import me.rerere.rikkihub.data.creator.runtime.CreatorCallSource
 import me.rerere.rikkihub.data.creator.runtime.CreatorSkillEngine
@@ -194,12 +197,24 @@ class CreatorSkillService(
             pending.answer.complete(false)
         }
         try {
-            pending.answer.await()
+            val work = currentCoroutineContext()[WorkRun]
+            val slot = work?.slot ?: currentCoroutineContext()[WorkCoordinator.Slot]
+            val allowed = if (slot == null) pending.answer.await() else slot.awaitDecision { pending.answer.await() }
+            allowed && work?.approvalCurrent() != false
         } finally {
             watcher.cancel()
             permissions.remove(record.change.id)
             mutableRevision.update { it + 1 }
         }
+    }
+
+    private suspend fun Record.activeReply(): Boolean {
+        val owner = conversations.managedTree(chatId) ?: return false
+        if (owner.deletedAt != null || owner.assistantId != assistantId) return false
+        val messages = owner.currentMessages
+        val index = messages.indexOfFirst { it.id.toString() == reply && it.role == MessageRole.ASSISTANT }
+        return index >= 0 && messages.take(index).lastOrNull { it.role == MessageRole.USER && !it.isContextCheckpoint }
+            ?.id?.toString() == question
     }
 
     internal suspend fun recover() = withContext(Dispatchers.IO) {
@@ -210,14 +225,12 @@ class CreatorSkillService(
                     if (record.operations.isEmpty() || record.change.status !in setOf("running", "unknown")) continue
                     if (hasDeferred(id) || waiting.containsKey(record.change.id)) continue
                     if (record.waitingFor != null || record.deferred) {
-                        val owner = conversations.managedTree(id)
-                        if (owner != null && owner.deletedAt == null &&
-                            owner.getMessageNodeByMessageId(Uuid.parse(record.reply)) != null) {
+                        if (record.activeReply()) {
                             execute(store(record.copy(deferred = false, waitingFor = null).state("running")), inTurn = false)
                             continue
                         }
                     }
-                    val resolved = reconcile(record.copy(deferred = false), interrupted = true)
+                    val resolved = reconcile(record.copy(deferred = false, waitingFor = null), interrupted = true)
                     if (resolved.change.status == "failed") rollback(resolved)
                 }
             }
@@ -228,8 +241,7 @@ class CreatorSkillService(
     internal suspend fun expireReplies(id: Uuid, candidates: Set<Uuid>) = withContext(Dispatchers.IO) {
         if (!File(root, id.toString()).isDirectory) return@withContext
         writes.withLock {
-            val conversation = conversations.managedTree(id) ?: return@withLock
-            val gone = candidates.filter { conversation.getMessageNodeByMessageId(it) == null }.mapTo(hashSetOf()) { it.toString() }
+            val gone = candidates.filterNot { conversations.hasOriginalMessage(id, it) }.mapTo(hashSetOf()) { it.toString() }
             for (record in records(id)) {
                 if (record.reply !in gone || record.change.status in setOf("unknown", "running")) continue
                 store(record.copy(operations = emptyMap(), steps = emptyList(), change = record.change.copy(diff = emptyList())))
@@ -284,12 +296,18 @@ class CreatorSkillService(
                         val target = if (args["id"]?.jsonPrimitive?.contentOrNull == "current") JsonObject(args +
                             ("id" to JsonPrimitive(if (kind == CreatorObjectKind.CONVERSATION) chat.toString() else assistant.id.toString())))
                         else args
-                        CreatorSkillEngine.readObject(surface, requireNotNull(kind), target)
+                        val response = CreatorSkillEngine.readObject(surface, requireNotNull(kind), target)
+                        if (kind == CreatorObjectKind.CONVERSATION && (args["lastMessages"]?.jsonPrimitive?.intOrNull ?: 0) > 0)
+                            selectedMessages(response) else response
                     }
                     ToolIds.CLI_CONTEXT -> return surface.execute(name, CreatorCallSource(chat, "config:context", Uuid.random().toString()), args)
                     ToolIds.GET_CHANGE_STATUS -> withContext(Dispatchers.IO) {
                         val id = args["proposalId"]?.jsonPrimitive?.contentOrNull
-                        output(records(chat).asReversed().filter { it.operations.isNotEmpty() && (id == null || it.change.id == id) })
+                        val visible = conversation.toolHistory().mapTo(hashSetOf()) { it.id.toString() }
+                        output(records(chat).asReversed().filter {
+                            it.operations.isNotEmpty() && (id == null || it.change.id == id) &&
+                                (it.reply in visible || it.reply == execution?.messageId)
+                        })
                     }
                     else -> {
                         val request = checkNotNull(question) { "No active user request" }
@@ -315,6 +333,24 @@ class CreatorSkillService(
                 executeWithContext = { args, ctx -> run(args, ctx) },
             )
         }
+    }
+
+    private suspend fun selectedMessages(response: String): String {
+        val result = JsonInstant.parseToJsonElement(response).jsonObject
+        val details = result["readOnly"] as? JsonObject ?: return response
+        val nodes = details["nodes"] as? JsonArray ?: return response
+        val chat = Uuid.parse(result.getValue("id").jsonPrimitive.content)
+        val visible = conversations.getConversationById(chat, seedBaseline = false)?.toolHistory().orEmpty()
+            .associateBy { it.id.toString() }
+        val selected = nodes.mapNotNull { entry ->
+            val node = entry.jsonObject
+            val candidate = node["selected"] as? JsonObject ?: return@mapNotNull null
+            val message = visible[candidate["messageId"]?.jsonPrimitive?.contentOrNull] ?: return@mapNotNull null
+            val text = message.parts.filterIsInstance<UIMessagePart.Text>().takeIf { it.isNotEmpty() }
+                ?.joinToString("\n") { it.text }?.let(CreatorSkillEngine::redactCredentials)
+            JsonObject(node + ("selected" to JsonObject(candidate + ("text" to JsonPrimitive(text)))))
+        }
+        return JsonObject(result + ("readOnly" to JsonObject(details + ("nodes" to JsonArray(selected))))).toString()
     }
 
     private data class Source(val chat: Uuid, val assistant: Uuid, val question: String, val reply: String) {
@@ -514,9 +550,8 @@ class CreatorSkillService(
                 }
                 writes.withLock {
                     if (!waiting.remove(id, self) || !file(saved.chatId, id).isFile) return@withLock
-                    val owner = conversations.managedTree(saved.chatId)
                     val next = current.copy(waitingFor = null)
-                    if (owner == null || owner.deletedAt != null || owner.getMessageNodeByMessageId(Uuid.parse(saved.reply)) == null) {
+                    if (!next.activeReply()) {
                         rollback(store(next.state("failed", tr("原回复已移除", "Original reply removed"))))
                     } else {
                         execute(store(next.state("running")), inTurn = false)
@@ -580,6 +615,7 @@ class CreatorSkillService(
                     created = record.created + createdIds(proposal, resolved.keys)))
                 currentCoroutineContext().ensureActive()
                 requireEnabled(record.assistantId)
+                check(inTurn || record.activeReply()) { tr("原回复已切换或移除", "Original reply changed or removed") }
                 record = withContext(NonCancellable) {
                     val applied = if (step.settings == null) runtime.applyConfiguration(proposal) else {
                         val id = "${proposal.proposalId}/${proposal.steps.first().stepId}"
@@ -696,7 +732,7 @@ class CreatorSkillService(
         else all.find { it.change.id == id && it.operations.isNotEmpty() }?.reply
         val related = all.filter { it.reply == target && it.operations.isNotEmpty() }
         if (target == null || related.isEmpty() ||
-            conversations.managedTree(source.chat)?.getMessageNodeByMessageId(Uuid.parse(target)) == null
+            conversations.managedTree(source.chat)?.currentMessages?.none { it.id.toString() == target } != false
         ) return@withLock CreatorToolSurface.unavailableJson("NOT_FOUND", "No matching change in this conversation.")
         if (previous != null) return@withLock output(related)
         store(source.record("undo", tr("撤销设置", "Undo settings")).copy(undoTarget = target))
@@ -717,7 +753,7 @@ class CreatorSkillService(
         }
         writes.withLock {
             val owner = conversations.getConversationById(id, seedBaseline = false)
-            check(owner?.messageNodes?.any { node -> node.messages.any { it.id.toString() == action.messageId } } == true) {
+            check(owner?.currentMessages?.any { it.id.toString() == action.messageId } == true) {
                 tr("找不到原回复", "Original reply not found")
             }
             val items = records(id).filter { it.reply == action.messageId && it.operations.isNotEmpty() }
@@ -749,7 +785,7 @@ class CreatorSkillService(
             writes.withLock {
                 try {
                     for (record in records(id).filter { it.deferred || stopped && it.waitingFor != null }) {
-                        if (stopped) stop(record)
+                        if (stopped || !record.activeReply()) stop(record)
                         else execute(store(record.copy(deferred = false).state("running")), inTurn = false)
                     }
                 } finally {

@@ -101,10 +101,46 @@ export interface WorkReview {
   recipients: Record<string, string>;
 }
 
+export interface WorkDeliveryItem {
+  key: string;
+  eventId?: string | null;
+  versionId: string;
+  label: string;
+  attempt: number;
+  kind: string;
+  incoming: boolean;
+  senderId?: string | null;
+  targetId: string;
+  submitted: "submitted" | "reference" | "pending" | "failed" | "discarded" | "unknown" | (string & {});
+  delivered: "full" | "partial" | "missing" | "reference" | "unknown" | (string & {});
+  executed: "processed" | "running" | "received" | "sent" | "pending" | "failed" | "stopped" | "discarded" | "unknown" | (string & {});
+  retainedBytes?: number | null;
+  totalBytes: number;
+  missingStartBytes?: number | null;
+  missingRanges?: Array<{ start: number; end: number }>;
+  hasEvidence: boolean;
+  discarded?: boolean;
+}
+
+export interface WorkSupplementTarget {
+  mode:
+    | "task_draft"
+    | "main_chat_draft"
+    | "blocked_redirected"
+    | "blocked_revoked"
+    | "blocked_target_missing"
+    | "blocked_unconfirmed"
+    | (string & {});
+  conversationId?: string | null;
+  conversationTitle?: string | null;
+}
+
 export interface WorkDetail {
   review?: WorkReview | null;
   diagnosis: WorkDiagnosis | null;
   files: WorkVersion[];
+  deliveryItems?: WorkDeliveryItem[];
+  supplement?: WorkSupplementTarget | null;
   attempts: {
     attempt: number; status: WorkStatus; startedAt: number; finishedAt: number | null;
     waitIds: string[]; steps: number; tokens: number | null; cost: number | null; error: string | null;
@@ -419,4 +455,4 @@ export function useWork(conversationId?: string) {
 
 export type WorkController = ReturnType<typeof useWork>;
 
-export const WorkContactContext = React.createContext<Pick<WorkController, "live" | "inspect" | "conversationId"> | null>(null);
+export const WorkContactContext = React.createContext<Pick<WorkController, "live" | "tasks" | "inspect" | "open" | "conversationId"> | null>(null);

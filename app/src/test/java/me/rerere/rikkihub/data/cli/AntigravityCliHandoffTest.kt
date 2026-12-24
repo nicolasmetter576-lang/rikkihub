@@ -339,6 +339,17 @@ class AntigravityCliHandoffTest {
         }
     }
 
+    @Test fun emptyRetryWithoutToolsTerminatesWithCliSourceExceptionInsteadOfHandoffError() = runTest {
+        val guard = AntigravityCliHandoff("none", emptyList())
+        guard.hook("PreInvocation", obj("""{"invocationNum":0}"""), 1)
+        assertEquals("terminate", guard.hook("PreInvocation", obj("""{"invocationNum":1}"""), 2).str("terminationBehavior"))
+        guard.hook("Stop", stop, 3)
+        assertFalse(guard.hasCalls)
+        val failure = runCatching { guard.finish(end) }.exceptionOrNull()
+        assertTrue("Expected CliSourceException, got $failure", failure is CliSourceException)
+        assertEquals("本机 CLI 未返回完整答复", failure?.message)
+    }
+
     @Test fun foregroundPassesBackgroundAndPreemptionOnlyCancelsOneRunningBackground() = runTest {
         val queue = AntigravityCliQueue(2)
         val release = CompletableDeferred<Unit>()

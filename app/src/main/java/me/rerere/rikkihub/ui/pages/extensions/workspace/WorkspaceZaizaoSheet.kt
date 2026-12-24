@@ -2,6 +2,7 @@ package me.rerere.rikkihub.ui.pages.extensions.workspace
 
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.ai.LongTextActions
+import me.rerere.rikkihub.ui.components.ai.LongTextDeliveryNotice
 import me.rerere.rikkihub.ui.components.ai.PendingLongText
 import me.rerere.rikkihub.ui.components.ai.cliFor
 import me.rerere.ai.provider.ModelType
@@ -322,6 +323,7 @@ private fun ZaizaoDraftCard(
                 if (text.isNotEmpty()) SelectionContainer { WorkspaceDraftText(text) }
                 LongTextActions(progress, if (!busy) onRetry else null)
             } else if (draft.result.isNotEmpty()) {
+                LongTextDeliveryNotice(progress?.inputDelivery)
                 WorkspaceDraftText(draft.result, modifier = Modifier.padding(top = 4.dp, end = 8.dp).testTag("zaizao-draft-text"))
             } else if (status == WorkspaceZaizaoStatus.Loading) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp, end = 8.dp))

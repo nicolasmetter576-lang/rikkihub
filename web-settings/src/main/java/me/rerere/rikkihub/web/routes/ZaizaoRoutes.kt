@@ -18,6 +18,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -29,6 +31,8 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ModelType
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextInputDelivery
 import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoFormat
 import me.rerere.rikkihub.data.ai.zaizao.Zaizao
@@ -119,8 +123,16 @@ data class ZaizaoPreparedEvent(val start: Int, val end: Int, val original: Strin
 @Serializable
 data class ZaizaoUpdateEvent(val reasoning: String, val plan: String, val result: String)
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
-data class ZaizaoDoneEvent(val reasoning: String, val plan: String, val result: String, val output: String)
+data class ZaizaoDoneEvent(
+    val reasoning: String,
+    val plan: String,
+    val result: String,
+    val output: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputDelivery: LongTextInputDelivery? = null,
+)
 
 @Serializable
 data class ZaizaoErrorEvent(val code: String, val message: String)
@@ -382,8 +394,17 @@ fun Route.zaizaoRoutes(settingsStore: SettingsStore, handler: ZaizaoHandler) {
                             ZaizaoHandler.resolveModel(settings)?.id,
                             settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
                         longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
-                            runZaizaoStream(prepared, handler.generate(settings, prepared, task),
-                                if (cli) Duration.INFINITE else ZAIZAO_STREAM_TIMEOUT) { name, data ->
+                            var latestDelivery: LongTextInputDelivery? = null
+                            val trackedTask = if (cli) task.copy(onProgress = { progress ->
+                                latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
+                                task.onProgress(progress)
+                            }) else task
+                            runZaizaoStream(
+                                prepared = prepared,
+                                progress = handler.generate(settings, prepared, trackedTask),
+                                streamTimeout = if (cli) Duration.INFINITE else ZAIZAO_STREAM_TIMEOUT,
+                                inputDelivery = { latestDelivery },
+                            ) { name, data ->
                                 if (cli && name == "done") streams.saveDraft(draftId(task.taskId),
                                     JsonInstant.decodeFromString<ZaizaoDoneEvent>(data).output)
                                 write(name, data)
@@ -424,6 +445,7 @@ internal suspend fun runZaizaoStream(
     progress: Flow<ZaizaoProgress>,
     streamTimeout: Duration = ZAIZAO_STREAM_TIMEOUT,
     updateInterval: Duration = ZAIZAO_UPDATE_INTERVAL,
+    inputDelivery: () -> LongTextInputDelivery? = { null },
     sendEvent: suspend (eventName: String, jsonData: String) -> Unit,
 ) {
     sendEvent("prepared", JsonInstant.encodeToString(
@@ -435,7 +457,9 @@ internal suspend fun runZaizaoStream(
             progress.collect { step ->
                 val (name, data) = if (step.done) {
                     finished = true
-                    "done" to JsonInstant.encodeToString(ZaizaoDoneEvent(step.reasoning, step.plan, step.result, step.output))
+                    "done" to JsonInstant.encodeToString(
+                        ZaizaoDoneEvent(step.reasoning, step.plan, step.result, step.output, inputDelivery()),
+                    )
                 } else {
                     val mark = lastSent
                     if (mark != null && mark.elapsedNow() < updateInterval) return@collect

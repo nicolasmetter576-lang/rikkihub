@@ -57,6 +57,7 @@ import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.theme.CustomColors
+import me.rerere.rikkihub.ui.pages.chat.ReplyResult
 import me.rerere.rikkihub.utils.navigateToChatPage
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.toLocalDateTime
@@ -252,20 +253,16 @@ internal fun MessageSearchContent(
                             // 同一节点的多个重新生成分支会分别命中
                             key = { "${it.conversationId}:${it.nodeId}:${it.messageId}" },
                         ) { result ->
-                            SearchResultItem(
-                                result = result,
-                                onClick = {
-                                    if (navController.tablet?.enabled == true) {
-                                        navController.result(Uuid.parse(result.conversationId), Uuid.parse(result.nodeId), result.messageId)
-                                    } else {
-                                        onClose?.invoke()
-                                        navigateToChatPage(
-                                            navController, chatId = Uuid.parse(result.conversationId),
-                                            nodeId = Uuid.parse(result.nodeId),
-                                        )
-                                    }
+                            val chat = Uuid.parse(result.conversationId)
+                            val node = Uuid.parse(result.nodeId)
+                            ReplyResult(chat, node, Uuid.parseOrNull(result.messageId), open = { selected ->
+                                if (navController.tablet?.enabled == true) {
+                                    navController.result(chat, node, selected?.toString())
+                                } else {
+                                    onClose?.invoke()
+                                    navigateToChatPage(navController, chatId = chat, nodeId = node)
                                 }
-                            )
+                            }) { select -> SearchResultItem(result, select) }
                         }
                     }
                 }

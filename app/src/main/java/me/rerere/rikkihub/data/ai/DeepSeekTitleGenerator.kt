@@ -18,6 +18,7 @@ import me.rerere.ai.ui.stripMessageTitle
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.service.isCancelledUnsent
 
 private const val MAX_TITLE_MESSAGE_WINDOW = 4
 private const val MAX_TITLE_MESSAGE_CODE_POINTS = 300
@@ -38,7 +39,7 @@ internal fun selectCliTitleMessages(
         val message = nodes[index].currentMessage
         val user = message.role == MessageRole.USER
         if (!user && message.role != MessageRole.ASSISTANT) continue
-        val hidden = message.isSynthetic || message.isContextCheckpoint ||
+        val hidden = message.isSynthetic || message.isContextCheckpoint || message.isCancelledUnsent ||
             (excluded.isNotEmpty() && message.id.toString() in excluded)
         if (user) skipReply = hidden
         if (hidden || skipReply) continue
@@ -142,7 +143,9 @@ internal fun fallbackTruncatedTitle(
     maxCodePoints: Int = DEFAULT_FALLBACK_TITLE_CODE_POINTS,
 ): String? {
     val firstUserText = messages.firstNotNullOfOrNull { message ->
-        if (message.role != MessageRole.USER || message.isSynthetic || message.isContextCheckpoint) {
+        if (message.role != MessageRole.USER || message.isSynthetic || message.isContextCheckpoint ||
+            message.isCancelledUnsent
+        ) {
             return@firstNotNullOfOrNull null
         }
         message.toText()

@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { compressErrorKey } from "~/components/compress-dialog";
 import { Button } from "~/components/ui/button";
 import type { ConversationSizeInfo } from "~/lib/conversation-size";
+import { workspaceErrorText } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import type { CompressStateDto, ConversationErrorDto } from "~/types";
 
@@ -93,7 +94,13 @@ export function ConversationNotices({
   return (
     <>
       {generationErrors.map((err) => {
-        const isWarning = err.affectsReply === false;
+        const saveTitle = err.errorCode === "HISTORY_REPLY_PENDING_SAVE"
+          ? t("conversations.errors.reply_pending_save_title")
+          : err.errorCode === "HISTORY_REPLY_MEMORY_ONLY"
+          ? t("conversations.errors.reply_memory_only_title")
+          : null;
+        const title = saveTitle ?? err.title;
+        const isWarning = saveTitle !== null || err.affectsReply === false;
         return (
           <Notice
             key={err.id}
@@ -101,7 +108,7 @@ export function ConversationNotices({
             icon={isWarning ? <AlertTriangle className="size-4" /> : <AlertCircle className="size-4" />}
             actions={
               <>
-                {err.solution === "compress_and_retry" && !running && onCompressAndRetry ? (
+                {saveTitle === null && err.solution === "compress_and_retry" && !running && onCompressAndRetry ? (
                   <Button type="button" size="sm" variant="ghost" onClick={onCompressAndRetry}>
                     {t("conversations.compress.compress_and_retry")}
                   </Button>
@@ -120,9 +127,9 @@ export function ConversationNotices({
               </>
             }
           >
-            {err.title ? <div className="font-medium">{err.title}</div> : null}
+            {title ? <div className="font-medium">{title}</div> : null}
             <div className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words text-xs text-muted-foreground">
-              {err.message}
+              {workspaceErrorText(err.message, err.errorCode)}
             </div>
           </Notice>
         );
@@ -227,7 +234,7 @@ export function ConversationNotices({
         >
           {t("conversations.compress.failed_title")}
           <span className="block text-xs text-muted-foreground">
-            {isCliSession && compressFailure.errorMessage ? compressFailure.errorMessage : t(compressErrorKey(compressFailure.errorCode))}
+            {isCliSession && compressFailure.errorMessage ? workspaceErrorText(compressFailure.errorMessage, compressFailure.errorCode) : t(compressErrorKey(compressFailure.errorCode))}
             {!isCliSession && compressFailure.errorCode === "COMPRESS_FAILED" && compressFailure.errorMessage
               ? ` — ${compressFailure.errorMessage}`
               : ""}

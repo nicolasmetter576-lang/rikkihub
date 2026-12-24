@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -250,11 +251,18 @@ class WorkspaceLocalConversion(
             Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE)
             moves.addFirst(from to to)
         }
+        val baseline = baselineFile(root)
+        val scratch = Files.createTempDirectory(workspaceDir(root).toPath(), "convert-switch-").toFile()
+        val staged = File(scratch, BASELINE_FILE)
+        val previous = File(scratch, "previous.json")
         var aside: WorkspaceEntity? = null
         try {
-            val hasPhoneContent = files.list()?.isNotEmpty() == true
-            if (hasPhoneContent) {
-                // The new workspace's row exists before anything moves: if inserting fails, nothing has moved.
+            // Install the baseline while the PC binding still hides it and before publishing a second workspace.
+            download.baseline.writeTo(staged)
+            if (baseline.isFile) move(baseline, previous)
+            move(staged, baseline)
+            if (files.list()?.isNotEmpty() == true) {
+                // Keep the phone files reachable by ID even if the process dies immediately after the move.
                 aside = repository.create(
                     name = uniqueName(asideName(workspace.name)),
                     mode = workspace.mode,
@@ -262,20 +270,30 @@ class WorkspaceLocalConversion(
                     codemodeApproval = workspace.resolvedCodemodeApproval,
                 )
                 val asideFiles = manager.filesDir(aside.root)
-                asideFiles.deleteRecursively()
-                if (files.exists()) move(files, asideFiles)
+                Files.deleteIfExists(asideFiles.toPath())
+                move(files, asideFiles)
             } else {
                 files.delete()
             }
             move(stagingFilesDir(root), files)
-            download.baseline.writeTo(baselineFile(root))
         } catch (t: Throwable) {
-            moves.forEach { (from, to) -> runCatching { Files.move(to.toPath(), from.toPath(), StandardCopyOption.ATOMIC_MOVE) } }
+            moves.forEach { (from, to) ->
+                runCatching { Files.move(to.toPath(), from.toPath(), StandardCopyOption.ATOMIC_MOVE) }
+                    .onFailure { t.addSuppressed(it) }
+            }
             files.mkdirs()
-            baselineFile(root).delete()
-            aside?.let { runCatching { repository.delete(it.id) } }
+            // A failed reverse move may have left the only copy of the phone files here.
+            aside?.let { saved ->
+                if (!manager.filesDir(saved.root).exists()) {
+                    withContext(NonCancellable) {
+                        runCatching { repository.delete(saved.id) }.onFailure { t.addSuppressed(it) }
+                    }
+                }
+            }
+            if (!previous.exists()) runCatching { scratch.deleteRecursively() }
             throw t
         }
+        runCatching { scratch.deleteRecursively() }
         runCatching { stagingDir(root).deleteRecursively() }
         pool.evict(root)
         return ConversionReport(

@@ -45,6 +45,8 @@ import me.rerere.rikkihub.data.projects.ProjectStatus
 import me.rerere.rikkihub.data.projects.ProjectStore
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.vault.VaultState
+import kotlin.uuid.Uuid
+import me.rerere.rikkihub.ui.pages.chat.ReplyResult
 import me.rerere.rikkihub.data.vault.WorkVault
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.ui.context.LocalNavController
@@ -165,7 +167,7 @@ private suspend fun collectHits(
             add(Hit(Kind.CHAT, Screen.Work("chat", row.id), row.title, members[row.id]?.signature.orEmpty(), row.updateAt))
         }
         for (item in repo.searchMessages(text).take(limit)) {
-            add(Hit(Kind.CHAT, Screen.Work("chat", item.conversationId, id = item.nodeId), item.title, item.snippet, item.updateAt.toEpochMilli()))
+            add(Hit(Kind.CHAT, Screen.Work("chat", item.conversationId, id = item.nodeId, extra = item.messageId), item.title, item.snippet, item.updateAt.toEpochMilli()))
         }
     }
     if (accepts(Kind.CONTEXT)) {
@@ -375,18 +377,27 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
         if (visible.isEmpty() && !loading && !error) Text(stringResource(R.string.work_empty))
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
             items(visible) { hit ->
-                HubRow(
-                    hit.glyph, hit.title.ifBlank { stringResource(hit.kind.label) },
-                    listOf(stringResource(hit.kind.label), hit.detail, hit.origin, Instant.ofEpochMilli(hit.time).toLocalDateTime())
-                        .filter { it.isNotBlank() }.joinToString(" · "),
-                    trailing = {
-                        if (hit.kind == Kind.PROJECT || hit.kind == Kind.TASK || hit.kind == Kind.FILE) IconButton(onClick = { editing = hit }) {
-                            GlyphIcon(Glyphs.Actions, stringResource(R.string.hub_organize))
-                        }
-                    },
-                ) {
-                    if (hit.route.tab == "chat") nav.navigate(Screen.Chat(checkNotNull(hit.route.conversationId), nodeId = hit.route.id))
-                    else open(hit.route)
+                @Composable fun resultRow(select: () -> Unit) {
+                    HubRow(
+                        hit.glyph, hit.title.ifBlank { stringResource(hit.kind.label) },
+                        listOf(stringResource(hit.kind.label), hit.detail, hit.origin, Instant.ofEpochMilli(hit.time).toLocalDateTime())
+                            .filter { it.isNotBlank() }.joinToString(" · "),
+                        trailing = {
+                            if (hit.kind == Kind.PROJECT || hit.kind == Kind.TASK || hit.kind == Kind.FILE) IconButton(onClick = { editing = hit }) {
+                                GlyphIcon(Glyphs.Actions, stringResource(R.string.hub_organize))
+                            }
+                        },
+                        onClick = select,
+                    )
+                }
+                val route = hit.route
+                if (route.tab == "chat" && route.id != null && route.conversationId != null) {
+                    ReplyResult(Uuid.parse(route.conversationId), Uuid.parse(route.id), route.extra?.let(Uuid::parseOrNull),
+                        open = { nav.navigate(Screen.Chat(route.conversationId, nodeId = route.id)) },
+                    ) { select -> resultRow(select) }
+                } else resultRow {
+                    if (route.tab == "chat") nav.navigate(Screen.Chat(checkNotNull(route.conversationId)))
+                    else open(route)
                 }
                 if (hit.tags.isNotEmpty()) Row(Modifier.padding(start = 36.dp).horizontalScroll(rememberScrollState())) {
                     for (name in hit.tags) Text(

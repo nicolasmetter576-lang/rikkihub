@@ -163,7 +163,16 @@ fun Application.installWebApiStatusPages() {
             call.respond(cause.status, ErrorResponse(cause.message, cause.status.value, cause.errorCode))
         }
         exception<ApiException> { call, cause ->
-            call.respond(cause.status, ErrorResponse(cause.message, cause.status.value, cause.errorCode))
+            call.respond(cause.status, ErrorResponse(cause.message, cause.status.value, cause.errorCode,
+                messageId = (cause as? CodedApiException)?.messageId))
+        }
+        exception<me.rerere.rikkihub.service.ChatService.HistorySaveException> { call, cause ->
+            val status = if (cause.outOfSpace) HttpStatusCode(507, "Insufficient Storage") else HttpStatusCode.InternalServerError
+            call.respond(status, ErrorResponse(
+                if (cause.outOfSpace) "Storage is full" else "Message could not be saved",
+                status.value,
+                if (cause.outOfSpace) "STORAGE_FULL" else "HISTORY_SAVE_FAILED",
+            ))
         }
         // Versioned writes: a stale base or a management fence is a typed, retryable
         // client condition. The message is fixed; internal keys/IDs are not echoed.

@@ -76,6 +76,7 @@ import me.rerere.rikkihub.data.fonts.FontDownloadAlreadyRunningException
 import me.rerere.rikkihub.data.fonts.FontDownloadService
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.Select
+import me.rerere.rikkihub.ui.components.ui.addLongLineParagraphs
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.pages.setting.ColorPickerRow
@@ -627,6 +628,7 @@ internal fun rememberReadingSelection(): OutputTransformation {
     val selectionStyle by rememberUpdatedState(paper?.let { SpanStyle(background = it.select, color = it.selectedInk) })
     return remember {
         OutputTransformation {
+            addLongLineParagraphs()
             selectionStyle?.let { style ->
                 val range = selection
                 if (!range.collapsed) addStyle(style, range.min, range.max)

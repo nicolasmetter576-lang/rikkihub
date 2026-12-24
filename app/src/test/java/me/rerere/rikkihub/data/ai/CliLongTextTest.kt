@@ -7,7 +7,6 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoEvent
-import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoException
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoHandler
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoPreparer
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoRequest
@@ -47,7 +46,7 @@ class CliLongTextTest {
         var fail = true
         val folder = temp.newFolder()
         suspend fun run(signature: String) = CliLongText(LongTextTask("id", "id", onProgress = { events += it }),
-            LongTextCache(folder), "host-generation", 10_000) { messages, preview ->
+            LongTextCache(folder), "host-generation", 10_000) { messages, _, preview ->
             calls++
             if (fail && calls == 2) {
                 preview("残段")
@@ -74,7 +73,7 @@ class CliLongTextTest {
         val cache = LongTextCache(temp.newFolder())
         var calls = 0
         suspend fun ask(task: String, revision: String, includeAfter: Boolean): String {
-            val runner = CliLongText(LongTextTask(task), cache, revision, 1000) { messages, _ ->
+            val runner = CliLongText(LongTextTask(task), cache, revision, 1000) { messages, _, _ ->
                 calls++
                 if (!includeAfter) assertFalse(messages.last().toText().contains("SPOILER"))
                 "摘要"
@@ -95,7 +94,7 @@ class CliLongTextTest {
     @Test fun explicitTruncationRetriesSmallerAndNeverCommitsPartialResults() = runTest {
         val input = "同一句。\n".repeat(10)
         val sent = mutableListOf<String>()
-        val runner = CliLongText(LongTextTask(), null, "v", 1000) { messages, _ ->
+        val runner = CliLongText(LongTextTask(), null, "v", 1000) { messages, _, _ ->
             sent += messages.last().toText()
             if (sent.size == 1) throw CliTruncated()
             sent.last()
@@ -104,9 +103,10 @@ class CliLongTextTest {
         assertTrue(sent[1].length < sent.first().length)
         assertEquals(input, sent.drop(1).joinToString(""))
         val part = CliSegment(1, 0, input.length, input)
-        for (wrong in listOf("<plan>未结束", "{\"text\":\"", "以下是译文：正文", "```\n未闭合")) {
-            assertTrue(wrong, runCatching { part.restore(wrong) }.isFailure)
+        for (loose in listOf("<plan>未结束", "{\"text\":\"", "以下是译文：正文", "```\n未闭合")) {
+            assertEquals(loose + "\n", part.restore(loose))
         }
+        assertTrue(runCatching { part.restore("  ") }.isFailure)
     }
 
     @Test fun translationUsesOneRequestWhenItFitsAndCarriesTermsAfterSplitting() = runBlocking {
@@ -132,6 +132,57 @@ class CliLongTextTest {
         assertTrue(provider.streamParams.all { it.cliEffort == "high" })
         assertTrue(provider.streamMessages.last().first().toText().contains("Ada=艾达"))
         assertTrue(events.any { it.current == 2 && it.completedText == "第一段" })
+    }
+
+    @Test fun cliLongTextResetsAttemptOnStreamResetAndShrinksOnOutputTruncatedException() = runBlocking {
+        val model = testChatModel()
+        val provider = ScriptedProvider(ArrayDeque(listOf(
+            ScriptedAttempt(listOf(
+                me.rerere.ai.ui.StreamChunk.TextStart("1"),
+                me.rerere.ai.ui.StreamChunk.TextDelta("1", "HALF_DROP_1"),
+                me.rerere.ai.ui.StreamChunk.Reset,
+                me.rerere.ai.ui.StreamChunk.TextStart("2"),
+                me.rerere.ai.ui.StreamChunk.TextDelta("2", "CLEAN_RETRY_OK"),
+                me.rerere.ai.ui.StreamChunk.TextEnd("2"),
+                me.rerere.ai.ui.StreamChunk.Finish("end_turn"),
+            )),
+            ScriptedAttempt(
+                chunks = listOf(
+                    me.rerere.ai.ui.StreamChunk.TextStart("1"),
+                    me.rerere.ai.ui.StreamChunk.TextDelta("1", "TRUNCATED_HALF"),
+                    me.rerere.ai.ui.StreamChunk.Reset,
+                ),
+                errorAfter = me.rerere.rikkihub.data.cli.CliOutputTruncatedException(),
+            ),
+            textStepScript("<translation-1>前半</translation-1>", finishReason = "end_turn"),
+            textStepScript("<translation-2>后半</translation-2>", finishReason = "end_turn"),
+        )))
+        val manager = ProviderManager(OkHttpClient(), FakeContext(temp.newFolder())).apply {
+            registerProvider("antigravity_cli", provider)
+        }
+        val settings = Settings(providers = listOf(ProviderSetting.AntigravityCli(models = listOf(model))),
+            translateModeId = model.id, translatePrompt = "翻译为 {target_lang}\n{source_text}")
+        val handler = TranslationHandler(manager)
+        assertEquals("CLEAN_RETRY_OK", handler.translateText(settings, "hello", Locale.CHINESE).toList().last())
+        assertEquals("前半\n后半", handler.translateText(settings, "第一句。\n第二句。", Locale.CHINESE).toList().last())
+
+        val alwaysTruncated = ScriptedProvider(ArrayDeque(listOf(
+            ScriptedAttempt(
+                chunks = listOf(me.rerere.ai.ui.StreamChunk.TextDelta("1", "TRUNCATED_1"), me.rerere.ai.ui.StreamChunk.Reset),
+                errorAfter = me.rerere.rikkihub.data.cli.CliOutputTruncatedException(),
+            ),
+            ScriptedAttempt(
+                chunks = listOf(me.rerere.ai.ui.StreamChunk.TextDelta("1", "TRUNCATED_2"), me.rerere.ai.ui.StreamChunk.Reset),
+                errorAfter = me.rerere.rikkihub.data.cli.CliOutputTruncatedException(),
+            ),
+        )))
+        val failManager = ProviderManager(OkHttpClient(), FakeContext(temp.newFolder())).apply {
+            registerProvider("antigravity_cli", alwaysTruncated)
+        }
+        val err = runCatching {
+            TranslationHandler(failManager).translateText(settings, "第一句。\n第二句。", Locale.CHINESE).toList()
+        }.exceptionOrNull()
+        assertTrue("Expected CliTruncated, got $err", err is CliTruncated)
     }
 
     @Test fun mixedSlotsSendLongSelectionsToEveryModel() = runBlocking {
@@ -183,7 +234,7 @@ class CliLongTextTest {
     @Test fun translatedLayoutRetainsBlankLinesIndentationAndCrLf() {
         val original = "  第一段\r\n\r\n\t第二段  \r\n"
         val part = CliSegment(1, 0, original.length, original)
-        assertEquals("  First\r\n\r\n\tSecond  \r\n", part.restore("First\nSecond", preserveLines = true))
-        assertThrows(IllegalStateException::class.java) { part.restore("only one", preserveLines = true) }
+        assertEquals("  First\r\n\r\n\tSecond  \r\n", part.restore("First\nSecond"))
+        assertEquals("  only one  \r\n", part.restore("only one"))
     }
 }

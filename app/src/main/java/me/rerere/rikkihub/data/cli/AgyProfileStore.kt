@@ -1,11 +1,17 @@
 package me.rerere.rikkihub.data.cli
 
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDatabaseCorruptException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -24,6 +30,8 @@ import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
+import me.rerere.rikkihub.data.cli.AcpLocalBridge.Companion.definition
+import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
@@ -44,11 +52,13 @@ import java.io.RandomAccessFile
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import kotlin.uuid.Uuid
 
@@ -95,6 +105,8 @@ data class PreparedAgyProfile(
     internal val agentBody: String? = null,
     internal val subagentDescriptions: List<Pair<String, String>> = emptyList(),
     internal val legacyProfileHashes: Set<String> = emptySet(),
+    internal val appliedProfile: ConversationCliSession.AppliedProfile? = null,
+    internal val previousProfileChanged: Boolean = false,
 )
 
 /** One ordered segment of the context spliced for a `builtin:agy` turn. */
@@ -293,14 +305,17 @@ enum class AgyProjectionIssue { DISABLED, UNMANAGED, NAME_CONFLICT, CONTROLLED, 
  */
 class AgyProfileStore(private val root: File) {
     private val lock = Any()
+    private val activeProfiles = mutableSetOf<File>()
 
     fun profileDir(conversationId: String): File = File(root, conversationId)
 
     /** Only the corresponding immutable projection can count as a prepared profile. */
     fun hasDiskMainAgentFile(conversationId: Uuid, resolvedAgentName: String?, profileHash: String): Boolean {
         val name = resolvedAgentName ?: return false
-        val file = File(profileDir(conversationId.toString()), "v-$profileHash/config/agents/$name.md")
-        return Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+        val dir = profileDir(conversationId.toString()).resolve("v-$profileHash")
+        val file = dir.resolve("config/agents/$name.md")
+        return Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            (matchesGuard(dir, freehand = false) || matchesGuard(dir, freehand = true))
     }
 
     /**
@@ -423,6 +438,85 @@ class AgyProfileStore(private val root: File) {
         val effective: List<String>,
     )
 
+    private data class WorkspaceSkill(val path: String, val name: String, val description: String, val contents: String)
+
+    private data class Discovery(
+        val excluded: Set<String>,
+        val skills: List<WorkspaceSkill>,
+        val plugins: Map<String, String>,
+    )
+
+    private fun discover(
+        scope: File?,
+        config: AgyGuardConfig,
+        canRead: Boolean,
+        installed: Set<String>,
+        freehand: Boolean,
+    ): Discovery {
+        val excluded = config.excludedSkills.map { it.trim() }.filterTo(linkedSetOf()) { it.isNotEmpty() }
+        if (scope == null) return Discovery(excluded, emptyList(), emptyMap())
+        fun children(path: File): List<File> {
+            if (path.canonicalFile != path || Files.notExists(path.toPath(), LinkOption.NOFOLLOW_LINKS)) return emptyList()
+            return (path.listFiles() ?: throw IOException("无法读取工作区的技能或插件目录。")).sortedBy { it.name }
+        }
+        fun skillHeader(folder: File): SkillMetadata? {
+            val file = folder.resolve("SKILL.md")
+            if (file.canonicalFile != file || !file.isFile || file.length() > MAX_AGENT_FILE_BYTES) return null
+            val meta = SkillFrontmatterParser.parse(file.readText())
+            return SkillMetadata(meta["name"] ?: return null, meta["description"].orEmpty(), skillDir = folder)
+        }
+        val skills = listOf(".agents/skills", ".agent/skills").flatMap { path ->
+            children(scope.resolve(path)).mapNotNull { folder ->
+                val source = skillHeader(folder) ?: return@mapNotNull null
+                if (!canRead) excluded += source.name
+                if (source.name in excluded || source.name in installed) return@mapNotNull null
+                val files = source.filesForProjection(Int.MAX_VALUE)
+                check(files.any { it.path == "SKILL.md" }) { "工作区技能已变化，请重新发送。" }
+                WorkspaceSkill("$path/${folder.name}", source.name, source.description, CliSkills.fingerprint(files))
+            }
+        }
+        // Only declarations in the mounted workspace are relevant. Never follow external plugin paths.
+        val plugins = mutableMapOf<String, String>()
+        if (!freehand) {
+            val disabled = config.excludedPlugins.map { it.trim() }.toSet()
+            fun readConfig(file: File): JsonObject? {
+                if (file.canonicalFile != file || !file.isFile || file.length() > MAX_AGENT_FILE_BYTES) return null
+                val text = file.readText()
+                return runCatching { pluginJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            }
+            for (path in listOf(".agents/plugins", ".agent/plugins", "_agents/plugins")) {
+                for (folder in children(scope.resolve(path))) {
+                    if (folder.name in disabled) continue
+                    val metadata = readConfig(folder.resolve("plugin.json")) ?: continue
+                    if ((metadata["disabled"] as? JsonPrimitive)?.booleanOrNull == true) continue
+                    val key = "$path/${folder.name}"
+                    val rules = folder.resolve("rules")
+                    if (rules.canonicalFile == rules && rules.isDirectory) {
+                        val files = SkillMetadata(folder.name, "", skillDir = rules).filesForProjection(Int.MAX_VALUE)
+                            .filter { it.path.endsWith(".md") }
+                        if (files.isNotEmpty()) plugins["$key/rules"] = CliSkills.fingerprint(files)
+                    }
+                    if (canRead) for (entry in children(folder.resolve("skills"))) {
+                        val skill = skillHeader(entry) ?: continue
+                        if (skill.name !in excluded) {
+                            plugins["$key/skills/${entry.name}"] = sha256(Json.encodeToString(listOf(skill.name, skill.description)))
+                        }
+                    }
+                    val servers = readConfig(folder.resolve("mcp_config.json"))?.obj("mcpServers") ?: continue
+                    for ((name, value) in servers) {
+                        val server = value as? JsonObject ?: continue
+                        plugins["$key/mcp/$name"] = CreatorCanonicalizer.canonicalDigest(buildJsonObject {
+                            put("command", server.str("command"))
+                            server["args"]?.let { put("args", it) }
+                            put("url", server.str("url") ?: server.str("serverUrl"))
+                        })
+                    }
+                }
+            }
+        }
+        return Discovery(excluded, skills, plugins)
+    }
+
     /** Local roles needing interactive approval cannot run as native AGY agents. */
     internal data class ManagedLocalRoles(
         val roleIds: Set<String>,
@@ -515,8 +609,9 @@ class AgyProfileStore(private val root: File) {
         }
         val chosen = if (mode == AgyProfileMode.WORKSPACE_AGENT) {
             val wanted = cliSession.workspaceAgentName?.trim().orEmpty()
-            agents.firstOrNull { it.mainAgent && it.name.equals(wanted, ignoreCase = true) }
-                ?: agents.firstOrNull { it.mainAgent }
+            if (wanted.isEmpty()) agents.firstOrNull { it.mainAgent } else checkNotNull(
+                agents.firstOrNull { it.mainAgent && it.name.equals(wanted, ignoreCase = true) },
+            ) { "暂时无法读取已选择的工作区代理，请检查原文件。" }
         } else null
         val base = resolveAllowedBuiltinTools(
             workspace, assistant, guardConfig, usesSharedWorkspace, allowNativeSubagents,
@@ -555,6 +650,8 @@ class AgyProfileStore(private val root: File) {
         skillDelivery: CliPrompts.SkillDelivery? = null,
         catalogueIdentity: String? = null,
         freehandDeviceFingerprint: String? = null,
+        bridgeTools: Map<String, BridgeTool> = emptyMap(),
+        recipientIdentity: String? = null,
     ): PreparedAgyProfile {
         val requestedMode = resolveEffectiveMode(cliSession, guardConfig, usesSharedWorkspace)
         val freehand = requestedMode == AgyProfileMode.FREEHAND
@@ -625,7 +722,8 @@ class AgyProfileStore(private val root: File) {
             )
         }
 
-        val mcpTools = if (freehand && catalogueIdentity == null) emptyList() else bridgedMcpTools.sorted()
+        val mcpTools = if (freehand && catalogueIdentity == null) emptyList()
+            else if (bridgeTools.isNotEmpty()) bridgeTools.keys.sorted() else bridgedMcpTools.sorted()
         val hasMcpTools = mcpTools.isNotEmpty()
         val usesWorkspaceAgentOwnBody = effectiveMode == AgyProfileMode.WORKSPACE_AGENT && !cliSession.replaceWorkspaceAgentBody
         val effectiveBuiltinTools = selection.effective
@@ -636,7 +734,7 @@ class AgyProfileStore(private val root: File) {
             .map { if (it == 0) base else "$base-$it" }.first { it !in occupied }
         val agentBody = when {
             freehand -> listOfNotNull(
-                stableSystemPrompt.ifBlank { AGY_FREEHAND_RUNTIME_PROMPT },
+                stableSystemPrompt.ifBlank { CliTavernAdapter.freehandPrompt("run_command" in effectiveBuiltinTools) },
                 bridgedToolGuide?.takeIf { hasMcpTools && it.isNotBlank() },
             ).joinToString("\n\n")
             usesWorkspaceAgentOwnBody -> requireNotNull(chosenWsAgent).body
@@ -707,35 +805,94 @@ class AgyProfileStore(private val root: File) {
             guidance.takeIf { sessionStartText.isEmpty() || guardConfig.customPostOverrideText.isNotBlank() },
             bridgedToolGuide?.takeIf { usesWorkspaceAgentOwnBody },
             skillDelivery?.takeIf {
-                usesWorkspaceAgentOwnBody && it.via == CliPrompts.SkillDelivery.Via.TOOL && "rk__use_skill" in bridgedMcpTools
+                usesWorkspaceAgentOwnBody && it.via == CliPrompts.SkillDelivery.Via.TOOL && "rk__use_skill" in mcpTools
             }?.toolPrompt(),
         ).filter { it.isNotBlank() }.joinToString("\n\n")
-        val skillFiles = CliSkills.files(skillDelivery?.takeUnless { freehand }?.entries.orEmpty())
-        val skillHashes = skillFiles.associate { (entry, files) -> entry.dir to CliSkills.fingerprint(files) }
-        val nativeSkills = if (skillDelivery?.via == CliPrompts.SkillDelivery.Via.NATIVE) skillFiles else emptyList()
-
-        val excludedSkills = guardConfig.excludedSkills
-            .map { it.trim() }.filterTo(linkedSetOf()) { it.isNotEmpty() }
-        val workspaceSkills = if (hostFilesDir == null || usesSharedWorkspace) emptyList() else {
-            val root = hostFilesDir.canonicalFile
-            val scope = filesScope?.let(WorkspaceFilesScope::normalize)?.let { File(root, it) } ?: root
-            listOf(".agents/skills", ".agent/skills").flatMap { path ->
-                val dir = File(scope, path)
-                if (dir.canonicalFile != dir) emptyList() else dir.listFiles().orEmpty().sortedBy { it.name }
-            }.mapNotNull { folder ->
-                val file = File(folder, "SKILL.md")
-                if (file.canonicalFile != file || !file.isFile || file.length() > MAX_AGENT_FILE_BYTES) return@mapNotNull null
-                val meta = SkillFrontmatterParser.parse(file.readText())
-                val name = meta["name"] ?: return@mapNotNull null
-                if ("read_file" !in effectiveBuiltinTools) excludedSkills += name
-                if (name in excludedSkills || nativeSkills.any { it.first.skill.name == name }) return@mapNotNull null
-                val source = SkillMetadata(name, meta["description"].orEmpty(), skillDir = folder)
-                name to CliSkills.fingerprint(source.filesForProjection(Int.MAX_VALUE))
-            }
+        val delivered = skillDelivery?.takeUnless {
+            freehand || it.via == CliPrompts.SkillDelivery.Via.TOOL && "rk__use_skill" !in mcpTools
         }
-        val skillsJson = renderExcludeJson(excludedSkills.toList())
+        val skillFiles = CliSkills.files(delivered?.entries.orEmpty())
+        val skillHashes = skillFiles.associate { (entry, files) -> entry.dir to CliSkills.fingerprint(files) }
+        val nativeSkills = if (delivered?.via == CliPrompts.SkillDelivery.Via.NATIVE) skillFiles else emptyList()
+
+        val scope = if (hostFilesDir == null || usesSharedWorkspace) null else {
+            val root = hostFilesDir.canonicalFile
+            filesScope?.let(WorkspaceFilesScope::normalize)?.let { File(root, it) } ?: root
+        }
+        val installed = nativeSkills.mapTo(hashSetOf()) { it.first.skill.name }
+        val canRead = "read_file" in effectiveBuiltinTools
+        val discovery = discover(scope, guardConfig, canRead, installed, freehand)
+        val workspaceSkills = discovery.skills.map { it.name to it.contents }
+        val skillsJson = renderExcludeJson(discovery.excluded.toList())
         val pluginsJson = renderExcludeJson(
             guardConfig.excludedPlugins.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+        )
+
+        fun visibleSubagents(agents: List<WorkspaceAgentDescriptor>) = agents.filter { agent ->
+            agent.subagent && "invoke_subagent" in effectiveBuiltinTools &&
+                (!guardConfig.subagentWhitelistEnabled || allowedSubagentSet.any { it.equals(agent.name, ignoreCase = true) })
+        }
+        val visibleAgents = visibleSubagents(workspaceAgents)
+        val appliedProfile = ConversationCliSession.AppliedProfile(
+            agent = CreatorCanonicalizer.canonicalDigest(buildJsonObject {
+                put("main", sha256(generatedMainAgentMarkdown))
+                putJsonObject("projected") {
+                    for (role in projected) putJsonObject(role.key) {
+                        put("id", role.id)
+                        put("agent", sha256(projectedMarkdownByKey.getValue(role.key)))
+                    }
+                }
+                putJsonArray("agents") {
+                    for (agent in visibleAgents.sortedBy { it.relativePath }) add(buildJsonObject {
+                        put("header", Json.encodeToJsonElement(WorkspaceAgentDescriptor.serializer(), agent))
+                        put("declaresTools", agent.declaresTools)
+                        put("body", sha256(agent.body))
+                    })
+                }
+            }),
+            append = sha256(Json.encodeToString(listOf(sessionStartText, postOverrideText))),
+            skills = CreatorCanonicalizer.canonicalDigest(buildJsonObject {
+                putJsonArray("installed") {
+                    for ((entry, _) in skillFiles.sortedBy { it.first.dir }) add(buildJsonObject {
+                        val skill = entry.skill
+                        put("via", delivered?.via?.name)
+                        put("path", entry.dir)
+                        put("builtin", skill.isBuiltin)
+                        put("name", skill.name)
+                        if (delivered?.via == CliPrompts.SkillDelivery.Via.NATIVE) {
+                            val header = SkillFrontmatterParser.parse(skill.skillFile.readText())
+                            put("declaredName", header["name"])
+                            put("description", header["description"] ?: skill.description)
+                        }
+                    })
+                }
+                putJsonArray("workspace") {
+                    for (skill in discovery.skills) add(buildJsonObject {
+                        put("path", skill.path)
+                        put("name", skill.name)
+                        put("description", skill.description)
+                    })
+                }
+                putJsonObject("plugins") { discovery.plugins.forEach { (path, digest) -> put(path, digest) } }
+            }),
+            tools = CreatorCanonicalizer.canonicalDigest(buildJsonObject {
+                putJsonArray("native") { effectiveBuiltinTools.sorted().forEach { add(JsonPrimitive(it)) } }
+                putJsonObject("bridge") {
+                    for (name in mcpTools) putJsonObject(name) {
+                        bridgeTools[name]?.let { tool ->
+                            put("definition", tool.definition(name))
+                            when (tool) {
+                                is BridgeTool.Native -> put("owner", tool.rawName)
+                                is BridgeTool.ExternalMcp -> {
+                                    put("owner", tool.owner)
+                                    put("recipient", tool.recipient)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hasMcpTools) put("recipient", recipientIdentity)
+            }),
         )
 
         // Layer-2 launch fingerprint: immutable process/disk-visible identity only.
@@ -814,16 +971,25 @@ class AgyProfileStore(private val root: File) {
             }
         }
 
+        val agentFiles = projectedMarkdownByKey.mapKeys { "${it.key}.md" } + ("$resolvedAgentName.md" to generatedMainAgentMarkdown)
+        val previousProfileChanged = cliSession.agentProfileHash?.takeIf {
+            cliSession.acpSessionId != null && cliSession.agyAppliedProfile == null &&
+                it != profileHash && it !in legacyProfileHashes && it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
+        }?.let { previous ->
+            val dir = profileDir(conversationId.toString()).resolve("v-$previous")
+            val agents = dir.resolve("config/agents")
+            agents.canonicalFile == root.canonicalFile.resolve("$conversationId/v-$previous/config/agents") &&
+                agents.listFiles()?.any { it.isFile && it.extension == "md" } == true &&
+                !matchesAgents(dir, agentFiles)
+        } == true
         val mountSource = if (writeToDisk) {
             materializeProfileDir(
                 conversationId = conversationId,
                 profileHash = profileHash,
                 legacyProfileHashes = legacyProfileHashes,
-                resolvedAgentName = resolvedAgentName,
-                mainAgentMarkdown = generatedMainAgentMarkdown,
+                agentFiles = agentFiles,
                 nativeSkills = nativeSkills,
                 skillHashes = skillHashes,
-                projectedSubagents = projectedMarkdownByKey,
                 skillsJson = skillsJson,
                 pluginsJson = pluginsJson,
                 freehand = freehand,
@@ -895,7 +1061,7 @@ class AgyProfileStore(private val root: File) {
             stableSections = stableContextSections,
         )
 
-        val isProjectionCurrent: (suspend () -> Boolean)? = if (
+        val currentPolicy: (suspend () -> Boolean)? = if (
             !usesSharedWorkspace && workspace != null && workspaceRepository != null && guardConfigStore != null
         ) {
             val id = workspace.id
@@ -916,21 +1082,60 @@ class AgyProfileStore(private val root: File) {
                         defaultMode = guardConfig.defaultMode,
                     ) != guardConfig
                 ) return@check false
-                if (freehand && mountSource != null &&
-                    !exactFile(mountSource, "config/agents/$resolvedAgentName.md", generatedMainAgentMarkdown)
-                ) return@check false
                 if (freehand && (current.remoteEnabled || current.linuxRuntimeId != workspace.linuxRuntimeId ||
                         workspaceRepository.freehandDeviceFingerprint(id, filesScope) != freehandDeviceFingerprint)
                 ) return@check false
                 if (projected.isEmpty()) return@check gate.currentEpoch(id) == epoch
                 val live = WorkspaceSubagentPresets.tryParse(current.subagentPresets) ?: return@check false
                 val active = live.filter { it.key in projectedMarkdownByKey }
-                val names = reservedAgentNames(scanWorkspaceAgents(hostFilesDir, filesScope))
                 WorkspaceSubagentPresets.executionFingerprint(active) == projectionFingerprint &&
-                    active.none { it.key in names } && gate.currentEpoch(id) == epoch
+                    gate.currentEpoch(id) == epoch
             }
             check
         } else null
+        fun currentFiles(): Boolean {
+            if (mountSource != null && (!matchesAgents(mountSource, agentFiles) ||
+                    !exactFile(mountSource, "config/skills.json", skillsJson) ||
+                    !exactFile(mountSource, "config/plugins.json", pluginsJson) ||
+                    !matchesGuard(mountSource, freehand) ||
+                    !matchesSkills(mountSource, nativeSkills, skillHashes))
+            ) return false
+            if (scope != null) {
+                val agents = scanWorkspaceAgents(hostFilesDir, filesScope)
+                if (chosenWsAgent != null) {
+                    val selected = agents.firstOrNull {
+                        it.mainAgent && it.name.equals(chosenWsAgent.name, ignoreCase = true)
+                    } ?: return false
+                    val selectedBody = if (usesWorkspaceAgentOwnBody) selected.body else chosenWsAgent.body
+                    if (selected.copy(body = selectedBody) != chosenWsAgent) return false
+                }
+                val occupiedNow = reservedAgentNames(agents) + agents.map { it.name.lowercase() }
+                if (resolvedAgentName in occupiedNow || projectedMarkdownByKey.keys.any { it in occupiedNow } ||
+                    visibleSubagents(agents) != visibleAgents ||
+                    discover(scope, guardConfig, canRead, installed, freehand) != discovery
+                ) return false
+            }
+            return skillFiles.all { (entry, _) ->
+                CliSkills.fingerprint(entry.skill.filesForProjection(Int.MAX_VALUE)) == skillHashes[entry.dir]
+            }
+        }
+        val isProjectionCurrent: (suspend () -> Boolean)? = if (mountSource != null) {
+            {
+                withContext(Dispatchers.IO) {
+                    try {
+                        currentFiles() && currentPolicy?.invoke() != false
+                    } catch (_: IOException) {
+                        false
+                    }
+                }
+            }
+        } else null
+        // A mount-only change keeps the native declarations. The live bridge must still verify
+        // the original receipt against this exact SID and binding before migrating it.
+        val previousLaunch = cliSession.agentProfileHash?.takeIf {
+            freehand && cliSession.isFreehandAgy && cliSession.freehandWorkspaceId == workspace?.id &&
+                !cliSession.needsHistorySeed && cliSession.agyAppliedProfile == appliedProfile && it != profileHash
+        }
         return PreparedAgyProfile(
             effectiveMode = effectiveMode,
             resolvedAgentName = resolvedAgentName,
@@ -947,7 +1152,9 @@ class AgyProfileStore(private val root: File) {
                 workspaceSubagents.map { it.name to it.description } + projected.map { it.key to it.description }
             } else emptyList(),
             agentBody = if (freehand) agentBody else agentBody.trimEnd() + "\n",
-            legacyProfileHashes = legacyProfileHashes,
+            legacyProfileHashes = if (previousLaunch == null) legacyProfileHashes else legacyProfileHashes + previousLaunch,
+            appliedProfile = appliedProfile,
+            previousProfileChanged = previousProfileChanged,
         )
     }
 
@@ -968,6 +1175,7 @@ class AgyProfileStore(private val root: File) {
         restrictOwnerOnly(tempFile)
         moveAtomically(temp, target)
         restrictOwnerOnly(target.toFile())
+        activeProfiles += dir.canonicalFile
     }
 
     private fun exactFile(dir: File, relative: String, expected: String): Boolean {
@@ -977,9 +1185,32 @@ class AgyProfileStore(private val root: File) {
             f.length() == expected.toByteArray().size.toLong() && f.readText() == expected
     }
 
+    private fun matchesAgents(dir: File, agents: Map<String, String>): Boolean =
+        dir.resolve("config/agents").list()?.filter { it.endsWith(".md", ignoreCase = true) }?.toSet() == agents.keys &&
+            agents.all { (name, content) -> exactFile(dir, "config/agents/$name", content) }
+
+    private fun matchesSkills(
+        dir: File,
+        nativeSkills: List<Pair<CliSkills.Entry, List<SkillFileEntry>>>,
+        hashes: Map<String, String>,
+    ): Boolean {
+        val root = dir.resolve("skills")
+        if (Files.notExists(root.toPath(), LinkOption.NOFOLLOW_LINKS)) return nativeSkills.isEmpty()
+        if (root.canonicalFile != dir.canonicalFile.resolve("skills") ||
+            root.list()?.toSet() != nativeSkills.mapTo(hashSetOf()) { it.first.dir }
+        ) return false
+        return nativeSkills.all { (entry, _) ->
+            val copy = entry.skill.copy(skillDir = root.resolve(entry.dir))
+            CliSkills.fingerprint(copy.filesForProjection(Int.MAX_VALUE)) == hashes[entry.dir]
+        }
+    }
+
+    private fun matchesGuard(dir: File, freehand: Boolean): Boolean =
+        exactFile(dir, "config/hooks.json", if (freehand) FREEHAND_HOOKS_JSON else HOOKS_JSON) &&
+            exactFile(dir, "config/hooks/guard.sh", if (freehand) FREEHAND_GUARD_SH else GUARD_SH)
+
     internal fun freehandHookCurrent(dir: File, bridge: AcpLocalBridge): Boolean = synchronized(lock) {
-        exactFile(dir, "config/hooks.json", FREEHAND_HOOKS_JSON) &&
-            exactFile(dir, "config/hooks/guard.sh", FREEHAND_GUARD_SH) &&
+        matchesGuard(dir, freehand = true) &&
             exactFile(dir, RUNTIME_ENV_FILE,
                 "RIKKI_BRIDGE_URL='${bridge.hookEndpointUrl}'\nRIKKI_HOOK_TOKEN='${bridge.hookToken}'\n")
     }
@@ -1059,17 +1290,33 @@ class AgyProfileStore(private val root: File) {
         )
     }
 
-    internal fun freehandMount(profile: File, name: String): File = synchronized(lock) {
+    private fun isolatedMount(profile: File, populate: (File) -> Unit): File {
         val dir = Files.createTempDirectory(profile.parentFile.toPath(), ".running-")
         try {
             ensureAntigravityCliSymlink(dir)
-            val config = profile.resolve("config")
-            writeConfig(dir.toFile(), mapOf("$name.md" to config.resolve("agents/$name.md").readText()),
-                config.resolve("skills.json").readText(), config.resolve("plugins.json").readText(), freehand = true)
-            dir.toFile()
+            populate(dir.toFile())
+            return dir.toFile()
         } catch (failure: Throwable) {
             deleteTreeNoFollow(dir)
             throw failure
+        }
+    }
+
+    internal fun freehandMount(profile: File, name: String): File = isolatedMount(profile) { dir ->
+        check(matchesGuard(profile, freehand = true)) { FREEHAND_CHECK_FAILED }
+        val config = profile.resolve("config")
+        writeConfig(dir, mapOf("$name.md" to config.resolve("agents/$name.md").readText()),
+            config.resolve("skills.json").readText(), config.resolve("plugins.json").readText(), freehand = true)
+    }
+
+    /** Only immutable declarations and enabled skill copies are shared. Each Live owns its hook token and output. */
+    internal fun runtimeMount(profile: File): File = isolatedMount(profile) { dir ->
+        AgyRevisionStore.copyTree(profile.resolve("config"), dir.resolve("config"))
+        check(matchesGuard(dir, freehand = false)) { PROFILE_CHANGED }
+        dir.resolve("config/hooks/guard.sh").setExecutable(true, false)
+        val skills = profile.resolve("skills")
+        if (Files.isDirectory(skills.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            AgyRevisionStore.copyTree(skills, dir.resolve("skills"))
         }
     }
 
@@ -1077,10 +1324,12 @@ class AgyProfileStore(private val root: File) {
     fun clearRuntimeEnv(profileDir: File, bridge: AcpLocalBridge? = null) = synchronized(lock) {
         val env = File(profileDir, RUNTIME_ENV_FILE)
         runCatching {
+            if (bridge != null && Files.isRegularFile(env.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                env.useLines { lines -> lines.none { it == "RIKKI_HOOK_TOKEN='${bridge.hookToken}'" } }
+            ) return@runCatching
+            activeProfiles -= profileDir.canonicalFile
             if (profileDir.name.startsWith(".running-")) return@runCatching deleteTreeNoFollow(profileDir.toPath())
-            if (bridge == null || env.isFile && env.useLines { lines -> lines.any { it == "RIKKI_HOOK_TOKEN='${bridge.hookToken}'" } }) {
-                Files.deleteIfExists(env.toPath())
-            }
+            Files.deleteIfExists(env.toPath())
         }
     }
 
@@ -1097,7 +1346,7 @@ class AgyProfileStore(private val root: File) {
             else if (cleanBefore > 0L) synchronized(lock) {
                 val owner = profileDir(name)
                 if (!Files.isSymbolicLink(owner.toPath())) owner.listFiles()?.filter {
-                    it.name.startsWith(".running-") && it.lastModified() < cleanBefore
+                    it.name.startsWith(".running-") && it.lastModified() < cleanBefore && it.canonicalFile !in activeProfiles
                 }?.forEach { deleteTreeNoFollow(it.toPath()) }
             }
         }
@@ -1107,112 +1356,87 @@ class AgyProfileStore(private val root: File) {
         conversationId: Uuid,
         profileHash: String,
         legacyProfileHashes: Set<String>,
-        resolvedAgentName: String,
-        mainAgentMarkdown: String,
+        agentFiles: Map<String, String>,
         nativeSkills: List<Pair<CliSkills.Entry, List<SkillFileEntry>>>,
         skillHashes: Map<String, String>,
-        projectedSubagents: Map<String, String>,
         skillsJson: String,
         pluginsJson: String,
         freehand: Boolean,
         previous: ConversationCliSession,
     ): File = synchronized(lock) {
         val owner = profileDir(conversationId.toString()).apply { mkdirs() }
+        check(owner.canonicalFile == root.canonicalFile.resolve(conversationId.toString())) { PROFILE_CHANGED }
         val dir = File(owner, "v-$profileHash")
         val legacyHash = previous.agentProfileHash?.takeIf { it != profileHash && it in legacyProfileHashes }
-        if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            if (freehand) {
-                val config = dir.resolve("config")
-                val script = config.resolve("hooks/guard.sh")
-                val migrating = exactFile(dir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH) ||
-                    exactFile(dir, "config/hooks/guard.sh", FREEHAND_CURL_GUARD_SH)
-                check(exactFile(dir, "config/hooks.json", FREEHAND_HOOKS_JSON) &&
-                    (migrating || exactFile(dir, "config/hooks/guard.sh", FREEHAND_GUARD_SH)) &&
-                    exactFile(dir, "config/agents/$resolvedAgentName.md", mainAgentMarkdown)
-                ) { "受管代理或执行检查文件已变化，请重新配置 Antigravity。" }
-                if (migrating) {
-                    // The previous build required a real SessionStart before it could confirm a Freehand turn.
-                    if (exactFile(dir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH) &&
-                        previous.isFreehandAgy && previous.agentProfileHash == profileHash &&
-                        !previous.needsHistorySeed && !previous.historyFingerprint.isNullOrBlank() &&
-                        previous.lastActiveAtMillis > 0 && !previous.localBinding.isNullOrBlank() &&
-                        !previous.acpSessionId.isNullOrBlank()
-                    ) {
-                        rememberFreehandOrigin(conversationId, previous.acpSessionId, previous.localBinding, profileHash)
-                    }
-                    writeTextAtomically(script.toPath(), FREEHAND_GUARD_SH)
-                    script.setExecutable(true, false)
-                } else if (legacyHash != null && previous.isFreehandAgy &&
-                    !previous.localBinding.isNullOrBlank() && !previous.acpSessionId.isNullOrBlank()
-                ) {
-                    hasOrMigrateFreehandOrigin(
-                        conversationId = conversationId,
-                        sessionId = previous.acpSessionId,
-                        binding = previous.localBinding,
-                        currentProfileHash = profileHash,
-                        previousProfileHash = legacyHash,
-                        legacyCandidates = legacyProfileHashes,
-                    )
-                }
-            }
-            return@synchronized dir.canonicalFile
+        val expected = if (freehand) FREEHAND_GUARD_SH else GUARD_SH
+
+        fun inspect(existing: File): String {
+            val script = existing.resolve("config/hooks/guard.sh")
+            check(existing.canonicalFile == owner.canonicalFile.resolve(existing.name) &&
+                Files.isDirectory(existing.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                matchesAgents(existing, agentFiles) && matchesSkills(existing, nativeSkills, skillHashes) &&
+                exactFile(existing, "config/skills.json", skillsJson) && exactFile(existing, "config/plugins.json", pluginsJson) &&
+                exactFile(existing, "config/hooks.json", if (freehand) FREEHAND_HOOKS_JSON else HOOKS_JSON) &&
+                script.canonicalFile == existing.canonicalFile.resolve("config/hooks/guard.sh") &&
+                Files.isRegularFile(script.toPath(), LinkOption.NOFOLLOW_LINKS) && script.length() <= MAX_AGENT_FILE_BYTES
+            ) { PROFILE_CHANGED }
+            val text = script.readText()
+            check(text == expected || if (freehand) {
+                text == FREEHAND_ORIGINAL_GUARD_SH || text == FREEHAND_CURL_GUARD_SH || sha256(text) in FREEHAND_GUARD_DIGESTS
+            } else text == LEGACY_CURL_GUARD_SH || sha256(text) in GUARD_DIGESTS) { PROFILE_CHANGED }
+            return text
         }
 
-        var legacyPreOrigin = false
-        if (freehand && legacyHash != null && previous.isFreehandAgy) {
-            val legacyDir = File(owner, "v-$legacyHash")
-            if (Files.isDirectory(legacyDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                val migratingOriginal = exactFile(legacyDir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH)
-                val migrating = migratingOriginal || exactFile(legacyDir, "config/hooks/guard.sh", FREEHAND_CURL_GUARD_SH)
-                check(exactFile(legacyDir, "config/hooks.json", FREEHAND_HOOKS_JSON) &&
-                    (migrating || exactFile(legacyDir, "config/hooks/guard.sh", FREEHAND_GUARD_SH)) &&
-                    exactFile(legacyDir, "config/agents/$resolvedAgentName.md", mainAgentMarkdown)
-                ) { "受管代理或执行检查文件已变化，请重新配置 Antigravity。" }
-                legacyPreOrigin = migratingOriginal
-            }
-        }
-
-        // Prepare an isolated version before publication. An older process can still be reading its mount.
-        val staging = Files.createTempDirectory(owner.toPath(), ".prepare-")
-        try {
-            ensureAntigravityCliSymlink(staging)
-            val agents = projectedSubagents.mapKeys { "${it.key}.md" } + ("$resolvedAgentName.md" to mainAgentMarkdown)
-            writeConfig(staging.toFile(), agents, skillsJson, pluginsJson, freehand)
-            for ((entry, files) in nativeSkills) {
-                val target = staging.resolve("skills").resolve(entry.dir)
-                val copies = files.map { file ->
-                    val dest = target.resolve(file.path)
-                    Files.createDirectories(dest.parent)
-                    Files.copy(file.file.toPath(), dest, LinkOption.NOFOLLOW_LINKS)
-                    file.copy(file = dest.toFile(), size = Files.size(dest))
-                }
-                check(CliSkills.fingerprint(copies) == skillHashes[entry.dir]) { "Skill changed: ${entry.skill.name}" }
-            }
-            moveAtomically(staging, dir.toPath())
-            if (freehand && legacyHash != null && previous.isFreehandAgy &&
-                !previous.localBinding.isNullOrBlank() && !previous.acpSessionId.isNullOrBlank()
+        val legacyDir = legacyHash?.takeIf { freehand && previous.isFreehandAgy }?.let { File(owner, "v-$it") }
+        val legacyScript = legacyDir?.takeIf { Files.exists(it.toPath(), LinkOption.NOFOLLOW_LINKS) }?.let(::inspect)
+        val existing = if (Files.notExists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) null else inspect(dir)
+        if (existing != null && existing != expected) check(dir.canonicalFile !in activeProfiles) { PROFILE_CHANGED }
+        if (freehand && previous.isFreehandAgy && !previous.localBinding.isNullOrBlank() && !previous.acpSessionId.isNullOrBlank()) {
+            // The original curl script required a real SessionStart. Preserve that evidence before replacing it.
+            val source = if (previous.agentProfileHash == profileHash) existing else legacyScript
+            if (source == FREEHAND_ORIGINAL_GUARD_SH && !previous.needsHistorySeed &&
+                !previous.historyFingerprint.isNullOrBlank() && previous.lastActiveAtMillis > 0
             ) {
-                if (legacyPreOrigin) {
-                    if (!previous.needsHistorySeed && !previous.historyFingerprint.isNullOrBlank() &&
-                        previous.lastActiveAtMillis > 0
-                    ) {
-                        rememberFreehandOrigin(conversationId, previous.acpSessionId, previous.localBinding, profileHash)
-                    }
-                } else {
-                    hasOrMigrateFreehandOrigin(
-                        conversationId = conversationId,
-                        sessionId = previous.acpSessionId,
-                        binding = previous.localBinding,
-                        currentProfileHash = profileHash,
-                        previousProfileHash = legacyHash,
-                        legacyCandidates = legacyProfileHashes,
-                    )
-                }
+                rememberFreehandOrigin(conversationId, previous.acpSessionId, previous.localBinding, profileHash)
+            } else if (legacyHash != null) {
+                hasOrMigrateFreehandOrigin(
+                    conversationId, previous.acpSessionId, previous.localBinding, profileHash, legacyHash, legacyProfileHashes,
+                )
             }
-            dir.canonicalFile
-        } finally {
-            deleteTreeNoFollow(staging)
         }
+        if (existing == null) {
+            val staging = Files.createTempDirectory(owner.toPath(), ".prepare-")
+            try {
+                ensureAntigravityCliSymlink(staging)
+                writeConfig(staging.toFile(), agentFiles, skillsJson, pluginsJson, freehand)
+                for ((entry, files) in nativeSkills) {
+                    val target = staging.resolve("skills").resolve(entry.dir)
+                    val copies = files.map { file ->
+                        val dest = target.resolve(file.path)
+                        Files.createDirectories(dest.parent)
+                        Files.copy(file.file.toPath(), dest, LinkOption.NOFOLLOW_LINKS)
+                        file.copy(file = dest.toFile(), size = Files.size(dest))
+                    }
+                    check(CliSkills.fingerprint(copies) == skillHashes[entry.dir]) { "Skill changed: ${entry.skill.name}" }
+                }
+                moveAtomically(staging, dir.toPath())
+            } finally {
+                deleteTreeNoFollow(staging)
+            }
+        } else if (existing != expected) {
+            val script = dir.resolve("config/hooks/guard.sh").toPath()
+            val temp = Files.createTempFile(script.parent, ".guard-", ".tmp")
+            try {
+                temp.toFile().writeText(expected)
+                temp.toFile().setExecutable(true, false)
+                check(exactFile(dir, "config/hooks/guard.sh", existing)) { PROFILE_CHANGED }
+                Files.move(temp, script, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temp)
+            }
+        }
+
+        dir.canonicalFile
     }
 
     private fun ensureAntigravityCliSymlink(profileDir: Path) {
@@ -1233,10 +1457,25 @@ class AgyProfileStore(private val root: File) {
         const val GUEST_DIR = AgyGuardEvaluator.AGY_PROFILE_GUEST_DIR
         const val MAIN_AGENT_NAME = "rikkihub-assistant"
         const val RUNTIME_ENV_FILE = "runtime.env"
+        private const val PROFILE_CHANGED = "受管代理或执行检查文件已变化，请重新配置 Antigravity。"
+        // Exact UTF-8 digests of the dual-transport and initial file-capable scripts.
+        private val GUARD_DIGESTS = setOf(
+            "a4bfd38b721eb99f64c7f09cd40ece7e9b7c74d8b10da1028c39506cf53bfab9",
+            "ee96bebace8b0966fb08caeb24cc6309373efabe4516c93cf490e0c8f56a6d4e",
+        )
+        private val FREEHAND_GUARD_DIGESTS = setOf(
+            "480d4361035f89447dc0774422ba751d152a66b476d1bbc8b605ea830b5d250a",
+            "73c55061d0d193fba9a65fb9634e6116c00c9e6f85f3375dc12b80404a30cd01",
+        )
         private const val ANTIGRAVITY_CLI_LINK_NAME = "antigravity-cli"
         internal const val CONTAINER_ANTIGRAVITY_CLI_DIR = "/root/.gemini/antigravity-cli"
         private const val DEFAULT_NEUTRAL_PROMPT = "Follow the user's requests directly and helpfully."
         private const val MAX_AGENT_FILE_BYTES = 512L * 1024
+        @OptIn(ExperimentalSerializationApi::class)
+        private val pluginJson = Json {
+            allowComments = true
+            allowTrailingComma = true
+        }
         private const val MAX_TRANSCRIPT_SCAN_BYTES = 2L * 1024 * 1024
         private const val MAX_TRANSCRIPT_LINE_BYTES = 256 * 1024
         private const val MAX_TRANSCRIPT_CHUNK_BYTES = 64 * 1024
@@ -1446,90 +1685,152 @@ class AgyProfileStore(private val root: File) {
             appendLine("esac")
         }
 
-        private fun buildGuardSh(maxTimeSec: Int, freehand: Boolean): String = buildString {
-            appendLine("#!/bin/sh")
-            appendLine("set -eu")
-            appendLine("PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}\"")
-            appendLine("export PATH")
-            appendLine("HOOK_EVENT=\${1:-}")
-            appendLine("ENV_FILE=\"$GUEST_DIR/$RUNTIME_ENV_FILE\"")
-            appendLine("umask 077")
-            appendLine("BODY_FILE=\"\$(mktemp /tmp/.rikki-hook-body.XXXXXX 2>/dev/null || echo \"/tmp/.rikki-hook-body-\$\$\")\"")
-            appendLine("CFG_FILE=\"\$(mktemp /tmp/.rikki-hook-cfg.XXXXXX 2>/dev/null || echo \"/tmp/.rikki-hook-cfg-\$\$\")\"")
-            appendLine("trap 'rm -f \"\$BODY_FILE\" \"\$CFG_FILE\"' EXIT HUP INT TERM")
-            appendLine("cat > \"\$BODY_FILE\"")
-            appendLine("fail_closed() {")
-            if (freehand) {
-                appendLine("  if [ \"\$HOOK_EVENT\" = PreInvocation ]; then printf '%s\\n' '{\"terminationBehavior\":\"terminate\"}'; exit 0; fi")
+        private fun buildGuardSh(maxTimeSec: Int, freehand: Boolean): String = $$"""
+            #!/bin/sh
+            set +x
+            set -u
+            unset BASH_ENV ENV
+            umask 077
+            PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:${PATH:-}"
+            export PATH LC_ALL=C
+            event=${1:-}
+            box="$${AgyGuardEvaluator.HOOK_EXCHANGE}"
+            env_file="$$GUEST_DIR/$$RUNTIME_ENV_FILE"
+            case "$event" in
+                PreToolUse) budget=$$maxTimeSec ;;
+                PostToolUse) budget=8 ;;
+                *) budget=3 ;;
+            esac
+            body_pending=true
+            stop() {
+                # An early exit can break the caller's stdin write before it receives the decision.
+                if [ "$body_pending" = true ] && command -v timeout >/dev/null 2>&1 && command -v head >/dev/null 2>&1; then
+                    timeout 1 head -c $${AcpLocalBridge.MAX_HOOK_BODY_BYTES + 1} >/dev/null 2>&1
+                fi
+                case "$event" in
+                    PreInvocation)
+                        if [ "$$freehand" = true ] && [ "${1:-}" = unbound ]; then
+                            printf '%s\n' '{"terminationBehavior":"terminate"}'
+                        else
+                            printf '{}\n'
+                        fi ;;
+                    "SessionStart"|Stop|PostToolUse|RikkiHubProviderCheck|RikkiHubPreflight) printf '{}\n' ;;
+                    *) printf '%s\n' '{"decision":"deny","reason":"RikkiHub 未收到本轮完整的执行许可，已暂停此工具调用。"}' ;;
+                esac
+                exit 0
             }
-            appendLine("  if [ \"\$HOOK_EVENT\" != PreToolUse ] && grep -Eq '\"(hookEventName|hook_event_name)\"[[:space:]]*:[[:space:]]*(\"SessionStart\"|\"Stop\"|\"PreInvocation\"|\"PostToolUse\")' \"\$BODY_FILE\" 2>/dev/null; then")
-            appendLine("    printf '{}\\n'")
-            appendLine("  else")
-            appendLine("    printf '{\"decision\":\"deny\",\"reason\":\"RikkiHub 守卫网关不可达，已暂停此工具调用，请确认本机回调通道可用后重试。\"}\\n'")
-            appendLine("  fi")
-            appendLine("  exit 0")
-            appendLine("}")
-            appendLine("no_transport() {")
-            appendLine("  if [ \"\$HOOK_EVENT\" != PreToolUse ] && ([ \"\$HOOK_EVENT\" = PreInvocation ] || [ \"\$HOOK_EVENT\" = SessionStart ] || [ \"\$HOOK_EVENT\" = Stop ] || [ \"\$HOOK_EVENT\" = PostToolUse ] || grep -Eq '\"(hookEventName|hook_event_name)\"[[:space:]]*:[[:space:]]*(\"SessionStart\"|\"Stop\"|\"PreInvocation\"|\"PostToolUse\")' \"\$BODY_FILE\" 2>/dev/null); then")
-            appendLine("    printf '{}\\n'")
-            appendLine("  else")
-            appendLine("    printf '{\"decision\":\"deny\",\"reason\":\"RikkiHub 守卫网关缺少可用本机传输程序（curl 或 bash），已暂停此工具调用。\"}\\n'")
-            appendLine("  fi")
-            appendLine("  exit 0")
-            appendLine("}")
-            appendLine("[ -r \"\$ENV_FILE\" ] || fail_closed")
-            appendLine(". \"\$ENV_FILE\"")
-            appendLine("[ -n \"\${RIKKI_BRIDGE_URL:-}\" ] && [ -n \"\${RIKKI_HOOK_TOKEN:-}\" ] || fail_closed")
-            appendLine("if command -v curl >/dev/null 2>&1; then")
-            appendLine("  printf 'header = \"Authorization: Bearer %s\"\\nheader = \"Content-Type: application/json\"\\n' \"\$RIKKI_HOOK_TOKEN\" > \"\$CFG_FILE\"")
-            appendLine("  RESP=\"\$(curl -fsS --noproxy '*' --connect-timeout 2 --max-time $maxTimeSec -K \"\$CFG_FILE\" --data-binary @\"\$BODY_FILE\" \"\$RIKKI_BRIDGE_URL\" 2>/dev/null)\" || fail_closed")
-            appendLine("elif BASH_BIN=\"\$(command -v bash 2>/dev/null || ([ -x /bin/bash ] && printf '%s' /bin/bash || true))\"; [ -n \"\$BASH_BIN\" ]; then")
-            appendLine("  RESP=\"\$(\"\$BASH_BIN\" -c '")
-            appendLine("    set -euo pipefail")
-            appendLine("    . \"\$1\"")
-            appendLine("    case \"\${RIKKI_BRIDGE_URL:-}\" in http://127.0.0.1:[0-9]*/*) ;; *) exit 1 ;; esac")
-            appendLine("    REST=\"\${RIKKI_BRIDGE_URL#http://127.0.0.1:}\"")
-            appendLine("    PORT=\"\${REST%%/*}\"")
-            appendLine("    PATH_PART=\"/\${REST#*/}\"")
-            appendLine("    case \"\$PORT\" in \"\"|*[!0-9]*) exit 1 ;; esac")
-            appendLine("    CLEN=\"\$(wc -c < \"\$2\" | tr -d \"[:space:]\")\"")
-            appendLine("    case \"\$CLEN\" in \"\"|*[!0-9]*) exit 1 ;; esac")
-            appendLine("    CR=\"\$(printf \"\\r\")\"")
-            appendLine("    exec 3<>\"/dev/tcp/127.0.0.1/\$PORT\"")
-            appendLine("    {")
-            appendLine("      printf \"POST %s HTTP/1.1\\r\\nHost: 127.0.0.1:%s\\r\\nAuthorization: Bearer %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\nConnection: close\\r\\n\\r\\n\" \"\$PATH_PART\" \"\$PORT\" \"\$RIKKI_HOOK_TOKEN\" \"\$CLEN\"")
-            appendLine("      cat \"\$2\"")
-            appendLine("    } >&3")
-            appendLine("    IFS= read -r -t \"\$3\" STATUS <&3 || exit 1")
-            appendLine("    STATUS=\"\${STATUS%\"\$CR\"}\"")
-            appendLine("    case \"\$STATUS\" in \"HTTP/1.\"[01]\" 200\"*) ;; *) exit 1 ;; esac")
-            appendLine("    RESP_CLEN=\"\"")
-            appendLine("    while IFS= read -r -t \"\$3\" HDR <&3; do")
-            appendLine("      HDR=\"\${HDR%\"\$CR\"}\"")
-            appendLine("      [ -z \"\$HDR\" ] && break")
-            appendLine("      case \"\$HDR\" in")
-            appendLine("        [Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]:*)")
-            appendLine("          RESP_CLEN=\"\${HDR#*:}\"")
-            appendLine("          RESP_CLEN=\"\$(printf \"%s\" \"\$RESP_CLEN\" | tr -d \"[:space:]\")\"")
-            appendLine("          ;;")
-            appendLine("      esac")
-            appendLine("    done")
-            appendLine("    if [ -n \"\$RESP_CLEN\" ]; then")
-            appendLine("      case \"\$RESP_CLEN\" in *[!0-9]*) exit 1 ;; esac")
-            appendLine("      [ \"\$RESP_CLEN\" -gt 0 ] && head -c \"\$RESP_CLEN\" <&3")
-            appendLine("    else")
-            appendLine("      cat <&3")
-            appendLine("    fi")
-            appendLine("    exec 3>&- 3<&-")
-            appendLine("  ' _ \"\$ENV_FILE\" \"\$BODY_FILE\" \"$maxTimeSec\" 2>/dev/null)\" || fail_closed")
-            appendLine("else")
-            appendLine("  no_transport")
-            appendLine("fi")
-            appendLine("case \"\$RESP\" in")
-            appendLine("  '{'*) printf '%s\\n' \"\$RESP\" ;;")
-            appendLine("  *) fail_closed ;;")
-            appendLine("esac")
-        }
+            trap 'body_pending=false; stop' HUP INT TERM
+            [ -f "$env_file" ] && [ ! -L "$env_file" ] || stop unbound
+            {
+                IFS="'" read -r key url extra && [ "$key" = RIKKI_BRIDGE_URL= ] && [ -z "$extra" ] &&
+                IFS="'" read -r key token extra && [ "$key" = RIKKI_HOOK_TOKEN= ] && [ -z "$extra" ]
+            } < "$env_file" || stop unbound
+            port=${url#http://127.0.0.1:}
+            port=${port%/hook}
+            case "$port" in ''|*[!0-9]*) stop unbound ;; esac
+            [ "$url" = "http://127.0.0.1:$port/hook" ] || stop unbound
+            case "$token" in ''|*[!a-zA-Z0-9_-]*) stop unbound ;; esac
+
+            if command -v curl >/dev/null 2>&1; then route=curl
+            elif command -v bash >/dev/null 2>&1; then route=bash
+            else route=file
+            fi
+
+            if [ "$route" = file ]; then
+                case "$event" in PreToolUse|PostToolUse|SessionStart|PreInvocation|Stop) ;; *) stop ;; esac
+                if [ "$event" = PreToolUse ]; then budget=8; fi
+                for program in mktemp head mv sleep timeout rm; do
+                    command -v "$program" >/dev/null 2>&1 || stop
+                done
+                [ -f "$box/active" ] && [ ! -L "$box/active" ] || stop
+                IFS=' ' read -r turn marker < "$box/active" || stop
+                [ "$marker" = "$token" ] || stop
+                case "$turn" in ''|*[!a-zA-Z0-9_-]*) stop ;; esac
+                tmp=$(mktemp "$box/q.XXXXXXXXXXXX") || stop
+                trap 'rm -f "$tmp" "$tmp.ready" "$tmp.reply"' EXIT
+                body_pending=false
+                response=$(timeout "$budget" /bin/sh -eu -c '
+                    set +x
+                    tmp=$1 id=${1##*/} event=$2
+                    IFS= read -r turn <&3
+                    IFS= read -r ticket <&3
+                    {
+                        printf "v1 %s %s %s %s\n" "$id" "$turn" "$event" "$ticket"
+                        head -c $${AcpLocalBridge.MAX_HOOK_BODY_BYTES + 1}
+                    } > "$tmp"
+                    mv "$tmp" "$tmp.ready"
+                    while [ ! -f "$tmp.reply" ]; do sleep 0.015; done
+                    [ ! -L "$tmp.reply" ] || exit 1
+                    {
+                        IFS=" " read -r version rid key what len
+                        [ "$version" = v1 ] && [ "$rid" = "$id" ] && [ "$key" = "$turn" ] && [ "$what" = "$event" ] || exit 1
+                        case "$len" in ""|*[!0-9]*) exit 1 ;; esac
+                        [ "$len" -le $${AcpLocalBridge.MAX_HOOK_BODY_BYTES} ] || exit 1
+                        result=$(head -c $${AcpLocalBridge.MAX_HOOK_BODY_BYTES + 1} && printf .)
+                        result=${result%.}
+                        [ "${#result}" = "$len" ] || exit 1
+                    } < "$tmp.reply"
+                    IFS=" " read -r current marker < "${tmp%/*}/active"
+                    [ "$turn" = "$current" ] && [ "$marker" = "$ticket" ] || exit 1
+                    printf "%s" "$result"
+                ' _ "$tmp" "$event" 3<<TOKEN
+            $turn
+            $token
+            TOKEN
+                ) || stop
+            else
+                command -v rm >/dev/null 2>&1 && command -v cat >/dev/null 2>&1 || stop
+                if ! body=$(mktemp /tmp/.rikki-hook-body.XXXXXX 2>/dev/null); then
+                    body=/tmp/.rikki-hook-body.$$
+                    [ ! -e "$body" ] && [ ! -L "$body" ] || stop
+                    set -C
+                fi
+                # Arm cleanup only after this request has claimed its file.
+                { trap 'rm -f "$body"' EXIT; body_pending=false; cat; } > "$body" || stop
+                set +C
+                if [ -z "$event" ] && grep -Eq '"(hookEventName|hook_event_name)"[[:space:]]*:[[:space:]]*"(SessionStart|Stop|PreInvocation|PostToolUse)"' "$body"; then
+                    event=SessionStart
+                fi
+                if [ "$route" = curl ]; then
+                    response=$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$token" |
+                        curl -q -fsS --noproxy '*' --connect-timeout 2 --max-time "$budget" -K - --data-binary @"$body" "$url" 2>/dev/null) || stop
+                else
+                    response=$(bash --noprofile --norc -c '
+                        set +x
+                        set -euo pipefail
+                        IFS= read -r ticket
+                        data=$(cat "$1" && printf .)
+                        data=${data%.}
+                        exec 3<>"/dev/tcp/127.0.0.1/$2"
+                        printf "POST /hook HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" "$2" "$ticket" "${#data}" "$data" >&3
+                        IFS= read -r -t "$3" status <&3
+                        [[ "$status" = HTTP/1.[01]" 200 "* ]] || exit 1
+                        cr=$(printf "\r")
+                        length=""
+                        while IFS= read -r -t "$3" line <&3; do
+                            [[ "$line" = "$cr" ]] && break
+                            case "${line,,}" in content-length:*) length=${line#*:}; length=${length//[[:space:]]/} ;; esac
+                        done
+                        [[ "$length" =~ ^[0-9]+$ ]] && (( length > 0 && length <= $${AcpLocalBridge.MAX_HOOK_BODY_BYTES} )) || exit 1
+                        IFS= read -r -t "$3" -N "$length" result <&3
+                        printf "%s" "$result"
+                    ' _ "$body" "$port" "$budget" 2>/dev/null <<TOKEN
+            $token
+            TOKEN
+                    ) || stop
+                fi
+            fi
+            case "$event" in
+                PreToolUse|'')
+                    case "$response" in
+                        '{"decision":"allow"}'|'{"decision":"force_ask"}'|'{"decision":"ask"}'|'{"decision":"deny"}'|\
+                        '{"decision":"deny","reason":"'*'"}'|'{"decision":"allow","overwrite":{'*'}}') ;;
+                        *) stop ;;
+                    esac ;;
+                *) case "$response" in '{'*'}') ;; *) stop ;; esac ;;
+            esac
+            printf '%s\n' "$response"
+        """.trimIndent() + "\n"
 
         internal val GUARD_SH: String = buildGuardSh(maxTimeSec = 8, freehand = false)
 
@@ -1953,6 +2254,56 @@ class AgyProfileStore(private val root: File) {
         }
 
         internal fun cliDataDir(linuxDir: File) = File(linuxDir, CONTAINER_ANTIGRAVITY_CLI_DIR.removePrefix("/"))
+
+        internal data class SessionStorage(
+            val data: File,
+            val directory: Any,
+            val directoryModified: FileTime,
+            val database: Any?,
+            val size: Long,
+            val modified: FileTime?,
+        ) {
+            /** Called only after both RPCs failed, the writer exited and the source still matches. */
+            fun lost(id: String): Boolean {
+                if (database == null) return true
+                return AgyRevisionStore.withCommittedSnapshot(data, id) { copy ->
+                    val flags = SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+                    try {
+                        SQLiteDatabase.openDatabase(copy.resolve("conversations/$id.db").path, null, flags, { }).use { db ->
+                            db.rawQuery("PRAGMA quick_check(1)", null).use {
+                                it.moveToFirst() && it.getString(0) != "ok"
+                            }
+                        }
+                    } catch (_: SQLiteDatabaseCorruptException) {
+                        true
+                    }
+                }
+            }
+        }
+
+        /** Unavailable directories, file rotation and outstanding SQLite writes give no evidence of loss. */
+        internal fun sessionStorage(linux: File, id: String): SessionStorage? {
+            if (!isValidSessionId(id)) return null
+            val data = cliDataDir(linux.canonicalFile)
+            val directory = data.resolve("conversations")
+            if (directory.canonicalFile != directory) return null
+            fun attributes(file: File) =
+                Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            val parent = attributes(directory)
+            if (!parent.isDirectory) return null
+            val file = directory.resolve("$id.db")
+            val db = try {
+                attributes(file)
+            } catch (_: NoSuchFileException) {
+                null
+            }
+            if (db != null && (!db.isRegularFile || db.fileKey() == null)) return null
+            if (listOf("-journal", "-wal", "-shm").any {
+                    !Files.notExists(directory.resolve("$id.db$it").toPath(), LinkOption.NOFOLLOW_LINKS)
+                }) return null
+            return SessionStorage(data, parent.fileKey() ?: return null, parent.lastModifiedTime(),
+                db?.fileKey(), db?.size() ?: 0L, db?.lastModifiedTime())
+        }
 
         @kotlinx.serialization.Serializable
         internal data class TranscriptCursor(

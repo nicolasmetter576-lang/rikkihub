@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.sync
 
 import android.content.Context
+import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -10,13 +11,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.encodeToStream
+import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkihub.BuildConfig
-import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
-import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.AgyPendingTurn
 import me.rerere.rikkihub.data.cli.ConversationCliSession
-import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
-import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
 import me.rerere.rikkihub.data.board.WorkArchive
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.ai.provider.ProviderSetting
@@ -34,12 +35,16 @@ import me.rerere.rikkihub.data.db.SQLiteConfiguration
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.files.ReadingFiles
+import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.vault.WorkVault
 import me.rerere.rikkihub.data.vault.backupVault
 import me.rerere.rikkihub.data.vault.prepareVaultRestore
 import me.rerere.rikkihub.data.vault.readVaultPart
+import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.ui.theme.fromStorage
+import me.rerere.rikkihub.utils.JsonInstant
 import org.koin.core.context.GlobalContext
 import java.io.BufferedOutputStream
 import java.io.File
@@ -55,6 +60,7 @@ import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import kotlin.uuid.Uuid
 
 data class PreparedSnapshotArchive(
     val file: File,
@@ -199,16 +205,16 @@ class BackupManager(
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
                     val copy = openStagedDatabase(snapshot)
                     try {
-                        detachAgySessions(copy, json)
+                        detachAgySessions(copy, json, source = database)
+                        conversationCount = copy.conversationDao().countAll()
+                        messageNodeCount = copy.messageNodeDao().countAll()
+                        noteCount = copy.noteDao().countAll()
                         DatabaseBackup.checkpoint(copy.openHelper.writableDatabase)
                     } finally {
                         copy.close()
                     }
                     DatabaseBackup.removeSidecars(snapshot)
                     databaseBytes = snapshot.length()
-                    conversationCount = database.conversationDao().countAll()
-                    messageNodeCount = database.messageNodeDao().countAll()
-                    noteCount = database.noteDao().countAll()
                     addArchiveFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE, buffer)
                 } finally {
                     snapshot.delete()
@@ -352,14 +358,7 @@ class BackupManager(
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
                         val room = openStagedDatabase(stagedDatabase)
                         try {
-                            room.openHelper.writableDatabase.removeLegacyCreatorData()
-                            WorkArchive(room).verifyContents()
-                            WorkLedger(room).freezeOnStart()
-                            // PendingRestore rotates the local binding generation even for SNAPSHOT and UNDO.
-                            // No live ACP grant or session number can survive that change of owner.
-                            val db = room.openHelper.writableDatabase
-                            detachAgySessions(room, json)
-                            DatabaseBackup.checkpoint(db)
+                            prepareRestoredDatabase(room, json)
                             tavernAssistantIds = runCatching {
                                 room.openHelper.readableDatabase.query(TAVERN_CONVERSATION_ASSISTANTS_SQL).use { cursor ->
                                     buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
@@ -421,34 +420,189 @@ class BackupManager(
     }
 
     companion object {
-        private suspend fun detachAgySessions(room: AppDatabase, json: Json) {
+        private suspend fun prepareRestoredDatabase(room: AppDatabase, json: Json) {
             val db = room.openHelper.writableDatabase
-            db.execSQL("DELETE FROM operation_receipts WHERE operation_id LIKE 'agy:%' OR operation_id LIKE 'agy-restore:%'")
-            val sessions = db.query("SELECT id, cli_session FROM conversationentity WHERE cli_session <> ''").use { cursor ->
-                buildMap {
-                    while (cursor.moveToNext()) {
-                        val session = runCatching {
-                            json.decodeFromString<ConversationCliSession>(cursor.getString(1))
-                        }.getOrNull()
-                        if (session?.agentId == CliAgent.AGY) put(cursor.getString(0), session.reset().copy(agyQuestionByAnswer = session.agyQuestionByAnswer))
+            db.removeLegacyCreatorData()
+            for (table in listOf("reply_tail", "reply_choice", "reply_tail_node", "reply_context_part")) {
+                db.query("PRAGMA foreign_key_check($table)").use { check(!it.moveToFirst()) { "Orphaned reply data" } }
+            }
+            WorkArchive(room).verifyContents()
+            detachAgySessions(room, json)
+            WorkLedger(room).freezeOnStart()
+            DatabaseBackup.checkpoint(db)
+        }
+
+        private data class SavedChat(
+            val id: String,
+            val inlineSession: String?,
+            val hasHistory: Boolean,
+            val forkPhase: String?,
+            val hasRelatedTools: Boolean,
+            val generation: Long,
+            val assistantId: String,
+            val replyEpoch: Long,
+        )
+
+        @OptIn(ExperimentalSerializationApi::class)
+        private suspend fun detachAgySessions(
+            room: AppDatabase,
+            json: Json,
+            source: AppDatabase? = null,
+        ) {
+            val db = room.openHelper.writableDatabase
+            db.execSQL(
+                """DELETE FROM operation_receipts WHERE domain IN
+                   ('WORKSPACE_BINDING','REPLY','AGY')
+                   OR operation_id LIKE 'agy:%' OR operation_id LIKE 'agy-restore:%'"""
+            )
+            db.execSQL("DELETE FROM reply_turn")
+            db.execSQL("UPDATE reply_tail SET local_source_key = NULL WHERE local_source_key IS NOT NULL")
+            db.execSQL("UPDATE board_steward SET cli_session = '' WHERE cli_session <> ''")
+            // Keep the request and its materials for explicit retry, without a valid automatic destination.
+            db.execSQL(
+                """UPDATE board_steward_inbox SET target = CASE WHEN target IS NULL THEN '{}'
+                   WHEN json_valid(target) THEN json_remove(target, '$.path') ELSE target END"""
+            )
+            db.execSQL(
+                """UPDATE work_attempt SET session_id = NULL, connection_id = NULL
+                   WHERE session_id IS NOT NULL OR connection_id IS NOT NULL"""
+            )
+            db.execSQL(
+                """UPDATE codex_dialog SET data = json_remove(data, '$.turn', '$.conflict', '$.normalOnce', '$.trial', '$.approvedTrial')
+                   WHERE json_valid(data)"""
+            )
+            // Imported input may be recovered as a draft. It cannot dispatch under the destination's grants.
+            db.execSQL(
+                """UPDATE operation_receipts SET phase = 'UNCONFIRMED', after_token = ''
+                   WHERE domain = 'CHAT_SEND' AND phase IN ('WRITING', 'UNCONFIRMED')"""
+            )
+            db.execSQL("DELETE FROM chat_send_input WHERE parts = ''")
+            db.execSQL(
+                """UPDATE chat_send_input SET target = json_patch(target,
+                    '{"workspace":null,"historyChoice":null,"replyEpoch":null,"forkStamp":null,"cliChoiceHash":null,
+                      "destination":"","needsReview":true,"holdReason":"IMPORTED"}')
+                    WHERE json_valid(target)"""
+            )
+            db.execSQL(
+                "UPDATE operation_receipts SET phase = 'HELD', after_token = '' WHERE domain = 'CHAT_SEND' AND phase != 'UNCONFIRMED' " +
+                    "AND operation_id IN (SELECT operation_id FROM chat_send_input)"
+            )
+            db.execSQL(
+                "DELETE FROM operation_receipts WHERE domain = 'CHAT_SEND' AND phase != 'UNCONFIRMED' " +
+                    "AND operation_id NOT IN (SELECT operation_id FROM chat_send_input)"
+            )
+            // Keep large legacy drafts out of CursorWindow and close each page before updating its rows.
+            var lastId: String? = null
+            while (true) {
+                val after = if (lastId == null) "" else "WHERE c.id > ?"
+                val page = db.query(
+                    """SELECT id, cli_session, has_history, fork_phase, has_related_tools, generation, assistant_id, reply_epoch FROM (
+                        SELECT c.id, CASE WHEN length(CAST(c.cli_session AS BLOB)) <= $INLINE_CLI_BYTES
+                            THEN c.cli_session END AS cli_session,
+                            c.generation, c.assistant_id, c.reply_epoch,
+                            EXISTS (SELECT 1 FROM reply_tail t WHERE t.conversation_id = c.id) OR
+                            EXISTS (SELECT 1 FROM operation_receipts d WHERE d.domain = 'MESSAGE_DELETE_REFERENCES'
+                                AND d.object_key = 'conversation:' || c.id) OR
+                            EXISTS (SELECT 1 FROM message_node n WHERE n.conversation_id = c.id AND
+                                (instr(n.messages, '"tool"') > 0 OR instr(n.messages, '"tool_result"') > 0)) AS has_history,
+                            (SELECT phase FROM operation_receipts r WHERE r.domain = 'CHAT_FORK'
+                                AND r.object_key = 'conversation:' || c.id LIMIT 1) AS fork_phase,
+                            EXISTS (SELECT 1 FROM board_steward_message b WHERE b.conversation_id = c.id AND
+                                (instr(b.message, '"tool"') > 0 OR instr(b.message, '"tool_result"') > 0)) OR
+                            EXISTS (SELECT 1 FROM chat_send_input q WHERE q.conversation_id = c.id AND
+                                (instr(q.parts, '"tool"') > 0 OR instr(q.parts, '"tool_result"') > 0)) AS has_related_tools
+                        FROM conversationentity c $after ORDER BY c.id LIMIT 32
+                    ) ORDER BY id""",
+                    listOfNotNull(lastId).toTypedArray(),
+                ).use { cursor ->
+                    buildList {
+                        while (cursor.moveToNext()) {
+                            val inlineSession = if (cursor.isNull(1)) null else cursor.getString(1)
+                            add(SavedChat(
+                                cursor.getString(0), inlineSession, cursor.getInt(2) != 0, cursor.getString(3), cursor.getInt(4) != 0,
+                                cursor.getLong(5), cursor.getString(6), cursor.getLong(7),
+                            ))
+                        }
+                    }
+                }
+                if (page.isEmpty()) break
+                lastId = page.last().id
+                for (saved in page) {
+                    val (id, inlineSession, hasHistory, forkPhase, hasRelatedTools) = saved
+                    currentCoroutineContext().ensureActive()
+                    if (inlineSession == "" && !hasHistory && forkPhase == null && !hasRelatedTools) continue
+                    val raw = inlineSession ?: db.compileStatement(
+                        "SELECT cli_session FROM conversationentity WHERE id = ?"
+                    ).use { read ->
+                        read.bindString(1, id)
+                        checkNotNull(read.simpleQueryForString())
+                    }
+                    val session = if (raw.isEmpty()) null else runCatching {
+                        json.decodeFromString<ConversationCliSession>(raw)
+                    }.getOrNull()?.takeIf { it.agentId == CliAgent.AGY }
+                    // The live chat may have switched paths or been replaced since VACUUM INTO.
+                    val chatId = Uuid.parseOrNull(id)
+                    val journal = if (source != null && chatId != null && (hasHistory || forkPhase != null)) {
+                        ContextJournal.replyPolicyState(chatId).takeIf { (policy, cleared) ->
+                            val needed = forkPhase != null || policy != ContextPolicy() || cleared.isNotEmpty()
+                            needed && source.operationReceiptDao().matchesSendPath(
+                                id, saved.generation, saved.assistantId, saved.replyEpoch,
+                            )
+                        }
+                    } else null
+                    val restricted = forkPhase != null && forkPhase != "FORK_GONE" &&
+                        (forkPhase !in setOf("FORK_READY", "FORK_PREFIX") || journal?.first != ContextPolicy())
+                    val assistant = if (journal != null) Uuid.parseOrNull(saved.assistantId) else null
+                    val update = if (hasHistory && journal != null && chatId != null && assistant != null) {
+                        ReplyPolicyUpdate(
+                            Conversation(chatId, assistant, messageNodes = emptyList(), cliSession = session),
+                            journal.first, journal.second,
+                        )
+                    } else null
+                    val rerolls = session?.pendingTurns().orEmpty().mapNotNull { encoded ->
+                        val turn = runCatching { JsonInstant.decodeFromString<AgyPendingTurn>(encoded) }.getOrNull()
+                        turn?.rerolled?.let { turn.question to it }
+                    }.groupBy({ it.first }, { it.second })
+                    room.withTransaction {
+                        if (hasHistory || rerolls.isNotEmpty()) room.detachImportedHistory(id, rerolls, update)
+                        if (hasRelatedTools) room.detachRelatedTools(id)
+                        if (session != null) {
+                            val detached = session.detachedForImport().let {
+                                if (restricted) it.copy(agyBindingStatus = "UNKNOWN", agyFirstNode = null) else it
+                            }
+                            if (session != detached) {
+                                // A cleared local field can be omitted by @EncodeDefault(NEVER).
+                                val descriptor = ConversationCliSession.serializer().descriptor
+                                val extensions = json.parseToJsonElement(raw).jsonObject.filterKeys {
+                                    descriptor.getElementIndex(it) < 0
+                                }
+                                val updated = JsonObject(extensions + json.encodeToJsonElement(detached).jsonObject)
+                                db.execSQL("UPDATE conversationentity SET cli_session = ? WHERE id = ?", arrayOf(updated.toString(), id))
+                            }
+                        }
+                        if (restricted) {
+                            db.execSQL(
+                                """UPDATE operation_receipts SET operation_id = ?, phase = 'FORK_DETACHED',
+                                   before_token = '', after_token = '', error_code = ''
+                                   WHERE domain = 'CHAT_FORK' AND object_key = ?""",
+                                arrayOf("fork-import:$id", "conversation:$id"),
+                            )
+                        }
                     }
                 }
             }
-            for ((id, session) in sessions) {
-                db.execSQL("UPDATE conversationentity SET cli_session = ? WHERE id = ?",
-                    arrayOf(json.encodeToString(session), id))
-                if (!session.isFreehandAgy) continue
-                val nodes = room.messageNodeDao()
-                for (node in nodes.findNodesContaining(id, "acp_run_command")) {
-                    val messages = decodeStoredMessages(node.messages)
-                    val detached = messages.map(AcpParts::detachFreehandCommands)
-                    if (detached == messages) continue
-                    val encoded = encodeStoredMessages(detached, CodemodeRunLogStore.MAX_NODE_UTF8_BYTES)
-                    db.execSQL("UPDATE message_node SET messages = ? WHERE id = ?", arrayOf(encoded, node.id))
-                }
-            }
+            db.execSQL("DELETE FROM operation_receipts WHERE domain IN ('MESSAGE_DELETE', 'MESSAGE_DELETE_REFERENCES')")
+            db.execSQL(
+                """DELETE FROM operation_receipts WHERE domain = 'CHAT_FORK' AND
+                   (phase <> 'FORK_DETACHED' OR NOT EXISTS (
+                       SELECT 1 FROM conversationentity WHERE id = substr(operation_receipts.object_key, length('conversation:') + 1)
+                   ))"""
+            )
+            // Do not ship retired grants or private pointers from SQLite's freed pages.
+            if (source != null) db.execSQL("VACUUM")
         }
 
+        private const val INLINE_CLI_BYTES = 64 * 1024
         private const val TEMP_DIR_NAME = "backup-tmp"
         private const val IO_BUFFER_BYTES = 64 * 1024
 
@@ -541,7 +695,7 @@ class BackupManager(
             File(context.cacheDir, TEMP_DIR_NAME).deleteRecursively()
         }
 
-        private fun pendingRestore(context: Context) = PendingRestore(
+        private fun pendingRestore(context: Context, installReplyScope: () -> Unit = {}) = PendingRestore(
             root = File(context.noBackupFilesDir, "backup-restore"),
             databaseFile = context.getDatabasePath(SQLiteConfiguration.DATABASE_NAME),
             filesDir = context.filesDir,
@@ -553,10 +707,14 @@ class BackupManager(
                 check(!activationFile.exists() || activationFile.delete()) {
                     "Cannot invalidate device directory activations before database restore"
                 }
+                installReplyScope()
             },
             clearDirectoriesOnDatabaseRestore = listOf(
+                ContextJournal.replyRestoreDirectory(context),
                 File(context.noBackupFilesDir, "configuration-results"),
                 File(context.noBackupFilesDir, "chat-drafts"),
+                File(context.noBackupFilesDir, "agy-tool-results"),
+                File(context.noBackupFilesDir, "agy-revisions"),
                 File(context.noBackupFilesDir, me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore.SECRETS_DIR_NAME),
             ),
         )
@@ -565,34 +723,69 @@ class BackupManager(
         suspend fun applyPendingRestore(
             context: Context,
             json: Json,
-            prepareDatabase: suspend (File) -> Unit = { file ->
+            prepareDatabase: (suspend (File) -> Unit)? = null,
+        ): Boolean = withContext(Dispatchers.IO) {
+            GlobalContext.getOrNull()?.getOrNull<ConversationRepository>()?.clearBaselines()
+            var restoredDatabase = false
+            var installReplyScope: () -> Unit = {}
+            val prepare: suspend (File) -> Unit = prepareDatabase ?: { file ->
                 DatabaseBackup.normalize(context, file)
                 val room = AppDatabaseFactory.create(context, file.absolutePath, initFts = false)
                 try {
-                    val db = room.openHelper.writableDatabase
-                    db.removeLegacyCreatorData()
-                    WorkArchive(room).verifyContents()
-                    WorkLedger(room).freezeOnStart()
-                    detachAgySessions(room, json)
-                    DatabaseBackup.checkpoint(db)
+                    prepareRestoredDatabase(room, json)
+                    val chats = room.openHelper.readableDatabase.query(
+                        "SELECT DISTINCT conversation_id FROM reply_tail"
+                    ).use { rows -> buildSet { while (rows.moveToNext()) add(rows.getString(0)) } }
+                    if (chats.isNotEmpty()) installReplyScope = ContextJournal.prepareReplyRestore(context, chats)
                 } finally {
                     room.close()
                 }
                 DatabaseBackup.removeSidecars(file)
                 RandomAccessFile(file, "rw").use { it.fd.sync() }
-            },
-        ): Boolean = withContext(Dispatchers.IO) {
-            GlobalContext.getOrNull()?.getOrNull<ConversationRepository>()?.clearBaselines()
-            pendingRestore(context).apply(prepareDatabase) { settingsJson ->
+            }
+            pendingRestore(context) { installReplyScope() }.apply(prepareDatabase = { file ->
+                prepare(file)
+                restoredDatabase = true
+            }) { settingsJson ->
                 SettingsStore.restoreBeforeInitialization(
                     context,
                     json.decodeFromString<Settings>(SettingsJsonMigrator.migrate(settingsJson)).portableCliSettings(),
+                    restoredDatabase = restoredDatabase,
                 )
             }.also { restored ->
                 if (restored) me.rerere.rikkihub.data.freehand.FreehandTranscriptStore.clear(context.noBackupFilesDir)
             }
         }
     }
+}
+
+internal fun ConversationCliSession.detachedForImport(): ConversationCliSession =
+    if (agentId == CliAgent.AGY) detachedForWorkspaceChange().copy(permissionModeExplicit = false) else this
+
+internal fun ConversationCliSession.detachedForWorkspaceChange(): ConversationCliSession {
+    // The first settings reconciliation after restore must not widen an imported history boundary.
+    val boundary = when (agyBindingStatus) {
+        "NOT_INCLUDED", "PARTIAL", "UNKNOWN", "NEEDS_CHOICE" -> agyBindingStatus
+        "WAITING_SOURCE" -> "NEEDS_CHOICE"
+        else -> null
+    }
+    // A lost receipt is not evidence that a saved-only message can be sent again.
+    val omitted = buildSet {
+        addAll(agyOmitted)
+        for (encoded in pendingTurns()) {
+            val turn = runCatching { JsonInstant.decodeFromString<AgyPendingTurn>(encoded) }.getOrNull() ?: continue
+            turn.awaiting.mapTo(this) { it.toString() }
+        }
+    }
+    return reset().copy(
+        agyBindingStatus = boundary,
+        agyFirstNode = agyFirstNode.takeIf { boundary != null },
+        agyQuestionByAnswer = agyQuestionByAnswer,
+        agyCarried = agyCarried,
+        agyCarriedByQuestion = agyCarriedByQuestion,
+        agyPartlyCarried = agyPartlyCarried,
+        agyOmitted = omitted,
+    )
 }
 
 internal fun Settings.portableCliSettings(): Settings = copy(

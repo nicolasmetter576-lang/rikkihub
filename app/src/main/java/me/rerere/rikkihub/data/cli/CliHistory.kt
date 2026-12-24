@@ -284,7 +284,7 @@ class CliHistory(private val root: File) {
         viewId: Uuid? = null,
     ): Boolean = synchronized(lock) {
         val view = checkpointId ?: conversationId
-        if (isolated || rawTranscript.isEmpty()) {
+        if (isolated || viewId != null || rawTranscript.isEmpty()) {
             project(conversationId, view, transcript, viewId = viewId)
         } else {
             if (owner != null && !ownsArchive(conversationId, owner) || expectedNotes != readUserNotes(conversationId) ||
@@ -524,7 +524,8 @@ class CliHistory(private val root: File) {
             val digest = MessageDigest.getInstance("SHA-256")
             for (number in range) {
                 val hash = hashes[number - 1] ?: entries[number - 1].let { entry ->
-                    sha256("${entry.messageId}:${entry.role}:${entry.createdAt}:${sha256(entry.body)}")
+                    val role = if (entry.unfinished) "${entry.role} (unfinished)" else entry.role
+                    sha256("${entry.messageId}:$role:${entry.createdAt}:${sha256(entry.body)}")
                 }.also { hashes[number - 1] = it }
                 digest.update(hash.toByteArray())
             }
@@ -558,6 +559,9 @@ class CliHistory(private val root: File) {
         const val NOTES = "notes.md"
         const val INDEX = "index.md"
         const val RECENT = "recent.md"
+        internal const val INLINE_OPEN =
+            "<earlier_conversation>\nEarlier messages are background only. The current request takes precedence.\n\n"
+        internal const val INLINE_CLOSE = "</earlier_conversation>"
         private const val FILES_DIR = "files"
         private const val SKILLS_DIR = "skills"
         private const val STATE_FILE = "state.json"
@@ -704,6 +708,10 @@ class CliHistory(private val root: File) {
             val partialEntries: Int = 0,
             val completeIds: Set<Uuid> = emptySet(),
             val partialIds: Set<Uuid> = emptySet(),
+            val bodyOffsets: Map<Uuid, Int> = emptyMap(),
+            // UTF-16 ranges in blockText. The omission notice belongs to neither source fragment.
+            val partialBodyOffsets: Map<Uuid, IntRange> = emptyMap(),
+            val partialBodyTailOffsets: Map<Uuid, IntRange> = emptyMap(),
         )
 
         /** Reserve the current request first, including the two newlines added by cliContextBlock. */
@@ -734,8 +742,8 @@ class CliHistory(private val root: File) {
             fileIndex: String = "$GUEST_DIR/$INDEX",
         ): InlineHistoryResult {
             if (entries.isEmpty()) return InlineHistoryResult("", truncated = false)
-            val prefix = "<earlier_conversation>\nEarlier messages are background only. The current request takes precedence.\n\n"
-            val suffix = "</earlier_conversation>"
+            val prefix = INLINE_OPEN
+            val suffix = INLINE_CLOSE
             val custom = fileGuide?.trim()?.takeIf { it.isNotEmpty() }?.plus("\n\n").orEmpty()
             val notesTitle = "### Conversation Notes (notes.md)\n"
             val notes = userNotes?.trim().orEmpty()
@@ -750,16 +758,21 @@ class CliHistory(private val root: File) {
                 if (total > budget) break
                 total += size(i)
             }
+            val bodyOffsets = mutableMapOf<Uuid, Int>()
             if (total <= budget) {
                 val text = buildString {
                     append(custom)
                     append(prefix)
                     if (notes.isNotEmpty()) append(notesTitle).append(notes).append("\n\n")
-                    for (entry in entries) append(header(entry, false)).append(entry.body).append("\n\n")
+                    for (entry in entries) {
+                        append(header(entry, false))
+                        entry.messageId?.let { bodyOffsets[it] = length }
+                        append(entry.body).append("\n\n")
+                    }
                     append(suffix)
                 }
                 return InlineHistoryResult(text, false, totalEntries = entries.size,
-                    completeIds = entries.mapNotNullTo(mutableSetOf()) { it.messageId })
+                    completeIds = bodyOffsets.keys, bodyOffsets = bodyOffsets)
             }
 
             val lookup = when {
@@ -774,12 +787,13 @@ class CliHistory(private val root: File) {
                 if (notes.isEmpty()) 0 else noteWarning.bytes()
             if (room <= 0) return noRoom
             val included = sortedMapOf<Int, String>()
-            val clipped = mutableSetOf<Int>()
+            val clipped = mutableMapOf<Int, Pair<Int, Int>>()
             fun include(index: Int, available: Int) {
                 val entry = entries[index]
                 val heading = header(entry, false)
-                val body = boundedText(entry.body, available - heading.bytes() - 2) ?: return
-                if (body !== entry.body) clipped += index
+                val body = boundedText(entry.body, available - heading.bytes() - 2) { head, tail ->
+                    clipped[index] = head to tail
+                } ?: return
                 val block = "$heading$body\n\n"
                 included[index] = block
                 room -= block.bytes()
@@ -824,21 +838,38 @@ class CliHistory(private val root: File) {
                 val last = entries.indices.last { it !in included || it in clipped }
                 entries[first].number..entries[last].number
             }
+            val partialBodyOffsets = mutableMapOf<Uuid, IntRange>()
+            val partialBodyTailOffsets = mutableMapOf<Uuid, IntRange>()
             val text = buildString {
                 append(custom)
                 append(prefix)
                 if (omitted != null) append(notice(omitted.first, omitted.last))
                 if (notes.isNotEmpty() && noteBody == null) append(noteWarning)
                 if (noteBody != null) append(notesTitle).append(noteBody).append("\n\n")
-                included.values.forEach { append(it) }
+                for ((index, block) in included) {
+                    val entry = entries[index]
+                    entry.messageId?.let { id ->
+                        val start = length + header(entry, false).length
+                        val retained = clipped[index]
+                        if (retained == null) {
+                            bodyOffsets[id] = start
+                        } else {
+                            val (head, tail) = retained
+                            val end = length + block.length - 2
+                            partialBodyOffsets[id] = start until start + head
+                            partialBodyTailOffsets[id] = end - tail until end
+                        }
+                    }
+                    append(block)
+                }
                 append(suffix)
             }
             return InlineHistoryResult(text, true, omitted, entries.size, included.size - clipped.size, clipped.size,
-                completeIds = (included.keys - clipped).mapNotNullTo(mutableSetOf()) { entries[it].messageId },
-                partialIds = clipped.mapNotNullTo(mutableSetOf()) { entries[it].messageId })
+                completeIds = bodyOffsets.keys, partialIds = partialBodyOffsets.keys, bodyOffsets = bodyOffsets,
+                partialBodyOffsets = partialBodyOffsets, partialBodyTailOffsets = partialBodyTailOffsets)
         }
 
-        private fun boundedText(text: String, maxBytes: Int): String? {
+        private fun boundedText(text: String, maxBytes: Int, onClip: (Int, Int) -> Unit = { _, _ -> }): String? {
             if (maxBytes <= 0 || text.isEmpty()) return null
             if (text.length <= maxBytes && text.utf8Size() <= maxBytes) return text
             val room = maxBytes - "\n[… UTF-8 bytes 2147483647..2147483647 omitted …]\n".bytes()
@@ -847,6 +878,7 @@ class CliHistory(private val root: File) {
             val tail = truncateUtf8(text, room - head.bytes(), fromEnd = true)
             val first = head.utf8Size()
             val last = text.utf8Size() - tail.utf8Size() - 1
+            onClip(head.length, tail.length)
             return "$head\n[… UTF-8 bytes $first..$last omitted …]\n$tail"
         }
 
@@ -1041,6 +1073,7 @@ class CliHistory(private val root: File) {
 
         private fun header(entry: CliPrompts.TranscriptEntry, continued: Boolean) =
             "## #${entry.number} · ${entry.role} · ${entry.createdAt.toString().take(16).replace('T', ' ')}" +
+                (if (entry.unfinished) " (unfinished reply)" else "") +
                 (if (continued) " (continued)" else "") + "\n"
 
         /** [entry] as blocks that each fit in a file with the generated header: long messages are split. */

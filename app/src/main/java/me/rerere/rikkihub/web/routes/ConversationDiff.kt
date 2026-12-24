@@ -8,6 +8,9 @@ import me.rerere.rikkihub.data.model.Conversation
  */
 internal fun Conversation.sameMetadataAs(other: Conversation): Boolean {
     return id == other.id &&
+            generation == other.generation &&
+            replyEpoch == other.replyEpoch &&
+            replyAnchorIds == other.replyAnchorIds &&
             assistantId == other.assistantId &&
             title == other.title &&
             chatSuggestions == other.chatSuggestions &&
@@ -31,8 +34,7 @@ internal fun Conversation.sameMetadataAs(other: Conversation): Boolean {
  * they touch, so unchanged nodes keep their identity and can be skipped without
  * re-serializing them.
  *
- * Returns null when nodes were removed (the new list is shorter), which index-based
- * incremental updates cannot express and callers must fall back to a snapshot.
+ * A removed or replaced node or a changed selection also invalidates the following prefixes.
  */
 internal fun Conversation.changedNodeIndices(current: Conversation): List<Int>? {
     if (messageNodes === current.messageNodes) return emptyList()
@@ -41,7 +43,11 @@ internal fun Conversation.changedNodeIndices(current: Conversation): List<Int>? 
     var changed: MutableList<Int>? = null
     for (index in current.messageNodes.indices) {
         val previousNode = messageNodes.getOrNull(index)
-        if (previousNode === current.messageNodes[index]) continue
+        val node = current.messageNodes[index]
+        if (previousNode === node) continue
+        if (previousNode != null && (previousNode.id != node.id || previousNode.selectIndex != node.selectIndex ||
+                previousNode.currentMessage.id != node.currentMessage.id)
+        ) return null
         if (changed == null) changed = mutableListOf()
         changed.add(index)
     }

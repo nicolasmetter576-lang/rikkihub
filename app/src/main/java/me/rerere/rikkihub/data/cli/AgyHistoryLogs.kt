@@ -19,7 +19,7 @@ internal class AgyHistoryLogs(private val folder: File) {
 
     fun rows(limit: Int? = null, preview: Boolean = false): Map<Int, JsonObject> {
         val log = if (preview) compact else full
-        if (!log.exists()) return emptyMap()
+        if (!materialize(log)) return emptyMap()
         return buildMap {
             log.source().buffer().use { source ->
                 var position = 0
@@ -27,7 +27,7 @@ internal class AgyHistoryLogs(private val folder: File) {
                     val line = source.readUtf8Line() ?: break
                     val current = position++
                     val step = parse(line) ?: continue
-                    val index = (step["step_index"] as? JsonPrimitive)?.intOrNull ?: current
+                    val index = ((step["step_index"] ?: step["stepIndex"]) as? JsonPrimitive)?.intOrNull ?: current
                     if (limit != null && index >= limit) continue
                     put(index, step)
                 }
@@ -41,16 +41,20 @@ internal class AgyHistoryLogs(private val folder: File) {
         null
     }
 
+    private fun materialize(log: File): Boolean {
+        if (log.isFile) return true
+        val chunks = File(folder, "chunks/${log.nameWithoutExtension}").listFiles().orEmpty()
+            .filter { it.isFile && CHUNK_FILE.matches(it.name) }.sortedBy { it.name }
+        if (chunks.isEmpty()) return false
+        FileOutputStream(log).use { out ->
+            for (chunk in chunks) chunk.inputStream().use { it.copyTo(out) }
+        }
+        return true
+    }
+
     fun amend(records: Map<Int, JsonObject>) {
         for (log in listOf(full, compact)) {
-            if (!log.isFile) {
-                val chunks = File(folder, "chunks/${log.nameWithoutExtension}").listFiles().orEmpty()
-                    .filter { it.isFile && CHUNK_FILE.matches(it.name) }.sortedBy { it.name }
-                if (chunks.isEmpty()) continue
-                FileOutputStream(log).use { out ->
-                    for (chunk in chunks) chunk.inputStream().use { it.copyTo(out) }
-                }
-            }
+            if (!materialize(log)) continue
             val next = File.createTempFile("edited", ".jsonl", folder)
             FileOutputStream(next).use { out ->
                 log.source().buffer().use { source ->
@@ -59,14 +63,14 @@ internal class AgyHistoryLogs(private val folder: File) {
                         val newline = source.indexOf('\n'.code.toByte())
                         val bytes = source.readByteArray(if (newline < 0) source.buffer.size else newline + 1)
                         val original = parse(bytes.decodeToString())
-                        val index = (original?.get("step_index") as? JsonPrimitive)?.intOrNull ?: position
+                        val index = ((original?.get("step_index") ?: original?.get("stepIndex")) as? JsonPrimitive)?.intOrNull ?: position
                         position++
                         val change = records[index]
                         if (change == null || original == null) {
                             out.write(bytes)
                             continue
                         }
-                        var row = original + change.filterKeys { it in setOf("content", "status", "error", "error_code") }
+                        var row = original + change.filterKeys { it in setOf("content", "status", "error", "error_code", "tool_calls", "media") }
                         for (key in listOf("thinking", "error", "error_code")) if (key !in change) row = row - key
                         val result = if (log == compact) preview(change, JsonObject(row)) else JsonObject(row)
                         out.write(result.toString().encodeToByteArray())
@@ -120,6 +124,56 @@ internal class AgyHistoryLogs(private val folder: File) {
         private const val CHUNK = 102_400L
         private val CHUNK_FILE = Regex("""[0-9]{8}\.jsonl""")
         private const val PREVIEW_SIDE = 2048
+
+        private fun mediaMetadata(content: String): IntRange? {
+            val start = content.lastIndexOf("<ADDITIONAL_METADATA>")
+            val requestEnd = content.lastIndexOf("</USER_REQUEST>")
+            if (start != 0 && (requestEnd < 0 || start <= requestEnd)) return null
+            val end = content.indexOf("</ADDITIONAL_METADATA>", start)
+            return if (end < 0) null else start until end
+        }
+
+        fun mediaRecord(row: JsonObject): JsonObject {
+            val content = row.str("content").orEmpty()
+            val metadata = mediaMetadata(content)?.let(content::substring).orEmpty()
+            return JsonObject(mapOf("media" to JsonArray(row.arr("media")), "content" to JsonPrimitive(metadata)))
+        }
+
+        fun withMedia(row: JsonObject, record: JsonObject): JsonObject {
+            if (row.isEmpty()) return row
+            val content = row.str("content").orEmpty()
+            val range = mediaMetadata(content)
+            val updated = if (range == null) content else content.replaceRange(range, requireNotNull(record.str("content")))
+            return JsonObject(row + ("content" to JsonPrimitive(updated)) + ("media" to record.getValue("media")))
+        }
+
+        fun media(row: JsonObject, paths: List<String>, selected: Map<Int, String>): JsonObject {
+            if (row.isEmpty() || paths.size == selected.size && paths.indices.all { paths[it] == selected[it] }) return row
+            val media = row.arr("media")
+            val result = row.toMutableMap()
+            if (media.isNotEmpty()) {
+                require(media.size == paths.size)
+                result["media"] = JsonArray(selected.map { (index, path) ->
+                    val item = media[index] as JsonObject
+                    JsonObject(item + ("uri" to JsonPrimitive(path)))
+                })
+            }
+            val content = row.str("content").orEmpty()
+            val start = content.lastIndexOf("<ADDITIONAL_METADATA>")
+            val requestEnd = content.lastIndexOf("</USER_REQUEST>")
+            if (start == 0 || requestEnd >= 0 && start > requestEnd) {
+                val end = content.indexOf("</ADDITIONAL_METADATA>", start).takeIf { it >= 0 } ?: content.length
+                var index = 0
+                val metadata = content.substring(start, end).lineSequence().mapNotNull { line ->
+                    if (index < paths.size && line == "- ${paths[index]}") {
+                        selected[index++]?.let { "- $it" }
+                    } else line.replace("uploaded ${paths.size} image(s)", "uploaded ${selected.size} image(s)")
+                }.joinToString("\n")
+                require(index == paths.size || paths.none { it in metadata })
+                result["content"] = JsonPrimitive(content.replaceRange(start, end, metadata))
+            }
+            return JsonObject(result)
+        }
 
         // Update just the text shared by the two logs. AGY may encode tool arguments and
         // future event types differently in the compact transcript.

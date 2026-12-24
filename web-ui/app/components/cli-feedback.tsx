@@ -8,8 +8,10 @@ import { saveModelSlot } from "./input/cli-catalog";
 import { recoveryActions, recoveryBody, type CliFailure, type RecoveryAction, type RefineProgress } from "~/lib/cli-recovery";
 import { useSettingsStore } from "~/stores";
 import { cliPath, choiceDetails, type CliStatus } from "~/lib/cli-models";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 import type { ModelChoice } from "@overlay/types/settings";
+import type { WorkspaceTarget } from "~/types";
+import { v4 as uuidv4 } from "uuid";
 
 export function CliQueue({ id }: { id: string }) {
   const { t } = useTranslation("cli");
@@ -95,9 +97,12 @@ export function RefineAnchor({ messageId, version }: { messageId: string; versio
   return null;
 }
 
-export function CliRecovery({ id, messageId, error, assistantId, choice, pure, onPure, onDismiss, busy }: {
+export function CliRecovery({ id, messageId, error, assistantId, choice, pure, onPure, onDismiss, busy, expectedWorkspace, expectedRunId, expectedReply }: {
   id: string; messageId: string; error: CliFailure; assistantId: string; choice: ModelChoice;
   pure: boolean; onPure: () => void; onDismiss: () => void; busy: boolean;
+  expectedWorkspace?: WorkspaceTarget;
+  expectedRunId?: string;
+  expectedReply?: { expectedReplyEpoch?: number; expectedPathStamp?: string; expectedFollowing: string[] };
 }) {
   const { t } = useTranslation("cli");
   const settings = useSettingsStore(state => state.settings);
@@ -117,9 +122,28 @@ export function CliRecovery({ id, messageId, error, assistantId, choice, pure, o
         }
       }
       try {
-        await api.post(`conversations/${id}/cli/regenerate`,
-          recoveryBody(messageId, action === "switch" ? "retry" : action, action !== "switch" && pure, selected),
-          { retry: 0 });
+        const body = {
+          ...recoveryBody(messageId, action === "switch" ? "retry" : action, action !== "switch" && pure, selected),
+          errorId: error.id,
+          expectedWorkspace,
+          expectedRunId,
+          ...expectedReply,
+        };
+        try {
+          await api.post(`conversations/${id}/cli/regenerate`, { ...body, operationId: uuidv4() }, { retry: 0 });
+        } catch (failure) {
+          if (failure instanceof ApiError && failure.errorCode === "ATTACHED_SEND_CHANGED") {
+            const prompt = t("page:conversations.cli.attached_send_target_changed");
+            if (!window.confirm(prompt)) return;
+            await api.post(
+              `conversations/${id}/cli/regenerate`,
+              { ...body, confirmChanged: true, operationId: uuidv4() },
+              { retry: 0 },
+            );
+          } else {
+            throw failure;
+          }
+        }
       } catch (error) {
         if (!savedModel) throw error;
         throw new Error(t("switchRetryFailed", { model: savedModel }), { cause: error });

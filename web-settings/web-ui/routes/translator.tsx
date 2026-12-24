@@ -26,10 +26,10 @@ import { panelSession, usePanelDraft } from "~/hooks/use-panel-draft";
 import { isCliModel } from "~/lib/cli-models";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
-import { ApiError } from "~/services/api";
+import api, { ApiError } from "~/services/api";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
-import { Checkpoints, LongProgressView } from "@overlay/components/workspace/long-progress";
+import { Checkpoints, InputDeliveryNotice, LongProgressView } from "@overlay/components/workspace/long-progress";
 import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import {
   readTranslatorDraft, saveTranslatorDraft, useTranslatorLogin, type TranslationDraft, type TranslationResult,
@@ -170,7 +170,7 @@ function TranslatorSession({ login }: { login: string }) {
   const [error, setError] = React.useState<{ message: string; model?: boolean }>();
   const [renderMarkdown, setRenderMarkdown] = React.useState(false);
   const [copied, setCopied] = React.useState<TranslationResult>();
-  const active = React.useRef<AbortController | null>(null);
+  const active = React.useRef<{ controller: AbortController; taskId?: string } | null>(null);
   const input = React.useRef<HTMLTextAreaElement>(null);
   const latest = React.useRef(draft);
   const restorePending = React.useRef(draft === EMPTY_DRAFT);
@@ -250,7 +250,7 @@ function TranslatorSession({ login }: { login: string }) {
     // Save on departure, not on every keystroke or streaming update.
     function leave() {
       if (active.current) {
-        active.current.abort();
+        active.current.controller.abort();
         active.current = null;
         setStreaming(false);
         setConnecting(false);
@@ -275,13 +275,14 @@ function TranslatorSession({ login }: { login: string }) {
   function runTranslation(resume?: string) {
     if (!canSubmit || active.current) return;
     const controller = new AbortController();
-    active.current = controller;
     const submitted = { sourceText, targetLanguage, modelId: selectedModelId, cliEffort };
     const request = {
       ...buildTranslatorRequest(sourceText, targetLanguage, selectedModelId, defaultModelId,
         cli && modelChoice.modelId ? cliEffort : undefined),
       ...(cli && newTask("translate", resume)),
     };
+    const run = { controller, taskId: request.taskId };
+    active.current = run;
     setStreaming(true);
     setConnecting(false);
     setError(undefined);
@@ -297,15 +298,18 @@ function TranslatorSession({ login }: { login: string }) {
       setError(resolveTranslatorPageError(err, t));
     }
 
+    let lastDelivery = resume ? progress?.inputDelivery ?? null : null;
+
     // The result is always the last visible snapshot. Only a done event makes it complete.
     void streamTranslate(request, {
       onEvent: event => {
-        if (active.current !== controller) return;
+        if (active.current !== run) return;
         if (event.type === "text") {
-          if (event.text) update({ result: { ...submitted, text: event.text, partial: true } });
+          if (event.text) update({ result: { ...submitted, text: event.text, partial: true, inputDelivery: lastDelivery } });
         } else if (event.type === "done") {
+          const inputDelivery = event.inputDelivery ?? lastDelivery;
           update({
-            result: { ...submitted, text: event.text, partial: false },
+            result: { ...submitted, text: event.text, partial: false, inputDelivery },
             progress: undefined,
             taskId: undefined,
           });
@@ -317,10 +321,10 @@ function TranslatorSession({ login }: { login: string }) {
         }
       },
       onError: err => {
-        if (active.current === controller) fail(err);
+        if (active.current === run) fail(err);
       },
       onClose: () => {
-        if (active.current !== controller) return;
+        if (active.current !== run) return;
         active.current = null;
         setStreaming(false);
         setConnecting(false);
@@ -328,17 +332,29 @@ function TranslatorSession({ login }: { login: string }) {
     }, {
       signal: controller.signal,
       onProgress: next => {
-        if (active.current === controller) update({ progress: next });
+        if (active.current === run) {
+          if (next.inputDelivery) lastDelivery = next.inputDelivery;
+          update({ progress: next });
+        }
       },
       onConnecting: retrying => {
-        if (active.current === controller) setConnecting(retrying);
+        if (active.current === run) setConnecting(retrying);
       },
     });
   }
 
   function stopTranslation() {
-    active.current?.abort();
+    const run = active.current;
     active.current = null;
+    run?.controller.abort();
+    if (run?.taskId) {
+      void api.delete(`translator/translate/${encodeURIComponent(run.taskId)}`, { keepalive: true })
+        .catch(() => {
+          if (active.current || latest.current.taskId !== run.taskId || latest.current.interrupted !== "cancelled") return;
+          update({ interrupted: undefined });
+          setError({ message: t("error.interrupted") });
+        });
+    }
     setStreaming(false);
     setConnecting(false);
   }
@@ -534,8 +550,9 @@ function TranslatorSession({ login }: { login: string }) {
               </details>
             )}
             {connecting && <p role="status" className="text-xs text-muted-foreground">{t("cli:reconnecting")}</p>}
-            <LongProgressView progress={progress} inline={!!result?.partial && !result.previous}
+            <LongProgressView progress={progress} inline={!!result?.partial && !result.previous} active={streaming}
               retry={cli && canSubmit && draft.taskId ? () => runTranslation(draft.taskId) : undefined} />
+            {!progress && result?.inputDelivery && <InputDeliveryNotice delivery={result.inputDelivery} />}
             {draft.interrupted && (
               <p role="status" className="text-sm text-muted-foreground">
                 {t(draft.interrupted === "left" ? "result.left" : "result.cancelled")}

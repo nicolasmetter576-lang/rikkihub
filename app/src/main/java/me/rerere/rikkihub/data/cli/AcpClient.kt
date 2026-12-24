@@ -25,6 +25,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import me.rerere.rikkihub.data.cli.ReopenResult.Step
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -85,6 +86,34 @@ internal fun classifyAcpError(error: Throwable): AcpErrorKind = when (error) {
     else -> AcpErrorKind.TRANSIENT
 }
 
+private val REOPEN_BUSY = Regex("""(?i)\b(busy|locked|in use|already (?:open|active|running)|sqlite_busy|sqlite_locked)\b""")
+private val REOPEN_CONNECTION = Regex(
+    """(?i)\b(connection (?:lost|closed|refused|reset)|broken pipe|timed out|deadline exceeded|unexpected eof)\b"""
+)
+private val REOPEN_MISSING = Regex(
+    """(?i)\b(?:no such|unknown) (?:session|trajectory|conversation)\b|\b(?:session|trajectory|conversation)(?: id)?(?: <id>)? (?:not found|does not exist)\b"""
+)
+private val REOPEN_CORRUPT = Regex(
+    """(?i)\b(?:database disk image is malformed|file is not a database|sqlite_corrupt|(?:session|trajectory|conversation)(?: <id>)? (?:is )?corrupt(?:ed)?)\b"""
+)
+
+/** Model, tool and directory lookup failures also say "not found". Keep them out of loss evidence. */
+internal fun AcpException.reopenStep(sessionId: String): Step {
+    if (classifyAcpError(this) == AcpErrorKind.AUTH_REQUIRED) return Step.AUTH_REQUIRED
+    if (code == AcpException.METHOD_NOT_FOUND) return Step.UNSUPPORTED
+    val detail = listOfNotNull(message, (data as? JsonObject)?.str("message"), (data as? JsonPrimitive)?.contentOrNull)
+        .joinToString("\n").replace(sessionId, "<id>")
+    return when {
+        REOPEN_BUSY.containsMatchIn(detail) -> Step.BUSY
+        REOPEN_CONNECTION.containsMatchIn(detail) -> Step.CONNECTION
+        code == AcpException.INVALID_PARAMS -> Step.REJECTED
+        REOPEN_CORRUPT.containsMatchIn(detail) -> Step.CORRUPT
+        REOPEN_MISSING.containsMatchIn(detail) -> Step.MISSING
+        detail.contains("failed to read session <id>", ignoreCase = true) -> Step.UNREADABLE
+        else -> Step.FAILED
+    }
+}
+
 /**
  * JSON-RPC 2.0 over newline-delimited stdio, the ACP transport.
  *
@@ -102,6 +131,7 @@ class AcpClient(
     private val scope: CoroutineScope,
     private val onRequest: suspend (method: String, params: JsonObject) -> JsonElement,
     private val onNotification: (method: String, params: JsonObject) -> Unit,
+    private val permissionGuard: ((String) -> (() -> Boolean))? = null,
 ) {
     private val frameReader = AcpFrameReader(input)
     private val output = output.buffered()
@@ -134,9 +164,10 @@ class AcpClient(
         method: String,
         params: JsonElement? = JsonObject(emptyMap()),
         timeoutMs: Long? = null,
+        onWriting: (() -> Unit)? = null,
         beforeResume: ((JsonElement) -> Unit)? = null,
     ): JsonElement {
-        val response = call(method, params, beforeResume = beforeResume)
+        val response = call(method, params, onWriting = onWriting, beforeResume = beforeResume)
         return try {
             if (timeoutMs != null) {
                 withTimeoutOrNull(timeoutMs) { response.await() }
@@ -155,6 +186,10 @@ class AcpClient(
         params: JsonElement? = JsonObject(emptyMap()),
         beforeOutput: (suspend () -> Unit)? = null,
         timeoutMs: Long? = null,
+        onFinalSyncCheck: (() -> Unit)? = null,
+        onWriting: (() -> Unit)? = null,
+        onRevertUnwritten: (suspend () -> Unit)? = null,
+        onSettled: (() -> Unit)? = null,
         beforeResume: ((JsonElement) -> Unit)? = null,
     ): Deferred<JsonElement> {
         failure.get()?.let { throw it }
@@ -162,19 +197,28 @@ class AcpClient(
         val entry = Pending(beforeResume)
         val response = entry.response
         pending[id] = entry
-        response.invokeOnCompletion { pending.remove(id) }
+        response.invokeOnCompletion {
+            pending.remove(id)
+            onSettled?.invoke()
+        }
         // Closing between the check above and registration: fail it here, the reader has already swept.
         failure.get()?.let {
             response.completeExceptionally(it)
             return response
         }
         try {
-            write(buildJsonObject {
-                put("jsonrpc", "2.0")
-                put("id", id)
-                put("method", method)
-                if (params != null) put("params", params)
-            }, beforeOutput)
+            write(
+                buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("method", method)
+                    if (params != null) put("params", params)
+                },
+                beforeOutput = beforeOutput,
+                onFinalSyncCheck = onFinalSyncCheck,
+                onWriting = onWriting,
+                onRevertUnwritten = onRevertUnwritten,
+            )
         } catch (error: Throwable) {
             response.completeExceptionally(error)
             throw error
@@ -207,29 +251,73 @@ class AcpClient(
         readers.forEach { it.join() }
     }
 
-    private suspend fun write(frame: JsonObject, beforeOutput: (suspend () -> Unit)? = null) {
-        val bytes = (JsonInstant.encodeToString(JsonObject.serializer(), frame) + "\n").toByteArray()
+    private suspend fun write(
+        frame: JsonObject,
+        beforeOutput: (suspend () -> Unit)? = null,
+        onFinalSyncCheck: (() -> Unit)? = null,
+        onWriting: (() -> Unit)? = null,
+        onRevertUnwritten: (suspend () -> Unit)? = null,
+        permissionCurrent: (() -> Boolean)? = null,
+    ) {
+        fun encode(value: JsonObject) = (JsonInstant.encodeToString(JsonObject.serializer(), value) + "\n").toByteArray()
+        val bytes = encode(frame)
         writeMutex.withLock {
             try {
                 withContext(Dispatchers.IO) {
                     val params = if (frame.str("method") == "session/prompt") frame.obj("params") else null
-                    val prompt = if (params != null) currentCoroutineContext()[FreehandPrompt] else null
-                    val revision = if (params != null) currentCoroutineContext()[AgyRevisionSend] else null
-                    fun send() {
-                        output.write(bytes)
-                        output.flush()
+                    val provider = if (params != null) currentCoroutineContext()[AgyProviderAttempt] else null
+                    val native = params != null && provider == null
+                    val prompt = if (native) currentCoroutineContext()[FreehandPrompt] else null
+                    val revision = if (native) currentCoroutineContext()[AgyRevisionSend] else null
+                    suspend fun prepare() {
+                        failure.get()?.let { throw it }
+                        revision?.beforeWrite(checkNotNull(params), markAttempt = false)
+                        beforeOutput?.invoke()
                     }
-                    if (prompt == null) {
-                        revision?.beforeWrite(checkNotNull(params), markAttempt = false)
-                        beforeOutput?.invoke()
+                    fun send() {
+                        failure.get()?.let { throw it }
+                        onFinalSyncCheck?.invoke()
+                        onWriting?.invoke()
                         revision?.writing()
-                        send()
-                    } else prompt.write(params?.str("sessionId"), beforeOutput = {
-                        revision?.beforeWrite(checkNotNull(params), markAttempt = false)
-                        beforeOutput?.invoke()
-                    }) {
-                        revision?.writing()
-                        send()
+                        provider?.writing()
+                        try {
+                            // A user can stop this turn while its permission reply waits for stdin.
+                            val outgoing = if (permissionCurrent != null && !permissionCurrent()) {
+                                encode(buildJsonObject {
+                                    put("jsonrpc", "2.0")
+                                    put("id", frame.getValue("id"))
+                                    put("result", AcpPermissionOutcome.Cancelled.response())
+                                })
+                            } else bytes
+                            output.write(outgoing)
+                            output.flush()
+                        } catch (error: IOException) {
+                            // A failed flush may leave part of this frame in the buffer. Never
+                            // flush it a second time with a later request or permission reply.
+                            val closed = AcpClosedException("Agent stdin closed", error)
+                            failure.compareAndSet(null, closed)
+                            pending.values.forEach { it.response.completeExceptionally(closed) }
+                            throw closed
+                        }
+                    }
+                    try {
+                        if (prompt == null) {
+                            prepare()
+                            send()
+                        } else prompt.write(params?.str("sessionId"), beforeOutput = ::prepare, send = ::send)
+                    } catch (error: Throwable) {
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            try {
+                                onRevertUnwritten?.invoke()
+                            } catch (_: Throwable) {
+                                // Rollback failed: treat as possibly written so no retry loop can reissue.
+                                revision?.writing()
+                                provider?.writing()
+                                revision?.dispatch?.markRollbackFailed()
+                                provider?.dispatch?.markRollbackFailed()
+                            }
+                        }
+                        throw error
                     }
                 }
             } catch (error: IOException) {
@@ -292,8 +380,11 @@ class AcpClient(
     }
 
     private suspend fun answer(id: JsonElement, method: String, params: JsonObject) {
+        val current = if (method == "session/request_permission") {
+            params.str("sessionId")?.let { permissionGuard?.invoke(it) }
+        } else null
         val reply = try {
-            val result = onRequest(method, params)
+            val result = if (current != null && !current()) AcpPermissionOutcome.Cancelled.response() else onRequest(method, params)
             buildJsonObject {
                 put("jsonrpc", "2.0")
                 put("id", id)
@@ -312,7 +403,7 @@ class AcpClient(
                 })
             }
         }
-        runCatching { write(reply) }
+        runCatching { write(reply, permissionCurrent = current) }
     }
 
     private fun readStderr() {

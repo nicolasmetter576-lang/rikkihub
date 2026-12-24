@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -19,7 +20,9 @@ import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolDefaultApprovals
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
+import me.rerere.rikkihub.data.cli.AGY_SUBAGENT_TOOLS
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceOperationKind
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
@@ -30,6 +33,7 @@ import me.rerere.rikkihub.data.workspace.WorkspaceLegacySessionInvalidation
 import me.rerere.rikkihub.data.workspace.WorkspaceDeviceDirectoryService
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.data.datastore.SettingsLedger.WorkspaceOrigin
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
@@ -72,6 +76,7 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import kotlin.uuid.Uuid
 
 class WorkspaceRepository(
@@ -1426,6 +1431,7 @@ class WorkspaceRepository(
         maxWindowChars: Int,
         filesScope: String?,
         digest: java.security.MessageDigest? = null,
+        observe: ((CharArray, Int) -> Unit)? = null,
     ): WorkspaceTextWindow = readRootfsBounded(id, path, maxBytes, filesScope) { input ->
         val source = if (digest == null) input else java.security.DigestInputStream(input, digest)
         val reader = source.bufferedReader(Charsets.UTF_8)
@@ -1438,6 +1444,7 @@ class WorkspaceRepository(
         while (true) {
             val count = reader.read(buffer)
             if (count < 0) break
+            observe?.invoke(buffer, count)
             if (window.length < windowLimit) {
                 val first = (startOffset - totalChars).coerceIn(0, count)
                 window.append(buffer, first, minOf(count - first, windowLimit - window.length))
@@ -1536,6 +1543,23 @@ class WorkspaceRepository(
     suspend fun statRootfs(id: String, path: String, filesScope: String? = null): WorkspacePathInfo = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
         manager.rootfsStat(workspace.root, path, agentMounts(workspace, filesScope))
+    }
+
+    /** Unlike preview links, an approval can refer to a directory or a file that has yet to be created. */
+    internal suspend fun approvalFile(workspace: WorkspaceEntity, path: String, scope: String?): File? =
+        manager.resolveRootfsFile(workspace.root, path, agentMounts(workspace, scope))
+
+    /** Already inside the workspace tool's admission. Check the grant again before the atomic replace. */
+    internal suspend fun writeApprovedText(
+        workspace: WorkspaceEntity, relative: String, text: String, revision: String, current: () -> Boolean,
+    ): WorkspaceFileEntry = withContext(Dispatchers.IO) {
+        val owner = currentCoroutineContext().job
+        val guard = WorkspaceTextWriteGuard(
+            validate = { if (!owner.isActive || !current()) throw WorkspaceFileRevisionConflictException() },
+            beforeWrite = { _, _, _ -> },
+            written = {},
+        )
+        manager.writeTextWithRevision(workspace.root, relative, text, revision, guard).entry
     }
 
     /**
@@ -1850,16 +1874,15 @@ class WorkspaceRepository(
         check(!hasUnconfirmedFreehandCommand(id)) { "Freehand 命令尚未确认退出，请检查运行环境后再删除。" }
         runtimeGate.closeWorkspace(id)
         sessionInvalidation.closeWorkspace(workspace.id, workspace.root)
-        val deletedRows = dao.deleteById(id)
+        val deletedRows = settingsStore.deleteWorkspaceRow(dao, id)
         if (deletedRows <= 0) return false
-        clearSharedCliWorkspaceIfMatches(id)
         val cleanupErrors = mutableListOf<Throwable>()
+        runCatching { cleanupAssistantReferences(id) }.onFailure { cleanupErrors += it }
         withContext(Dispatchers.IO) {
             runCatching { onDeleted(id) }.onFailure { cleanupErrors += it }
             runCatching { onTopologyDeleted(workspace.root) }.onFailure { cleanupErrors += it }
             runCatching { manager.deleteWorkspace(workspace.root) }.onFailure { cleanupErrors += it }
         }
-        runCatching { cleanupAssistantReferences(id) }.onFailure { cleanupErrors += it }
         runCatching { runtimeManagerProvider?.invoke()?.refreshSharedSnapshot() }
         runCatching { runtimeManagerProvider?.invoke()?.refreshStorageStatsAsync() }
         if (cleanupErrors.isNotEmpty()) {
@@ -1988,34 +2011,118 @@ class WorkspaceRepository(
     internal suspend fun freehandMounts(workspace: WorkspaceEntity, filesScope: String?) =
         agentMounts(workspace, filesScope).copy(exposedTargets = emptySet())
 
+    internal enum class CommandState { AVAILABLE, MISSING_BASH, DISABLED, UNKNOWN }
+
+    internal data class AgyHookCapabilities(
+        val bash: Boolean?,
+        val curl: Boolean?,
+        val files: Boolean,
+        private val missingHttpHelper: Boolean = false,
+    ) {
+        val fileOnly get() = bash == false && curl == false
+        val disabledNativeTools = buildSet {
+            if (bash == false || missingHttpHelper) add("run_command")
+            if (fileOnly || missingHttpHelper) {
+                // Without the hook, the native reader can open a file without asking ACP.
+                add("read_file")
+                addAll(AGY_SUBAGENT_TOOLS)
+                if (!files) {
+                    add("write_file")
+                    add("edit_file")
+                    add("search_web")
+                    add("ask_question")
+                    add("update_steps")
+                }
+            }
+        }
+    }
+
+    // Resolve absolute symlinks in the guest, including BusyBox applets and merged /usr layouts.
+    private fun File.hasGuestProgram(path: String): Boolean {
+        val root = toPath()
+        var guest = File("/$path").toPath().normalize()
+        repeat(40) {
+            var entry = root
+            for (part in guest) {
+                entry = entry.resolve(part)
+                if (Files.isSymbolicLink(entry)) {
+                    val link = Files.readSymbolicLink(entry)
+                    val absolute = File("/").toPath().resolve(root.relativize(entry))
+                    guest = absolute.resolveSibling(link).resolve(absolute.relativize(guest)).normalize()
+                    return@repeat
+                }
+            }
+            if (path.endsWith("/bash") && entry.fileName.toString() in setOf("sh", "dash", "ash", "busybox")) return false
+            return try {
+                val attrs = Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                attrs.isRegularFile && attrs.size() > 0 && Files.isExecutable(entry)
+            } catch (_: NoSuchFileException) {
+                false
+            }
+        }
+        return false
+    }
+
+    internal suspend fun agyHookCapabilities(workspaceId: String): AgyHookCapabilities = withContext(Dispatchers.IO) {
+        val unknown = AgyHookCapabilities(null, null, false)
+        try {
+            val linux = localLinuxDir(workspaceId) ?: return@withContext unknown
+            if (!linux.isDirectory || !linux.canRead() || !linux.hasGuestProgram("bin/sh")) return@withContext unknown
+            val path = listOf("usr/bin", "bin", "usr/local/bin", "usr/local/sbin", "usr/sbin", "sbin", "root/.local/bin")
+            fun installed(name: String): Boolean? = try {
+                path.any { linux.hasGuestProgram("$it/$name") }
+            } catch (_: java.io.IOException) {
+                null
+            }
+            val bash = installed("bash")
+            val curl = installed("curl")
+            val files = curl == false && bash == false &&
+                listOf("head", "mktemp", "mv", "sleep", "timeout", "rm").all { installed(it) == true }
+            val missingHttpHelper = (curl == true || bash == true) && (installed("cat") == false || installed("rm") == false)
+            AgyHookCapabilities(bash, curl, files, missingHttpHelper)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            unknown
+        }
+    }
+
     internal suspend fun freehandCommandAvailable(
         workspace: WorkspaceEntity, cwd: String?, filesScope: String?,
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (!workspace.shellReady) return@withContext false
+    ): Boolean = freehandCommandState(workspace, cwd, filesScope) == CommandState.AVAILABLE
+
+    internal suspend fun freehandCommandState(
+        workspace: WorkspaceEntity, cwd: String?, filesScope: String?,
+    ): CommandState = withContext(Dispatchers.IO) {
+        if (!workspace.isFreehandCommandEnabled() ||
+            !workspace.remoteEnabled && workspace.shellStatus == WorkspaceShellStatus.DISABLED.name
+        ) return@withContext CommandState.DISABLED
+        if (!workspace.shellReady) return@withContext CommandState.UNKNOWN
         try {
             if (workspace.remoteEnabled) {
-                filesScope == null && directSsh != null && remoteSubagentTarget(workspace.id) != null
+                if (filesScope != null || directSsh == null) CommandState.DISABLED
+                else if (remoteSubagentTarget(workspace.id) != null) CommandState.AVAILABLE else CommandState.UNKNOWN
             } else {
-                freehandBash(workspace, WorkspaceFilesScope.normalize(cwd))
-                true
+                if (freehandBashPath(workspace, WorkspaceFilesScope.normalize(cwd)) != null) CommandState.AVAILABLE
+                else CommandState.MISSING_BASH
             }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
-            false
+            CommandState.UNKNOWN
         }
     }
 
-    internal suspend fun freehandBash(workspace: WorkspaceEntity, cwd: String?): String {
+    internal suspend fun freehandBash(workspace: WorkspaceEntity, cwd: String?): String =
+        freehandBashPath(workspace, cwd) ?: error("当前 Linux 没有可用的 Bash，仅有 sh 无法运行 Freehand。")
+
+    private suspend fun freehandBashPath(workspace: WorkspaceEntity, cwd: String?): String? {
         check(workspace.shellReady && rootfsReady(workspace.id)) { "请先为工作区安装并启用 Linux。" }
         val linux = checkNotNull(localLinuxDir(workspace.id)) { "Linux 运行环境不可用。" }
         val files = checkNotNull(localFilesDir(workspace.id)) { "工作区目录不可用。" }
         check(files.isDirectory) { "工作区目录不存在。" }
         if (cwd != null) WorkspaceFilesScope.resolveSource(files, cwd)
-        return listOf("/bin/bash", "/usr/bin/bash").firstOrNull { path ->
-            val executable = File(linux, path.removePrefix("/"))
-            executable.isFile && executable.canExecute()
-        } ?: error("当前 Linux 没有可用的 Bash，仅有 sh 无法运行 Freehand。")
+        return listOf("/bin/bash", "/usr/bin/bash").firstOrNull { linux.hasGuestProgram(it) }
     }
 
     internal suspend fun <T> withFreehandProcess(
@@ -2366,8 +2473,9 @@ class WorkspaceRepository(
         } + aliases.map { "${me.rerere.workspace.WorkspaceDeviceDirectoryGuard.DEVICE_GUEST_ROOT}/$it" }
 
     private suspend fun cleanupAssistantReferences(workspaceId: String) {
-        settingsStore.update { settings ->
+        settingsStore.mutate(workspaceOrigin = WorkspaceOrigin.DELETE) { settings ->
             settings.copy(
+                sharedCliWorkspaceId = settings.sharedCliWorkspaceId.takeUnless { it == workspaceId },
                 assistants = settings.assistants.map { assistant ->
                     if (assistant.workspaceId?.toString() == workspaceId) {
                         assistant.withWorkspace(null)

@@ -99,9 +99,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.components.ui.workspaceErrorResource
 import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
@@ -110,6 +113,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -210,6 +215,10 @@ import me.rerere.rikkihub.ui.components.ai.SearchPickerSheet
 import me.rerere.rikkihub.ui.components.ai.currentSearchMode
 import me.rerere.rikkihub.ui.components.ai.nextSearchModeOnToggle
 import me.rerere.rikkihub.ui.components.ai.supportsBuiltInSearch
+import me.rerere.rikkihub.service.AttachedSendState
+import me.rerere.rikkihub.service.WorkspaceTarget
+import me.rerere.rikkihub.service.workspaceTarget
+import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
 import me.rerere.rikkihub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkihub.ui.hooks.rememberSharedPreferenceString
 import me.rerere.rikkihub.data.ai.polish.PromptPolishException
@@ -235,6 +244,7 @@ import me.rerere.rikkihub.ui.pages.chat.board.boardDoubleTap
 import me.rerere.rikkihub.ui.pages.chat.board.rememberChatBoard
 import me.rerere.rikkihub.ui.context.Navigator
 import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.ui.hooks.LocalInsertionDraft
 import me.rerere.rikkihub.ui.hooks.EditStateContent
 import me.rerere.rikkihub.ui.hooks.useEditState
 import me.rerere.rikkihub.utils.base64Decode
@@ -256,6 +266,19 @@ import me.rerere.ai.ui.displayTextOf
 import androidx.compose.runtime.key
 import androidx.compose.ui.unit.IntSize
 
+private data class PendingRegeneration(
+    val message: UIMessage,
+    val excluded: Boolean,
+    val source: Conversation,
+)
+
+private data class PendingMessageEdit(
+    val messageId: Uuid,
+    val parts: List<UIMessagePart>,
+    val checkpoints: List<Uuid>,
+    val expectedCurrentId: Uuid?,
+)
+
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, characterId: Uuid? = null) {
     val drafts = koinViewModel<ChatDraftStore>(viewModelStoreOwner = LocalContext.current as ComponentActivity)
@@ -270,9 +293,11 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val scope = rememberCoroutineScope()
 
     val setting by vm.settings.collectAsStateWithLifecycle()
-    val conversation by vm.conversation.collectAsStateWithLifecycle()
+    val observed by vm.conversation.collectAsStateWithLifecycle()
+    val conversation = vm.workspaceView(observed, setting)
     if (conversation.draftOwner != vm.draft.owner) return
     val draft = vm.draft
+    SideEffect { draft.displayed = conversation }
     LifecycleResumeEffect(draft) {
         onPauseOrDispose { drafts.save(vm.conversation.value, draft) }
     }
@@ -280,6 +305,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         LaunchedEffect(vm, conversation.assistantId) { vm.activate() }
     }
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
+    val waiting by vm.waitState.collectAsStateWithLifecycle()
+    val chatWait = remember(vm, waiting) {
+        waiting?.let { state ->
+            ChatWait(state, if (state.operationId != null && state.runId != null) ({ vm.cancelWait(state) }) else null)
+        }
+    }
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
     val replyMessageId by vm.replyMessageId.collectAsStateWithLifecycle()
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
@@ -361,7 +392,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         }
     }
 
-    val startVoiceMode = rememberVoiceModeStarter(vm, setting)
+    val displayedWorkspace = conversation.workspaceTarget(setting)
+    val startVoiceMode = rememberVoiceModeStarter(vm, setting, displayedWorkspace)
 
     val inputState = vm.inputState
     val routeActivity = LocalContext.current as? RouteActivity
@@ -434,11 +466,14 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     }
 
     val chatListState = rememberLazyListState()
-    val mainAnchor = "main/${conversation.selectedBranch}"
+    val mainAnchor = "main/${conversation.replyPathKey}"
+    val reading = remember(chatListState, draft, mainAnchor) { ChatReadingPosition(chatListState) }
+    val pathNodes by key(mainAnchor) { rememberUpdatedState(conversation.messageNodes) }
     val jump = draftHost?.session?.jump?.takeIf { it.chat == id }
     LaunchedEffect(jump, nodeId, conversation.messageNodes.size, mainAnchor) {
         val nodes = conversation.messageNodes
         if (jump != null) {
+            reading.cancel()
             val index = nodes.indexOfFirst {
                 it.id == jump.node && (jump.message == null || it.currentMessage.id.toString() == jump.message)
             }
@@ -446,6 +481,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             if (draftHost.session.jump === jump) draftHost.session.jump = null
             vm.chatListInitialized = true
         } else if (!vm.chatListInitialized && nodes.isNotEmpty()) {
+            reading.cancel()
             val location = draftHost?.session?.locations?.get(id)
             val index = nodes.indexOfFirst { if (nodeId != null) it.id == nodeId else it.id.toString() == location?.first }
             if (index >= 0) chatListState.scrollToItem(index, if (nodeId == null) location?.second ?: 0 else 0)
@@ -455,15 +491,40 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     }
     LifecycleResumeEffect(draft, mainAnchor, chatListState) {
         val anchor = draft.anchors[mainAnchor]
-        if (jump == null && nodeId == null && anchor != null && conversation.messageNodes.isNotEmpty()) {
-            chatListState.requestScrollToItem(anchor.first.coerceAtMost(conversation.messageNodes.lastIndex), anchor.second)
-            vm.chatListInitialized = true
+        val position = draft.positions[mainAnchor]
+        val nodes = conversation.messageNodes
+        if (jump == null && (nodeId == null || vm.chatListInitialized) && nodes.isNotEmpty()) {
+            val index = position?.let { saved ->
+                nodes.indexOfFirst { it.id == saved.node && it.currentMessage.id == saved.message }
+                    .takeIf { it >= 0 } ?: nodes.indexOfFirst { it.id == saved.node }
+            }
+            when {
+                position?.atBottom == true -> chatListState.requestScrollToItem(nodes.size + 5)
+                position != null && index != null && index >= 0 -> {
+                    if (position.text != null && nodes[index].currentMessage.id == position.message && loadingJob == null) {
+                        reading.restore(index, position)
+                    }
+                    chatListState.requestScrollToItem(index, position.offset)
+                }
+                anchor != null -> chatListState.requestScrollToItem(anchor.first.coerceAtMost(nodes.lastIndex), anchor.second)
+                vm.chatListInitialized -> {
+                    val at = nodes.indexOfLast { it.id in conversation.replyAnchorIds }
+                    if (at >= 0) chatListState.requestScrollToItem(at)
+                }
+            }
+            if (anchor != null || position != null) vm.chatListInitialized = true
         }
         onPauseOrDispose {
-            if (chatListState.layoutInfo.visibleItemsInfo.isNotEmpty()) {
-                draft.anchors[mainAnchor] = chatListState.firstVisibleItemIndex to chatListState.firstVisibleItemScrollOffset
+            val index = chatListState.firstVisibleItemIndex
+            val key = chatListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key
+            val first = pathNodes.getOrNull(index)
+            if (first != null && first.id == key) {
+                val offset = chatListState.firstVisibleItemScrollOffset
+                val current = ChatDraft.Position(first.id, first.currentMessage.id, offset, !chatListState.canScrollForward)
+                draft.savePosition(mainAnchor, index, reading.saved(current))
                 drafts.save(vm.conversation.value, draft)
             }
+            reading.cancel()
         }
     }
     DisposableEffect(id, chatListState) {
@@ -525,7 +586,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         }
         val latestUserMessageId = conversation.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.USER }
             ?.currentMessage?.takeUnless { it.literalInput }?.id
-        val diceActions = remember(vm, latestUserMessageId) { DiceActions(latestUserMessageId, vm::rerollDice) }
+        val diceActions = remember(vm, latestUserMessageId, displayedWorkspace) {
+            DiceActions(latestUserMessageId) { messageId -> displayedWorkspace?.let { vm.rerollDice(messageId, it) } }
+        }
         val handlePreviewFile = remember(previewRequestState) {
             { request: WorkspacePreviewRequest? -> previewRequestState.value = request }
         }
@@ -535,6 +598,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             assistant.tavernMode && setting.tavern.globalScripts.scriptItems().any { it.runnable }
         }
         CompositionLocalProvider(
+            LocalChatReadingPosition provides reading,
+            LocalChatWait provides chatWait,
             LocalChatWorkspaceId provides workspaceId,
             LocalActiveCharacter provides activeCharacter,
             LocalTavernViewEnabled provides (assistant.tavernMode &&
@@ -569,7 +634,11 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                             inputState = inputState,
                             loadingJob = loadingJob,
                             replyMessageId = replyMessageId,
-                            processingStatus = processingStatus,
+                            processingStatus = chatWait?.takeIf {
+                                it.state.messageId == null && it.state.reason !in setOf("write", "approval") &&
+                                    (it.state.replyId == null || conversation.getMessageNodeByMessageId(it.state.replyId)
+                                        ?.currentMessage?.getTools().isNullOrEmpty())
+                            }?.let { stringResource(it.label) } ?: processingStatus,
                             setting = setting,
                             assistant = assistant,
                             conversation = conversation,
@@ -603,6 +672,70 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             }
         }
     }
+}
+
+@Composable
+private fun DeleteMessageDialog(
+    request: ChatVM.DeletionRequest,
+    dismiss: () -> Unit,
+    records: () -> Unit,
+    confirm: (Boolean) -> Unit,
+) {
+    val expanded = request.impact != null
+    // The selected version owns the entire suffix, including its dependent checkpoints.
+    val summaries = !expanded && request.checkpoints.isNotEmpty()
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = {
+            Text(stringResource(when {
+                expanded -> R.string.history_delete_branch_title
+                summaries -> R.string.chat_page_stale_delete_title
+                else -> R.string.message_context_delete_title
+            }))
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                request.impact?.let { Text(stringResource(R.string.history_delete_branch_impact, it.count)) }
+                if (summaries) Text(stringResource(R.string.chat_page_stale_delete_message, request.checkpoints.size))
+                if (request.related) {
+                    Text(stringResource(if (expanded) R.string.history_delete_branch_requests else R.string.message_context_delete_notice))
+                    TextButton(onClick = {
+                        dismiss()
+                        records()
+                    }) { Text(stringResource(if (expanded) R.string.history_delete_manage_requests else R.string.message_context_manage_records)) }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    dismiss()
+                    confirm(summaries)
+                },
+                modifier = if (summaries) Modifier.testTag("stale_delete_and_revoke") else Modifier,
+            ) {
+                Text(stringResource(when {
+                    summaries -> R.string.chat_page_stale_delete_and_revoke
+                    expanded -> R.string.history_delete_branch_confirm
+                    else -> R.string.delete
+                }), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) }
+                if (summaries) TextButton(
+                    onClick = {
+                        dismiss()
+                        confirm(false)
+                    },
+                    modifier = Modifier.testTag("stale_delete_only"),
+                ) {
+                    Text(stringResource(R.string.chat_page_stale_delete_only))
+                }
+            }
+        },
+    )
 }
 
 @Composable
@@ -641,6 +774,11 @@ private fun ChatPageContent(
     onClearAllErrors: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val readingPosition by rememberUpdatedState(LocalChatReadingPosition.current)
+    fun requestMainItem(index: Int) {
+        readingPosition?.cancel()
+        chatListState.requestScrollToItem(index)
+    }
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val workspaceRepository: WorkspaceRepository = koinInject()
@@ -650,8 +788,12 @@ private fun ChatPageContent(
     val effort by vm.cliEffort.collectAsStateWithLifecycle()
     val pureText by vm.pureText.collectAsStateWithLifecycle()
     val refining by vm.refineProgress.collectAsStateWithLifecycle()
+    val visibleErrors = remember(errors, conversation.id) {
+        errors.filterNot { it.error is ChatService.PendingReplySave && it.conversationId != conversation.id }
+    }
     val recoverable = errors.lastOrNull { it.conversationId == conversation.id && it.recoverableCause() != null }
     val conversationAssistant = assistant.takeIf { it.id == conversation.assistantId }
+    val workspaceTarget = conversation.workspaceTarget(setting)
     val library by rememberSpecialistLibrary()
     val route = remember(conversation, assistant, board.view?.board, library, setting) {
         CompanionRoute(conversation, assistant, board.view?.board, library?.presets.orEmpty(), setting)
@@ -697,6 +839,7 @@ private fun ChatPageContent(
     val stewardDisplayItems = remember(stewardHistory, stewardInbox) {
         stewardHistory?.displayItems(stewardInbox).orEmpty()
     }
+    val latestStewardHistory by rememberUpdatedState(stewardHistory)
     val stewardInputState = vm.draft.companion(route.mode, route.specialistId)
     val companionKey = "${route.mode}/${route.specialistId}"
     val stewardListState = remember(stewardInputState) {
@@ -841,15 +984,32 @@ private fun ChatPageContent(
                 inspectorRole = it
                 showContextBreakdownSheet = true
             },
+            onOpenOriginal = { chat, node, message ->
+                board.selectedWork = null
+                showWork = false
+                val host = navController.tablet
+                if (host?.activeChatId == chat) {
+                    host.session.jump = me.rerere.rikkihub.ui.context.TabletSession.Jump(chat, node, message.toString())
+                    host.showChat()
+                } else navigateToChatPage(navController, chat, nodeId = node)
+            },
+            onInsertMainDraft = { targetId, text ->
+                Uuid.parseOrNull(targetId)?.let { vm.drafts.insertIntoMainDraft(it, text) } == true
+            },
+            onUndoMainDraft = { targetId ->
+                Uuid.parseOrNull(targetId)?.let { vm.drafts.undoMainDraftInsert(it) } == true
+            },
             onDismiss = { board.selectedWork = null; showWork = false },
         )
     }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
-    var pendingStaleEdit by remember(inputState) { mutableStateOf<Triple<Uuid, List<UIMessagePart>, List<Uuid>>?>(null) }
-    var pendingStaleSelection by remember(conversation.draftOwner, inputState) {
+    var pendingStaleEdit by remember(inputState) { mutableStateOf<PendingMessageEdit?>(null) }
+    var pendingStaleSelection by remember(conversation.draftOwner, conversation.replyEpoch, inputState) {
         mutableStateOf<Triple<MessageNode, MessageNode, List<Uuid>>?>(null)
     }
-    var pendingStaleDelete by remember { mutableStateOf<Triple<UIMessage, MessageNode, List<Uuid>>?>(null) }
+    var pendingDelete by remember(conversation.draftOwner, conversation.replyEpoch) {
+        mutableStateOf<ChatVM.DeletionRequest?>(null)
+    }
     var pendingCascadeCheckpoint by remember { mutableStateOf<ContextCheckpointRecord?>(null) }
     var lastCompressState by remember(conversation.id) { mutableStateOf<CompressState?>(null) }
     val completedToast = compressState?.takeIf { it.status == CompressStatus.SUCCEEDED }?.let {
@@ -882,7 +1042,9 @@ private fun ChatPageContent(
             }
         }
     }
-    val cliProcess by vm.cliProcessState.collectAsStateWithLifecycle()
+    val sessions = koinInject<me.rerere.rikkihub.data.cli.AcpSessionManager>()
+    val cliProcess by remember(sessions, conversation.id) { sessions.processFor(conversation.id) }
+        .collectAsStateWithLifecycle(initialValue = sessions.processState(conversation.id))
     val cliRuntime = cliProcess?.takeIf {
         it.conversationId == conversation.id && it.agentId == conversation.cliSession?.agentId
     }?.runtime?.collectAsStateWithLifecycle()?.value
@@ -966,6 +1128,10 @@ private fun ChatPageContent(
             return
         }
         val id = conversation.id
+        val target = workspaceTarget ?: return
+        val binding = WorkspaceSelection.pendingFor(target.assistantId)
+        val commandText = inputState.textContent.text
+        val commandFiles = inputState.messageContent
         requestingCompact = true
         scope.launch {
             try {
@@ -982,15 +1148,20 @@ private fun ChatPageContent(
                     } else context.getString(hint)
                     if (decideCompact(message, false) != true) return@launch
                 }
-                val accepted = vm.compactCli(conversation.revision, draft, decideCompact, useAppSummary = appSummary)
-                if (accepted && draft != null && latestConversation.id == id &&
-                    !inputState.isEditing() && inputState.directAttachments.isEmpty() && inputState.getContents() == draft
+                val accepted = vm.compactCli(
+                    conversation.revision, draft, decideCompact, sessions, useAppSummary = appSummary,
+                    expectedWorkspace = binding?.resolve(target) ?: target,
+                )
+                if (accepted && draft != null && latestConversation.id == id && inputState.textContent.text === commandText &&
+                    inputState.messageContent === commandFiles && !inputState.isEditing() && inputState.directAttachments.isEmpty()
                 ) inputState.clearInput()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (latestConversation.id == id) {
-                    toaster.show(e.message ?: context.getString(R.string.error_title_compress_conversation), type = ToastType.Error)
+                    val message = workspaceErrorResource(e.message)?.let { context.getString(it) }
+                        ?: e.message ?: context.getString(R.string.error_title_compress_conversation)
+                    toaster.show(message, type = ToastType.Error)
                 }
             } finally {
                 requestingCompact = false
@@ -1034,9 +1205,9 @@ private fun ChatPageContent(
                 showCliSheet = false
             },
             onPermissionMode = vm::setCliPermissionMode,
-            onConfigOption = vm::setCliConfigOption,
-            onModel = vm::setCliModel,
-            onMode = vm::setCliMode,
+            onConfigOption = { id, value -> vm.setCliConfigOption(conversation, id, value) },
+            onModel = { vm.setCliModel(conversation, it) },
+            onMode = { vm.setCliMode(conversation, it) },
             onRestart = {
                 vm.restartCliSession()
                 showCliSheet = false
@@ -1072,6 +1243,7 @@ private fun ChatPageContent(
         )
     }
     var previewMode by rememberSaveable { mutableStateOf(false) }
+    if (previewMode || stewardViewActive) SideEffect { readingPosition?.cancel() }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
     var readingSample by remember(conversation.id, conversation.assistantId, stewardViewActive) { mutableStateOf<String?>(null) }
@@ -1160,6 +1332,9 @@ private fun ChatPageContent(
         PromptPolishException.Reason.NO_MODEL to stringResource(R.string.chat_input_polish_error_no_model),
         PromptPolishException.Reason.EMPTY_RESULT to stringResource(R.string.chat_input_polish_error_empty),
     )
+    LaunchedEffect(vm, loadingJob) {
+        if (loadingJob == null) vm.finishedReplyNotice()?.let { toaster.show(context.getString(it)) }
+    }
     val polishFailed = stringResource(R.string.chat_input_polish_failed)
     LaunchedEffect(vm) {
         vm.promptPolishErrors.collect { error ->
@@ -1251,7 +1426,7 @@ private fun ChatPageContent(
                     }
                 }
                 AssistiveChatCommand.SCROLL_BOTTOM ->
-                    chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                    requestMainItem(conversation.messageNodes.size + 5)
                 AssistiveChatCommand.DICTATE -> Unit
                 is AssistiveChatCommand.Context -> {
                     stewardViewActive = false
@@ -1261,6 +1436,10 @@ private fun ChatPageContent(
                     showContextBreakdownSheet = contextAnchor == null
                 }
                 is AssistiveChatCommand.Cli -> {
+                    if (command.target != workspaceTarget || WorkspaceSelection.pendingFor(conversation.assistantId) != null) {
+                        toaster.show(context.getString(R.string.workspace_send_changed), type = ToastType.Error)
+                        return@LaunchedEffect
+                    }
                     stewardViewActive = false
                     when (val input = CliInput.parse(command.text)) {
                         is CliInput.LocalCommand -> {
@@ -1323,12 +1502,13 @@ private fun ChatPageContent(
             return true
         }
         val main = inputState.getContents()
+        val binding = WorkspaceSelection.pendingFor(conversation.assistantId)
         if (main.isNotEmpty()) {
             if (conversation.cliSession == null && currentChatModel == null) {
                 toaster.show(context.getString(R.string.media_creation_page_select_model_first), type = ToastType.Error)
                 return true
             }
-            if (conversation.cliSession != null && cliWorkspace?.remoteEnabled == true) {
+            if (binding == null && conversation.cliSession != null && cliWorkspace?.remoteEnabled == true) {
                 toaster.show(remoteWorkspaceCliError, type = ToastType.Error)
                 return true
             }
@@ -1344,6 +1524,18 @@ private fun ChatPageContent(
         routing = true
         scope.launch {
             try {
+                if (binding != null) {
+                    try {
+                        binding.resolve(requireNotNull(workspaceTarget))
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        val reason = if (binding.workspaceId == null) R.string.workspace_unbind_failed_draft
+                            else R.string.workspace_bind_failed_draft
+                        toaster.show(context.getString(reason), type = ToastType.Error)
+                        return@launch
+                    }
+                }
                 val payload = filesManager.prepareMaterial(direct, acceptsImages = materialRecipient.acceptsImages, allowPartial = true)
                 if (payload.rejected.isNotEmpty()) {
                     val issues = payload.rejected.joinToString("\n") { it.second.describe(context) }
@@ -1382,7 +1574,7 @@ private fun ChatPageContent(
                     toaster.show(context.getString(R.string.collab_sent, companionTitle), type = ToastType.Success)
                 }
                 if (main.isNotEmpty() && vm.conversation.value.draftOwner == conversation.draftOwner) {
-                    if (!vm.handleMessageSend(main, answer)) return@launch
+                    if (!vm.handleMessageSend(main, answer, expectedWorkspace = workspaceTarget, binding = binding)) return@launch
                     val sent = originalParts.filterNot { part -> direct.any { it === part } }
                     inputState.messageContent = inputState.messageContent.filterNot { part -> sent.any { it === part } }
                     if (inputState.textContent.text.toString() == originalText && inputState.messageContent.isEmpty()) {
@@ -1391,7 +1583,7 @@ private fun ChatPageContent(
                         inputState.textContent.edit { replace(0, originalText.length, "") }
                     }
                     vm.drafts.save(vm.conversation.value, draft)
-                    chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                    if (binding == null) requestMainItem(conversation.messageNodes.size + 5)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1426,15 +1618,98 @@ private fun ChatPageContent(
             replacementPicker.launch(arrayOf(request.missing.mime.ifBlank { "*/*" }))
         }
     }
-    var pendingRegeneration by remember(conversation.id) { mutableStateOf<Triple<UIMessage, Boolean, List<Uuid>>?>(null) }
-    val handleRegenerate = remember(vm, board, context, toaster) {
+    val attachedSend by vm.attachedSend.collectAsStateWithLifecycle()
+    val bindingStatus = conversation.cliSession?.agyBindingStatus
+    var canRetryFork by remember(conversation.id, bindingStatus) { mutableStateOf(false) }
+    LaunchedEffect(conversation.id, bindingStatus) {
+        if (bindingStatus == "NEEDS_CHOICE" || bindingStatus == "WAITING_SOURCE") {
+            canRetryFork = vm.canRetryFork()
+        }
+    }
+    val historyStatus = vm.historyStatus(conversation) ?: bindingStatus.takeIf { canRetryFork }
+    val connected = conversation.cliSession?.takeIf { it.agyBindingStatus == "CONNECTED" }?.agyBindingId
+    var shownBinding by rememberSaveable(conversation.id.toString()) { mutableStateOf(connected) }
+    var connectedReply by rememberSaveable(conversation.id.toString()) { mutableStateOf<String?>(null) }
+    LaunchedEffect(connected) {
+        if (connected == null || connected == shownBinding) return@LaunchedEffect
+        shownBinding = connected
+        // The verified handover can arrive before the reply placeholder. Never pin it to a later job.
+        val turn = vm.conversationJob.value
+        val anchor = if (turn?.isActive == true) {
+            combine(vm.replyMessageId, vm.conversationJob, ::Pair)
+                .first { (id, job) -> id != null || job !== turn }.takeIf { it.second === turn }?.first
+        } else null
+        if (anchor != null) connectedReply = anchor.toString()
+        else toaster.show(context.getString(R.string.workspace_history_connected), type = ToastType.Success)
+    }
+    val latestAttachedSend by rememberUpdatedState(attachedSend)
+    val latestTarget by rememberUpdatedState(workspaceTarget)
+    val handleContinueAttached = remember(vm) {
+        { state: AttachedSendState -> latestTarget?.let { vm.continueAttachedSend(state, it) } ?: Unit }
+    }
+    vm.review?.let { item ->
+        WorkspaceReviewSheet(vm, item, conversation, workspaceTarget, allWorkspaces, attachedSend?.messageId)
+    }
+    vm.pendingAttachedSendChoice?.let { (attachedId, pendingParts, pendingAnswer, target, runId) ->
+        AlertDialog(
+            onDismissRequest = vm::dismissAttachedSendChoice,
+            title = { Text(stringResource(R.string.agy_attached_send_blocking_title)) },
+            text = {
+                val stale = latestAttachedSend?.let { it.messageId != attachedId || it.runId != runId } != false
+                val message = when {
+                    stale -> R.string.workspace_review_changed
+                    target != workspaceTarget -> R.string.workspace_send_changed
+                    else -> R.string.agy_attached_send_blocking_body
+                }
+                Text(stringResource(message))
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val original = latestAttachedSend?.takeIf { it.messageId == attachedId && it.runId == runId }
+                    if (original?.canContinueWithConfirm == true) {
+                        TextButton(onClick = {
+                            vm.dismissAttachedSendChoice()
+                            handleContinueAttached(original)
+                        }) {
+                            Text(stringResource(R.string.agy_attached_send_continue_original))
+                        }
+                    }
+                    TextButton(
+                        enabled = original != null && target == workspaceTarget && inputState.getContents() == pendingParts &&
+                            !inputState.isEditing() && WorkspaceSelection.pendingFor(conversation.assistantId) == null,
+                        onClick = {
+                            vm.dismissAttachedSendChoice()
+                            if (original != null && inputState.getContents() == pendingParts &&
+                                vm.handleMessageSend(pendingParts, pendingAnswer, expectedWorkspace = target, binding = null, skip = original)
+                            ) {
+                                inputState.clearInput()
+                                requestMainItem(conversation.messageNodes.size + 5)
+                            }
+                        },
+                    ) {
+                        Text(stringResource(R.string.agy_attached_send_skip_and_send))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissAttachedSendChoice) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+    var pendingRegeneration by remember(conversation.id, workspaceTarget) {
+        mutableStateOf<PendingRegeneration?>(null)
+    }
+    val handleRegenerate = remember(vm, board, context, toaster, workspaceTarget) {
         regenerate@{ msg: UIMessage ->
-            if (!board.canLeaveEditor()) return@regenerate
-            val current = latestConversation
-            if (current.cliSession == null) {
-                vm.regenerateAtMessage(msg)
+            if (!board.canLeaveEditor() || workspaceTarget == null) return@regenerate
+            val pendingAttached = latestAttachedSend?.takeIf { it.messageId == msg.id }
+            if (pendingAttached != null) {
+                handleContinueAttached(pendingAttached)
                 return@regenerate
             }
+            val current = latestConversation
             val agy = current.cliSession?.agentId == CliAgent.AGY
             val question = if (agy) current.agyQuestion(msg) else msg
             if (question == null) {
@@ -1443,84 +1718,109 @@ private fun ChatPageContent(
                 return@regenerate
             }
             val excluded = current.excludedAgyQuestion(msg).isNotEmpty()
-            val later = if (agy) current.agyFollowing(question) else emptyList()
-            if (excluded || later.isNotEmpty() || !agy && msg.role == MessageRole.USER) {
-                pendingRegeneration = Triple(msg, excluded, later)
-            }
-            else vm.regenerateAtMessage(msg)
+            if (excluded || current.cliSession != null && !agy && msg.role == MessageRole.USER) {
+                pendingRegeneration = PendingRegeneration(msg, excluded, current)
+            } else vm.regenerateAtMessage(msg, workspaceTarget, source = current)
         }
     }
-    pendingRegeneration?.let { (message, excluded, later) ->
+    pendingRegeneration?.let { (message, excluded, source) ->
         AlertDialog(
             onDismissRequest = { pendingRegeneration = null },
             title = { Text(stringResource(R.string.regenerate)) },
             text = {
-                Column {
-                    if (excluded) Text(stringResource(R.string.history_answer_once_question))
-                    if (later.isNotEmpty() || !excluded) Text(stringResource(R.string.regenerate_confirm_message))
-                }
+                Text(stringResource(if (excluded) R.string.history_answer_once_question else R.string.regenerate_confirm_message))
             },
             confirmButton = {
                 TextButton(onClick = {
                     pendingRegeneration = null
                     val current = latestConversation
-                    if (current.cliSession?.agentId == CliAgent.AGY &&
-                        current.agyQuestion(message)?.let { current.agyFollowing(it) } != later
+                    if (current.replyEpoch != source.replyEpoch || current.cliSession?.agentId == CliAgent.AGY &&
+                        current.agyQuestion(message)?.let { current.agyFollowing(it) } !=
+                        source.agyQuestion(message)?.let { source.agyFollowing(it) }
                     ) toaster.show(context.getString(R.string.history_edit_changed))
-                    else vm.regenerateAtMessage(message, includeOnce = excluded)
+                    else if (workspaceTarget != null) vm.regenerateAtMessage(message, workspaceTarget, includeOnce = excluded, source = source)
                 }) { Text(stringResource(if (excluded) R.string.history_answer_once else R.string.regenerate)) }
             },
             dismissButton = { TextButton(onClick = { pendingRegeneration = null }) { Text(stringResource(R.string.cancel)) } },
         )
     }
     val handleEdit = remember(vm) { { msg: UIMessage -> vm.startMessageEdit(msg); Unit } }
-    val handleForkMessage = remember(scope, vm, navController) {
-        { msg: UIMessage ->
+    val forkHost = LocalTablet.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun openFork(id: Uuid) {
+        if (latestConversation.id != conversation.id || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+            forkHost?.enabled == true && (forkHost.activeChatId != conversation.id || forkHost.leaving)
+        ) return
+        draft.pendingFork = null
+        vm.drafts.save(latestConversation, draft)
+        navigateToChatPage(navController, chatId = id)
+    }
+    val forkPolicy = ContextJournal.policy(conversation.id)
+    val handleForkMessage: (UIMessage) -> Unit = { message ->
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            vm.forkMessage(conversation, message.id, forkPolicy)?.let(::openFork)
+        }
+    }
+    draft.deletions.forEach { (token, undo) ->
+        key(token) {
+            LaunchedEffect(draft, token) {
+                val remaining = undo.expires - System.currentTimeMillis()
+                if (remaining > 0) {
+                    toaster.show(
+                        context.getString(if (undo.attachment) R.string.history_attachment_removed else R.string.history_message_deleted),
+                        duration = minOf(remaining.milliseconds, 6.seconds),
+                        action = ToastAction(context.getString(if (undo.attachment) R.string.history_page_undo else R.string.history_restore_message)) {
+                            readingPosition?.cancel()
+                            vm.restoreDeletion(draft, token)
+                        },
+                    )
+                    delay(remaining)
+                }
+                draft.deletions.remove(token)
+            }
+        }
+    }
+    val handleDelete = remember(vm, board, scope, conversation.draftOwner, conversation.replyEpoch) {
+        delete@{ msg: UIMessage ->
+            if (!board.canLeaveEditor()) return@delete
+            if (latestLoadingJob != null) {
+                vm.showDeleteBlockedWhileGeneratingError()
+                return@delete
+            }
+            val source = latestConversation
+            if (msg.isContextCheckpoint) {
+                val record = listContextRecords(source.messageNodes).firstOrNull { it.messageId == msg.id }
+                if (record != null && record.laterCheckpointNodeIds.isNotEmpty()) {
+                    pendingCascadeCheckpoint = record
+                    return@delete
+                }
+            }
             scope.launch {
-                val fork = vm.forkMessage(message = msg)
-                navigateToChatPage(navController, chatId = fork.id)
+                val request = vm.prepareDeletion(source, msg) ?: return@launch
+                if (request.impact != null || request.checkpoints.isNotEmpty() || request.related) {
+                    pendingDelete = request
+                } else vm.deleteMessage(request)
             }
             Unit
         }
     }
-    val undoDeletedMessage = remember(toaster, context) {
-        { undo: () -> Unit ->
-            toaster.show(
-                context.getString(R.string.history_message_deleted),
-                duration = 6.seconds,
-                action = ToastAction(context.getString(R.string.history_restore_message), undo),
+    fun submitEdit(expectedCurrentId: Uuid? = null) {
+        val messageId = inputState.editingMessage ?: return
+        if (!board.canLeaveEditor()) return
+        val parts = inputState.getContents()
+        val affected = conversation.affectedByEdit(expectedCurrentId ?: messageId)
+        if (affected.isNotEmpty()) {
+            pendingStaleEdit = PendingMessageEdit(messageId, parts, affected.map { it.currentMessage.id }, expectedCurrentId)
+        } else {
+            vm.handleMessageEdit(
+                parts, messageId, expectedCurrentId = expectedCurrentId,
+                onNativeSummary = { pendingStaleEdit = PendingMessageEdit(messageId, parts, emptyList(), expectedCurrentId) },
             )
         }
     }
-    val handleDelete = remember(vm, board, undoDeletedMessage) {
-        delete@{ msg: UIMessage ->
-            if (!board.canLeaveEditor()) return@delete
-            val currentConversation = latestConversation
-            if (latestLoadingJob != null) {
-                vm.showDeleteBlockedWhileGeneratingError()
-            } else if (msg.isContextCheckpoint) {
-                val record = listContextRecords(currentConversation.messageNodes)
-                    .firstOrNull { r -> r.messageId == msg.id }
-                if (record != null && record.laterCheckpointNodeIds.isNotEmpty()) {
-                    pendingCascadeCheckpoint = record
-                } else {
-                    vm.deleteMessage(msg, onUndo = undoDeletedMessage)
-                }
-            } else {
-                val node = currentConversation.getMessageNodeByMessageId(msg.id) ?: return@delete
-                val remaining = node.messages.filterNot { it.id == msg.id }
-                val affected = currentConversation.affectedByEdit(msg.id, remaining.getOrNull(node.selectIndex) ?: remaining.lastOrNull())
-                if (affected.isNotEmpty()) {
-                    pendingStaleDelete = Triple(msg, node, affected.map { it.currentMessage.id })
-                } else {
-                    vm.deleteMessage(msg, onUndo = undoDeletedMessage)
-                }
-            }
-        }
-    }
-    val handleUpdateMessage = remember(vm, board, conversation.draftOwner, inputState) {
+    val handleUpdateMessage = remember(vm, board, conversation.draftOwner, conversation.replyEpoch, inputState) {
         { original: MessageNode, updated: MessageNode ->
-            if (board.canLeaveEditor()) vm.updateMessageNode(original, updated) { checkpoints ->
+            if (board.canLeaveEditor()) vm.updateMessageNode(original, updated, expectedReplyEpoch = conversation.replyEpoch) { checkpoints ->
                 pendingStaleSelection = Triple(original, updated, checkpoints)
             }
         }
@@ -1547,7 +1847,7 @@ private fun ChatPageContent(
         { index: Int ->
             previewMode = false
             scope.launch {
-                chatListState.requestScrollToItem(index)
+                requestMainItem(index)
             }
             Unit
         }
@@ -1690,10 +1990,38 @@ private fun ChatPageContent(
             loadingJob?.isCancelled == true || inputState.savingSketch
         }
     val cliQuote = if (stewardViewActive) stewardBackend is CompanionEngine.StewardBackend.Agy else cliEnabled
-    val insertQuote = remember(conversation.id, activeInput, cliQuote, boardInputBusy, toaster, context) {
-        { text: String ->
-            val inserted = latestConversation.id == conversation.id && !boardInputBusy && activeInput.insertQuote(text, cliQuote)
+    val insertQuote = remember(conversation.draftOwner, activeInput, cliQuote, boardInputBusy, toaster, context) {
+        { text: String, source: UIMessage? ->
+            val inserted = latestConversation.draftOwner == conversation.draftOwner && !boardInputBusy &&
+                (inputHost?.enabled != true || inputHost.activeChatId == conversation.id && !inputHost.leaving) &&
+                activeInput.insertQuote(text, cliQuote, source)
             if (!inserted) toaster.show(context.getString(R.string.tablet_wait), type = ToastType.Info)
+            inserted
+        }
+    }
+    val destination = draft.main
+    val canInsert by rememberUpdatedState(!boardInputBusy && !stewardViewActive && inputState === destination)
+    val insertIntoMainDraft = remember(conversation.draftOwner, destination, toaster, context) {
+        { text: String ->
+            val inserted = latestConversation.draftOwner == conversation.draftOwner && draft.main === destination &&
+                canInsert && (inputHost?.enabled != true || inputHost.activeChatId == conversation.id && !inputHost.leaving) &&
+                destination.insertIntoDraftAtCursor(text)
+            if (inserted) {
+                vm.drafts.save(latestConversation, draft)
+                toaster.show(
+                    context.getString(R.string.draft_inserted_unsent),
+                    type = ToastType.Info,
+                    action = ToastAction(context.getString(R.string.draft_undo_insert)) {
+                        if (draft.main === destination && latestConversation.draftOwner == conversation.draftOwner && destination.undoLastDraftInsert()) {
+                            vm.drafts.save(latestConversation, draft)
+                            readingPosition?.cancel()
+                            toaster.show(context.getString(R.string.draft_insert_undone), type = ToastType.Info)
+                        }
+                    },
+                )
+            } else {
+                toaster.show(context.getString(R.string.tablet_wait), type = ToastType.Info)
+            }
             inserted
         }
     }
@@ -1746,10 +2074,10 @@ private fun ChatPageContent(
                 !send -> activeInput.setMessageText(text)
                 boardToCompanion -> sendToCompanion(text)
                 else -> {
-                    vm.handleMessageSend(listOf(UIMessagePart.Text(text)), fromBoard = true)
+                    vm.handleMessageSend(listOf(UIMessagePart.Text(text)), fromBoard = true, expectedWorkspace = workspaceTarget)
                     scope.launch {
                         delay(100.milliseconds)
-                        chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                        requestMainItem(conversation.messageNodes.size + 5)
                     }
                 }
             }
@@ -1978,17 +2306,71 @@ private fun ChatPageContent(
                                 Text(segment.label(), Modifier.padding(horizontal = 12.dp),
                                     style = MaterialTheme.typography.labelSmall)
                             }
+                            (vm.polishWork?.progress?.inputDelivery ?: vm.polishInputDelivery)?.let { delivery ->
+                                me.rerere.rikkihub.ui.components.ai.LongTextDeliveryNotice(
+                                    delivery, Modifier.padding(horizontal = 12.dp),
+                                )
+                            }
                             if (recoverable != null && loadingJob == null) key(recoverable.id) {
                                 CliRecoveryBar(
                                     recoverable.recoverableCause()!!, setting, currentChatModel, effort,
-                                    retry = { vm.retryRequest(recoverable, it) },
-                                    change = { model, level -> vm.setChatModel(assistant, model, level, recoverable) },
+                                    retry = { if (workspaceTarget != null) vm.retryRequest(recoverable, it, workspaceTarget) },
+                                    change = { model, level ->
+                                        if (workspaceTarget != null) vm.setChatModel(assistant, model, level, recoverable to workspaceTarget)
+                                    },
                                     compress = { vm.compressAndRetry(conversation.id) },
                                     dismiss = { onDismissError(recoverable.id) },
                                 )
                             }
                         }
-                        if (inputState === draft.main) WithdrawnDrafts(draft) { vm.drafts.save(conversation, draft) }
+                        if (inputState === draft.main) {
+                            if (draft.forking) {
+                                Text(stringResource(R.string.history_fork_creating), Modifier.padding(horizontal = 12.dp),
+                                    style = MaterialTheme.typography.bodySmall)
+                            } else draft.pendingFork?.let { pending ->
+                                var child by remember(pending) { mutableStateOf<Uuid?>(null) }
+                                var checked by remember(pending) { mutableStateOf(false) }
+                                LaunchedEffect(pending) {
+                                    child = vm.checkFork(draft)
+                                    checked = true
+                                }
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(enabled = checked, onClick = {
+                                        scope.launch {
+                                            val result = child ?: vm.forkMessage(conversation, pending.message, forkPolicy, pending)
+                                            if (result != null && draft.pendingFork == pending) openFork(result)
+                                        }
+                                    }) {
+                                        Text(stringResource(when {
+                                            !checked -> R.string.history_fork_check
+                                            child != null -> R.string.history_fork_open
+                                            else -> R.string.history_fork_repeat
+                                        }))
+                                    }
+                                    TextButton(onClick = {
+                                        draft.pendingFork = null
+                                        vm.drafts.save(conversation, draft)
+                                    }) { Text(stringResource(R.string.cancel)) }
+                                }
+                            }
+                            if (historyStatus in listOf("NEEDS_CHOICE", "WAITING_SOURCE") && attachedSend == null &&
+                                draft.nextHistory == null && draft.pending.isEmpty() &&
+                                messageQueue.messages.none { it.holdReason == "HISTORY_CHOICE" || it.holdReason == "WAITING_SOURCE" }
+                            ) {
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    val waiting = historyStatus == "WAITING_SOURCE"
+                                    TextButton(onClick = vm::openHistoryReview, modifier = Modifier.weight(1f)) {
+                                        Text(stringResource(if (waiting) R.string.history_fork_preparing else R.string.history_fork_choice))
+                                    }
+                                    if (!waiting && canRetryFork) TextButton(onClick = vm::retryFork) { Text(stringResource(R.string.history_fork_retry)) }
+                                }
+                            }
+                            WorkspaceDraftStatus(vm, draft, workspaceTarget, allWorkspaces)
+                            WithdrawnDrafts(draft) { vm.drafts.save(conversation, draft) }
+                        }
+                        if (inputState === draft.activeInput) EditRecovery(
+                            draft, conversation, onCopy = boardCopy, onDelete = handleDelete, saveVersion = { submitEdit(it) },
+                        )
                         TavernScriptControls(assistant, conversation, inputState)
                         ChatInput(
                             currentCliEffort = effort,
@@ -2008,8 +2390,17 @@ private fun ChatPageContent(
                             polishState = polishState,
                             onPolish = vm.promptPolisher::start,
                             onCancelPolish = vm.promptPolisher::cancel,
-                            onUndoPolish = vm.promptPolisher::undo,
-                            onPolishTextChanged = vm.promptPolisher::onTextChanged,
+                            onUndoPolish = {
+                                vm.clearPolishInputDelivery()
+                                vm.promptPolisher.undo()
+                            },
+                            onPolishTextChanged = { text ->
+                                val done = polishState as? PromptPolishState.Done
+                                if (vm.polishWork == null && (done == null || text != done.polished)) {
+                                    vm.clearPolishInputDelivery()
+                                }
+                                vm.promptPolisher.onTextChanged(text)
+                            },
                             onOpenPolishSettings = { navController.navigate(Screen.SettingPromptPolish) },
                             cliCapsule = conversation.cliSession?.let { cli ->
                                 {
@@ -2026,6 +2417,7 @@ private fun ChatPageContent(
                             state = inputState,
                             messageQueue = messageQueue,
                             onRemoveQueuedMessage = vm::removeQueuedMessage,
+                            onReviewQueuedMessage = { vm.review = WorkspaceReview.Queued(it) },
                             onBeginEditQueuedMessage = vm::beginEditQueuedMessage,
                             onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                             onResumeMessageQueue = vm::resumeMessageQueue,
@@ -2045,7 +2437,7 @@ private fun ChatPageContent(
                                 val main = tasks.singleOrNull { it.role == "main" && it.status == WorkStatus.RUNNING }
                                 if (vm.conversationJob.value === loadingJob && loadingJob?.isActive == true) {
                                     if (refining?.active == true) vm.skipRefine()
-                                    else if (main == null) vm.stopGeneration() else stopWork(main)
+                                    else if (main == null) vm.stopGeneration(replyMessageId) else stopWork(main)
                                 }
                             },
                             onLongCancelClick = {
@@ -2061,13 +2453,19 @@ private fun ChatPageContent(
                                     return@rememberSendAction
                                 }
                                 if (conversation.cliSession != null && !inputState.isEditing()) {
-                                    if (cliWorkspace?.remoteEnabled == true) {
+                                    val linking = WorkspaceSelection.pendingFor(conversation.assistantId) != null
+                                    if (!linking && cliWorkspace?.remoteEnabled == true) {
                                         toaster.show(remoteWorkspaceCliError, type = ToastType.Error)
                                         return@rememberSendAction
                                     }
-                                    val text = inputState.textContent.text.toString()
+                                    val commandText = inputState.textContent.text
+                                    val text = commandText.toString()
                                     val input = CliInput.parse(text)
                                     val compact = isAgy && CliInput.slashName(text) == "compact"
+                                    if (linking && input is CliInput.LocalCommand) {
+                                        toaster.show(context.getString(R.string.workspace_binding_busy), type = ToastType.Info)
+                                        return@rememberSendAction
+                                    }
                                     if (inputState.messageContent.isNotEmpty() &&
                                         (input != CliInput.Prompt || compact && CliInput.isBareCompact(text))
                                     ) {
@@ -2079,7 +2477,7 @@ private fun ChatPageContent(
                                         return@rememberSendAction
                                     }
                                     val clearCommand: () -> Unit = {
-                                        if (latestConversation.id == conversation.id && inputState.textContent.text.toString() == text &&
+                                        if (latestConversation.id == conversation.id && inputState.textContent.text === commandText &&
                                             !inputState.isEditing() && inputState.messageContent.isEmpty()
                                         ) inputState.clearInput()
                                     }
@@ -2107,31 +2505,21 @@ private fun ChatPageContent(
                                         is CliInput.Shell -> {
                                             if (pendingShell?.isActive == true) {
                                                 toaster.show(context.getString(R.string.floating_chat_cli_cmd_busy), type = ToastType.Info)
-                                            } else pendingShell = vm.runCliShellCommand(input.command, clearCommand)
+                                            } else if (workspaceTarget != null) {
+                                                pendingShell = vm.runCliShellCommand(input.command, workspaceTarget, clearCommand)
+                                            }
                                             return@rememberSendAction
                                         }
                                         CliInput.Prompt -> Unit
                                     }
                                 }
                                 if (inputState.isEditing()) {
-                                    if (!board.canLeaveEditor()) return@rememberSendAction
-                                    val editingId = inputState.editingMessage!!
-                                    val editedParts = inputState.getContents()
-                                    val affected = conversation.affectedByEdit(editingId)
-                                    if (affected.isNotEmpty()) {
-                                        pendingStaleEdit = Triple(editingId, editedParts, affected.map { it.currentMessage.id })
-                                    } else {
-                                        vm.handleMessageEdit(
-                                            parts = editedParts,
-                                            messageId = editingId,
-                                            onNativeSummary = { pendingStaleEdit = Triple(editingId, editedParts, emptyList()) },
-                                        )
-                                    }
+                                    submitEdit()
                                 } else {
-                                    if (!vm.handleMessageSend(inputState.getContents())) return@rememberSendAction
-                                    scope.launch {
+                                    if (!vm.handleMessageSend(inputState.getContents(), expectedWorkspace = workspaceTarget)) return@rememberSendAction
+                                    if (draft.pending.none { !it.submitting }) scope.launch {
                                         delay(100.milliseconds)
-                                        chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                                        requestMainItem(conversation.messageNodes.size + 5)
                                     }
                                     inputState.clearInput()
                                 }
@@ -2140,23 +2528,11 @@ private fun ChatPageContent(
                                 if (vm.conversation.value.draftOwner != conversation.draftOwner || draft.activeInput !== inputState) return@rememberSendAction
                                 if (sendRoutedAttachments(answer = false)) return@rememberSendAction
                                 if (inputState.isEditing()) {
-                                    if (!board.canLeaveEditor()) return@rememberSendAction
-                                    val editingId = inputState.editingMessage!!
-                                    val editedParts = inputState.getContents()
-                                    val affected = conversation.affectedByEdit(editingId)
-                                    if (affected.isNotEmpty()) {
-                                        pendingStaleEdit = Triple(editingId, editedParts, affected.map { it.currentMessage.id })
-                                    } else {
-                                        vm.handleMessageEdit(
-                                            parts = editedParts,
-                                            messageId = editingId,
-                                            onNativeSummary = { pendingStaleEdit = Triple(editingId, editedParts, emptyList()) },
-                                        )
-                                    }
+                                    submitEdit()
                                 } else {
-                                    if (!vm.handleMessageSend(content = inputState.getContents(), answer = false)) return@rememberSendAction
-                                    scope.launch {
-                                        chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                                    if (!vm.handleMessageSend(inputState.getContents(), answer = false, expectedWorkspace = workspaceTarget)) return@rememberSendAction
+                                    if (draft.pending.none { !it.submitting }) scope.launch {
+                                        requestMainItem(conversation.messageNodes.size + 5)
                                     }
                                     inputState.clearInput()
                                 }
@@ -2235,6 +2611,7 @@ private fun ChatPageContent(
                     },
                 )
                 CompositionLocalProvider(
+                    LocalInsertionDraft provides activeInput,
                     LocalWorkspaceImages provides chatWorkspaceImages,
                     LocalUriHandler provides chatUriHandler,
                 ) {
@@ -2295,6 +2672,17 @@ private fun ChatPageContent(
                             listState = stewardListState,
                             assistant = assistant,
                             settings = setting,
+                            turnNodes = stewardHistory.nodes,
+                            onInsertDraft = { text ->
+                                val inserted = latestStewardHistory === stewardHistory && vm.showingCompanion &&
+                                    latestConversation.draftOwner == conversation.draftOwner &&
+                                    !boardInputBusy && stewardInputState.insertIntoDraftAtCursor(text)
+                                if (inserted) {
+                                    vm.drafts.save(latestConversation, draft)
+                                    toaster.show(context.getString(R.string.draft_inserted_unsent))
+                                } else toaster.show(context.getString(R.string.cli_delivery_changed))
+                                inserted
+                            },
                             items = stewardDisplayItems,
                             liveReply = { stewardLiveReplies?.value?.get(stewardKey) },
                             stewardRunning = board.updating,
@@ -2344,13 +2732,16 @@ private fun ChatPageContent(
                             previewMode = previewMode,
                             settings = setting,
                             hazeState = hazeState,
-                            errors = if (recoverable != null && !cliEnabled) errors - recoverable else errors,
+                            errors = if (recoverable != null && !cliEnabled) visibleErrors - recoverable else visibleErrors,
                             onDismissError = onDismissError,
-                            onClearAllErrors = onClearAllErrors,
+                            onClearAllErrors = if (visibleErrors.size == errors.size) onClearAllErrors else {
+                                { visibleErrors.forEach { onDismissError(it.id) } }
+                            },
                             onCompressAndRetry = handleCompressAndRetry,
                             onPreviewWorkspaceFile = handlePreviewWorkspaceFile,
                             onPreviewWorkspaceRequest = handlePreviewWorkspaceRequest,
                             onOpenContextBreakdown = handleOpenContextBreakdown,
+                            onOpenWorkTask = if (work != null) ({ board.selectedWork = it }) else null,
                             onRegenerate = handleRegenerate,
                             onEdit = handleEdit,
                             onForkMessage = handleForkMessage,
@@ -2358,6 +2749,7 @@ private fun ChatPageContent(
                             onUpdateMessage = handleUpdateMessage,
                             onClickSuggestion = handleClickSuggestion,
                             onQuote = insertQuote,
+                            onInsertDraft = insertIntoMainDraft,
                             onTranslate = handleTranslate,
                             onClearTranslation = handleClearTranslation,
                             onJumpToMessage = handleJumpToMessage,
@@ -2365,6 +2757,11 @@ private fun ChatPageContent(
                             onToolAnswer = handleToolAnswer,
                             onToggleFavorite = handleToggleFavorite,
                             onConversationSystemPromptChange = handleConversationSystemPromptChange,
+                            attachedSend = attachedSend,
+                            onContinueAttachedSend = handleContinueAttached,
+                            onCancelAttachedSend = vm::cancelAttachedSend,
+                            onReconnectHistory = if (isAgy) vm::openHistoryReview else null,
+                            workspaceConnectedReply = connectedReply?.let(Uuid::parse),
                         )
                     }
                     if (previewRequest != null && chatWorkspaceId != null) {
@@ -2378,7 +2775,7 @@ private fun ChatPageContent(
                             workspaceCwdScoped = conversation.workspaceCwdScoped,
                             onDismiss = { onPreviewFile(null) },
                             onQuote = { quoteText ->
-                                if (insertQuote(quoteText)) onPreviewFile(null)
+                                if (insertQuote(quoteText, null)) onPreviewFile(null)
                             },
                             onOpenEditor = { relativePath, reveal ->
                                 onPreviewFile(null)
@@ -2654,7 +3051,7 @@ private fun ChatPageContent(
                         val idx = conversation.messageNodes.indexOfFirst { it.id == targetNodeId }
                         if (idx >= 0) {
                             scope.launch {
-                                chatListState.requestScrollToItem(idx)
+                                requestMainItem(idx)
                             }
                         }
                     }
@@ -2705,8 +3102,14 @@ private fun ChatPageContent(
                 local?.let { WorkspaceSubagentPresets.tryParse(it.subagentPresets) }.orEmpty()
                     .filter { it.enabled && it.libraryPresetId == null }.forEach { put("expert:${it.id}", it.name) }
             }
+            var previewTarget by remember(conversation.id, inspectorRole) { mutableStateOf<WorkspaceTarget?>(null) }
             ContextUsageBreakdownSheet(
                 conversationId = conversation.id,
+                historyStatus = historyStatus,
+                onReconnectHistory = if (isAgy && inspectorRole == "main" && conversation.messageNodes.isNotEmpty()) ({
+                    showContextBreakdownSheet = false
+                    vm.openHistoryReview()
+                }) else null,
                 turnBusy = loadingJob != null || conversation.hasPendingApproval,
                 freehandAgy = freehandAgy,
                 canCompact = compactAvailable,
@@ -2732,14 +3135,20 @@ private fun ChatPageContent(
                     if (index >= 0) {
                         showContextBreakdownSheet = false
                         stewardViewActive = false
-                        chatListState.requestScrollToItem(index)
+                        requestMainItem(index)
                     } else {
                         contextAnchor = sourceId
                         showContextBreakdownSheet = false
                         showContextRecordsSheet = true
                     }
                 },
-                onLoad = { vm.inspectContext(inspectorRole, draftSnapshot) },
+                onLoad = {
+                    val target = if (inspectorRole == "main") {
+                        val seen = requireNotNull(workspaceTarget)
+                        WorkspaceSelection.pendingFor(seen.assistantId)?.resolve(seen) ?: seen
+                    } else null
+                    vm.inspectContext(inspectorRole, draftSnapshot, target).also { previewTarget = target }
+                },
                 onStats = {
                     if (inspectorRole == "companion") boardSteward.contextUsageBreakdown(conversation.id, draftSnapshot)
                     else vm.loadContextUsageBreakdown(draftSnapshot)
@@ -2749,10 +3158,15 @@ private fun ChatPageContent(
                     inputState.directAttachments.isEmpty() && loadingJob == null
                 ) { token ->
                     require(inputState.getContents() == draftSnapshot) { context.getString(R.string.context_preview_stale) }
-                    vm.sendPreview(draftSnapshot, token)
-                    if (inputState.getContents() == draftSnapshot) inputState.clearInput()
+                    require(previewTarget == workspaceTarget && WorkspaceSelection.pendingFor(conversation.assistantId) == null) {
+                        context.getString(R.string.context_preview_stale)
+                    }
+                    if (!vm.handleMessageSend(draftSnapshot, expectedWorkspace = previewTarget, previewToken = token)) {
+                        return@ContextUsageBreakdownSheet
+                    }
+                    inputState.clearInput()
                     showContextBreakdownSheet = false
-                    chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                    requestMainItem(conversation.messageNodes.size + 5)
                 } else null,
                 onDismiss = { showContextBreakdownSheet = false },
                 onOpenCompress = if (inspectorRole == (if (stewardViewActive) "companion" else "main")) ({
@@ -2828,7 +3242,7 @@ private fun ChatPageContent(
             )
         }
 
-        pendingStaleEdit?.let { (messageId, editedParts, checkpoints) ->
+        pendingStaleEdit?.let { (messageId, editedParts, checkpoints, expectedCurrentId) ->
             AlertDialog(
                 onDismissRequest = { pendingStaleEdit = null },
                 title = { Text(stringResource(R.string.chat_page_stale_edit_title)) },
@@ -2842,7 +3256,7 @@ private fun ChatPageContent(
                             if (!board.canLeaveEditor()) return@TextButton
                             pendingStaleEdit = null
                             vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = true,
-                                confirmedCheckpoints = checkpoints)
+                                confirmedCheckpoints = checkpoints, expectedCurrentId = expectedCurrentId)
                         },
                         modifier = Modifier.testTag("stale_edit_and_revoke"),
                     ) {
@@ -2859,7 +3273,8 @@ private fun ChatPageContent(
                                 if (!board.canLeaveEditor()) return@TextButton
                                 pendingStaleEdit = null
                                 vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = false,
-                                    confirmedCheckpoints = checkpoints.takeIf { inputState.agyHistoryEditor })
+                                    confirmedCheckpoints = checkpoints.takeIf { inputState.agyHistoryEditor },
+                                    expectedCurrentId = expectedCurrentId)
                             },
                             modifier = Modifier.testTag("stale_edit_only"),
                         ) {
@@ -2870,42 +3285,12 @@ private fun ChatPageContent(
             )
         }
 
-        pendingStaleDelete?.let { (message, node, checkpoints) ->
-            val count = checkpoints.size
-            AlertDialog(
-                onDismissRequest = { pendingStaleDelete = null },
-                title = { Text(stringResource(R.string.chat_page_stale_delete_title)) },
-                text = { Text(stringResource(R.string.chat_page_stale_delete_message, count)) },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            pendingStaleDelete = null
-                            vm.deleteMessage(message, true, undoDeletedMessage, node, checkpoints)
-                        },
-                        modifier = Modifier.testTag("stale_delete_and_revoke"),
-                    ) {
-                        Text(
-                            stringResource(R.string.chat_page_stale_delete_and_revoke),
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                },
-                dismissButton = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = { pendingStaleDelete = null }) {
-                            Text(stringResource(R.string.cancel))
-                        }
-                        TextButton(
-                            onClick = {
-                                pendingStaleDelete = null
-                                vm.deleteMessage(message, false, undoDeletedMessage, node, checkpoints)
-                            },
-                            modifier = Modifier.testTag("stale_delete_only"),
-                        ) {
-                            Text(stringResource(R.string.chat_page_stale_delete_only))
-                        }
-                    }
-                },
+        pendingDelete?.let { request ->
+            DeleteMessageDialog(
+                request = request,
+                dismiss = { pendingDelete = null },
+                records = { handleOpenContextBreakdown(request.node.currentMessage.id) },
+                confirm = { revoke -> vm.deleteMessage(request, revoke) },
             )
         }
 
@@ -3101,9 +3486,9 @@ private fun ChatFilesPickerSheet(
                 onOpenCompressDialog()
             },
             onUpdateAssistant = onUpdateAssistant,
-            onUpdateConversation = {
-                vm.updateConversation(it)
-                vm.saveConversationAsync()
+            onChangeWorkspace = { vm.changeWorkspace(assistant, setting.workspaceBinding(assistant.id), it) },
+            onChangeDirectory = { patch ->
+                conversation.workspaceTarget(setting)?.let { vm.changeDirectory(it, patch) }
             },
             onToggleCacheKeepAlive = { enabled -> vm.setCacheKeepAliveEnabled(enabled) },
             onToggleQubagu = { enabled -> vm.setQubaguEnabled(enabled) },

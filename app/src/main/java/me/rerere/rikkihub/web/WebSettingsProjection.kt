@@ -153,8 +153,11 @@ fun projectSettingsForWeb(settings: Settings, canUseSiwc: Boolean = false): Json
         put("canUseSiwc", canUseSiwc)
         // 助手、提示词库、酒馆设置照原生数据下发（预设 JSON、库条目 JSON）。
         val projectedAssistants = (tree["assistants"] as? JsonArray)?.let { array ->
-            JsonArray(array.map { element -> projectAssistantTree(element.jsonObject) })
-        } ?: projectAssistantListForWeb(settings.assistants)
+            JsonArray(array.mapIndexed { index, element ->
+                val id = settings.assistants[index].id
+                projectAssistantTree(element.jsonObject, settings.workspaceBinding(id), settings.workspaceBindingOperation(id))
+            })
+        } ?: projectAssistantListForWeb(settings.assistants, settings)
         put("assistants", projectedAssistants)
         tree["promptLibrary"]?.let { put("promptLibrary", it) }
         tree["dice"]?.let { put("dice", it) }
@@ -175,7 +178,7 @@ fun projectModelForWeb(model: Model): JsonObject =
 fun projectMcpServerForWeb(server: McpServerConfig): JsonObject =
     projectSettingsTree(JsonInstant.encodeToJsonElement(McpServerConfig.serializer(), server).jsonObject)
 
-private fun projectAssistantTree(tree: JsonObject): JsonObject {
+private fun projectAssistantTree(tree: JsonObject, bindingId: String?, bindingOperation: String?): JsonObject {
     val projected = projectSettingsTree(JsonObject(
         tree - "promptPreset" - "subagents" - "defaultGenericSubagentEnabled" - "localPresetFields" - "presetImportReceipt",
     ))
@@ -183,14 +186,25 @@ private fun projectAssistantTree(tree: JsonObject): JsonObject {
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)
         tree["promptPreset"]?.let { put("promptPreset", it) }
+        if (bindingId != null) {
+            put("workspaceBindingId", bindingId)
+            put("workspaceBindingOperation", bindingOperation)
+        }
     }
 }
 
-fun projectAssistantForWeb(assistant: Assistant): JsonObject =
-    projectAssistantTree(JsonInstant.encodeToJsonElement(Assistant.serializer(), assistant).jsonObject)
+fun projectAssistantForWeb(
+    assistant: Assistant,
+    bindingId: String? = null,
+    bindingOperation: String? = null,
+): JsonObject = projectAssistantTree(
+    JsonInstant.encodeToJsonElement(Assistant.serializer(), assistant).jsonObject, bindingId, bindingOperation,
+)
 
-fun projectAssistantListForWeb(assistants: List<Assistant>): JsonArray =
-    JsonArray(assistants.map { projectAssistantForWeb(it) })
+fun projectAssistantListForWeb(assistants: List<Assistant>, settings: Settings? = null): JsonArray =
+    JsonArray(assistants.map { assistant ->
+        projectAssistantForWeb(assistant, settings?.workspaceBinding(assistant.id).orEmpty(), settings?.workspaceBindingOperation(assistant.id))
+    })
 
 // ---------- tree walk ----------
 

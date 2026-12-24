@@ -9,15 +9,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonArray
+import me.rerere.rikkihub.data.cli.AgyGenerationEvidence
 import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgyPromptInput
+import me.rerere.rikkihub.data.cli.AgyTextRange
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.obj
+import okio.utf8Size
 import java.io.File
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.security.MessageDigest
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
@@ -88,7 +91,25 @@ internal data class WorkTarget(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val lookupVersion: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val reply: String? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val source: String? = null,
 )
+
+internal suspend fun <T> WorkRun?.withProviderQueue(block: suspend (suspend () -> Unit) -> T): T {
+    val owner = this ?: return block {}
+    val slot = owner.slot
+    if (slot == null) return block { owner.checkRequest() }
+    return slot.whileWaiting("connection") { resume ->
+        block {
+            resume()
+            owner.checkRequest()
+        }
+    }
+}
 
 /** Installed for a single claimed attempt. The durable wait and its ACP stop permission are separate. */
 internal class WorkRun(
@@ -103,12 +124,13 @@ internal class WorkRun(
     val resumedText: String? = null,
     val resumedVersion: String? = null,
     private val deliveryVersion: String? = target.version,
-    private val slot: WorkCoordinator.Slot? = null,
+    internal val slot: WorkCoordinator.Slot? = null,
     private val withheld: Set<String> = emptySet(),
     private val interruptedBatch: List<WorkOperation> = emptyList(),
     private val freehand: Boolean = false,
     private val filesScope: String? = null,
     private val lookupLocation: suspend (String) -> String? = { null },
+    private val recipientSource: (String, String?) -> String? = { _, _ -> null },
     private val current: suspend () -> Boolean,
 ) : AbstractCoroutineContextElement(Key) {
 
@@ -118,7 +140,13 @@ internal class WorkRun(
     @Volatile var uncertain = false
         private set
     @Volatile var continuingText = resumedText != null
-    suspend fun mayContinueText(): Boolean = config.autoContinue && !waiting && current()
+    suspend fun mayContinueText(): Boolean = config.autoContinue && !waiting && approvalCurrent()
+    suspend fun approvalCurrent(): Boolean = current() && ledger.canExecute(task)
+
+    suspend fun checkRequest() {
+        check(current()) { "原任务或授权已变化，未发送。" }
+        if (!ledger.canStartRequest(task)) throw kotlinx.coroutines.CancellationException("任务已暂停或结束。")
+    }
     var approvalMessage: String? = null
     suspend fun parentWaiting(): Boolean {
         val id = task.parentId ?: return false
@@ -143,11 +171,16 @@ internal class WorkRun(
         private set
     private var inputAfterDelivery: List<UIMessage>? = null
     private val deliveryBodies = mutableListOf<String>()
+    internal var deliveryMetadata: JsonObject? = null
+        private set
     val replyId get() = latest?.id
     private val documents = linkedMapOf<String, DeliveryFile>()
     var deliveryParts: List<JsonObject> = emptyList()
         private set
     private var projectedJson: String? = null
+    private var historyFieldKey: String? = null
+    private var preparedAgy: PreparedAgyDelivery? = null
+    internal val hasPendingDelivery: Boolean get() = resuming && !received && deliveryBodies.isNotEmpty()
     @Volatile var receivingParts = false
     val documentPaths: List<String> get() = documents.keys.toList()
     val awaitingOriginal: Boolean get() = deliveryVersion != null && documents.values.any {
@@ -204,6 +237,7 @@ internal class WorkRun(
             val base = resourceBlock(baseJson)
             if (context.isNullOrBlank()) {
                 projectedJson = baseJson
+                historyFieldKey = null
                 return base
             }
             val key = if ("context" in body) "history" else "context"
@@ -211,23 +245,25 @@ internal class WorkRun(
             val combined = resourceBlock(combinedJson)
             if (fits(combined) && CliHistory.historyBudget(agent, systemPrompt, listOf(combined)) > 0) {
                 projectedJson = combinedJson
+                historyFieldKey = key
                 return combined
             }
             historyOmitted = true
             record?.add("status", "来信已优先保留", "历史补充内容超过单轮容量，未附上。", "AGY")
             projectedJson = baseJson
+            historyFieldKey = null
             return base
         }
         if (fits(resourceBlock(payload.toString())) || freehand || !allowRead) return withHistory(payload)
         check(current()) { "授权或上下文已变更，未开放文档。" }
-        suspend fun reference(versionId: String, eventId: String? = null): JsonObject {
+        suspend fun reference(versionId: String, eventId: String? = null, kind: String = "document"): JsonObject {
             val version = checkNotNull(ledger.version(versionId))
             val name = "result-${Uuid.random()}.txt"
             val path = "${AgyProfileStore.GUEST_DIR}/$name"
             val target = File(profile, name)
             withContext(Dispatchers.IO) {
                 Files.newOutputStream(target.toPath(), java.nio.file.StandardOpenOption.CREATE_NEW).use { out ->
-                    documents[path] = DeliveryFile(target, version, eventId)
+                    documents[path] = DeliveryFile(target, version, eventId, kind)
                     ledger.copyTo(versionId, out)
                 }
                 check(target.setReadOnly() && target.length() == version.bytes)
@@ -249,7 +285,7 @@ internal class WorkRun(
             event.str("version")?.let { id ->
                 replacements += event.str("text").orEmpty().toByteArray().size to suspend {
                     notices[index] = JsonObject(notices[index].jsonObject - "text" +
-                        ("document" to reference(id, event.str("id"))))
+                        ("document" to reference(id, event.str("id"), "text")))
                 }
             }
             (event["files"] as? JsonArray)?.let { files ->
@@ -257,7 +293,7 @@ internal class WorkRun(
                 for ((fileIndex, element) in files.withIndex()) {
                     val file = element.jsonObject
                     replacements += file.str("text").orEmpty().toByteArray().size to suspend {
-                        mutableFiles[fileIndex] = reference(checkNotNull(file.str("version")))
+                        mutableFiles[fileIndex] = reference(checkNotNull(file.str("version")), event.str("id"), "file")
                         notices[index] = JsonObject(notices[index].jsonObject + ("files" to JsonArray(mutableFiles)))
                     }
                 }
@@ -265,7 +301,7 @@ internal class WorkRun(
         }
         for ((key, id) in listOf("document" to deliveryVersion, "progress" to task.draftId)) {
             if (id != null && key in payload) replacements += payload.str(key).orEmpty().toByteArray().size to suspend {
-                compact[key] = reference(id)
+                compact[key] = reference(id, null, key)
             }
         }
         for ((_, replace) in replacements.sortedByDescending { it.first }) {
@@ -273,83 +309,26 @@ internal class WorkRun(
             compact["events"] = JsonArray(notices)
             if (fits(resourceBlock(JsonObject(compact).toString()))) return withHistory(JsonObject(compact))
         }
-        compact["goal"] = reference(task.inputId)
+        compact["goal"] = reference(task.inputId, null, "goal")
         return withHistory(JsonObject(compact))
     }
 
-    private class DeliveryFile(val file: File, val version: WorkVersion, val eventId: String?) {
-        private val ranges = mutableListOf<IntRange>()
-        private val original by lazy(LazyThreadSafetyMode.NONE) {
-            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || file.length() != version.bytes) null
-            else Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { it.readBytes() }.takeIf {
-                version.bytes == it.size.toLong() && MessageDigest.getInstance("SHA-256").digest(it).toHexString() == version.sha256
-            }
-        }
-        @Volatile var receivedBytes = 0L
-            private set
-
-        /** A successful read covers only the matching file bytes, excluding agy's line numbers. */
-        @Synchronized
-        fun observe(result: String) {
-            val header = READ_HEADER.matchEntire(result.substringBefore('\n')) ?: return
-            val first = header.groupValues[1].toIntOrNull() ?: return
-            val last = header.groupValues[2].toIntOrNull() ?: return
-            val offset = header.groupValues[3].let { if (it.isEmpty()) 0 else it.toIntOrNull() ?: return }
-            val response = result.substringAfter('\n', "").removeSuffix("\n(no newline at end of file)").toByteArray()
-            if (first < 1 || last < first || response.isEmpty() || offset > Int.MAX_VALUE - response.size) return
-            if (header.groupValues[4].isNotEmpty() && header.groupValues[4].toIntOrNull() != response.size + offset) return
-            val original = original ?: return
-            var start = 0
-            var line = 1
-            var wire = -offset
-            var from = -1
-            var to = -1
-            while (start <= original.size && line <= last && wire < response.size) {
-                var end = start
-                while (end < original.size && original[end] != 10.toByte()) end++
-                if (line >= first) {
-                    for (byte in "$line: ".toByteArray()) {
-                        if (wire in response.indices && response[wire] != byte) return
-                        wire++
-                    }
-                    val stop = if (line < last && end < original.size) end + 1 else end
-                    val begin = start + (-wire).coerceIn(0, stop - start)
-                    val limit = start + (response.size - wire).coerceIn(0, stop - start)
-                    for (i in begin until limit) if (response[wire + i - start] != original[i]) return
-                    if (limit > begin) {
-                        if (from < 0) from = begin
-                        to = limit
-                    }
-                    wire += stop - start
-                }
-                start = end + 1
-                line++
-            }
-            if (wire < response.size || from < 0) return
-            // read_file omits the final line break in each selected range.
-            if (line > last && wire == response.size && original.getOrNull(to) == 10.toByte()) to++
-            ranges.removeAll { range ->
-                if (range.first > to || range.last + 1 < from) false else {
-                    from = minOf(from, range.first)
-                    to = maxOf(to, range.last + 1)
-                    true
-                }
-            }
-            ranges += from until to
-            receivedBytes = ranges.sumOf { it.last.toLong() + 1 - it.first }
-        }
+    private class DeliveryFile(val file: File, val version: WorkVersion, val eventId: String?, val kind: String) {
+        val coverage = FileReadCoverage.Document(file, version.bytes, version.sha256)
+        val receivedBytes get() = coverage.receivedBytes
+        fun snapshot() = coverage.snapshot()
     }
 
     suspend fun observeAgyRead(payload: JsonObject) {
         if (documents.isEmpty() || payload.str("error") != "") return
         val tool = payload.obj("toolCall") ?: return
         if (tool.str("name") != "read_file") return
-        val item = documents[tool.obj("args")?.str("Path")] ?: return
-        if (item.eventId == null && item.version.id != deliveryVersion) return
+        val args = tool.obj("args") ?: return
+        val item = documents[args.str("Path")] ?: return
         val result = payload.str("result") ?: return
         withContext(Dispatchers.IO) {
             try {
-                item.observe(result)
+                item.coverage.observe(args, result)
             } catch (_: java.io.IOException) {
                 // The temporary file disappeared before the result could be verified.
             }
@@ -364,12 +343,18 @@ internal class WorkRun(
     fun withResults(messages: List<UIMessage>): List<UIMessage> {
         if (interruptedBatch.isNotEmpty()) return restoreApprovalBatch(messages, interruptedBatch)
         val incoming = delivery ?: return messages
+        // Persisted notices have the same flag. Only this batch shares this metadata instance.
+        val metadata = newDeliveryMetadata()
+        val bodies = mutableListOf<String>()
         val projected = if (events.isEmpty()) {
-            deliveryBodies += incoming
-            messages + deliveryNotice(incoming)
+            bodies += incoming
+            messages + deliveryNotice(incoming, metadata)
         } else {
-            pairResults(messages, events, JsonInstant.parseToJsonElement(incoming).jsonObject) { deliveryBodies += it }
+            pairResults(messages, events, JsonInstant.parseToJsonElement(incoming).jsonObject, metadata) { bodies += it }
         }
+        deliveryBodies.clear()
+        deliveryBodies += bodies
+        deliveryMetadata = metadata
         inputAfterDelivery = projected
         return projected
     }
@@ -444,14 +429,397 @@ internal class WorkRun(
         if (text.isNotEmpty()) ledger.checkpoint(task, resumedText.orEmpty() + text)
     }
 
-    suspend fun beforeSend(assembled: List<UIMessage>? = null) {
-        if (!resuming || received) return
-        if (assembled != null) {
-            check(includesDelivery(assembled, deliveryBodies)) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+    private data class TrackedItem(
+        val eventId: String?,
+        val version: WorkVersion,
+        val kind: String,
+        val bodyIndex: Int,
+        val range: AgyTextRange?,
+        val referenceRange: AgyTextRange?,
+        val file: DeliveryFile?,
+    )
+
+    private class PreparedAgyDelivery(
+        val request: String,
+        val session: String,
+        val connection: String,
+        val events: Map<String, String?>,
+        val bodyRanges: List<AgyTextRange>,
+        val items: List<TrackedItem>,
+        val historyRange: Pair<Int, AgyTextRange>?,
+    )
+
+    internal fun promptParts(offset: Int, rawJson: String): List<AgyPromptInput.Part> {
+        if (rawJson != projectedJson && rawJson != delivery) return emptyList()
+        val parsed = runCatching { JsonInstant.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
+        if (parsed.toString() != rawJson || parsed.str("type") == "continue_truncated_text") return emptyList()
+        val positions = AgyTextRange.fields(parsed)
+        return buildList {
+            fun addField(element: kotlinx.serialization.json.JsonElement?, kind: String) {
+                val range = element?.let(positions::get) ?: return
+                add(AgyPromptInput.Part(range.copy(start = offset + range.start), kind))
+            }
+            for (el in (parsed["events"] as? JsonArray).orEmpty()) {
+                val entry = el as? JsonObject ?: continue
+                if ("text" in entry) addField(entry["text"], "work")
+                else addField((entry["document"] as? JsonObject)?.get("file"), "reference")
+                for (fileEl in (entry["files"] as? JsonArray).orEmpty()) {
+                    val fileObj = fileEl as? JsonObject ?: continue
+                    if ("text" in fileObj) addField(fileObj["text"], "work")
+                    else addField(fileObj["file"], "reference")
+                }
+            }
+            when (val doc = parsed["document"]) {
+                is JsonPrimitive -> if (doc.isString) addField(doc, "work")
+                is JsonObject -> addField(doc["file"], "reference")
+                else -> Unit
+            }
+            (parsed["goal"] as? JsonObject)?.let { addField(it["file"], "reference") }
+            if ("context" in parsed && historyFieldKey != "context") addField(parsed["context"], "text")
+            historyFieldKey?.let { key -> addField(parsed[key], "history") }
         }
+    }
+
+    private suspend fun extractItems(
+        bodyIndex: Int,
+        rawJson: String,
+        seen: MutableSet<Triple<String?, String, String>>,
+    ): Pair<List<TrackedItem>, AgyTextRange?> {
+        val parsed = runCatching { JsonInstant.parseToJsonElement(rawJson).jsonObject }.getOrNull()
+            ?: return emptyList<TrackedItem>() to null
+        if (parsed.toString() != rawJson || parsed.str("type") == "continue_truncated_text") {
+            return emptyList<TrackedItem>() to null
+        }
+        val positions = AgyTextRange.fields(parsed)
+        val historyRange = historyFieldKey?.let { parsed[it]?.let(positions::get) }
+        val result = mutableListOf<TrackedItem>()
+        val eventById = events.associateBy { it.id }
+        fun addUnique(item: TrackedItem) {
+            if (seen.add(Triple(item.eventId, item.kind, item.version.id))) result += item
+        }
+        for (el in (parsed["events"] as? JsonArray).orEmpty()) {
+            val entry = el as? JsonObject ?: continue
+            val eid = entry.str("id") ?: continue
+            val event = eventById[eid] ?: continue
+            if ("text" in entry && event.versionId != null) {
+                val range = entry["text"]?.let(positions::get)
+                val version = ledger.version(event.versionId)
+                if (range != null && version != null && version.bytes == range.value.utf8Size() &&
+                    version.sha256 == CliPrompts.hash(range.value)
+                ) {
+                    addUnique(TrackedItem(eid, version, "text", bodyIndex, range, null, null))
+                }
+            } else if ("document" in entry && event.versionId != null) {
+                val ref = entry["document"] as? JsonObject
+                val docFile = ref?.str("file")?.let(documents::get)
+                if (docFile != null && docFile.version.id == event.versionId) {
+                    addUnique(TrackedItem(eid, docFile.version, "text", bodyIndex, null, ref["file"]?.let(positions::get), docFile))
+                }
+            }
+            for (fileEl in (entry["files"] as? JsonArray).orEmpty()) {
+                val fileObj = fileEl as? JsonObject ?: continue
+                if ("text" in fileObj) {
+                    val vid = fileObj.str("version") ?: continue
+                    val range = fileObj["text"]?.let(positions::get) ?: continue
+                    val version = ledger.version(vid) ?: continue
+                    if (version.bytes == range.value.utf8Size() && version.sha256 == CliPrompts.hash(range.value)) {
+                        addUnique(TrackedItem(eid, version, "file", bodyIndex, range, null, null))
+                    }
+                } else if ("file" in fileObj) {
+                    val docFile = fileObj.str("file")?.let(documents::get) ?: continue
+                    addUnique(TrackedItem(eid, docFile.version, "file", bodyIndex, null, fileObj["file"]?.let(positions::get), docFile))
+                }
+            }
+        }
+        if (deliveryVersion != null && "document" in parsed) {
+            when (val doc = parsed["document"]) {
+                is JsonPrimitive -> if (doc.isString) {
+                    val range = positions[doc]
+                    val version = ledger.version(deliveryVersion)
+                    if (range != null && version != null && version.bytes == range.value.utf8Size() &&
+                        version.sha256 == CliPrompts.hash(range.value)
+                    ) {
+                        addUnique(TrackedItem(null, version, "document", bodyIndex, range, null, null))
+                    }
+                }
+                is JsonObject -> {
+                    val docFile = doc.str("file")?.let(documents::get)
+                    if (docFile != null && docFile.version.id == deliveryVersion) {
+                        addUnique(TrackedItem(null, docFile.version, "document", bodyIndex, null, doc["file"]?.let(positions::get), docFile))
+                    }
+                }
+                else -> Unit
+            }
+        }
+        (parsed["goal"] as? JsonObject)?.let { goalObj ->
+            val docFile = goalObj.str("file")?.let(documents::get)
+            if (docFile != null && docFile.version.id == task.inputId) {
+                addUnique(TrackedItem(null, docFile.version, "goal", bodyIndex, null, goalObj["file"]?.let(positions::get), docFile))
+            }
+        }
+        return result to historyRange
+    }
+
+    /** Validates assembled provider messages without prematurely marking the task SENT. */
+    suspend fun validateDelivery(assembled: List<UIMessage>) {
+        if (!resuming || received || sent) return
+        check(includesDelivery(assembled, deliveryBodies)) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+        check(current()) { "目标分支、上下文或授权已经改变，未发送成果。" }
+    }
+
+    /** Read-only pre-write verification run before any durable Room transition. */
+    internal suspend fun verifyAgySend(input: AgyPromptInput?, provider: Boolean) {
+        if (!resuming || received) return
         if (sent && deliveryParts.isEmpty()) return
         check(current()) { "目标分支、上下文或授权已经改变，未发送成果。" }
         if (sent) return
+        if (provider) {
+            val workParts = input?.parts.orEmpty().filter { it.kind == "work" }.toMutableList()
+            check(deliveryBodies.isNotEmpty()) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+            for (body in deliveryBodies) {
+                val idx = workParts.indexOfFirst { it.range.value == body }
+                check(idx >= 0) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+                workParts.removeAt(idx)
+            }
+        } else {
+            val json = projectedJson ?: delivery
+            check(input?.workResourceRange != null || json != null) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+        }
+    }
+
+    internal data class CommittedAgySend(
+        val request: String,
+        val priorSessionId: String?,
+        val priorConnectionId: String?,
+    )
+
+    /** Reverts beforeAgySend (and optional paired queue WRITING) only when zero bytes were handed to the pipe. */
+    internal suspend fun revertUnwrittenAgySend(
+        commit: CommittedAgySend,
+        onRevertInTransaction: (suspend () -> Unit)? = null,
+    ): Boolean {
+        if (!sent || received || preparedAgy?.request != commit.request) return false
+        val ok = ledger.revertUnwrittenAgySend(
+            task, commit.request, commit.priorSessionId, commit.priorConnectionId, onRevertInTransaction,
+        )
+        if (ok) {
+            preparedAgy = null
+            sent = false
+        }
+        return ok
+    }
+
+    /** Marks the batch SENT at the real AcpClient.write boundary, leaving coverage UNKNOWN until observed. */
+    internal suspend fun beforeAgySend(
+        request: String,
+        session: String,
+        connection: String,
+        input: AgyPromptInput?,
+        provider: Boolean,
+        onSentInTransaction: (suspend () -> Unit)? = null,
+    ): CommittedAgySend? {
+        if (!resuming || received) return null
+        if (sent && deliveryParts.isEmpty()) return null
+        check(current()) { "目标分支、上下文或授权已经改变，未发送成果。" }
+        if (sent) return null
+        val bodyPairs: List<Pair<String, AgyTextRange>> = if (provider) {
+            val workParts = input?.parts.orEmpty().filter { it.kind == "work" }.toMutableList()
+            check(deliveryBodies.isNotEmpty()) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+            val matched = deliveryBodies.map { body ->
+                val idx = workParts.indexOfFirst { it.range.value == body }
+                check(idx >= 0) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+                body to workParts.removeAt(idx).range
+            }
+            matched.sortedBy { it.second.start }
+        } else {
+            val json = projectedJson ?: delivery
+            val range = input?.workResourceRange
+                ?: json?.let { AgyTextRange(it) }
+                ?: error("当前上下文未包含完整来信，已保留原稿，未发送。")
+            listOf(range.value to range)
+        }
+        val seen = hashSetOf<Triple<String?, String, String>>()
+        val items = mutableListOf<TrackedItem>()
+        var historyRange: Pair<Int, AgyTextRange>? = null
+        for ((index, pair) in bodyPairs.withIndex()) {
+            val (extracted, hist) = extractItems(index, pair.first, seen)
+            items += extracted
+            if (hist != null && historyRange == null) historyRange = index to hist
+        }
+        val prepared = PreparedAgyDelivery(
+            request = request,
+            session = session,
+            connection = connection,
+            events = events.associate { it.id to it.versionId },
+            bodyRanges = bodyPairs.map { it.second },
+            items = items,
+            historyRange = historyRange,
+        )
+        val initial = WorkLedger.AgyDelivery(
+            request = request,
+            session = session,
+            connection = connection,
+            events = prepared.events,
+            items = items.map { item ->
+                WorkLedger.DeliveryEvidence(
+                    eventId = item.eventId,
+                    versionId = item.version.id,
+                    attempt = task.attempt,
+                    kind = item.kind,
+                    coverage = if (item.file != null) WorkCoverage.REFERENCE else WorkCoverage.UNKNOWN,
+                    retainedBytes = if (item.file != null) 0L else null,
+                    totalBytes = item.version.bytes,
+                    sha256 = item.version.sha256,
+                    source = "submission",
+                )
+            },
+            settled = false,
+        )
+        val committed = ledger.markAgySent(task, initial, onSentInTransaction)
+        when (committed.decision) {
+            WorkLedger.SendDecision.SENT -> Unit
+            WorkLedger.SendDecision.REQUEUED -> throw kotlinx.coroutines.CancellationException("交付前有新来信，已重新排队。")
+            WorkLedger.SendDecision.REJECTED -> error("任务已变更，交付未开始。")
+        }
+        preparedAgy = prepared
+        sent = true
+        return CommittedAgySend(request, committed.priorSessionId, committed.priorConnectionId)
+    }
+
+    internal fun evaluateAgyDelivery(observation: AgyGenerationEvidence.Observation?): WorkLedger.AgyDelivery? {
+        val prepared = preparedAgy ?: return null
+        val initialRetained = observation?.takeIf { it.first }?.retained
+        val obsSource = if (initialRetained != null) "initial" else "submission"
+        val evidence = prepared.items.map { item ->
+            val outerRetained = prepared.bodyRanges[item.bodyIndex].retainedChars(initialRetained)
+            val file = item.file
+            if (file != null) {
+                val (readBytes, intervals) = file.snapshot()
+                when {
+                    readBytes >= item.version.bytes && (item.version.bytes > 0L || intervals.isNotEmpty()) ->
+                        WorkLedger.DeliveryEvidence(
+                            item.eventId, item.version.id, task.attempt, item.kind,
+                            WorkCoverage.FULL, item.version.bytes, item.version.bytes, item.version.sha256,
+                            step = observation?.step, source = "read_file", intervals = intervals,
+                        )
+                    readBytes > 0L ->
+                        WorkLedger.DeliveryEvidence(
+                            item.eventId, item.version.id, task.attempt, item.kind,
+                            WorkCoverage.PARTIAL, readBytes, item.version.bytes, item.version.sha256,
+                            step = observation?.step, source = "read_file", intervals = intervals,
+                        )
+                    outerRetained != null && item.referenceRange != null &&
+                        item.referenceRange.retainedChars(outerRetained) != item.referenceRange.value.length ->
+                        WorkLedger.DeliveryEvidence(
+                            item.eventId, item.version.id, task.attempt, item.kind,
+                            WorkCoverage.PARTIAL, 0L, item.version.bytes, item.version.sha256,
+                            step = observation?.step, source = obsSource,
+                        )
+                    else ->
+                        WorkLedger.DeliveryEvidence(
+                            item.eventId, item.version.id, task.attempt, item.kind,
+                            WorkCoverage.REFERENCE, 0L, item.version.bytes, item.version.sha256,
+                            step = observation?.step, source = obsSource,
+                        )
+                }
+            } else {
+                val range = item.range
+                val chars = range?.retainedChars(outerRetained)
+                if (range == null || chars == null) {
+                    WorkLedger.DeliveryEvidence(
+                        item.eventId, item.version.id, task.attempt, item.kind,
+                        WorkCoverage.UNKNOWN, null, item.version.bytes, item.version.sha256,
+                        step = observation?.step, source = "submission",
+                    )
+                } else {
+                    val bytes = range.value.utf8Size(0, chars)
+                    val full = bytes == item.version.bytes && (item.version.bytes > 0L || range.reached(outerRetained))
+                    WorkLedger.DeliveryEvidence(
+                        item.eventId, item.version.id, task.attempt, item.kind,
+                        if (full) WorkCoverage.FULL else WorkCoverage.PARTIAL,
+                        bytes, item.version.bytes, item.version.sha256,
+                        step = observation?.step, source = obsSource,
+                    )
+                }
+            }
+        }
+        return WorkLedger.AgyDelivery(
+            request = prepared.request,
+            session = prepared.session,
+            connection = prepared.connection,
+            events = prepared.events,
+            items = evidence,
+            settled = false,
+        )
+    }
+
+    internal fun isHistoryOnlyClipped(
+        observation: AgyGenerationEvidence.Observation?,
+        evaluated: WorkLedger.AgyDelivery?,
+    ): Boolean {
+        val prepared = preparedAgy ?: return false
+        val retained = observation?.takeIf { it.first }?.retained ?: return false
+        val proof = evaluated ?: return false
+        val (bodyIndex, range) = prepared.historyRange ?: return false
+        val bodyRange = prepared.bodyRanges.getOrNull(bodyIndex) ?: return false
+        val outerRetained = bodyRange.retainedChars(retained) ?: return false
+        return outerRetained < bodyRange.value.length && outerRetained >= range.start &&
+            proof.items.all { it.coverage == WorkCoverage.FULL || it.coverage == WorkCoverage.REFERENCE }
+    }
+
+    internal suspend fun supplementAgyEvidence(delivery: WorkLedger.AgyDelivery?) {
+        if (!sent || received || delivery == null) return
+        if (delivery.items.none {
+                it.coverage != WorkCoverage.UNKNOWN && it.coverage != WorkCoverage.REFERENCE ||
+                    it.source == "read_file" && (it.retainedBytes ?: 0L) > 0L
+            }
+        ) return
+        ledger.supplementDeliveryEvidence(task.id, task.attempt, delivery)
+    }
+
+    internal suspend fun settleAgyDelivery(
+        delivery: WorkLedger.AgyDelivery?,
+        historyOnlyClipped: Boolean = false,
+    ) {
+        if (!sent || received) return
+        if (receivingParts) return
+        if (awaitingOriginal) {
+            supplementAgyEvidence(delivery)
+            return
+        }
+        val proof = checkNotNull(delivery) { "无法核实收件状态。" }
+        try {
+            check(ledger.acknowledgeDelivery(
+                task,
+                inputAfterDelivery?.let { JsonInstant.encodeToString(it) },
+                delivery = proof,
+            )) { "无法核实收件状态。" }
+        } catch (failure: Throwable) {
+            deliveryHistoryFailed = inputAfterDelivery != null && events.isEmpty()
+            throw failure
+        }
+        if (historyOnlyClipped) {
+            currentCoroutineContext()[ContextRun]?.add(
+                "status",
+                "历史补充仅部分送达",
+                "本次实际生成记录显示仅末尾历史补充被截断，当前所有来信已完整送达模型。",
+                "AGY",
+            )
+        }
+        received = true
+        preparedAgy = null
+        deliveryParts = emptyList()
+        deliveryBodies.clear()
+        inputAfterDelivery = null
+    }
+
+    suspend fun beforeSend(assembled: List<UIMessage>? = null) {
+        if (!resuming || received) return checkRequest()
+        if (assembled != null) {
+            check(includesDelivery(assembled, deliveryBodies)) { "当前上下文未包含完整来信，已保留原稿，未发送。" }
+        }
+        if (sent) return checkRequest()
+        check(current()) { "目标分支、上下文或授权已经改变，未发送成果。" }
         val omitted = documents.values.mapNotNull { document -> document.eventId?.let { it to 0L } }.toMap()
         val coverage = if (receivingParts) WorkCoverage.PARTIAL else WorkCoverage.FULL
         when (ledger.markSent(task, coverage, omitted)) {
@@ -467,6 +835,7 @@ internal class WorkRun(
 
     suspend fun acknowledged() {
         if (!sent || received) return
+        if (preparedAgy != null) return
         try {
             check(ledger.acknowledgeDelivery(task, inputAfterDelivery?.let { JsonInstant.encodeToString(it) })) {
                 "无法核实收件状态。"
@@ -480,29 +849,56 @@ internal class WorkRun(
         inputAfterDelivery = null
     }
 
+    /** Legacy non-AgyDelivery acknowledgement kept for direct callers that used [beforeSend]. */
     suspend fun acknowledgeAgy(result: AcpPromptResult, retainedUserText: String? = null) {
         if (!result.hasExplicitStopReason || result.stopReason != "end_turn" || !sent || received) return
-        if (receivingParts) return
+        if (receivingParts || preparedAgy != null) return
+        val reads = mutableListOf<WorkLedger.DeliveryEvidence>()
         if (deliveryParts.isNotEmpty()) {
             for (item in events) {
                 val version = item.versionId?.let { ledger.version(it) } ?: continue
-                check(ledger.confirmRead(task, item.id, version, version.bytes))
+                reads += WorkLedger.DeliveryEvidence(
+                    item.id, version.id, task.attempt, "text",
+                    WorkCoverage.FULL, version.bytes, version.bytes, version.sha256, source = "submission",
+                )
             }
             deliveryParts = emptyList()
         }
         val docEventIds = documents.values.mapNotNullTo(hashSetOf()) { it.eventId }
         for (item in documents.values) {
             val event = item.eventId ?: continue
-            if (item.receivedBytes > 0) check(ledger.confirmRead(task, event, item.version, item.receivedBytes))
+            val (readBytes, intervals) = item.snapshot()
+            if (readBytes > 0L) {
+                reads += WorkLedger.DeliveryEvidence(
+                    event, item.version.id, task.attempt, item.kind,
+                    if (readBytes == item.version.bytes) WorkCoverage.FULL else WorkCoverage.PARTIAL,
+                    readBytes, item.version.bytes, item.version.sha256, source = "read_file", intervals = intervals,
+                )
+            }
         }
         if (retainedUserText != null && events.isNotEmpty()) {
-            applyPartialDeliveryEvidence(retainedUserText, docEventIds)
+            collectLegacyPartialEvidence(retainedUserText, docEventIds, reads)
         }
-        if (!awaitingOriginal) acknowledged()
+        if (!awaitingOriginal) {
+            try {
+                check(ledger.acknowledgeDelivery(
+                    task, inputAfterDelivery?.let { JsonInstant.encodeToString(it) }, reads = reads,
+                )) { "无法核实收件状态。" }
+            } catch (failure: Throwable) {
+                deliveryHistoryFailed = inputAfterDelivery != null && events.isEmpty()
+                throw failure
+            }
+            received = true
+            deliveryBodies.clear()
+            inputAfterDelivery = null
+        }
     }
 
-    /** Downgrades coverage only for inline events whose serialized body was actually cut off in gen_metadata. */
-    private suspend fun applyPartialDeliveryEvidence(retainedUserText: String, docEventIds: Set<String>) {
+    private suspend fun collectLegacyPartialEvidence(
+        retainedUserText: String,
+        docEventIds: Set<String>,
+        reads: MutableList<WorkLedger.DeliveryEvidence>,
+    ) {
         val fullJson = projectedJson ?: return
         val header = "Content of $resourceUri:\n"
         val jsonStart = retainedUserText.indexOf(header).takeIf { it >= 0 }?.let { it + header.length }
@@ -511,6 +907,8 @@ internal class WorkRun(
         val retainedJson = retainedUserText.substring(jsonStart)
         if (!fullJson.startsWith(retainedJson)) return
         val parsed = runCatching { JsonInstant.parseToJsonElement(fullJson).jsonObject }.getOrNull() ?: return
+        if (parsed.toString() != fullJson) return
+        val positions = AgyTextRange.fields(parsed)
         val entries = parsed["events"] as? JsonArray ?: return
         val entryById = entries.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
@@ -521,30 +919,17 @@ internal class WorkRun(
             if (item.id in docEventIds) continue
             val version = item.versionId?.let { ledger.version(it) } ?: continue
             val obj = entryById[item.id] ?: continue
-            val serialized = obj.toString()
-            val pos = fullJson.indexOf(serialized)
-            if (pos < 0) continue
-            val end = pos + serialized.length
-            if (retainedJson.length >= end) continue
-            anyEventTruncated = true
-            val body = obj.str("text").orEmpty()
-            val encodedBody = JsonPrimitive(body).toString()
-            val bodyPos = fullJson.indexOf(encodedBody, pos).takeIf { it in pos until end }
-            val survivingBytes = if (bodyPos == null || retainedJson.length <= bodyPos + 1) {
-                0L
-            } else {
-                val sliceEnd = minOf(retainedJson.length, bodyPos + encodedBody.length - 1)
-                val rawSlice = retainedJson.substring(bodyPos + 1, sliceEnd)
-                val unescaped = runCatching {
-                    JsonInstant.decodeFromString<String>("\"$rawSlice\"")
-                }.getOrElse {
-                    rawSlice.dropLastWhile { it == '\\' }.let { clean ->
-                        runCatching { JsonInstant.decodeFromString<String>("\"$clean\"") }.getOrDefault(clean)
-                    }
-                }
-                unescaped.encodeToByteArray().size.toLong().coerceAtMost((version.bytes - 1L).coerceAtLeast(0L))
+            val range = obj["text"]?.let(positions::get) ?: continue
+            val chars = range.retainedChars(retainedJson.length) ?: continue
+            val survivingBytes = range.value.utf8Size(0, chars)
+            val full = survivingBytes == version.bytes && (version.bytes > 0L || range.reached(retainedJson.length))
+            if (!full) {
+                anyEventTruncated = true
+                reads += WorkLedger.DeliveryEvidence(
+                    item.id, version.id, task.attempt, "text",
+                    WorkCoverage.PARTIAL, survivingBytes, version.bytes, version.sha256, source = "initial",
+                )
             }
-            ledger.confirmRead(task, item.id, version, survivingBytes)
         }
         if (!anyEventTruncated && ("context" in parsed || "history" in parsed)) {
             currentCoroutineContext()[ContextRun]?.add(
@@ -569,6 +954,14 @@ internal class WorkRun(
         val position = call?.operationId ?: context?.let { "${it.messageId}:${it.partIndex}:${it.toolCallId}" }
             ?: Uuid.random().toString()
         return "${task.attempt}:$position"
+    }
+
+    suspend fun pauseAfterApproval(): Boolean {
+        if (task.role != "main" || waiting || uncertain || cancellationUnconfirmed || failure != null ||
+            awaitingOriginal || hasUnconfirmedNative || !ledger.canPauseAfterApproval(task)
+        ) return false
+        waiting = true
+        return true
     }
 
     suspend fun pauseAtBoundary(): Boolean {
@@ -701,12 +1094,18 @@ internal class WorkRun(
             "companion" -> check(role != "subagent" || config.companionSubagents)
             else -> check(config.allowRedispatch && role == "subagent")
         }
+        val destination = target.copy(
+            tool = tool, identity = identity, version = null, workerModel = model, inboxId = null, parentAttempt = task.attempt,
+            synchronous = wait, recipient = role, lookupVersion = lookupForDispatch(role, independent),
+            reply = if (task.role == "main") replyId?.toString() ?: context?.messageId ?: target.reply else target.reply,
+            source = recipientSource(role, model),
+        )
+        if (task.role == "main" && destination.reply != null) ledger.linkRecord(task, "REPLY", destination.reply)
         val child = ledger.enqueue(
             WorkLedger.Spec(
                 conversationId = task.conversationId, anchor = task.anchor, role = role, label = label,
                 input = args.toString(), backend = backend, contextKey = task.contextKey,
-                payload = JsonInstant.encodeToString(target.copy(tool = tool, identity = identity, version = null, workerModel = model, inboxId = null, parentAttempt = task.attempt,
-                    synchronous = wait, recipient = role, lookupVersion = lookupForDispatch(role, independent))),
+                payload = JsonInstant.encodeToString(destination),
                 autoWake = config.autoWake, independent = independent,
             ), operation(context), parent = task, wait = wait,
         )
@@ -718,7 +1117,11 @@ internal class WorkRun(
         }.toString(), buildJsonObject { put(RECEIPT, child.id) }))
     }
 
-    private val nativeCalls = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+    private class NativeCall(val operation: String, val name: String, val args: JsonObject, val fingerprint: String) {
+        val settlement = kotlinx.coroutines.sync.Mutex()
+    }
+    private val nativeCalls = java.util.concurrent.ConcurrentHashMap<String, NativeCall>()
+    val hasUnconfirmedNative get() = nativeCalls.isNotEmpty()
     private val prompted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val visibleQuestions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -742,15 +1145,34 @@ internal class WorkRun(
     suspend fun beginNative(id: String, name: String, args: JsonObject, position: String = id): Boolean {
         val operation = "native:${task.attempt}:$position"
         val fingerprint = CliPrompts.hash(args.toString())
-        if (operation.callPosition(task.attempt) in withheld ||
-            !ledger.beginOperation(task, operation, name, fingerprint, evidence(name, args), arguments = args)) return false
-        nativeCalls[id] = operation to fingerprint
-        return true
+        if (operation.callPosition(task.attempt) in withheld || !approvalCurrent()) return false
+        val call = NativeCall(operation, name, args, fingerprint)
+        if (nativeCalls.putIfAbsent(id, call) != null) return false
+        var recorded = false
+        return try {
+            recorded = ledger.beginOperation(task, operation, name, fingerprint, evidence(name, args), arguments = args)
+            recorded
+        } finally {
+            if (!recorded) nativeCalls.remove(id, call)
+        }
     }
 
-    suspend fun endNative(id: String, stage: WorkStage) {
-        val (operation, fingerprint) = nativeCalls.remove(id) ?: return
-        check(ledger.settleOperation(task, operation, stage, confirmedHash = fingerprint)) { "未能核对本次操作的回执。" }
+    suspend fun endNative(id: String, stage: WorkStage, call: JsonObject? = null) {
+        val original = nativeCalls[id] ?: return
+        if (call != null && ((call.str("toolCallId") ?: call.str("id")) != id ||
+                (call.str("name") ?: call.str("toolName")) != original.name ||
+                (call.obj("rawInput") ?: call.obj("args")) != original.args)
+        ) return
+        withContext(NonCancellable) {
+            original.settlement.withLock {
+                if (nativeCalls[id] !== original || stage == WorkStage.DISCARDED && slot?.nativeIssued(id) == true) return@withLock
+                if (ledger.settleOperation(task, original.operation, stage, confirmedHash = original.fingerprint)) {
+                    if (stage != WorkStage.UNKNOWN) nativeCalls.remove(id, original)
+                } else if (stage == WorkStage.PROCESSED) {
+                    error("未能核对本次操作的回执。")
+                }
+            }
+        }
     }
 
     internal class ApprovalBatch(val save: suspend () -> Unit) : AbstractCoroutineContextElement(Key) {
@@ -774,26 +1196,33 @@ internal class WorkRun(
         val batch = ctx[ApprovalBatch]
         batch?.save?.invoke()
         if (!ledger.requestDecision(task, id, call, request)) return false
-        val wait: suspend () -> Boolean = {
-            batch?.requested?.complete(Unit)
-            val approved = await()
-            if (approved && ledger.get(task.id)?.pauseRequested == true) {
-                ledger.observe(task.conversationId).first { tasks ->
-                    tasks.none { it.id == task.id && it.pauseRequested }
-                }
+        fun WorkTask.paused() = this.id == task.id && attempt == task.attempt && lease == task.lease && pauseRequested
+        suspend fun awaitResume() {
+            ledger.observe(task.conversationId).first { tasks ->
+                tasks.none { it.paused() }
             }
-            approved
+        }
+        suspend fun waitForUser(): Boolean {
+            batch?.requested?.complete(Unit)
+            val choice = await()
+            if (choice && ledger.get(task.id)?.paused() == true) awaitResume()
+            return choice
         }
         val approved = try {
-            slot?.awaitDecision(wait) ?: wait()
+            val choice = slot?.awaitDecision(block = ::waitForUser) ?: waitForUser()
+            // A pause can win while the accepted card waits for the shared execution slot.
+            while (choice && ledger.get(task.id)?.paused() == true) {
+                if (slot == null) awaitResume() else slot.awaitDecision { awaitResume() }
+            }
+            choice
         } catch (failure: Throwable) {
             withContext(NonCancellable) { ledger.recordDecision(task, id, call, allow = false, expired = true) }
             throw failure
         }
-        val expired = approved && !current()
+        val expired = approved && !approvalCurrent()
         val recorded = ledger.recordDecision(task, id, call, approved && !expired, expired)
         check(!expired) { "审批对象或授权已经变化，本次操作未执行。请按当前条件重新请求。" }
-        return recorded && approved
+        return recorded && approved && ledger.canExecute(task)
     }
 
     suspend fun operation(
@@ -847,23 +1276,30 @@ internal class WorkRun(
         check(query || position !in withheld) {
             "这次恢复已跳过该操作，未再次执行。请继续其他工作。"
         }
-        check(ledger.beginOperation(task, id, operationName, fingerprint, evidence(stableId, args), local, args)) {
-            "该操作已受理或已失效，请先核实原操作。"
-        }
-        return try {
+        suspend fun execute(): List<UIMessagePart> {
+            currentCoroutineContext().ensureActive()
+            check(current()) { "目标分支、上下文或授权已经改变，未执行操作。" }
+            check(ledger.beginOperation(task, id, operationName, fingerprint, evidence(stableId, args), local, args)) {
+                "该操作已受理或已失效，请先核实原操作。"
+            }
             val call = Call(id)
-            withContext(call) { block() }.also {
-                if (ledger.settleOperation(task, id, WorkStage.PROCESSED, confirmedHash = fingerprint)) {
-                    completedLookups(call)
+            return try {
+                withContext(call) { block() }.also {
+                    withContext(NonCancellable) {
+                        if (ledger.settleOperation(task, id, WorkStage.PROCESSED, confirmedHash = fingerprint)) {
+                            completedLookups(call)
+                        }
+                    }
                 }
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) {
+                    ledger.settleOperation(task, id, if (local) WorkStage.FAILED else WorkStage.UNKNOWN,
+                        if (communication) "CONTACT_NOT_SENT" else failure.javaClass.simpleName)
+                }
+                throw failure
             }
-        } catch (failure: Throwable) {
-            withContext(NonCancellable) {
-                ledger.settleOperation(task, id, if (local) WorkStage.FAILED else WorkStage.UNKNOWN,
-                    if (communication) "CONTACT_NOT_SENT" else failure.javaClass.simpleName)
-            }
-            throw failure
         }
+        return slot?.branch { execute() } ?: execute()
     }
 
     fun communicationTools(settings: Settings, assistant: Assistant) = communication(
@@ -875,12 +1311,11 @@ internal class WorkRun(
         internal const val RECEIPT = "rikkihub.work.receipt"
         internal const val DELIVERY = "rikkihub.work.delivery"
 
-        private fun deliveryPart(text: String) = UIMessagePart.Text(text, buildJsonObject { put(DELIVERY, true) })
+        private fun newDeliveryMetadata() = buildJsonObject { put(DELIVERY, true) }
 
-        private fun deliveryNotice(text: String) = UIMessage(
-            role = MessageRole.USER, parts = listOf(deliveryPart(text)), isSynthetic = true,
+        private fun deliveryNotice(text: String, metadata: JsonObject) = UIMessage(
+            role = MessageRole.USER, parts = listOf(UIMessagePart.Text(text, metadata)), isSynthetic = true,
         )
-        private val READ_HEADER = Regex("""(?:Showing lines |Partial read \(lines )([0-9]+)-([0-9]+) of [0-9]+(?:\)\. Showing bytes ([0-9]+)-([0-9]+) .*)?""")
 
         internal fun restoreApprovalBatch(history: List<UIMessage>, operations: List<WorkOperation>): List<UIMessage> {
             val last = history.last()
@@ -942,6 +1377,7 @@ internal class WorkRun(
             history: List<UIMessage>,
             events: List<WorkDelivery>,
             envelope: JsonObject,
+            metadata: JsonObject = newDeliveryMetadata(),
             onPayload: (String) -> Unit = {},
         ): List<UIMessage> {
             val content = (envelope.getValue("events") as JsonArray).associateBy { it.jsonObject.str("id") }
@@ -963,14 +1399,14 @@ internal class WorkRun(
                     val ids = part.output.flatMap { output -> output.metadata?.str(RECEIPT)?.let(paired::remove).orEmpty() }
                     if (ids.isEmpty()) return@map part
                     val data = JsonObject(envelope + ("events" to JsonArray(ids.map(content::getValue))))
-                    part.copy(output = part.output + deliveryPart(data.toString().also(onPayload)))
+                    part.copy(output = part.output + UIMessagePart.Text(data.toString().also(onPayload), metadata))
                 }
                 if (parts == message.parts) message else message.copy(parts = parts)
             }
             check(paired.isEmpty()) { "缺少任务的原始调用，已保留来信，未重新发起请求。" }
             if (unpaired.isEmpty()) return result
             val notice = JsonObject(envelope + ("events" to JsonArray(unpaired.map { content.getValue(it.id) })))
-            return result + deliveryNotice(notice.toString().also(onPayload))
+            return result + deliveryNotice(notice.toString().also(onPayload), metadata)
         }
 
         fun communication(

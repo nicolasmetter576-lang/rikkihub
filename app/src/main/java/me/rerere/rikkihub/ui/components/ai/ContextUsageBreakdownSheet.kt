@@ -109,6 +109,7 @@ import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.workspaceErrorResource
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.components.ui.keySurface
 import me.rerere.rikkihub.ui.context.LocalToaster
@@ -239,7 +240,9 @@ private fun buildUiError(
 ): ContextUiError {
     val msg = error.message?.trim().orEmpty()
     val staleText = context.getString(R.string.context_preview_stale)
+    val localized = workspaceErrorResource(msg)
     val detail = when {
+        localized != null -> context.getString(localized)
         turnBusy || msg.contains("busy", ignoreCase = true) || msg.contains("pending approval", ignoreCase = true) ->
             context.getString(R.string.ctx_err_busy_detail)
         error is IllegalArgumentException || msg == staleText || msg.contains("stale", ignoreCase = true) ->
@@ -269,6 +272,8 @@ internal fun ContextUsageBreakdownSheet(
     onDismiss: () -> Unit,
     onOpenCompress: (() -> Unit)?,
     onDestination: ((Screen) -> Unit)? = null,
+    onReconnectHistory: (() -> Unit)? = null,
+    historyStatus: String? = null,
 ) {
     val chat = koinInject<ChatService>()
     val scope = rememberCoroutineScope()
@@ -522,8 +527,29 @@ internal fun ContextUsageBreakdownSheet(
                     )
                 }
 
+                val reconnect: @Composable () -> Unit = {
+                    if (onReconnectHistory != null) TextButton(
+                        onClick = { requestLeave(onReconnectHistory) },
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 32.dp).testTag("context_reconnect_history"),
+                    ) { Text(stringResource(R.string.workspace_history_reconnect), fontSize = 13.sp) }
+                }
+                if (onReconnectHistory != null) {
+                    val status = when (historyStatus) {
+                        "CONNECTED" -> R.string.workspace_history_connected
+                        "WAITING_SOURCE" -> R.string.workspace_history_wait
+                        "NEEDS_CHOICE" -> R.string.workspace_history_missing
+                        "PARTIAL" -> R.string.cli_history_status_partial
+                        "NOT_INCLUDED" -> R.string.workspace_history_none
+                        "UNKNOWN" -> R.string.workspace_history_unknown
+                        else -> null
+                    }
+                    if (status != null) Text(stringResource(status), style = MaterialTheme.typography.bodySmall)
+                }
                 val data = preview
                 if (data == null) {
+                    if (fault != null) reconnect()
                     if (fault == null) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
                     return@Column
                 }
@@ -600,6 +626,7 @@ internal fun ContextUsageBreakdownSheet(
                             }
                         }
                     }
+                    reconnect()
                 }
                 HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.6f))
 
@@ -1445,7 +1472,7 @@ private fun SegmentOriginLabel(
 }
 
 @Composable
-private fun ChunkedSelectableText(text: String) {
+internal fun ChunkedSelectableText(text: String) {
     if (text.length <= SEGMENT_CHUNK_SIZE) {
         Text(text, style = MaterialTheme.typography.bodySmall)
         return

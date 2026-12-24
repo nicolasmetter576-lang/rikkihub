@@ -632,9 +632,14 @@ internal fun Conversation.fixedContextTokens(): Int =
 internal val UIMessage.activeCheckpoint: Boolean
     get() = isContextCheckpoint && cliHistoryStatus != "stale"
 
+internal val UIMessage.isCancelledUnsent: Boolean
+    get() = role == MessageRole.USER && cliHistoryStatus == "cancelled"
+
 /** 会发给模型的历史：最后一个检查点（若为清空检查点则跳过它本身）及之后的消息。 */
 internal fun Conversation.activeHistory(): List<UIMessage> {
-    val messages = currentMessages.filterNot { it.isContextCheckpoint && it.cliHistoryStatus == "stale" }
+    val messages = currentMessages.filterNot {
+        (it.isContextCheckpoint && it.cliHistoryStatus == "stale") || it.isCancelledUnsent
+    }
     val checkpoint = messages.indexOfLast { it.isContextCheckpoint }
     if (checkpoint < 0) return messages
     val start = if (messages[checkpoint].isClearContextCheckpoint) checkpoint + 1 else checkpoint

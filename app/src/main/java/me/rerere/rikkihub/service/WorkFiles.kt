@@ -20,6 +20,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
+import me.rerere.rikkihub.data.ai.tools.review
 import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.board.WorkStatus
@@ -68,6 +69,13 @@ internal class WorkFiles(
         writes.trySend(path to text)
     }
 
+    fun verifiedWrite(callId: String, workspace: String, path: String, scope: String?, text: String) {
+        if (task.role != "main" || workspaceId != workspace || !deliverable(path, scope) ||
+            text.isEmpty() || '\u0000' in text
+        ) return
+        receipts.verified(callId, path, text)
+    }
+
     fun nativeResult(ctx: AgyGuardEvalContext, payload: JsonObject) {
         if (task.role != "main" || ctx.usesSharedWorkspace || ctx.workspaceId != workspaceId || ctx.hostFilesDir == null) return
         val session = payload.str("conversationId") ?: return
@@ -89,6 +97,15 @@ internal class WorkFiles(
         private val seen = mutableSetOf<String>()
         private val lastWrite = mutableMapOf<String, Int>()
         private var latest: UIMessage? = null
+
+        @Synchronized
+        fun verified(id: String, path: String, text: String) {
+            if (!seen.add(id) && pending.remove(id) == null) return
+            val index = latest?.parts?.indexOfFirst { it is UIMessagePart.Tool && it.toolCallId == id } ?: -1
+            if (index < (lastWrite[path] ?: -1)) return
+            lastWrite[path] = index
+            onWrite(path to text)
+        }
 
         @Synchronized
         fun record(call: JsonObject) {
@@ -166,7 +183,9 @@ internal class WorkFiles(
         )
 
         internal fun confirmedWrite(call: JsonObject, part: UIMessagePart.Tool): Pair<String, String>? {
-            if (part.toolCallId != call.str("id") || !part.isExecuted || part.approvalState is ToolApprovalState.Denied) return null
+            if (part.toolCallId != call.str("id") || !part.isExecuted || part.approvalState is ToolApprovalState.Denied ||
+                part.review?.get("verified") == JsonPrimitive(false)
+            ) return null
             val name = call.str("name")
             if (part.toolName != AcpParts.TOOL_PREFIX + name || AcpParts.status(part) != "completed") return null
             val args = call.obj("args") ?: return null

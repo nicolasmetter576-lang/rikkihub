@@ -8,11 +8,13 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.json.decodeFromJsonElement
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.sum
 import me.rerere.ai.provider.Model
 import me.rerere.ai.util.json
+import java.security.MessageDigest
 import kotlin.math.roundToInt
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
@@ -129,7 +131,107 @@ data class UIMessage(
     val cliHistoryStatus: String? = null,
     val cliToolScope: String? = null,
     val codexTiming: CodexTiming? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val cliInput: List<CliInput> = emptyList(),
+    // Indexed by projected part. A missing map keeps the original order, a null entry has no known source.
+    @Transient val sourceSlots: List<Int?>? = null,
+    @Transient val referenceSlots: Set<Int> = emptySet(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val stopped: Stopped? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val cliNotices: List<CliNotice> = emptyList(),
 ) {
+    @Serializable
+    data class Stopped(val origin: Uuid, val bodySlots: List<Int>)
+
+    @Serializable
+    data class StoppedQuote(
+        val sourceId: Uuid,
+        val slot: Int,
+        val start: Int,
+        val end: Int,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val lineEndings: List<String>? = null,
+    ) {
+        companion object {
+            const val KEY = "rikkihub_stopped_quotes"
+        }
+    }
+
+    /** Only the marked text in this question may replace an otherwise eligible automatic quotation. */
+    fun citesStoppedFragment(sourceId: Uuid, slot: Int, digest: String): Boolean {
+        if (role != MessageRole.USER || isSynthetic || isContextCheckpoint) return false
+        for (part in parts) {
+            if (part !is UIMessagePart.Text) continue
+            val record = part.metadata?.get(StoppedQuote.KEY) ?: continue
+            val quotes = try {
+                json.decodeFromJsonElement<List<StoppedQuote>>(record)
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            for (quote in quotes) {
+                if (quote.sourceId != sourceId || quote.slot != slot) continue
+                val text = part.text
+                if (quote.start !in 0 until quote.end || quote.end > text.length) continue
+                val lineStart = text.lastIndexOf('\n', quote.start - 1) + 1
+                if (quote.start < lineStart + 2 || !text.startsWith("> ", lineStart)) continue
+                val excerpt = text.substring(quote.start, quote.end)
+                // Web textareas normalize line endings. Only restore the original separators for comparison.
+                val endings = quote.lineEndings
+                val original = if (endings == null) excerpt.replace("\n> ", "\n") else {
+                    val lines = excerpt.split("\n> ")
+                    if (endings.size != lines.size - 1 || endings.any { it != "\n" && it != "\r" && it != "\r\n" }) continue
+                    buildString {
+                        append(lines.first())
+                        endings.forEachIndexed { i, separator -> append(separator).append(lines[i + 1]) }
+                    }
+                }
+                if (MessageDigest.getInstance("SHA-256").digest(original.encodeToByteArray()).toHexString() == digest) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @Serializable
+    data class CliNotice(
+        val attempt: String,
+        val prompt: Int,
+        val kind: String,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val step: Int? = null,
+    ) {
+        companion object {
+            fun merge(earlier: List<CliNotice>, later: List<CliNotice>): List<CliNotice> {
+                val notices = (earlier + later).distinct()
+                // A protocol notification has no native step. Keep each verified checkpoint in its place.
+                val verified = notices.filter { it.kind == "compacted" && it.step != null }
+                    .mapTo(mutableSetOf()) { it.attempt to it.prompt }
+                return notices.filterNot {
+                    it.kind == "compacted" && it.step == null && (it.attempt to it.prompt) in verified
+                }
+            }
+        }
+    }
+
+    @Serializable
+    data class CliInput(
+        val attempt: String,
+        val messageId: Uuid?,
+        val part: Int?,
+        val kind: String,
+        val sha256: String,
+        val totalBytes: Long,
+        val retainedBytes: Long?,
+        val step: Int? = null,
+        val role: String? = null,
+        val call: String = "initial",
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val scope: String? = null,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val path: List<Int> = emptyList(),
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val field: String? = null,
+    ) {
+        val partial: Boolean get() = retainedBytes != null && retainedBytes < totalBytes
+    }
+
     // An absent object predates request timing. A present object can have incomplete measurements.
     @Serializable
     data class CodexTiming(

@@ -85,12 +85,22 @@ internal sealed interface CliInput {
          * agy scans every whitespace-delimited slash word in its first nonempty text block, including history.
          * Break that block after the slash so the joined content stays identical without reactivating old commands.
          */
-        fun neutralizeAgyContext(blocks: List<JsonObject>): List<JsonObject> = splitAgyBlock(blocks, direct = false)
+        fun neutralizeAgyContext(
+            blocks: List<JsonObject>,
+            onSplit: ((JsonObject, JsonObject) -> Unit)? = null,
+        ): List<JsonObject> = splitAgyBlock(blocks, direct = false, onSplit)
 
         /** Expose only the explicit first command if later words could otherwise trigger a second one. */
-        fun isolateAgyCommand(blocks: List<JsonObject>): List<JsonObject> = splitAgyBlock(blocks, direct = true)
+        fun isolateAgyCommand(
+            blocks: List<JsonObject>,
+            onSplit: ((JsonObject, JsonObject) -> Unit)? = null,
+        ): List<JsonObject> = splitAgyBlock(blocks, direct = true, onSplit)
 
-        private fun splitAgyBlock(blocks: List<JsonObject>, direct: Boolean): List<JsonObject> {
+        private fun splitAgyBlock(
+            blocks: List<JsonObject>,
+            direct: Boolean,
+            onSplit: ((JsonObject, JsonObject) -> Unit)?,
+        ): List<JsonObject> {
             val index = blocks.indexOfFirst { it.str("type") == "text" && !it.str("text").isNullOrEmpty() }
             if (index < 0) return blocks
             val first = blocks[index]
@@ -115,6 +125,7 @@ internal sealed interface CliInput {
                                 put("type", "text")
                                 put("text", text.substring(cut))
                             })
+                            onSplit?.invoke(first, this[index])
                         }
                     }
                 }

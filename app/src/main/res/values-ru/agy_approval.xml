@@ -1,0 +1,31 @@
+<resources>
+    <string name="agy_approval_expired">Подтверждение истекло или права изменились. Действие не выполнено.</string>
+    <string name="agy_approval_no_once">Однократное разрешение недоступно. Действие не выполнено.</string>
+    <string name="agy_approval_timeout">Время ожидания подтверждения истекло. Действие не выполнено.</string>
+    <string name="agy_approval_allow_once">Разрешить один раз</string>
+    <string name="agy_approval_target_changed">Цель изменилась во время ожидания. Проверь обновлённые детали перед подтверждением.</string>
+    <string name="agy_approval_recipient">Получатель: %1$s</string>
+    <string name="agy_approval_path">Путь: %1$s</string>
+    <string name="agy_approval_scope_once">Права: только этот вызов</string>
+    <string name="agy_approval_scope_dir">Каталог: %1$s</string>
+    <string name="agy_approval_title_edit_count">Изменить %1$s · %2$d</string>
+    <string name="agy_approval_title_edit_search">Найти и заменить · %1$s</string>
+    <string name="agy_approval_title_create">Создать %1$s</string>
+    <string name="agy_approval_title_write">Перезаписать %1$s</string>
+    <string name="agy_approval_title_append">Дописать в %1$s</string>
+    <string name="agy_approval_title_read">Прочитать %1$s</string>
+    <string name="agy_approval_title_mcp">MCP · %1$s</string>
+    <string name="agy_approval_diff_excerpt">Показан фрагмент рядом с изменением</string>
+    <string name="agy_approval_edit_unlocated">Точное совпадение ещё не найдено; замена выполнится при запуске.</string>
+    <string name="agy_approval_verified">Изменение подтверждено</string>
+    <string name="agy_approval_unverified">Инструмент вернул ответ, но итоговое состояние файла не подтверждено.</string>
+    <string name="agy_approval_undo">Отменить изменение</string>
+    <string name="agy_approval_undone">Отменено. Исходный файл восстановлен.</string>
+    <string name="agy_approval_external_changed">Файл был изменён позже. Текущее содержимое сохранено.</string>
+    <string name="agy_approval_view_diff">Сравнить с исходником</string>
+    <string name="agy_approval_hide_diff">Скрыть отличия</string>
+    <string name="agy_approval_save_copy">Сохранить копию исходника</string>
+    <string name="agy_approval_copied">Исходник сохранён в %1$s</string>
+    <string name="agy_approval_change_unknown">Результат не подтверждён. Проверь файл перед повтором.</string>
+    <string name="agy_approval_undo_unavailable">Отмена недоступна: исходник недоступен или права изменились.</string>
+</resources>

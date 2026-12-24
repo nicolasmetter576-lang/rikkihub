@@ -12,9 +12,6 @@ import me.rerere.rikkihub.data.ai.UsageTag
 import me.rerere.rikkihub.data.ai.wrapOrSelf
 import kotlinx.coroutines.CancellationException
 import kotlin.uuid.Uuid
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -27,6 +24,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkihub.data.cli.AgyDraftSlice
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -189,21 +187,36 @@ class TuiqiaoHandler(
             else -> settings.chatEffort()
         })
         if (provider is ProviderSetting.AntigravityCli) {
-            val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.TUIQIAO), provider, params, task, 180_000)
-            val messages = listOf(UIMessage.user(slot.prompt))
+            val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.TUIQIAO), provider, params, task, 180_000,
+                allowGlobalArchive = true)
+            val userMessage = UIMessage.user(slot.prompt)
+            val messages = listOf(userMessage)
             val single = CliLongText.fits(messages, prepared.original, slot.count)
             if (single && task.resumeFromTaskId == null) {
                 val state = LongTextProgress(task.taskId, "改写", 1, 1, "", slot = slot.key)
                 task.onProgress(state)
                 try {
-                    val output = cli.ask(messages) { task.onProgress(state.copy(preview = it)) }
+                    val slice = if (prepared.original.isNotEmpty()) {
+                        AgyDraftSlice(
+                            userMessage.id,
+                            TuiqiaoPrompts.selectionOffset(prepared.fileName, prepared.context.before),
+                            prepared.original,
+                        )
+                    } else null
+                    val output = cli.ask(messages, draftSlice = slice) { task.onProgress(state.copy(preview = it)) }
+                    val delivery = cli.lastInputDelivery
                     val body = output.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
                     val found = parser.feed(body)
-                    if (body.startsWith('{') && !body.endsWith('}')) throw me.rerere.rikkihub.data.ai.CliTruncated()
-                    check(found.isNotEmpty() && (body.endsWith('}') || body.endsWith(']'))) { "候选格式不完整" }
-                    collector.offer(found).forEach {
-                        task.onProgress(state.copy(completedText = it.text))
-                        emit(it)
+                    if (found.isEmpty() && body.startsWith('{') && !body.endsWith('}')) throw me.rerere.rikkihub.data.ai.CliTruncated()
+                    check(found.isNotEmpty()) { "候选格式不完整" }
+                    val accepted = collector.offer(found)
+                    if (accepted.isNotEmpty()) {
+                        accepted.forEach {
+                            task.onProgress(state.copy(completedText = it.text, inputDelivery = delivery))
+                            emit(it)
+                        }
+                    } else if (delivery != null) {
+                        task.onProgress(state.copy(inputDelivery = delivery))
                     }
                     collector.failure()?.let { throw TuiqiaoException(it) }
                     return
@@ -212,7 +225,7 @@ class TuiqiaoHandler(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    task.onProgress(state.copy(failedSegment = 1, reason = e.message))
+                    task.onProgress(state.copy(failedSegment = 1, reason = e.message, inputDelivery = cli.lastInputDelivery))
                     throw e
                 }
             }
@@ -233,13 +246,22 @@ class TuiqiaoHandler(
                                 prepared.setting, prepared.format, 1)
                             listOf(UIMessage.system("候选 ${index + 1}，方向：$direction。只改写第 ${part.number} 段，返回唯一 JSON 对象。已改末尾：${done.takeLast(400)}"),
                                 UIMessage.user(prompt))
-                        }, decode = { _, raw ->
-                            val obj = Json.parseToJsonElement(raw).jsonObject
-                            if (notes.isEmpty()) {
-                                notes += obj["tone"]?.jsonPrimitive?.content ?: direction
-                                notes += obj["why"]?.jsonPrimitive?.content.orEmpty()
+                        }, decode = { part, raw ->
+                            val candidate = Tuiqiao.StreamParser().feed(raw).firstOrNull()
+                            check(candidate != null || part.original.isBlank()) { "候选格式不完整" }
+                            if (candidate != null && notes.isEmpty()) {
+                                notes += candidate.tone.ifEmpty { direction }
+                                notes += candidate.why
                             }
-                            obj.getValue("text").jsonPrimitive.also { check(it.isString) }.content
+                            candidate?.text.orEmpty()
+                        }, originalSlice = { part, requestMessages ->
+                            if (part.original.isNotEmpty()) {
+                                AgyDraftSlice(
+                                    requestMessages.last().id,
+                                    TuiqiaoPrompts.selectionOffset(prepared.fileName, before) + part.prefix.length,
+                                    part.original,
+                                )
+                            } else null
                         })
                     collector.offer(listOf(TuiqiaoCandidate(text, notes.firstOrNull() ?: direction, notes.getOrNull(1).orEmpty()))).forEach { emit(it) }
                 } catch (e: CancellationException) {

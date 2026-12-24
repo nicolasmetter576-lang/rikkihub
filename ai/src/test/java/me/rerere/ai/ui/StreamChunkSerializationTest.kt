@@ -89,6 +89,7 @@ class StreamChunkSerializationTest {
                 listOf(UIMessageAnnotation.UrlCitation(title = "t", url = "u"))
             ),
             StreamChunk.Usage(TokenUsage(promptTokens = 1, completionTokens = 2)),
+            StreamChunk.Reset,
             StreamChunk.Finish("stop", "resp-1", "model-1"),
         )
         chunks.forEach { chunk ->

@@ -161,6 +161,8 @@ export interface AssistantProfile {
   promptPreset?: PromptPreset;
   messageTemplate?: string;
   workspaceId?: string | null;
+  workspaceBindingId?: string;
+  workspaceBindingOperation?: string | null;
   enableMemory?: boolean;
   useGlobalMemory?: boolean;
   /** 对话停下来后自动做梦（整理记忆）；关掉后只在手动「立即做梦」时整理 */

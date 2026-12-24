@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.data.cli
 
+import android.os.FileObserver
+import android.system.Os
+import android.system.OsConstants
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -15,6 +18,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.readAvailable
+import me.rerere.rikkihub.service.ToolOutputFile
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.data.board.WorkStage
 import kotlinx.coroutines.CancellationException
@@ -29,6 +33,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -50,12 +55,19 @@ import me.rerere.rikkihub.data.ai.mcp.MCP_FAILURE
 import me.rerere.rikkihub.data.ai.mcp.MCP_STRUCTURE
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.mcp.McpTool
+import me.rerere.rikkihub.data.ai.mcp.mcpRecipient
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.workspace.WorkspaceBindMount
+import me.rerere.workspace.WorkspaceSafeDelete
 import kotlinx.serialization.json.intOrNull
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -89,8 +101,10 @@ sealed interface BridgeTool {
         override val needsApproval: Boolean = true,
         val authorization: String = "",
         val isCurrent: () -> Boolean = { true },
+        val recipient: String = serverName,
         override val execute: suspend (JsonObject) -> List<UIMessagePart>,
     ) : BridgeTool {
+        internal val owner get() = "$serverId/${tool.name}"
         override val description: String? get() = tool.description
         override val inputSchema: InputSchema? get() = tool.inputSchema
     }
@@ -115,6 +129,15 @@ data class ActiveTurnContext(
     val allowExecution: Boolean = true,
     val beforeCommand: (suspend (String, JsonObject) -> Boolean)? = null,
     val afterCommand: ((String, JsonObject) -> Unit)? = null,
+    val afterNativeWrite: (suspend (JsonObject) -> Unit)? = null,
+    val admitExternal: (suspend (String, String, JsonObject) -> Boolean)? = null,
+    val approvalCurrent: (suspend () -> Boolean)? = null,
+    val nativeNeedsApproval: ((String) -> Boolean)? = null,
+    val onNativeTool: (suspend (AgyGuardEvalContext, JsonObject) -> Unit)? = null,
+    val readbackHint: (suspend (Int) -> String?)? = null,
+    val readableResult: (suspend (String) -> Boolean)? = null,
+    val afterNativeTool: ((JsonObject) -> Unit)? = null,
+    val settleNativeWrites: (suspend () -> Unit)? = null,
 ) {
     internal fun idle() = ActiveTurnContext(allowExecution = false, guardContext = guardContext?.let { guard ->
         // A Map.keys view would retain the tools, their callbacks and the turn's full history.
@@ -144,6 +167,29 @@ class AcpLocalBridge(
 
     val hookToken: String = generateToken()
     private val hookTokenBytes: ByteArray = hookToken.toByteArray(Charsets.UTF_8)
+    @Volatile private var providerChecked = false
+    internal val providerVerified get() = providerChecked && boundPort > 0
+
+    internal class NativeCall(
+        val session: String,
+        val name: String,
+        val args: JsonObject,
+        val step: JsonElement?,
+        val requiresPermission: Boolean,
+    ) {
+        enum class State { RECEIVED, PUBLISHED, CLAIMED, PAUSED, APPROVED, FINISHED }
+        var state = State.RECEIVED
+        val fileReceipt = if (name == "write_file" || name == "edit_file") CompletableDeferred<Unit>() else null
+
+        fun finish() {
+            state = State.FINISHED
+            fileReceipt?.complete(Unit)
+        }
+    }
+
+    internal class LinkedCall(val name: String, val args: JsonObject) {
+        var published = false
+    }
 
     // Capture this before reading the request body. A slow POST must never pick up
     // another turn's tools, history or permissions after a session is reused.
@@ -156,7 +202,12 @@ class AcpLocalBridge(
         @Volatile var prompt: FreehandPrompt? = null
         @Volatile var earlyStart: String? = null
         val handoff = AgyHandoff()
-        val issued = ConcurrentHashMap<String, Pair<String, JsonObject>>()
+        val issued = ConcurrentHashMap<String, LinkedCall>()
+        val claimed = ConcurrentHashMap.newKeySet<String>()
+        val hookCallIds = ConcurrentHashMap.newKeySet<String>()
+        val nativeCalls = ConcurrentHashMap<String, NativeCall>()
+        val exchangeKey = generateToken()
+        val requests = ConcurrentHashMap.newKeySet<String>()
 
         fun position(session: String?, invocation: String): String = CliPrompts.hash(buildJsonArray {
             add(JsonPrimitive(session))
@@ -186,12 +237,98 @@ class AcpLocalBridge(
         if (result.stopReason == "end_turn") {
             turn.prompt?.confirm(result.takeIf { turn.job.isActive && turn.calls.isEmpty() && turn.issued.isEmpty() })
         } else turn.prompt?.revoke()
-        return turn.finish(result)
+        val finished = turn.finish(result)
+        // A rejected permission can end the prompt directly, without another inference or Stop hook.
+        if (finished.hasExplicitStopReason && finished.stopReason == "end_turn" &&
+            !finished.parked && !finished.handoffUncertain && turn === activeTurn && turn.job.isActive &&
+            turn.calls.isEmpty() && turn.issued.isEmpty() && turn.nativeCalls.values.any { call ->
+                synchronized(call) { call.state == NativeCall.State.PAUSED }
+            } && turn.context.recordContext[WorkRun]?.pauseAfterApproval() == true
+        ) return finished.copy(parked = true)
+        return finished
     }
 
     private val routes = java.util.concurrent.ConcurrentHashMap<String, Route>()
     private val hookRoutes = java.util.concurrent.ConcurrentHashMap<String, Route>()
+    private val routedSessions = ConcurrentHashMap.newKeySet<String>()
     private val startedSessions = ConcurrentHashMap.newKeySet<String>()
+
+    internal fun claimNative(request: AcpPermissionRequest, owner: Job): Boolean {
+        val turn = activeTurn
+        val context = turn.context
+        if (owner !== context.owner || !owner.isActive || !turn.job.isActive || !context.allowExecution) return false
+        val call = request.toolCall
+        val name = call.str("name") ?: call.str("toolName")
+        val raw = call.obj("rawInput")
+        val args = call.obj("args")
+        val pending = turn.nativeCalls[request.toolCallId]
+        if (pending == null) {
+            if (context.guardContext?.fileOnly != true) return name !in nativeEffects
+            val issued = turn.issued[request.toolCallId] ?: return false
+            if (name != "call_mcp_tool" || raw == null || raw != args ||
+                raw.str("ServerName") != context.guardContext.mcpServerName || raw.str("ToolName") != issued.name
+            ) return false
+            val arguments = raw.obj("Arguments") ?: JsonObject(emptyMap())
+            return synchronized(issued) {
+                issued.published && (arguments.str(OPERATION) ?: request.toolCallId) == request.toolCallId &&
+                    JsonObject(arguments - OPERATION) == issued.args
+            }
+        }
+        return synchronized(pending) {
+            if (pending.state != NativeCall.State.PUBLISHED || turn !== activeTurn ||
+                context.sessionId?.invoke() != pending.session || name != pending.name ||
+                (raw ?: args) != pending.args || args != null && args != pending.args ||
+                call.str("toolCallId")?.let { it != request.toolCallId } == true ||
+                context.guardContext?.fileOnly == true && (raw == null || args == null)
+            ) return@synchronized false
+            pending.state = NativeCall.State.CLAIMED
+            true
+        }
+    }
+
+    internal fun pauseNativeApproval(id: String, owner: Job) {
+        val turn = activeTurn
+        val call = turn.nativeCalls[id] ?: return
+        synchronized(call) {
+            if (turn === activeTurn && owner === turn.context.owner && call.session == turn.context.sessionId?.invoke() &&
+                call.state == NativeCall.State.CLAIMED
+            ) call.state = NativeCall.State.PAUSED
+        }
+    }
+
+    internal fun approveNative(id: String, owner: Job, canVerifyWrite: Boolean): Boolean {
+        val turn = activeTurn
+        val pending = turn.nativeCalls[id] ?: return false
+        return synchronized(pending) {
+            if (pending.state != NativeCall.State.CLAIMED || !turn.job.isActive ||
+                owner !== turn.context.owner || !owner.isActive || turn !== activeTurn ||
+                pending.session != turn.context.sessionId?.invoke() ||
+                turn.context.guardContext?.fileOnly == true && !canVerifyWrite
+            ) return@synchronized false
+            pending.state = NativeCall.State.APPROVED
+            true
+        }
+    }
+
+    /** A final ACP frame and PostToolUse can arrive in either order. Only one settles the approved write. */
+    internal fun claimNativeFileCompletion(sessionId: String, update: JsonObject, owner: Job): Boolean {
+        if (update.str("sessionUpdate") != "tool_call_update" || update.str("status") != "completed" ||
+            "sessionId" in update && update.str("sessionId") != sessionId
+        ) return false
+        val id = update.str("toolCallId") ?: return false
+        val turn = activeTurn
+        val pending = turn.nativeCalls[id] ?: return false
+        return synchronized(pending) {
+            val context = turn.context
+            if (turn !== activeTurn || owner !== context.owner || !context.allowExecution ||
+                context.sessionId?.invoke() != sessionId || pending.session != sessionId ||
+                pending.state != NativeCall.State.APPROVED || pending.name !in setOf("write_file", "edit_file") ||
+                update.str("name") != pending.name || update.obj("rawInput") != pending.args || update.obj("args") != pending.args
+            ) return@synchronized false
+            pending.finish()
+            turn.nativeCalls.remove(id, pending)
+        }
+    }
 
     internal fun guardStarted(sessionId: String): Boolean {
         val turn = activeTurn
@@ -205,6 +342,7 @@ class AcpLocalBridge(
         restored: Boolean,
         current: suspend () -> Boolean,
         persistOrigin: suspend () -> Unit,
+        needsOrigin: Boolean = !restored,
         probe: (suspend (JsonObject) -> Boolean)? = null,
     ): FreehandPrompt {
         val source = activeTurn
@@ -216,7 +354,7 @@ class AcpLocalBridge(
         val challenge = generateToken()
         val prompt = FreehandPrompt(sessionId, owner, checkNotNull(guard.turnKey), challenge, restored, current,
             persistOrigin, earlyStart = source.earlyStart == sessionId || sessionId in startedSessions,
-            requireProbe = probe != null)
+            requireProbe = probe != null, needsOrigin = needsOrigin)
         source.prompt = prompt
         if (probe != null) {
             val ok = probe(buildJsonObject {
@@ -242,6 +380,7 @@ class AcpLocalBridge(
             prompt.activate { activeTurn === next && next.job.isActive && context.sessionId.invoke() == prompt.sessionId }
             next.prompt = prompt
             activeTurn = next
+            exchange?.bind(next)
         } catch (error: Throwable) {
             next.job.cancel()
             throw error
@@ -332,15 +471,19 @@ class AcpLocalBridge(
     }
 
     fun openRoute(serverName: String, context: ActiveTurnContext = ActiveTurnContext()): Route =
-        Route(serverName, context).also { routes[it.id] = it }
+        Route(serverName, context).also {
+            routes[it.id] = it
+            exchange?.bind(null)
+        }
 
     /** Hooks of the agent session [acpSessionId] are judged with [route]'s guard context. */
     fun bindHooks(acpSessionId: String, route: Route) {
+        routedSessions.add(acpSessionId)
         hookRoutes[acpSessionId] = route
     }
 
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
-    private var boundPort: Int = -1
+    @Volatile private var boundPort: Int = -1
 
     val port: Int
         get() = boundPort.also { check(it > 0) { "AcpLocalBridge is not started" } }
@@ -355,6 +498,7 @@ class AcpLocalBridge(
         val previous = activeTurn
         previous.prompt?.revoke()
         activeTurn = Turn(context)
+        exchange?.bind(activeTurn)
         previous.job.cancel()
     }
 
@@ -366,7 +510,10 @@ class AcpLocalBridge(
     suspend fun clearActiveTurnAndJoin() {
         val previous = activeTurn
         clearActiveTurn()
-        withContext(NonCancellable) { previous.job.join() }
+        withContext(NonCancellable) {
+            previous.job.join()
+            if (previous.context.allowExecution) previous.context.settleNativeWrites?.invoke()
+        }
     }
 
     /**
@@ -429,6 +576,8 @@ class AcpLocalBridge(
     }
 
     override fun close() {
+        providerChecked = false
+        exchange?.close()
         revisedEndpoint?.listed?.cancel()
         revisedEndpoint = null
         activeTurn.prompt?.revoke()
@@ -440,9 +589,226 @@ class AcpLocalBridge(
         runCatching { running.stop(100, 500) }
     }
 
+    private class Arrival(val main: Turn, val file: Boolean = false) {
+        val order = sequence.incrementAndGet()
+        val receivedAt = System.nanoTime()
+        var pending: NativeCall? = null
+        var linked: LinkedCall? = null
+
+        fun publish(send: () -> Unit) {
+            val call = pending ?: linked ?: return send()
+            synchronized(call) {
+                send()
+                pending?.state = NativeCall.State.PUBLISHED
+                linked?.published = true
+            }
+        }
+    }
+
+    @Volatile private var exchange: HookExchange? = null
+
+    internal fun openHookExchange(root: File, linux: File?): WorkspaceBindMount? {
+        if (linux == null) return null
+        var owner: File? = null
+        try {
+            var target = linux.canonicalFile
+            for (part in AgyGuardEvaluator.HOOK_EXCHANGE.trimStart('/').split('/')) {
+                target = File(target, part)
+                if (!target.mkdir() && !Files.isDirectory(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+            }
+            if (target.list()?.isEmpty() != true) return null
+            val base = File(root.canonicalFile, "agy-hook")
+            if (!base.mkdir() && !Files.isDirectory(base.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+            synchronized(cleanedRoots) {
+                if (cleanedRoots.add(base)) {
+                    base.listFiles()?.filter { it.name.startsWith("live-") }?.forEach(WorkspaceSafeDelete::deleteTreeNoFollow)
+                }
+            }
+            val dir = Files.createTempDirectory(base.toPath(), "live-").toFile()
+            owner = dir
+            Os.chmod(dir.path, 0x1c0)
+            val box = File(dir, "exchange")
+            Os.mkdir(box.path, 0x1c0)
+            val mount = WorkspaceBindMount(box, AgyGuardEvaluator.HOOK_EXCHANGE)
+            exchange = HookExchange(box).also { it.start() }
+            return mount
+        } catch (_: Exception) {
+            owner?.let(WorkspaceSafeDelete::deleteTreeNoFollow)
+            return null
+        }
+    }
+
+    /** Only the process owner can confirm that no guest still has a writer or an unread reply. */
+    internal suspend fun releaseHookExchange() {
+        val retiring = exchange ?: return
+        retiring.close()
+        withContext(NonCancellable + Dispatchers.IO) {
+            retiring.job.join()
+            WorkspaceSafeDelete.deleteTreeNoFollow(retiring.owner)
+        }
+        exchange = null
+    }
+
+    private inner class HookExchange(private val box: File) : Closeable {
+        val owner = checkNotNull(box.parentFile)
+        val job = SupervisorJob()
+        private val scope = CoroutineScope(Dispatchers.IO + job)
+        private val active = File(box, "active")
+        private val identity = Os.lstat(box.path)
+        @Volatile private var bound: Turn? = null
+
+        private fun privateBox(): Boolean = try {
+            val stat = Os.lstat(box.path)
+            OsConstants.S_ISDIR(stat.st_mode) && stat.st_mode and 0x1ff == 0x1c0 &&
+                stat.st_dev == identity.st_dev && stat.st_ino == identity.st_ino && box.canonicalFile == box
+        } catch (_: Exception) {
+            false
+        }
+
+        @Suppress("DEPRECATION")
+        private val observer = object : FileObserver(box.path, MOVED_TO) {
+            override fun onEvent(event: Int, path: String?) {
+                if (path != null && event and MOVED_TO != 0) enqueue(path)
+            }
+        }
+
+        fun start() {
+            observer.startWatching()
+            bind(activeTurn)
+        }
+
+        @Synchronized
+        fun bind(next: Turn?) {
+            bound = null
+            if (!privateBox()) return
+            active.delete()
+            if (next == null || !job.isActive || next !== activeTurn || routes.isNotEmpty() ||
+                next.context.owner?.isActive != true || next.context.guardContext?.fileOnly != true
+            ) return
+            try {
+                val marker = Files.createTempFile(owner.toPath(), "turn-", "").toFile()
+                try {
+                    Os.chmod(marker.path, 0x180)
+                    marker.writeText("${next.exchangeKey} $hookToken\n")
+                    bound = next
+                    Os.rename(marker.path, active.path)
+                } finally {
+                    marker.delete()
+                }
+                box.list()?.forEach(::enqueue)
+            } catch (_: Exception) {
+                bound = null
+                active.delete()
+            }
+        }
+
+        private fun enqueue(name: String) {
+            if (!readyName.matches(name)) return
+            val turn = bound ?: return
+            val arrival = Arrival(turn, file = true)
+            val id = name.removeSuffix(".ready")
+            if (!turn.requests.add(id)) return
+            scope.launch {
+                try {
+                    receive(id, arrival)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // No complete, authenticated receipt. The guest denies the tool on timeout.
+                }
+            }
+        }
+
+        private fun current(turn: Turn) = job.isActive && turn === bound && turn === activeTurn &&
+            turn.job.isActive && turn.context.owner?.isActive == true && routes.isEmpty() && privateBox()
+
+        private suspend fun receive(id: String, arrival: Arrival) {
+            val turn = arrival.main
+            if (!current(turn)) return
+            // Claim into an unmounted sibling so the guest cannot swap the pathname after opening.
+            val input = File(owner, "${turn.epoch}-$id.in")
+            val output = File(owner, "${turn.epoch}-$id.out")
+            val reply = File(box, "$id.reply")
+            try {
+                Os.rename(File(box, "$id.ready").path, input.path)
+                val packet = readPacket(input) ?: return
+                val line = packet.indexOf('\n'.code.toByte())
+                if (line !in 1..256) return
+                val header = packet.decodeToString(0, line, throwOnInvalidSequence = true).split(' ')
+                if (header.size != 5 || header[0] != "v1" || header[1] != id || header[2] != turn.exchangeKey ||
+                    !MessageDigest.isEqual(header[4].toByteArray(), hookTokenBytes)
+                ) return
+                val event = header[3]
+                val budget = when (event) {
+                    "PreToolUse", "PostToolUse" -> 6_000L
+                    "SessionStart", "PreInvocation", "Stop" -> LIFECYCLE_BUDGET_MS
+                    else -> return
+                }
+                fun remaining() = budget - (System.nanoTime() - arrival.receivedAt) / 1_000_000
+                if (!current(turn) || remaining() <= 0) return
+                val payload = if (packet.size - line - 1 <= MAX_HOOK_BODY_BYTES) runCatching {
+                    Json.parseToJsonElement(packet.decodeToString(line + 1, throwOnInvalidSequence = true)) as? JsonObject
+                }.getOrNull() else null
+                val response = if (payload == null || payload.str("hookEventName") != event ||
+                    payload.str("conversationId").isNullOrBlank() || payload.str("cwd") != turn.context.guardContext?.cwd ||
+                    payload.str("rootConversationId")?.let { it != payload.str("conversationId") } == true
+                ) {
+                    if (event == "PreToolUse") denyHook("无法核对本机工具请求。") else JsonObject(emptyMap())
+                } else turn.scope.async {
+                    withTimeoutOrNull(remaining()) { decideHook(arrival, payload) }
+                }.await() ?: return
+                val body = response.toString().toByteArray()
+                if (body.size > MAX_HOOK_BODY_BYTES) return
+                output.outputStream().use {
+                    it.write("v1 $id ${turn.exchangeKey} $event ${body.size}\n".toByteArray())
+                    it.write(body)
+                }
+                currentCoroutineContext().ensureActive()
+                synchronized(this) {
+                    if (!current(turn) || remaining() <= 0) return
+                    arrival.publish { Os.rename(output.path, reply.path) }
+                }
+            } finally {
+                input.delete()
+                output.delete()
+            }
+        }
+
+        private fun readPacket(input: File): ByteArray? {
+            val fd = Os.open(input.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
+                OsConstants.O_CLOEXEC or OsConstants.O_NONBLOCK, 0)
+            try {
+                val stat = Os.fstat(fd)
+                if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1L ||
+                    stat.st_size !in 1L..(MAX_HOOK_BODY_BYTES + 258L)
+                ) return null
+                val bytes = ByteArray(stat.st_size.toInt())
+                var offset = 0
+                while (offset < bytes.size) {
+                    val count = Os.read(fd, bytes, offset, bytes.size - offset)
+                    if (count <= 0) return null
+                    offset += count
+                }
+                return bytes.takeIf { Os.fstat(fd).st_size == stat.st_size }
+            } finally {
+                Os.close(fd)
+            }
+        }
+
+        override fun close() {
+            job.cancel()
+            bind(null)
+            observer.stopWatching()
+        }
+    }
+
+    private fun denyHook(reason: String) = buildJsonObject {
+        put("decision", "deny")
+        put("reason", reason)
+    }
+
     private suspend fun handleHookPost(call: ApplicationCall) {
-        val arrival = sequence.incrementAndGet()
-        val receivedBy = activeTurn
+        val arrival = Arrival(activeTurn)
         if (!isAuthorized(call.request.headers[HttpHeaders.Authorization], hookTokenBytes)) {
             call.respond(HttpStatusCode.Unauthorized)
             return
@@ -461,160 +827,240 @@ class AcpLocalBridge(
             )
             return
         }
+        val response = if (payload.str("hookEventName") == "PostToolUse" && arrival.main.context.owner != null) {
+            arrival.main.scope.async { decideHook(arrival, payload) }.await()
+        } else decideHook(arrival, payload)
+        arrival.publish { }
+        call.respondJson(response)
+    }
+
+    private suspend fun decideHook(arrival: Arrival, payload: JsonObject): JsonObject {
         val sessionId = payload.str("conversationId")
         val route = sessionId?.let { hookRoutes[it] }
-        val source = route?.turn ?: receivedBy
-        val ctx = source.context.guardContext
-        val event = payload.str("hookEventName") ?: payload.str("hook_event_name") ?: ""
-        val bound = source.context.sessionId
-        fun matchesTurn() = source.epoch < arrival && source.job.isActive && if (route == null) {
-            source === activeTurn && (bound == null || !sessionId.isNullOrBlank() && sessionId == bound())
-        } else source === route.turn && hookRoutes[sessionId] === route
-        if (event == "RikkiHubProviderCheck") {
-            call.respondJson(buildJsonObject { put("verified", true) })
-            return
+        val source = route?.turn ?: arrival.main
+        val context = source.context
+        val ctx = context.guardContext
+        val event = payload.str("hookEventName") ?: payload.str("hook_event_name").orEmpty()
+        val bound = context.sessionId
+        val empty = JsonObject(emptyMap())
+        val terminate = buildJsonObject { put("terminationBehavior", "terminate") }
+        fun matchesTurn() = source.epoch < arrival.order && source.job.isActive &&
+            context.owner?.isActive != false && if (route == null) {
+                source === activeTurn && (sessionId == null || sessionId !in routedSessions) &&
+                    (bound == null || !sessionId.isNullOrBlank() && sessionId == bound())
+            } else !arrival.file && source === route.turn && hookRoutes[sessionId] === route
+        fun inactive() = when {
+            event == "PreToolUse" -> denyHook("此调用不属于当前会话。")
+            event == "PreInvocation" && ctx?.freehand == true -> terminate
+            else -> empty
+        }
+        if (event == "RikkiHubProviderCheck" && !arrival.file && route == null) {
+            providerChecked = true
+            return buildJsonObject { put("verified", providerVerified) }
         }
         if (event == "RikkiHubPreflight") {
-            val verified = route == null && ctx?.freehand == true && !source.context.allowExecution &&
+            val verified = !arrival.file && route == null && ctx?.freehand == true && !context.allowExecution &&
                 matchesTurn() && source.prompt?.receiveProbe(sessionId, payload.str("nonce")) == true
-            call.respondJson(buildJsonObject { put("verified", verified) })
-            return
+            return buildJsonObject { put("verified", verified) }
         }
         if (ctx?.freehand == true && event == "SessionStart") {
-            if (route == null && source === activeTurn && source.job.isActive && source.context.owner?.isActive == true &&
+            if (route == null && source === activeTurn && source.job.isActive && context.owner?.isActive == true &&
                 !sessionId.isNullOrBlank() && bound?.invoke()?.let { it == sessionId } != false
             ) {
-                // Legacy AGY can emit this before session/new returns. Match it only after binding the channel.
-                if (!source.context.allowExecution) source.earlyStart = sessionId
+                // SessionStart can precede session/new. Only the returned SID can use it.
+                if (!context.allowExecution) source.earlyStart = sessionId
                 else source.prompt?.sessionStart(sessionId)
             }
-            call.respondJson(JsonObject(emptyMap()))
-            return
+            return empty
         }
+        if (!matchesTurn() || !context.allowExecution && event != "SessionStart") return inactive()
+        val work = context.recordContext[WorkRun]
+        if (work?.receivingParts == true) {
+            return if (event == "PreToolUse") denyHook("正在接收资料，请等待最后一段再操作。") else empty
+        }
+        val active = context.owner?.isActive == true
         val prompt = source.prompt
-        if (event == "PreInvocation" || event == "PreToolUse" || event == "PostToolUse") prompt?.noteAction()
         if (event == "PreToolUse" || event == "PostToolUse") prompt?.noteToolActivity()
-        if (ctx?.freehand == true && event == "PreInvocation" &&
-            (!matchesTurn() || !source.context.allowExecution || prompt != null && !prompt.preInvocation(sessionId))
-        ) {
-            call.respondJson(buildJsonObject { put("terminationBehavior", "terminate") })
-            return
+        if (ctx?.freehand == true && event == "PreInvocation" && prompt != null && !prompt.preInvocation(sessionId)) {
+            return terminate
         }
         if (event == "PreToolUse" && prompt != null && !prompt.canExecute(sessionId)) {
-            call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "本轮执行检查尚未完成。") })
-            return
+            return denyHook("本轮执行检查尚未完成。")
         }
-        if (!matchesTurn() || !source.context.allowExecution && event != "SessionStart") {
-            call.respondJson(if (event == "PreToolUse") buildJsonObject {
-                put("decision", "deny")
-                put("reason", "此调用不属于当前会话。")
-            } else JsonObject(emptyMap()))
-            return
+        val tool = payload.obj("toolCall") ?: payload.obj("tool_call")
+        val native = tool?.str("name")
+        val id = tool?.str("id")
+        val input = tool?.obj("args") ?: payload.obj("toolInput") ?: payload.obj("tool_input")
+        if (event == "PreToolUse" && work?.continuingText == true) return denyHook("自动续写期间仅可接续正文。")
+        if (event == "PreToolUse" && work?.awaitingOriginal == true && native != "read_file") {
+            return denyHook("请先完整读取本次转交的原文。")
         }
-        if (source.context.recordContext[WorkRun]?.receivingParts == true) {
-            call.respondJson(if (event == "PreToolUse") buildJsonObject {
-                put("decision", "deny")
-                put("reason", "正在接收资料，请等待最后一段再操作。")
-            } else JsonObject(emptyMap()))
-            return
-        }
-        if (event == "PreToolUse" && source.context.recordContext[WorkRun]?.continuingText == true) {
-            call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "自动续写期间仅可接续正文。") })
-            return
-        }
-        if (event == "PreToolUse" && source.context.recordContext[WorkRun]?.awaitingOriginal == true &&
-            payload.obj("toolCall")?.str("name") != "read_file"
-        ) {
-            call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "请先完整读取本次转交的原文。") })
-            return
-        }
-        val active = source.context.owner?.isActive == true
         source.intentions?.let { handoff ->
-            if (active) call.respondJson(handoff.hook(event, payload, arrival))
-            else call.respondJson(buildJsonObject { put("decision", "deny") })
-            return
+            return if (active && !arrival.file) handoff.hook(event, payload, arrival.order) else inactive()
         }
         if (event == "PreInvocation" || event == "PostToolUse" || event == "Stop") {
-            if (active && event == "PostToolUse" && ctx != null) {
-                val work = source.context.recordContext[WorkRun]
-                work?.files?.nativeResult(ctx, payload)
-                work?.observeAgyRead(payload)
-                payload.obj("toolCall")?.str("id")?.let { id ->
-                    if (ctx.freehand && payload.obj("toolCall")?.str("name") == "run_command") {
-                        source.context.afterCommand?.invoke(id, payload)
+            if (active && event == "PostToolUse" && ctx != null && !id.isNullOrBlank()) {
+                if (native in observedNative || id in source.nativeCalls.keys) {
+                    val prior = source.nativeCalls[id] ?: return empty
+                    synchronized(prior) {
+                        if (prior.session != sessionId || prior.name != native || prior.args != input ||
+                            prior.step != payload["stepIdx"] || prior.state != NativeCall.State.APPROVED &&
+                            (prior.requiresPermission || prior.state != NativeCall.State.PUBLISHED)
+                        ) return empty
+                        prior.finish()
                     }
-                    val ok = payload.str("error") == ""
-                    work?.endNative(id, if (ok) WorkStage.PROCESSED else WorkStage.UNKNOWN)
+                    source.nativeCalls.remove(id, prior)
+                    try {
+                        if (native == "write_file" || native == "edit_file") context.afterNativeWrite?.invoke(payload)
+                        if (ctx.freehand && native == "run_command") context.afterCommand?.invoke(id, payload)
+                        work?.files?.nativeResult(ctx, payload)
+                        work?.observeAgyRead(payload)
+                        if (matchesTurn()) context.onNativeTool?.invoke(ctx, payload)
+                    } finally {
+                        context.afterNativeTool?.invoke(payload)
+                        val ok = payload.str("error") == "" && (native != "run_command" || commandExited(payload))
+                        work?.endNative(id, if (ok) WorkStage.PROCESSED else WorkStage.UNKNOWN)
+                    }
                 }
             }
-            if (active && event == "PreInvocation" && (payload["invocationNum"] as? JsonPrimitive)?.intOrNull != 0 &&
-                source.context.recordContext[WorkRun]?.pauseAtBoundary() == true && matchesTurn()
+            val invocation = (payload["invocationNum"] as? JsonPrimitive)?.intOrNull
+            if (active && event == "PreInvocation" && invocation != null && invocation > 0 && matchesTurn()) {
+                // The hook can overtake a completion on the separate ACP reader. Leave time to return a stop decision.
+                val receipt = source.nativeCalls.values.firstNotNullOfOrNull { call ->
+                    if (call.session != sessionId || call.fileReceipt == null) null else synchronized(call) {
+                        call.fileReceipt.takeIf { call.state == NativeCall.State.APPROVED }
+                    }
+                }
+                if (receipt != null) {
+                    val remaining = LIFECYCLE_BUDGET_MS - (System.nanoTime() - arrival.receivedAt) / 1_000_000
+                    withTimeoutOrNull(remaining / 2) { receipt.await() }
+                    if (!matchesTurn()) return inactive()
+                    if (!receipt.isCompleted) return terminate
+                }
+            }
+            if (active && event == "PreInvocation" && invocation != 0 &&
+                work?.pauseAtBoundary() == true && matchesTurn()
             ) source.handoff.waitCommitted()
-            val terminate = active && source.handoff.hook(event, payload, arrival, source.calls.isEmpty())
-            call.respondJson(buildJsonObject {
-                if (terminate) put("terminationBehavior", "terminate")
-            })
-            return
+            if (active && source.handoff.hook(event, payload, arrival.order, source.calls.isEmpty())) return terminate
+            if (active && event == "PreInvocation" && invocation != null && invocation > 0 && matchesTurn() &&
+                context.readbackHint != null && context.approvalCurrent?.invoke() != false
+            ) {
+                val hint = try {
+                    context.readbackHint.invoke(invocation)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (!hint.isNullOrBlank() && matchesTurn() && context.approvalCurrent?.invoke() != false) {
+                    return buildJsonObject {
+                        putJsonArray("injectSteps") {
+                            add(buildJsonObject { putJsonObject("systemMessage") { put("systemMessage", hint) } })
+                        }
+                    }
+                }
+            }
+            return empty
         }
-        val tools = source.context.exposedTools.filterValues { it.current() }
+        if (arrival.file && event == "PreToolUse") {
+            if (!active || ctx == null || !ctx.fileOnly || context.approvalCurrent == null ||
+                id.isNullOrBlank() || input == null || payload.obj("toolCall")?.obj("args") != input ||
+                native.isNullOrBlank() || (payload["stepIdx"] as? JsonPrimitive)?.intOrNull?.let { it >= 0 } != true
+            ) return denyHook("无法核对此次工具调用。")
+            if (native != "call_mcp_tool" && (native !in ctx.allowedBuiltinTools || native !in fileTools)) {
+                return denyHook("当前环境无法核实此工具的执行许可。")
+            }
+            if (native in nativeEffects && (ctx.freehand || ctx.usesSharedWorkspace || ctx.hostFilesDir == null ||
+                    context.afterNativeWrite == null || context.settleNativeWrites == null ||
+                    AgyGuardEvaluator.argPath(input).isNullOrBlank())
+            ) return denyHook("无法核对此次写入目标。")
+        }
+        val tools = context.exposedTools.filterValues { it.current() }
         val response = if (ctx == null) {
             buildJsonObject { if (event == "PreToolUse") put("decision", "allow") }
         } else withContext(Dispatchers.IO) {
-            val allowed = ctx.allowedMcpToolNames - (source.context.exposedTools.keys - tools.keys)
-            AgyGuardEvaluator.evaluateCurrent(payload, ctx.copy(allowedMcpToolNames = allowed), if (active) tools else emptyMap())
+            val allowed = ctx.allowedMcpToolNames - (context.exposedTools.keys - tools.keys)
+            val result = when {
+                input == null || event != "PreToolUse" -> null
+                native == "read_file" -> AgyGuardEvaluator.argPath(input)?.takeIf { path ->
+                    // Work documents share the prefix, but their exact grant belongs to this delivery.
+                    path.startsWith("${AgyGuardEvaluator.AGY_PROFILE_GUEST_DIR}/result-") &&
+                        (path !in ctx.readablePaths || path !in work?.documentPaths.orEmpty())
+                }
+                ctx.freehand && native == "run_command" -> AgyGuardEvaluator.resultPath(input)
+                else -> null
+            }
+            if (result != null && (native == "read_file" && "read_file" !in ctx.allowedBuiltinTools ||
+                    context.readableResult?.invoke(result) != true)
+            ) return@withContext denyHook("命令输出副本已失效。")
+            val paths = if (result != null) ctx.readablePaths + result else ctx.readablePaths
+            AgyGuardEvaluator.evaluateCurrent(payload, ctx.copy(allowedMcpToolNames = allowed, readablePaths = paths),
+                if (active) tools else emptyMap())
         }
-        if (event == "PreToolUse" && response.str("decision") == "allow") {
-            if (!matchesTurn()) {
-                call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "本轮已结束。") })
-                return
+        if (event != "PreToolUse" || response.str("decision") != "allow") return response
+        if (!matchesTurn() || context.approvalCurrent?.invoke() == false) return inactive()
+        if (active && ctx != null && !id.isNullOrBlank() && !source.hookCallIds.add(id)) {
+            return denyHook("操作标识冲突。")
+        }
+        val forceApproval = native != null && context.nativeNeedsApproval?.invoke(native) == true && ctx?.freehand != true
+        if (active && ctx != null && native in observedNative && bound != null) {
+            if (id.isNullOrBlank() || input == null || native == null || sessionId.isNullOrBlank()) {
+                return denyHook("本次操作缺少可核对的标识。")
             }
-            val tool = payload.obj("toolCall") ?: payload.obj("tool_call")
-            val id = tool?.str("id")
-            val input = tool?.obj("args") ?: payload.obj("toolInput") ?: payload.obj("tool_input")
-            val native = tool?.str("name")
-            if (ctx?.freehand == true && native == "run_command") {
-                val authorize = source.context.beforeCommand
-                val approved = active && !id.isNullOrBlank() && input != null &&
-                    authorize != null && source.scope.async {
-                        withTimeoutOrNull(300_000L) { authorize(id, input) } == true
-                    }.await()
-                if (!approved || !matchesTurn() || prompt?.canExecute(sessionId) == false) {
-                    call.respondJson(buildJsonObject {
-                        put("decision", "deny")
-                        put("reason", "未获得本次命令的有效授权或无法保存执行记录，命令未执行。")
-                    })
-                    return
-                }
+            source.nativeCalls[id] = NativeCall(sessionId, native, input, payload["stepIdx"],
+                forceApproval || !ctx.freehand && native in nativeEffects)
+        }
+        val freehandCommand = ctx?.freehand == true && native == "run_command"
+        fun refused(reason: String): JsonObject {
+            if (freehandCommand && id != null) {
+                context.afterCommand?.invoke(id, payload)
+                context.afterNativeTool?.invoke(payload)
             }
-            val work = source.context.recordContext[WorkRun]
-            if (active && work != null && native != null && native in nativeEffects) {
-                val recorded = !id.isNullOrBlank() && input != null &&
-                    work.beginNative(id, native, input, source.position(sessionId, id))
-                if (!recorded || !matchesTurn()) {
-                    call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "本次操作已失效或缺少可核对的标识。") })
-                    return
-                }
+            return denyHook(reason)
+        }
+        if (freehandCommand) {
+            val authorize = context.beforeCommand
+            val approved = active && !id.isNullOrBlank() && input != null &&
+                authorize != null && source.scope.async {
+                    withTimeoutOrNull(300_000L) { authorize(id, input) } == true
+                }.await()
+            if (!approved || !matchesTurn() || prompt?.canExecute(sessionId) == false) {
+                return refused("未获得本次命令的有效授权或无法保存执行记录，命令未执行。")
             }
-            if (active) source.handoff.hook(event, payload, arrival, false)
-            if (!id.isNullOrBlank() && input != null) {
-                source.context.onPreToolUse?.invoke(id, input)
-                val name = input.str("ToolName")
-                val arguments = input.obj("Arguments")
-                val entry = tools[name] as? BridgeTool.Native
-                if (active && source.context.recordContext[WorkRun] != null && arguments != null && name != null &&
-                    entry?.rawName in linkedOperations && input.str("ServerName") == ctx?.mcpServerName
-                ) {
-                    if (OPERATION in arguments || source.issued.putIfAbsent(id, name to arguments) != null) {
-                        call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "操作标识冲突。") })
-                        return
-                    }
-                    val stamped = JsonObject(arguments + (OPERATION to JsonPrimitive(id)))
-                    call.respondJson(JsonObject(response + ("overwrite" to buildJsonObject { put("Arguments", stamped) })))
-                    return
+            val result = AgyGuardEvaluator.resultPath(input)
+            if (result != null && context.readableResult?.invoke(result) != true) return refused("命令输出副本已失效。")
+        }
+        if (active && work != null && native != null && native in nativeEffects) {
+            val recorded = !id.isNullOrBlank() && input != null &&
+                work.beginNative(id, native, input, source.position(sessionId, id))
+            if (!recorded) return refused("本次操作已失效或缺少可核对的标识。")
+        }
+        if (active && ctx != null && native in observedNative) context.onNativeTool?.invoke(ctx, payload)
+        if (!matchesTurn() || context.approvalCurrent?.invoke() == false) {
+            if (id != null && native in nativeEffects) work?.endNative(id, WorkStage.DISCARDED)
+            return refused("本次操作已失效。")
+        }
+        if (active) source.handoff.hook(event, payload, arrival.order, false)
+        if (!id.isNullOrBlank() && input != null) {
+            context.onPreToolUse?.invoke(id, input)
+            val name = input.str("ToolName") ?: input.str("toolName") ?: input.str("tool_name")
+            val arguments = input.obj("Arguments") ?: input.obj("arguments") ?: JsonObject(emptyMap())
+            val entry = tools[name]
+            val linked = entry is BridgeTool.Native && entry.rawName in linkedOperations && work != null ||
+                entry is BridgeTool.ExternalMcp && context.admitExternal != null || ctx?.fileOnly == true && entry != null
+            val serverName = input.str("ServerName") ?: input.str("serverName") ?: input.str("server_name")
+            if (active && linked && name != null && serverName == ctx?.mcpServerName) {
+                val dispatch = LinkedCall(name, arguments)
+                if (OPERATION in arguments || id in source.claimed || source.issued.putIfAbsent(id, dispatch) != null) {
+                    return denyHook("操作标识冲突。")
                 }
+                arrival.linked = dispatch
+                val stamped = JsonObject(arguments + (OPERATION to JsonPrimitive(id)))
+                return JsonObject(response + ("overwrite" to buildJsonObject { put("Arguments", stamped) }))
             }
         }
-        call.respondJson(response)
+        if (id != null && native in observedNative) arrival.pending = source.nativeCalls[id]
+        return if (forceApproval) buildJsonObject { put("decision", "force_ask") } else response
     }
 
     private suspend fun handleMcpPost(
@@ -728,7 +1174,6 @@ class AcpLocalBridge(
     }
 
     private suspend fun handleToolsCall(id: JsonElement, params: JsonObject, turn: Turn): JsonObject {
-        turn.prompt?.noteToolActivity()
         val ctx = turn.context
         if (!ctx.allowExecution) return toolError(id, "The session is not accepting tool calls.")
         if (ctx.recordContext[WorkRun]?.receivingParts == true) return toolError(id, "Wait for the final part of this delivery.")
@@ -742,14 +1187,30 @@ class AcpLocalBridge(
         val claimed = metadata?.str("antigravity.google/conversation_id")
         fun matchesSession() = session == null || !claimed.isNullOrBlank() && session() == claimed
         if (!matchesSession()) return toolError(id, "This tool does not belong to the active session.")
+        turn.prompt?.noteToolActivity()
         val raw = params.obj("arguments") ?: JsonObject(emptyMap())
-        val linked = target is BridgeTool.Native && target.rawName in linkedOperations && ctx.recordContext[WorkRun] != null
+        val external = target is BridgeTool.ExternalMcp && ctx.admitExternal != null
+        val linked = target is BridgeTool.Native && target.rawName in linkedOperations && ctx.recordContext[WorkRun] != null ||
+            external || ctx.guardContext?.fileOnly == true
         val stamp = if (linked) raw.str(OPERATION) else null
         val args = if (stamp == null) raw else JsonObject(raw - OPERATION)
-        if (linked && (stamp == null || !turn.issued.remove(stamp, requestedName to args))) {
-            return toolError(id, "The dispatch could not be matched to an authorized invocation.")
+        if (linked) {
+            val issued = stamp?.let { turn.issued[it] }
+            if (stamp == null || issued == null || !synchronized(issued) { issued.published } ||
+                issued.name != requestedName || issued.args != args ||
+                !turn.issued.remove(stamp, issued) || !turn.claimed.add(stamp)
+            ) return toolError(id, "The dispatch could not be matched to an authorized invocation.")
+        }
+        if ((external || ctx.guardContext?.fileOnly == true && target.needsApproval) &&
+            ctx.admitExternal?.invoke(checkNotNull(stamp), requestedName, args) != true
+        ) {
+            return toolError(id, "This tool call was not approved for this target.")
+        }
+        if (!linked && target is BridgeTool.ExternalMcp && !turn.claimed.add("rpc:$id")) {
+            return toolError(id, "This call was already received. Check its original result.")
         }
         suspend fun authorized(): Boolean = turn.job.isActive && matchesSession() && target.current() &&
+            (ctx.guardContext == null || ctx.approvalCurrent?.invoke() != false) &&
             ctx.guardContext?.isProjectionCurrent?.invoke() != false &&
             (requestedName != "rk__tool_info" || ctx.exposedTools[args.str("name")]?.current() == true)
         val task = turn.scope.async(start = CoroutineStart.LAZY) {
@@ -837,9 +1298,16 @@ class AcpLocalBridge(
 
     companion object {
         internal const val WAIT_NAME = "rk__wait_for_task"
+        private const val LIFECYCLE_BUDGET_MS = 2_000L
         private val sequence = java.util.concurrent.atomic.AtomicLong()
-        private const val OPERATION = "_rk_op"
+        private val readyName = Regex("""q\.[A-Za-z0-9]{12}\.ready""")
+        private val cleanedRoots = mutableSetOf<File>()
+        internal const val OPERATION = "_rk_op"
         private val nativeEffects = setOf("write_file", "edit_file", "run_command")
+        private val observedNative = nativeEffects + setOf("read_file", "view_file")
+        private val fileTools = setOf("write_file", "edit_file", "search_web", "ask_question", "update_steps")
+        internal fun commandExited(payload: JsonObject): Boolean = ToolOutputFile.postExit(payload) != null
+
         private val linkedOperations = setOf(
             BuiltinToolIds.COMPANION_REQUEST, BuiltinToolIds.DISPATCH_SPECIALIST,
             BuiltinToolIds.INVOKE_SPECIALIST, BuiltinToolIds.BOARD_DISPATCH, BuiltinToolIds.COORDINATE,
@@ -896,6 +1364,7 @@ class AcpLocalBridge(
         fun buildExposedTools(
             nativeTools: List<BridgeTool.Native> = emptyList(),
             externalTools: List<BridgeTool.ExternalMcp> = emptyList(),
+            reservedAliases: Map<String, String> = emptyMap(),
         ): Map<String, BridgeTool> {
             val usedNames = HashSet<String>()
             val result = LinkedHashMap<String, BridgeTool>()
@@ -914,17 +1383,23 @@ class AcpLocalBridge(
 
             fun BridgeTool.ExternalMcp.serverKey() = serverName.replace(NON_IDENTIFIER_REGEX, "_").trim('_').ifEmpty { "server" }
             val live = externalTools.filter { it.tool.enable }
+            val assigned = reservedAliases.entries.associate { (name, owner) -> owner to name }
             val primary = live.groupBy { it.serverKey() to it.tool.name }.mapValues { (_, entries) ->
                 entries.minBy { it.serverId.toString() }
             }
             for (ext in live) {
                 val sanitizedServer = ext.serverKey()
+                val previous = assigned[ext.owner]
+                if (previous != null && previous.startsWith(EXTERNAL_PREFIX) && usedNames.add(previous)) {
+                    result[previous] = ext
+                    continue
+                }
                 var exposedName = "$EXTERNAL_PREFIX${sanitizedServer}__${ext.tool.name}"
-                if (primary[sanitizedServer to ext.tool.name] !== ext || exposedName in usedNames) {
+                if (primary[sanitizedServer to ext.tool.name] !== ext || exposedName in usedNames || exposedName in reservedAliases) {
                     val shortId = ext.serverId.toString().take(8)
                     exposedName = "$EXTERNAL_PREFIX${sanitizedServer}_${shortId}__${ext.tool.name}"
                     var suffix = 2
-                    while (exposedName in usedNames) {
+                    while (exposedName in usedNames || exposedName in reservedAliases) {
                         exposedName = "$EXTERNAL_PREFIX${sanitizedServer}_${shortId}_${suffix}__${ext.tool.name}"
                         suffix++
                     }
@@ -940,6 +1415,7 @@ class AcpLocalBridge(
         fun externalToolsForAssistant(
             mcpManager: McpManager,
             assistant: Assistant,
+            settings: Settings,
         ): List<BridgeTool.ExternalMcp> = mcpManager.getLiveTools(assistant).map { policy ->
             val (serverId, serverName, tool) = policy
             BridgeTool.ExternalMcp(
@@ -949,6 +1425,7 @@ class AcpLocalBridge(
                 needsApproval = policy.needsApproval,
                 authorization = policy.authorization,
                 isCurrent = { mcpManager.findLiveToolPolicy(serverId, tool.name, assistant.id) == policy },
+                recipient = settings.mcpRecipient(serverId, serverName),
                 execute = { args -> mcpManager.callBridgedTool(assistant.id, policy, args) },
             )
         }
@@ -1227,8 +1704,11 @@ internal class FreehandCommandGate(
 
     suspend fun permission(request: AcpPermissionRequest): AcpPermissionOutcome {
         val input = decisions.remove(request.toolCallId) ?: return AcpPermissionOutcome.Cancelled
-        val actual = request.toolCall.obj("rawInput") ?: request.toolCall.obj("args")
-        if (request.toolCall.str("name")?.let { it != "run_command" } == true || actual != input || !current()) {
+        val args = request.toolCall.obj("args")
+        val actual = request.toolCall.obj("rawInput") ?: args
+        if (request.toolCall.str("name")?.let { it != "run_command" } == true || actual != input ||
+            args != null && args != input || !current()
+        ) {
             return AcpPermissionOutcome.Cancelled
         }
         val once = request.options.firstOrNull { it.kind == "allow_once" } ?: return AcpPermissionOutcome.Cancelled

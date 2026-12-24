@@ -15,6 +15,7 @@ import me.rerere.document.PdfParser
 import me.rerere.document.PptxParser
 import me.rerere.document.XlsxParser
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.cli.AntigravityCliInput
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.workspacePath
 import java.io.DataInputStream
@@ -59,13 +60,15 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
         onUnavailable: (UIMessage, UIMessagePart.Document, String?) -> Unit,
     ): List<UIMessage> = withContext(Dispatchers.IO) {
         val exposeUpload = ctx.workspaceCapabilities?.let { "/upload" in it.exposedTargets } ?: ctx.exposeUpload
+        val origins = coroutineContext[AntigravityCliInput.Origins]
         var updated: MutableList<UIMessage>? = null
         messages.forEachIndexed { index, message ->
-            if (message.parts.none { it is UIMessagePart.Document || (it is UIMessagePart.Image && it.workspacePath != null) }) {
+            if (message.parts.none { it is UIMessagePart.Document || (it is UIMessagePart.Image && (origins != null || it.workspacePath != null)) }) {
                 return@forEachIndexed
             }
-            val parts = message.parts.toMutableList()
-            message.parts.filterIsInstance<UIMessagePart.Document>().forEach { document ->
+            val parts = origins?.mark(message) ?: message.parts.toMutableList()
+            for ((slot, document) in message.parts.withIndex()) {
+                if (document !is UIMessagePart.Document) continue
                 var unavailable = false
                 val content = readDocumentContent(document) { unavailable = true }
                 val path = if (unavailable) {
@@ -77,6 +80,13 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
                 }
                 if (unavailable) onUnavailable(message, document, path)
                 val pathAttr = path?.let { " path=\"$it\"" } ?: ""
+                if (origins != null) {
+                    // trimMargin 会改写正文中的行首竖线和换行，原文区间要在加包装时确定。
+                    val prefix = "<UploadFile name=\"${document.fileName}\"$pathAttr>\n```\n"
+                    val prompt = "$prefix$content\n```\n</UploadFile>"
+                    parts.add(0, origins.document(message.id, slot, prompt, prefix.length, content.length, unavailable))
+                    continue
+                }
                 val prompt = """
                                   <UploadFile name="${document.fileName}"$pathAttr>
                                   ```
@@ -86,8 +96,11 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
                                   """.trimMargin()
                 parts.add(0, UIMessagePart.Text(prompt))
             }
-            message.parts.filterIsInstance<UIMessagePart.Image>().mapNotNull { it.workspacePath }.forEach { path ->
-                parts.add(0, UIMessagePart.Text("<UploadFile kind=\"image\" path=\"$path\" />"))
+            for ((slot, image) in message.parts.withIndex()) {
+                if (image !is UIMessagePart.Image) continue
+                val path = image.workspacePath ?: continue
+                val prompt = "<UploadFile kind=\"image\" path=\"$path\" />"
+                parts.add(0, origins?.caption(message.id, slot, prompt) ?: UIMessagePart.Text(prompt))
             }
             val result = updated ?: messages.toMutableList().also { updated = it }
             result[index] = message.copy(parts = parts)

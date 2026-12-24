@@ -16,6 +16,7 @@ internal class FreehandPrompt(
     private val persistOrigin: suspend () -> Unit,
     earlyStart: Boolean = false,
     private val requireProbe: Boolean = true,
+    private val needsOrigin: Boolean = !restored,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<FreehandPrompt> {
         private const val MISSING_RECEIPT = "未收到本次 Antigravity 执行检查回执，请核对本轮结果。"
@@ -147,7 +148,7 @@ internal class FreehandPrompt(
             }
             check(live && owner.isActive && active?.invoke() == true && !observedAction) { MISSING_RECEIPT }
         }
-        if (!restored) persistOrigin()
+        if (needsOrigin && (!restored || confirmed)) persistOrigin()
     }
 }
 

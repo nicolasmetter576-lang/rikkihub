@@ -12,6 +12,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -39,6 +40,7 @@ import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MemoryFile
+import me.rerere.rikkihub.data.sync.PendingRestore
 import okio.utf8Size
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -137,15 +139,18 @@ internal class ContextRun(
             val original = originalMessages[message.id] ?: continue
             if (original.isSynthetic || original.isContextCheckpoint || original.parts.any(me.rerere.rikkihub.data.cli.AcpParts::isLocalCommand)) continue
             val origin = "message/${message.id}"
+            val slots = message.sourceSlots
             message.parts.forEachIndexed { index, part ->
-                val old = original.parts.getOrNull(index)
+                val slot = if (slots == null) index else slots.getOrNull(index) ?: return@forEachIndexed
+                val old = original.parts.getOrNull(slot)
                 if (part is UIMessagePart.Text && old is UIMessagePart.Text && included(part.text)) {
-                    addSource("history", message.role.name, part.text, "$origin/$index", old.text, origin,
+                    addSource("history", message.role.name, part.text, "$origin/$slot", old.text, origin,
                         if (message.parts.size == 1) message.estimatedTokens() else null)
                 } else if (part is UIMessagePart.Tool && old is UIMessagePart.Tool && old.canProjectResult() && part.toolCallId == old.toolCallId) {
                     part.output.forEachIndexed { offset, value ->
-                        if (value is UIMessagePart.Text && old.output.getOrNull(offset) is UIMessagePart.Text && included(value.text)) {
-                            addSource("tool_result", part.toolName, value.text, original.outputKey(index, old, offset), value.text, origin)
+                        val saved = old.output.getOrNull(offset)
+                        if (value is UIMessagePart.Text && saved is UIMessagePart.Text && included(value.text)) {
+                            addSource("tool_result", part.toolName, value.text, original.outputKey(slot, old, offset), saved.text, origin)
                         }
                     }
                 }
@@ -184,7 +189,12 @@ internal object ContextJournal {
         val off: Set<String> = emptySet(),
         val capacityMiB: Int = 512,
         val policies: Map<String, ContextPolicy> = emptyMap(),
+        val clearedMessages: Map<String, Set<String>> = emptyMap(),
+        val replyRestore: String? = null,
     )
+
+    @Serializable
+    private data class ReplyRestore(val id: String, val chats: Set<String>)
 
     private val executor = Executors.newSingleThreadExecutor { task -> Thread(task, "context-journal") }
     private val io = executor.asCoroutineDispatcher()
@@ -205,10 +215,16 @@ internal object ContextJournal {
     @Volatile private var options = Options()
     @Volatile private var consentEpoch = 0L
     private val optOutChanges = ConcurrentHashMap<String, Long>()
+    private val preparingForks = ConcurrentHashMap.newKeySet<String>()
 
     fun archiveEpoch(conversationId: Uuid): Long? {
         if (!options.archive || !enabled(conversationId)) return null
         return maxOf(consentEpoch, optOutChanges[conversationId.toString()] ?: 0L)
+    }
+
+    fun globalArchiveEpoch(): Long? {
+        if (!options.archive || !options.enabled) return null
+        return consentEpoch
     }
 
     private val scratch get() = File(root, "archive-copy")
@@ -243,6 +259,39 @@ internal object ContextJournal {
     }
     private var database: SQLiteDatabase? = null
 
+    fun replyRestoreDirectory(context: Context) = File(context.noBackupFilesDir, "context-journal/reply-restore")
+
+    fun prepareReplyRestore(context: Context, chats: Set<String>): () -> Unit {
+        val directory = replyRestoreDirectory(context)
+        val journal = directory.parentFile
+        if (!File(journal, "options.json").exists() && !File(journal, "options.json.bak").exists()) return {}
+        // PendingRestore stashes this directory before the install hook. An empty original
+        // lets a failed first restore roll the new scope back too.
+        check(directory.isDirectory || directory.mkdirs())
+        val restore = ReplyRestore(Uuid.random().toString(), chats)
+        return {
+            check(directory.isDirectory || directory.mkdirs())
+            PendingRestore.writeDurably(File(directory, "scope.json"), codec.encodeToString(restore))
+        }
+    }
+
+    private fun Options.forRestoredReplies(restore: ReplyRestore): Options {
+        if (replyRestore == restore.id) return this
+        val kept = policies.toMutableMap()
+        for (id in restore.chats) {
+            val key = "$id/main"
+            val policy = kept[key] ?: continue
+            val local = policy.copy(
+                excluded = emptySet(),
+                corrections = emptyMap(),
+                invalidated = emptySet(),
+                temporary = policy.temporary.filterKeys { !it.startsWith("message/") },
+            )
+            if (local == ContextPolicy()) kept.remove(key) else kept[key] = local
+        }
+        return copy(policies = kept, clearedMessages = clearedMessages - restore.chats, replyRestore = restore.id)
+    }
+
     fun install(context: Context) {
         filesDir = context.filesDir
         root = File(context.noBackupFilesDir, "context-journal")
@@ -251,6 +300,19 @@ internal object ContextJournal {
         if (optionsFile.baseFile.exists() || File(root, "options.json.bak").exists()) {
             runCatching { options = codec.decodeFromString<Options>(optionsFile.readFully().decodeToString()) }
                 .onFailure { failure = "settings" }
+        }
+        // The scope survives a crash between database commit and journal startup. Mark it in
+        // the same atomic write as the reset so a retry cannot erase later manual edits.
+        val scope = File(replyRestoreDirectory(context), "scope.json")
+        if (scope.isFile && failure != "settings") {
+            runCatching {
+                val next = options.forRestoredReplies(codec.decodeFromString(scope.readText()))
+                if (next !== options) {
+                    options = next
+                    save(next)
+                }
+                scope.delete()
+            }.onFailure { failure = "settings" }
         }
         overrideCount.value = options.policies.values.sumOf { it.temporary.size }
         if (journalFile.exists()) enqueue {
@@ -294,9 +356,92 @@ internal object ContextJournal {
     fun policy(conversationId: Uuid, role: String = "main"): ContextPolicy =
         options.policies["$conversationId/$role"] ?: ContextPolicy()
 
+    fun replyPolicyState(id: Uuid): Pair<ContextPolicy, Set<String>> = options.let {
+        (it.policies["$id/main"] ?: ContextPolicy()) to it.clearedMessages[id.toString()].orEmpty()
+    }
+
     fun cliPolicy(conversationId: Uuid, agent: String?): ContextPolicy {
         val current = policy(conversationId)
         return if (agent == null || agent == CliAgent.AGY) current else ContextPolicy(temporary = current.temporary)
+    }
+
+    internal fun ContextPolicy.messageRules(messages: List<UIMessage>): ContextPolicy {
+        val versions = messages.associateBy { it.id.toString() }
+        return ContextPolicy(
+            excluded = excluded.filterTo(linkedSetOf()) { key ->
+                if ("/tool/" !in key) key in versions
+                else versions[key.substringBefore("/tool/")]?.toolGroups()?.containsKey(key) == true
+            },
+            corrections = corrections.filterKeys { it in versions },
+            invalidated = invalidated.intersect(versions.keys),
+            temporary = temporary.filterKeys { key ->
+                key.startsWith("message/") &&
+                    versions[key.substringAfter('/').substringBefore('/')]?.hasTemporaryKey(key) == true
+            },
+        )
+    }
+
+    fun replyPolicy(chat: Conversation): String? {
+        val current = policy(chat.id)
+        if (current == ContextPolicy()) return null
+        val rules = current.selectedExclusions(chat).messageRules(chat.currentMessages)
+        return if (rules == ContextPolicy()) null else codec.encodeToString(ContextPolicy.serializer(), rules)
+    }
+
+    suspend fun restoreReplyPolicy(chat: Conversation, value: String?) {
+        if (value == null) return
+        withContext(io) {
+            val current = policy(chat.id)
+            val cleared = options.clearedMessages[chat.id.toString()].orEmpty()
+            val saved = codec.decodeFromString<ContextPolicy>(value).messageRules(
+                chat.currentMessages.filterNot { it.id.toString() in cleared },
+            )
+            val restored = current.copy(
+                excluded = current.excluded + saved.excluded,
+                invalidated = current.invalidated + saved.invalidated,
+                corrections = saved.corrections + current.corrections,
+                temporary = saved.temporary + current.temporary,
+            )
+            if (restored != current) save(options.copy(policies = options.policies + ("${chat.id}/main" to restored)))
+        }
+    }
+
+    suspend fun copyForkPolicy(
+        source: Conversation,
+        child: Conversation,
+        nodeMap: Map<Uuid, Uuid>,
+        frozen: ContextPolicy = policy(source.id),
+    ): Conversation {
+        val owner = currentCoroutineContext().job
+        val childId = child.id
+        return withContext(Dispatchers.Default) {
+            val fork = child.withForkedAgyHistory(source, nodeMap)
+            val anchors = source.replyAnchorIds.mapNotNullTo(hashSetOf(), nodeMap::get)
+            val original = frozen.selectedExclusions(fork.copy(replyAnchorIds = anchors))
+            val rules = original.messageRules(fork.messageNodes.flatMap {
+                if (it.id in anchors) listOf(it.currentMessage) else it.messages
+            })
+            val copied = original.copy(
+                excluded = rules.excluded,
+                corrections = rules.corrections,
+                invalidated = rules.invalidated,
+                temporary = original.temporary.filterKeys { !it.startsWith("message/") } + rules.temporary,
+            )
+            withContext(io) {
+                val key = "$childId/main"
+                val policies = if (copied == ContextPolicy()) options.policies - key else options.policies + (key to copied)
+                if (policies != options.policies) {
+                    preparingForks.add(childId.toString())
+                    owner.invokeOnCompletion { finishForkPolicy(childId) }
+                    save(options.copy(policies = policies))
+                }
+            }
+            fork
+        }
+    }
+
+    fun finishForkPolicy(childId: Uuid) {
+        preparingForks.remove(childId.toString())
     }
 
     fun meter(conversationId: Uuid, role: String): ContextMeter? = meters["$conversationId/$role"]
@@ -319,16 +464,8 @@ internal object ContextJournal {
         if (policy(previous.id).excluded.isEmpty()) return
         withContext(io) {
             val current = policy(previous.id)
-            val excluded = current.excluded.toMutableSet()
-            val originals = previous.messageNodes.associateBy { it.id }
-            for (node in next.messageNodes) {
-                val old = originals[node.id] ?: continue
-                if (old.messages.none { it.id.toString() in current.excluded }) continue
-                old.messages.forEach { excluded.remove(it.id.toString()) }
-                excluded.add(node.currentMessage.id.toString())
-            }
-            if (excluded != current.excluded) save(options.copy(policies = options.policies +
-                ("${previous.id}/main" to current.copy(excluded = excluded))))
+            val selected = current.selectedExclusions(next, previous)
+            if (selected != current) save(options.copy(policies = options.policies + ("${previous.id}/main" to selected)))
         }
     }
 
@@ -341,6 +478,8 @@ internal object ContextJournal {
         require(policy(conversationId, edit.role) == edit.previous)
         val policies = options.policies.toMutableMap()
         val reset = mutableListOf<String>()
+        var cleared = options.clearedMessages
+        val revokedTools = mutableSetOf<String>()
         (edit.alsoApplyTo + edit.role).forEach { role ->
             val key = "$conversationId/$role"
             val previous = policy(conversationId, role)
@@ -357,9 +496,21 @@ internal object ContextJournal {
             )
             fun ContextPolicy.messageOverrides() = temporary.keys.filter { it.startsWith("message/") }
                 .map { it.substringAfter('/').substringBefore('/') }
+            val agy = role == "main" && main.cliSession?.agentId == CliAgent.AGY
             val changed = previous.excluded != selection.excluded || previous.corrections != selection.corrections ||
-                previous.messageOverrides() != selection.messageOverrides()
-            val invalidated = if (!changed) previous.invalidated else buildSet<String> {
+                previous.temporary.filterKeys { it.startsWith("message/") } !=
+                selection.temporary.filterKeys { it.startsWith("message/") }
+            val invalidated = if (!changed) previous.invalidated else if (agy) {
+                val summaries = main.messageNodes.filter {
+                    it.currentMessage.isContextCheckpoint && !it.currentMessage.isClearContextCheckpoint
+                }.associateBy { it.currentMessage.id.toString() }
+                val keep = previous.invalidated - summaries.keys
+                val projected = selection.copy(invalidated = keep).project(main)
+                val active = projected.messageNodes.mapTo(hashSetOf()) { it.currentMessage.id.toString() }
+                keep + summaries.filter { (id, node) ->
+                    id !in active && id !in selection.excluded && node.currentMessage.agySummarySource == null
+                }.keys
+            } else buildSet<String> {
                 val edited = selection.excluded.mapTo(mutableSetOf()) { it.substringBefore("/tool/") } + selection.corrections.keys + selection.messageOverrides()
                 val missing = previous.excluded.mapTo(mutableSetOf()) { it.substringBefore("/tool/") }
                 missing.addAll(previous.corrections.keys)
@@ -400,14 +551,34 @@ internal object ContextJournal {
                 }
                 if (mainChanged) invalidateSummaries(main, fromMain = false)
                 if (role == "companion" && companion != null) invalidateSummaries(companion, fromMain = mainChanged)
+                if (role == "main" && main.replyAnchorIds.isNotEmpty()) {
+                    val visible = main.currentMessages.mapTo(hashSetOf()) { it.id.toString() }
+                    addAll(previous.invalidated - visible)
+                }
                 // Deleting an excluded version does not remove its text from older summaries.
                 if (missing.isNotEmpty()) addAll(previous.invalidated)
             }
             val next = selection.copy(invalidated = invalidated)
+            if (role == "main") revokedTools += next.disabledTools - previous.disabledTools
+            if (role == "main" && main.replyAnchorIds.isNotEmpty() && changed) {
+                // A parked snapshot may predate a user explicitly removing a rule, including the last rule.
+                val removed = buildSet {
+                    (previous.excluded - next.excluded).mapTo(this) { it.substringBefore('/') }
+                    addAll(previous.corrections.keys - next.corrections.keys)
+                    addAll(previous.invalidated - next.invalidated)
+                    (previous.temporary.keys - next.temporary.keys).filter { it.startsWith("message/") }
+                        .mapTo(this) { it.substringAfter('/').substringBefore('/') }
+                }
+                if (removed.isNotEmpty()) {
+                    val id = conversationId.toString()
+                    cleared = cleared + (id to (cleared[id].orEmpty() + removed))
+                }
+            }
             if (previous.copy(compressionHint = next.compressionHint) != next) reset += key
             if (next == ContextPolicy()) policies.remove(key) else policies[key] = next
         }
-        save(options.copy(policies = policies))
+        save(options.copy(policies = policies, clearedMessages = cleared))
+        if (revokedTools.isNotEmpty()) ToolResults.revokeConversation(conversationId, revokedTools)
         if (reset.isNotEmpty()) {
             reset.forEach { key ->
                 lastObservation[key] = System.nanoTime()
@@ -1154,6 +1325,7 @@ internal object ContextJournal {
         val candidates = withContext(io) {
             buildSet {
                 addAll(options.off)
+                addAll(options.clearedMessages.keys)
                 options.policies.keys.forEach { add(it.substringBefore('/')) }
                 meters.keys.forEach { add(it.substringBefore('/')) }
                 if (journalFile.exists()) {
@@ -1161,17 +1333,21 @@ internal object ContextJournal {
                         while (cursor.moveToNext()) add(cursor.getString(0))
                     }
                 }
+                removeAll(preparingForks)
             }
         }
         purge(candidates.filterNot { exists(it) })
     }
 
     private fun purgeOwned(removed: Set<String>) {
+        preparingForks.removeAll(removed)
         val next = options.copy(
             off = options.off - removed,
             policies = options.policies.filterKeys { it.substringBefore('/') !in removed },
+            clearedMessages = options.clearedMessages - removed,
         )
         if (next != options) save(next)
+        removed.mapNotNull(Uuid::parseOrNull).forEach { ToolResults.revokeConversation(it) }
         removed.forEach { optOutChanges.remove(it) }
         val keys = removed.flatMap { listOf("$it/main", "$it/companion") }
         for (key in keys) {

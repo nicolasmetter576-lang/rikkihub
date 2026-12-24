@@ -34,15 +34,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.uuid.Uuid
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.ui.pages.chat.LocalChatWait
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.service.QueuedMessage
+import me.rerere.rikkihub.ui.components.ui.LongLineOutput
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 
 @Composable
 internal fun MessageQueuePanel(
     state: MessageQueueState,
-    onRemove: (Uuid) -> Unit,
+    onRemove: (QueuedMessage) -> Unit,
+    onReview: (QueuedMessage) -> Unit,
     onBeginEdit: (Uuid) -> QueuedMessage?,
     onFinishEdit: (Uuid, List<UIMessagePart>?) -> Unit,
     onResume: () -> Unit,
@@ -70,7 +73,7 @@ internal fun MessageQueuePanel(
                             .weight(1f)
                             .padding(vertical = 8.dp),
                     )
-                    if (state.paused) {
+                    if (state.paused && state.messages.first().holdReason == null) {
                         TextButton(onClick = onResume) { Text(stringResource(R.string.chat_page_queue_resume)) }
                     }
                 }
@@ -78,6 +81,15 @@ internal fun MessageQueuePanel(
                     itemsIndexed(
                         state.messages,
                         key = { _, message -> message.id }) { index, message ->
+                        val wait = LocalChatWait.current?.takeIf {
+                            it.state.operationId == message.operation && it.state.runId == message.queueRunId
+                        }
+                        if (wait != null && message.holdReason == null) {
+                            Text(stringResource(wait.label), style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (!message.answer) {
+                            Text(stringResource(R.string.workspace_send_material), style = MaterialTheme.typography.labelMedium)
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -91,7 +103,7 @@ internal fun MessageQueuePanel(
                             Text(
                                 text = "${index + 1}. " + message.parts.joinToString(" ") {
                                     when (it) {
-                                        is UIMessagePart.Text -> it.text
+                                        is UIMessagePart.Text -> it.text.take(512)
                                         is UIMessagePart.Image -> attachmentLabels[0]
                                         is UIMessagePart.Document -> attachmentLabels[1]
                                         is UIMessagePart.Audio -> attachmentLabels[2]
@@ -110,8 +122,23 @@ internal fun MessageQueuePanel(
                             ) { Text(if (message.isEditing) stringResource(R.string.chat_page_queue_editing) else stringResource(R.string.edit)) }
                             TextButton(
                                 enabled = !message.isEditing,
-                                onClick = { onRemove(message.id) },
-                            ) { Text(stringResource(R.string.chat_page_queue_remove)) }
+                                onClick = { onRemove(message) },
+                            ) {
+                                Text(stringResource(if (message.holdReason == null && wait == null) R.string.chat_page_queue_remove else R.string.cancel))
+                            }
+                        }
+                        when (message.holdReason) {
+                            "WAITING_SOURCE" -> Text(stringResource(R.string.workspace_history_wait), style = MaterialTheme.typography.bodySmall)
+                            "WORKSPACE_CHANGED", "IMPORTED", "HISTORY_CHOICE" -> TextButton(
+                                enabled = !message.isEditing,
+                                onClick = { onReview(message) },
+                                modifier = Modifier.testTag("queue_review_${message.id}"),
+                            ) {
+                                Text(stringResource(
+                                    if (message.holdReason == "HISTORY_CHOICE") R.string.workspace_history_choose
+                                    else R.string.workspace_review_target,
+                                ))
+                            }
                         }
                     }
                 }
@@ -141,6 +168,7 @@ internal fun MessageQueuePanel(
                     if (input.messageContent.isNotEmpty()) MediaFileInputRow(input)
                     TextField(
                         state = input.textContent,
+                        outputTransformation = LongLineOutput,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("chat_queue_edit_text"),

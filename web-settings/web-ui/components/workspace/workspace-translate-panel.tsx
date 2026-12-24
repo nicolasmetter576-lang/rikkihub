@@ -1,8 +1,8 @@
 import type { ModelChoice } from "@overlay/types/settings";
 import { isCliModel } from "~/lib/cli-models";
 import { ModelPicker } from "~/components/input/model-list";
-import { Checkpoints, LongProgressView, ProgressLabel } from "@overlay/components/workspace/long-progress";
-import { discardTask, newTask, type LongProgress } from "@overlay/lib/translator";
+import { Checkpoints, InputDeliveryNotice, LongProgressView, ProgressLabel } from "@overlay/components/workspace/long-progress";
+import { discardTask, newTask, type LongInputDelivery, type LongProgress } from "@overlay/lib/translator";
 import * as React from "react";
 
 import { Check, Copy, Languages, Loader2, RotateCw, Square } from "lucide-react";
@@ -50,7 +50,7 @@ type Translation =
   | { state: "cancelled"; text: string }
   | { state: "streaming"; text: string }
   | { state: "failed"; message: string; text: string }
-  | { state: "done"; text: string; keepsMarkup: boolean };
+  | { state: "done"; text: string; keepsMarkup: boolean; inputDelivery?: LongInputDelivery | null };
 
 const enter = "motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200";
 
@@ -131,6 +131,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
       text: partialText.current,
       message: resolveWorkspaceTranslateError(error, t),
     });
+    let lastDelivery: LongInputDelivery | null = resume ? progress?.inputDelivery ?? null : null;
     void streamTranslate({
       ...buildTranslatorRequest(original, tag, model, defaultModel, cli && choice.modelId ? choice.cliEffort ?? null : undefined),
       ...fields,
@@ -144,14 +145,24 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
         }
         else if (event.type === "error") fail(event);
         else if (!event.text.trim()) finish({ state: "failed", text: partialText.current, message: t("translate.empty") });
-        else finish({ state: "done", text: event.text, keepsMarkup: !markdown || event.keepsMarkup === true });
+        else finish({
+          state: "done",
+          text: event.text,
+          keepsMarkup: !markdown || event.keepsMarkup === true,
+          inputDelivery: event.inputDelivery ?? lastDelivery,
+        });
       },
       onError: error => fail(error),
       // A dropped stream may contain partial text. Only a done event can enable Apply.
       onClose: () => fail(new TranslatorStreamError("incomplete_stream")),
     }, { signal: controller.signal,
       onConnecting: value => { if (active.current === controller) setConnecting(value); },
-      onProgress: value => { if (active.current === controller) setProgress(value); },
+      onProgress: value => {
+        if (active.current === controller) {
+          if (value.inputDelivery) lastDelivery = value.inputDelivery;
+          setProgress(value);
+        }
+      },
     });
   }
 
@@ -272,6 +283,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
           {connecting && pending && <p role="status" className="text-xs">{t("cli:reconnecting")}</p>}
           {!ready && <LongProgressView progress={progress} inline={pending && hasText}
             retry={cli && !pending && canRun ? () => translate(task.current) : undefined} />}
+          {ready && <InputDeliveryNotice delivery={result.inputDelivery ?? progress?.inputDelivery} />}
           {cli && !pending && !progress && canRun && <Checkpoints kind="selection" onResume={translate} />}
           {open && blocked && <p role="alert" className={`text-sm text-destructive ${enter}`}>{blocked}</p>}
           {ready && applyError && !blocked && <p role="alert" className={`text-sm text-destructive ${enter}`}>{applyError}</p>}

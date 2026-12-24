@@ -2,21 +2,34 @@ package me.rerere.rikkihub.ui.hooks
 
 import android.net.Uri
 import androidx.annotation.StringRes
+import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.text.TextRange
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.service.DRAFT_QUOTE_PREFIX
+import me.rerere.rikkihub.utils.JsonInstant
 import kotlin.uuid.Uuid
+
+internal val LocalInsertionDraft = androidx.compose.runtime.compositionLocalOf<ChatInputState?> { null }
 
 class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     internal val agyHistoryEditor get() = agyHistoryLabel != null
     internal var savingHistoryEdit by mutableStateOf(false)
+    internal var compareEdit by mutableStateOf(false)
+    internal var editSaveError by mutableStateOf<String?>(null)
+    internal var historyHasAttachments by mutableStateOf(false)
     internal var historyFields by mutableStateOf(listOf(TextFieldState()))
     internal var historyIndex by mutableStateOf(0)
     val textContent get() = historyFields[historyIndex]
@@ -24,6 +37,9 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     internal var onDraftCleared: (() -> Unit)? = null
     internal var savingSketch by mutableStateOf(false)
     private var quoteInserted by mutableStateOf(false)
+    private var insertUndos by mutableStateOf<List<DraftInsertUndo>>(emptyList())
+    private var lastTrackedText by mutableStateOf("")
+    internal val canUndoDraftInsert: Boolean get() = !isEditing() && insertUndos.isNotEmpty()
     internal val containsQuote get() = quoteInserted && DRAFT_QUOTE_PREFIX in textContent.text
     private var attachments by mutableStateOf(listOf<UIMessagePart>())
     private var materialTargets by mutableStateOf(emptyMap<String, String>())
@@ -48,6 +64,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     val directAttachments: List<UIMessagePart> get() = messageContent.filter { materialTarget(it) != null }
     var editingMessage by mutableStateOf<Uuid?>(null)
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
     internal data class Draft(
         val text: String,
@@ -57,6 +74,8 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         val attachments: List<UIMessagePart>,
         val targets: Map<String, String>,
         val pendingMaterial: Pair<String, String>? = null,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val insertUndos: List<DraftInsertUndo> = emptyList(),
     )
 
     private var pendingMaterial by mutableStateOf<Pair<String, String>?>(null)
@@ -73,13 +92,17 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
 
     internal fun draftValue(): Draft? {
         if (isEditing() || textContent.text.isEmpty() && attachments.isEmpty() && pendingMaterial == null) return null
+        val currentText = textContent.text.toString()
         val selection = textContent.selection
-        return Draft(textContent.text.toString(), selection.start, selection.end, containsQuote, attachments, materialTargets, pendingMaterial)
+        return Draft(currentText, selection.start, selection.end, containsQuote, attachments, materialTargets, pendingMaterial,
+            insertUndosFor(currentText))
     }
 
     internal fun restoreDraft(draft: Draft) {
         historyFields = listOf(TextFieldState(draft.text, TextRange(draft.selectionStart, draft.selectionEnd)))
         quoteInserted = draft.quoted
+        insertUndos = draft.insertUndos
+        lastTrackedText = draft.text
         attachments = draft.attachments
         materialTargets = draft.targets
         pendingMaterial = draft.pendingMaterial
@@ -87,16 +110,11 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
 
     internal fun recoverWithdrawn(draft: Draft) {
         if (draftValue() == null) {
-            textContent.edit {
-                replace(0, length, draft.text)
-                selection = TextRange(draft.selectionStart, draft.selectionEnd)
-            }
-        } else if (draft.text.isNotEmpty()) {
-            textContent.edit {
-                val original = selection
-                append(if (length > 0) "\n" + draft.text else draft.text)
-                selection = original
-            }
+            restoreDraft(draft)
+            return
+        }
+        if (draft.text.isNotEmpty()) {
+            insertIntoDraftAtCursor(draft.text, draft.insertUndos.flatMap { it.stoppedQuotes })
         }
         quoteInserted = quoteInserted || draft.quoted
         attachments = attachments + draft.attachments.filterNot { it in attachments }
@@ -112,11 +130,16 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     fun clearInput() {
         pendingMaterial = null
         quoteInserted = false
+        insertUndos = emptyList()
+        lastTrackedText = ""
         historyIndex = 0
         if (historyFields.size > 1) historyFields = historyFields.take(1)
         textContent.setTextAndPlaceCursorAtEnd("")
         messageContent = emptyList()
+        historyHasAttachments = false
         editingMessage = null
+        compareEdit = false
+        editSaveError = null
         editingReasoning = null
         editingParts = null
         editedTextIndices = emptyList()
@@ -128,28 +151,87 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
 
     fun setMessageText(text: String) {
         quoteInserted = false
+        insertUndos = emptyList()
+        lastTrackedText = text
         textContent.setTextAndPlaceCursorAtEnd(text)
     }
 
-    internal fun insertQuote(text: String, cli: Boolean): Boolean {
+    private fun insertUndosFor(text: String) = DraftInsertion.trackManualEdit(lastTrackedText, text, insertUndos)
+
+    internal fun syncManualTextEdit(currentText: String) {
+        if (insertUndos.isEmpty() || currentText == lastTrackedText) return
+        Snapshot.withMutableSnapshot {
+            insertUndos = insertUndosFor(currentText)
+            lastTrackedText = currentText
+        }
+    }
+
+    // TextFieldState can wake draft observers synchronously while committing an edit.
+    private inline fun editDraft(undos: List<DraftInsertUndo>, edit: TextFieldBuffer.() -> Unit) {
+        Snapshot.withMutableSnapshot {
+            textContent.edit(edit)
+            insertUndos = undos
+            lastTrackedText = textContent.text.toString()
+        }
+    }
+
+    internal fun insertIntoDraftAtCursor(entry: String, stoppedQuotes: List<UIMessage.StoppedQuote> = emptyList()): Boolean {
+        if (isEditing() || entry.isEmpty()) return false
+        val current = textContent.text.toString()
+        val selection = textContent.selection
+        val result = DraftInsertion.insertAtCursor(current, selection.start, selection.end, entry, insertUndosFor(current), stoppedQuotes)
+        editDraft(result.undos) {
+            replace(0, length, result.text)
+            this.selection = TextRange(result.caret)
+        }
+        return true
+    }
+
+    internal fun undoLastDraftInsert(): Boolean {
+        if (isEditing() || insertUndos.isEmpty()) return false
+        val current = textContent.text.toString()
+        syncManualTextEdit(current)
+        val result = DraftInsertion.undoLastInsert(current, textContent.selection.end, insertUndos) ?: return false
+        editDraft(result.undos) {
+            replace(0, length, result.text)
+            selection = TextRange(result.start, result.end)
+        }
+        return true
+    }
+
+    internal fun insertQuote(text: String, cli: Boolean, source: UIMessage? = null): Boolean {
         if (isEditing() || text.isEmpty()) return false
         val input = textContent.text
         if (cli && CliInput.hasCommandHead(input.toString())) return false
-        val end = textContent.selection.max
-        val position = if (end in 1 until input.length && input[end - 1].isHighSurrogate() && input[end].isLowSurrogate()) {
-            end + 1
-        } else end
+        val selected = textContent.selection
+        val current = input.toString()
+        val position = DraftInsertion.safeBoundary(current, selected.max)
+        val stoppedQuotes = mutableListOf<UIMessage.StoppedQuote>()
         val quote = buildString {
             if (position > 0 && input[position - 1] != '\n') append('\n')
             append(DRAFT_QUOTE_PREFIX)
+            var offset = position + length
+            source?.stopped?.let { stopped ->
+                source.parts.forEachIndexed { index, part ->
+                    val slot = if (source.sourceSlots == null) index else source.sourceSlots?.getOrNull(index)
+                    if (slot == null || slot !in stopped.bodySlots || part !is UIMessagePart.Text || part.text.isEmpty()) {
+                        return@forEachIndexed
+                    }
+                    val end = offset + part.text.length + part.text.count { it == '\n' } * DRAFT_QUOTE_PREFIX.length
+                    stoppedQuotes += UIMessage.StoppedQuote(source.id, slot, offset, end)
+                    offset = end
+                }
+            }
             append(text.replace("\n", "\n" + DRAFT_QUOTE_PREFIX))
             if (position == input.length || input[position] != '\n') append('\n')
         }
-        textContent.edit {
+        val undos = DraftInsertion.shiftRanges(insertUndosFor(current), position, position, quote.length) +
+            DraftInsertUndo(current, selected.start, selected.end, listOf(position to position + quote.length), stoppedQuotes)
+        editDraft(undos) {
             replace(position, position, quote)
             selection = TextRange(position + quote.length)
+            quoteInserted = true
         }
-        quoteInserted = true
         return true
     }
 
@@ -174,6 +256,8 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
 
     fun setContents(contents: List<UIMessagePart>) {
         quoteInserted = false
+        insertUndos = emptyList()
+        lastTrackedText = ""
         materialTargets = emptyMap()
         val boundary = contents.indexOfLast { it is UIMessagePart.Tool || it is UIMessagePart.ServerTool }
             .let { if (it >= 0) it + 1 else 0 }
@@ -197,6 +281,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     }
 
     fun getContents(): List<UIMessagePart> {
+        if (agyHistoryEditor && isEditing()) return historyFields.map { UIMessagePart.Text(it.text.toString()) }
         val main = if (materialTargets.isEmpty()) messageContent else messageContent.filter { materialTarget(it) == null }
         if (isEditing()) {
             val originalParts = editingParts
@@ -260,11 +345,16 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
             }
         }
         val text = textContent.text.toString()
-        return if (text.isBlank()) main else listOf(UIMessagePart.Text(text)) + main
+        if (text.isBlank()) return main
+        val quotes = insertUndosFor(text).flatMap { it.stoppedQuotes }
+        val metadata = if (quotes.isEmpty()) null else JsonObject(
+            mapOf(UIMessage.StoppedQuote.KEY to JsonInstant.encodeToJsonElement(quotes)),
+        )
+        return listOf(UIMessagePart.Text(text, metadata)) + main
     }
 
     fun isEmpty(): Boolean {
-        return historyFields.all { it.text.isBlank() } && messageContent.isEmpty()
+        return !historyHasAttachments && historyFields.all { it.text.isBlank() } && messageContent.isEmpty()
     }
 
     fun addImages(uris: List<Uri>) {

@@ -26,15 +26,19 @@ import { useSettingsStore } from "~/stores";
 import { ConfigurationChanges, RecordedConfiguration, type ConfigurationResult } from "./configuration-result";
 import type {
   AssistantProfile,
+  AttachedSendDto,
+  MessageDeletionImpact,
   MessageDto,
   MessageNodeDto,
   ProviderModel,
   UIMessagePart,
+  WorkspaceTarget,
 } from "~/types";
 
 import { toast } from "sonner";
 import { agyEditableBody } from "~/lib/cli";
 import { copyTextToClipboard } from "~/lib/clipboard";
+import type { InsertDraft } from "~/lib/draft-insertion";
 import { stripTitleFromParts } from "~/lib/message-title";
 import { convertMessageToMarkdown, downloadMarkdown } from "~/lib/export-markdown";
 import { cn } from "~/lib/utils";
@@ -62,13 +66,18 @@ import { ChatMessageAnnotationsRow } from "./chat-message-annotations";
 import { ChatMessageAvatarRow } from "./chat-message-avatar-row";
 import { ChatMessageCheckpoint } from "./chat-message-checkpoint";
 import { ChatMessageTranslation, TranslateActionsButton } from "./chat-message-translation";
+import { CliDeliveryStatus, hasCliDeliveryStatus, stoppedReplyQuote } from "./cli-delivery-status";
 import { MessageParts } from "./message-part";
+import type { ToolApprovalHandler } from "./parts/codemode-tool-part";
 
 interface ChatMessageProps {
   linkedTavernSources?: string[];
   result?: ConfigurationResult | null;
   resultVersion?: number;
   onQuote?: (text: string) => void;
+  onInsertDraft?: InsertDraft;
+  expectedWorkspace?: WorkspaceTarget;
+  timelineNodes?: readonly MessageNodeDto[];
   conversationId?: string;
   node: MessageNodeDto;
   message: MessageDto;
@@ -77,6 +86,9 @@ interface ChatMessageProps {
   isLastMessage?: boolean;
   confirmRegeneration?: boolean;
   isCliSession?: boolean;
+  attachedSend?: AttachedSendDto | null;
+  onContinueAttachedSend?: (state: AttachedSendDto) => void | Promise<void>;
+  onCancelAttachedSend?: (messageId: string) => void | Promise<void>;
   assistant?: AssistantProfile | null;
   model?: ProviderModel | null;
   translating?: boolean;
@@ -85,7 +97,7 @@ interface ChatMessageProps {
   onSelectBranch?: (
     nodeId: string, selectIndex: number, expected: { expectedCurrentId: string; expectedTargetId: string },
   ) => void | Promise<void>;
-  onDelete?: (messageId: string) => void | Promise<void>;
+  onDelete?: (messageId: string, impact?: MessageDeletionImpact) => void | Promise<void>;
   skipDeleteConfirm?: boolean;
   onFork?: (messageId: string) => void | Promise<void>;
   onOpenContextUsage?: (messageId: string) => void;
@@ -94,13 +106,8 @@ interface ChatMessageProps {
   onClearTranslation?: (messageId: string) => void | Promise<void>;
   /** Given only for the latest user message: rolls its dice again and regenerates the reply. */
   onRerollDice?: (messageId: string) => Promise<void>;
-  onToolApproval?: (
-    toolCallId: string,
-    approved: boolean,
-    reason: string,
-    answer?: string,
-    options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
-  ) => void | Promise<void>;
+  onToolApproval?: ToolApprovalHandler;
+  toolWait?: { index: number; reason: string };
 }
 
 const NO_QUBAGU_RECORDS: QubaguPartRecord[] = [];
@@ -376,6 +383,7 @@ const ChatMessageActionsRow = React.memo(
     alignRight,
     confirmRegeneration,
     onQuote,
+    onInsertDraft,
     resultVersion = -1,
     onEdit,
     onRegenerate,
@@ -396,11 +404,12 @@ const ChatMessageActionsRow = React.memo(
     alignRight: boolean;
     confirmRegeneration?: boolean;
     onQuote?: ChatMessageProps["onQuote"];
+    onInsertDraft?: InsertDraft;
     resultVersion: number;
     onEdit?: (message: MessageDto) => void | Promise<void>;
     onRegenerate?: (messageId: string) => void | Promise<void>;
     onSelectBranch?: ChatMessageProps["onSelectBranch"];
-    onDelete?: (messageId: string) => void | Promise<void>;
+    onDelete?: ChatMessageProps["onDelete"];
     skipDeleteConfirm?: boolean;
     onFork?: (messageId: string) => void | Promise<void>;
     onToggleFavorite?: (nodeId: string) => void | Promise<void>;
@@ -412,8 +421,13 @@ const ChatMessageActionsRow = React.memo(
     const [regenerating, setRegenerating] = React.useState(false);
     const [switchingBranch, setSwitchingBranch] = React.useState(false);
     const [deleting, setDeleting] = React.useState(false);
-    const [confirmRelated, setConfirmRelated] = React.useState(false);
+    const [confirmDeletion, setConfirmDeletion] = React.useState<{
+      remove: NonNullable<ChatMessageProps["onDelete"]>;
+      related: boolean;
+      impact?: MessageDeletionImpact;
+    } | null>(null);
     const [forking, setForking] = React.useState(false);
+    const forkAtOpen = React.useRef(onFork);
     const [favoriting, setFavoriting] = React.useState(false);
     const quoting = React.useRef(false);
     const [menuText, setMenuText] = React.useState<{ body: string; selected?: string }>({ body: "" });
@@ -491,7 +505,8 @@ const ChatMessageActionsRow = React.memo(
           const errorCode = isApiError ? (error as { errorCode?: unknown }).errorCode : undefined;
           const msg = error instanceof Error ? error.message.trim() : "";
           const simpleMismatch =
-            !isApiError || (code === 409 && (!errorCode || errorCode === "BRANCH_CHANGED"));
+            !isApiError ||
+            (code === 409 && (!errorCode || errorCode === "BRANCH_CHANGED" || errorCode === "HISTORY_EDIT_CHANGED"));
           toast.error(!simpleMismatch && msg ? msg : t("chat_message.branch_changed"));
         } finally {
           setSwitchingBranch(false);
@@ -500,37 +515,43 @@ const ChatMessageActionsRow = React.memo(
       [node, message.id, onSelectBranch, t],
     );
 
-    const handleDelete = React.useCallback(async (confirmed = false) => {
+    const handleDelete = React.useCallback(async () => {
       if (!onDelete) return;
       setDeleting(true);
       try {
-        if (!confirmed && conversationId && onOpenContextUsage) {
-          const result = await api.get<{ related: boolean }>(
-            `conversations/${conversationId}/context/related/${message.id}`,
-            { cache: "no-store", retry: 0 },
-          ).catch(() => null);
-          if (result?.related) {
-            setConfirmRelated(true);
-            return;
-          }
+        if (confirmDeletion) {
+          setConfirmDeletion(null);
+          await confirmDeletion.remove(message.id, confirmDeletion.impact);
+          return;
         }
-        if (!confirmed && !skipDeleteConfirm && !window.confirm(t("chat_message.delete_confirm"))) return;
+        const impactQuery = node.messages.length > 1 ? "?deletionImpact=true" : "";
+        const result = conversationId && (onOpenContextUsage || impactQuery)
+          ? await api.get<{ related: boolean; deletionImpact?: MessageDeletionImpact }>(
+              `conversations/${conversationId}/context/related/${message.id}${impactQuery}`,
+              { cache: "no-store", retry: 0 },
+            ).catch(() => null)
+          : null;
+        if (result?.deletionImpact || (result?.related && onOpenContextUsage)) {
+          setConfirmDeletion({ remove: onDelete, related: result.related, impact: result.deletionImpact });
+          return;
+        }
+        if (!skipDeleteConfirm && !window.confirm(t("chat_message.delete_confirm"))) return;
         await onDelete(message.id);
       } finally {
         setDeleting(false);
       }
-    }, [conversationId, message.id, onDelete, onOpenContextUsage, skipDeleteConfirm, t]);
+    }, [conversationId, message.id, node.messages.length, onDelete, onOpenContextUsage, skipDeleteConfirm, confirmDeletion, t]);
 
     const handleFork = React.useCallback(async () => {
-      if (!onFork) return;
-
+      const fork = forkAtOpen.current;
+      if (!fork || forking) return;
       setForking(true);
       try {
-        await onFork(message.id);
+        await fork(message.id);
       } finally {
         setForking(false);
       }
-    }, [message.id, onFork]);
+    }, [message.id, forking]);
 
     const handleToggleFavorite = React.useCallback(async () => {
       if (!onToggleFavorite || favoriting) return;
@@ -729,7 +750,7 @@ const ChatMessageActionsRow = React.memo(
           </div>
         )}
 
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={open => { if (open) forkAtOpen.current = onFork; }}>
           <DropdownMenuTrigger asChild>
             <Button
               aria-label={t("chat_message.more_actions")}
@@ -751,7 +772,13 @@ const ChatMessageActionsRow = React.memo(
             quoting.current = false;
           }}>
             {onQuote && citation.trim() && (
-              <DropdownMenuItem onSelect={() => { quoting.current = true; onQuote(citation); }}>
+              <DropdownMenuItem onSelect={() => {
+                quoting.current = true;
+                const stopped = citation === menuText.body && message.stoppedBodySlots?.length && onInsertDraft
+                  ? stoppedReplyQuote(message) : null;
+                if (stopped && stopped.body === citation && onInsertDraft) onInsertDraft(stopped.text, stopped.quotes);
+                else onQuote(citation);
+              }}>
                 <Quote className="size-3.5" />
                 {t(menuText.selected ? "configuration.quote_selection" : "configuration.quote_message")}
               </DropdownMenuItem>
@@ -838,20 +865,30 @@ const ChatMessageActionsRow = React.memo(
             {t("configuration.view_reply", { version: resultVersion + 1 })}
           </Button>
         )}
-        {confirmRelated && onOpenContextUsage && (
-          <Dialog open onOpenChange={setConfirmRelated}>
+        {confirmDeletion && (
+          <Dialog open onOpenChange={open => !open && setConfirmDeletion(null)}>
             <DialogContent>
               <DialogHeader>
-                <DialogTitle>{t("chat_message.delete_confirm")}</DialogTitle>
-                <DialogDescription>{t("page:context.deleteNotice")}</DialogDescription>
+                <DialogTitle>
+                  {t(confirmDeletion.impact ? "chat_message.delete_branch_title" : "chat_message.delete_confirm")}
+                </DialogTitle>
+                <DialogDescription>
+                  {confirmDeletion.impact && (
+                    <span className="block">{t("chat_message.delete_following", { count: confirmDeletion.impact.count })}</span>
+                  )}
+                  {confirmDeletion.related && t(confirmDeletion.impact
+                    ? "chat_message.delete_branch_requests" : "page:context.deleteNotice")}
+                </DialogDescription>
               </DialogHeader>
               <DialogFooter>
-                <Button variant="ghost" onClick={() => setConfirmRelated(false)}>{t("page:context.cancel")}</Button>
-                <Button variant="outline" onClick={() => { setConfirmRelated(false); onOpenContextUsage(message.id); }}>
-                  {t("page:context.manageRelated")}
-                </Button>
-                <Button variant="destructive" onClick={() => { setConfirmRelated(false); void handleDelete(true); }}>
-                  {t("chat_message.delete")}
+                <Button variant="ghost" onClick={() => setConfirmDeletion(null)}>{t("page:context.cancel")}</Button>
+                {confirmDeletion.related && onOpenContextUsage && (
+                  <Button variant="outline" onClick={() => { setConfirmDeletion(null); onOpenContextUsage(message.id); }}>
+                    {t("page:context.manageRelated")}
+                  </Button>
+                )}
+                <Button variant="destructive" onClick={() => void handleDelete()}>
+                  {t(confirmDeletion.impact ? "chat_message.delete_branch_confirm" : "chat_message.delete")}
                 </Button>
               </DialogFooter>
             </DialogContent>
@@ -924,10 +961,16 @@ export const ChatMessage = React.memo(
     isLastMessage = false,
     confirmRegeneration,
     isCliSession = false,
+    attachedSend = null,
+    onContinueAttachedSend,
+    onCancelAttachedSend,
     assistant,
     model,
     translating = false,
     onQuote,
+    onInsertDraft,
+    expectedWorkspace,
+    timelineNodes,
     resultVersion = -1,
     linkedTavernSources,
     onEdit,
@@ -942,6 +985,7 @@ export const ChatMessage = React.memo(
     onClearTranslation,
     onRerollDice,
     onToolApproval,
+    toolWait,
   }: ChatMessageProps) => {
     const { t } = useTranslation("message");
     const isUser = message.role === "USER";
@@ -950,8 +994,12 @@ export const ChatMessage = React.memo(
       scriptCounts(state.settings?.tavern?.globalScripts, true).active > 0);
     const diceResults = React.useMemo(() => (isUser ? diceResultsOfParts(message.parts) : null), [isUser, message.parts]);
     const historyStatus = message.role === "ASSISTANT" && message.cliHistoryStatus !== "action" &&
-      message.cliHistoryStatus !== "stale" && message.cliHistoryStatus !== "unsent" ? message.cliHistoryStatus : null;
-    const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason || historyStatus || result);
+      message.cliHistoryStatus !== "stale" && message.cliHistoryStatus !== "unsent" &&
+      message.cliHistoryStatus !== "manual" && message.cliHistoryStatus !== "cancelled" ? message.cliHistoryStatus : null;
+    const matchingAttached = isUser && !loading && attachedSend?.messageId === message.id ? attachedSend : null;
+    const cancelledUnsent = isUser && !loading && !matchingAttached && message.cliHistoryStatus === "cancelled";
+    const hasDeliveryStatus = hasCliDeliveryStatus(message);
+    const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason || historyStatus || hasDeliveryStatus || result);
     const showActions = isLastMessage ? !loading : hasMessageContent;
     const citationUrlMap = React.useMemo(() => buildCitationUrlMap(message.parts), [message.parts]);
     const handleClickCitation = React.useCallback(
@@ -1008,6 +1056,9 @@ export const ChatMessage = React.memo(
                 isCliSession={isCliSession}
                 role={message.role}
                 onToolApproval={onToolApproval}
+                toolWait={toolWait}
+                expectedWorkspace={expectedWorkspace}
+                onInsertDraft={onInsertDraft}
                 onClickCitation={handleClickCitation}
               />
 
@@ -1020,28 +1071,69 @@ export const ChatMessage = React.memo(
                 onClickCitation={handleClickCitation}
               />
 
-              {!loading && message.role === "ASSISTANT" && historyStatus && (
+              {matchingAttached && (
                 <div
                   role="status"
-                  data-cli-history={historyStatus}
-                  className={cn("flex flex-wrap items-center gap-x-2 text-xs",
-                    historyStatus === "uncertain" ? "text-destructive" : "text-muted-foreground")}
+                  data-attached-send={matchingAttached.messageId}
+                  className="mt-1 flex flex-col gap-1 border-t border-border/50 pt-1.5 text-xs"
                 >
-                  <span>{t(`chat_message.cli_history_${historyStatus}`)}</span>
-                  {onOpenContextUsage && (
-                    <button
-                      type="button"
-                      className="inline-flex items-center py-1 underline-offset-2 hover:text-foreground hover:underline"
-                      onClick={() => onOpenContextUsage(message.id)}
-                    >
-                      {t("chat_message.usage_open_breakdown")}
-                      <ChevronRight className="size-3" />
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                    <span className="font-medium text-destructive">{t("chat_message.attached_send_unsent")}</span>
+                    {matchingAttached.holdReason !== "WAITING_SOURCE" && matchingAttached.canContinueWithConfirm && onContinueAttachedSend && (
+                      <button
+                        type="button"
+                        data-testid="attached-send-continue"
+                        onClick={() => void onContinueAttachedSend(matchingAttached)}
+                        className="min-h-8 font-medium text-primary hover:underline"
+                      >
+                        {t(matchingAttached.holdReason === "HISTORY_CHOICE" ? "input:workspace.reconnect"
+                          : "chat_message.attached_send_continue")}
+                      </button>
+                    )}
+                    {onCancelAttachedSend && (
+                      <button
+                        type="button"
+                        data-testid="attached-send-cancel"
+                        onClick={() => void onCancelAttachedSend(matchingAttached.messageId)}
+                        className="min-h-8 font-medium text-primary hover:underline"
+                      >
+                        {t("chat_message.attached_send_cancel")}
+                      </button>
+                    )}
+                  </div>
+                  {matchingAttached.holdReason === "WAITING_SOURCE" || matchingAttached.holdReason === "HISTORY_CHOICE" ? (
+                    <p>{t(matchingAttached.holdReason === "WAITING_SOURCE" ? "input:workspace.history.WAITING_SOURCE"
+                      : "input:workspace.history.NEEDS_CHOICE")}</p>
+                  ) : matchingAttached.targetChanged && matchingAttached.canContinueWithConfirm ? (
+                    <p>{t("page:conversations.cli.attached_send_target_changed")}</p>
+                  ) : matchingAttached.reason ? (
+                    <p className="text-[11px] text-muted-foreground">{matchingAttached.reason}</p>
+                  ) : null}
                 </div>
               )}
+
+              {cancelledUnsent && (
+                <div
+                  role="status"
+                  data-attached-send-cancelled={message.id}
+                  className="mt-1 border-t border-border/40 pt-1 text-[11px] text-muted-foreground"
+                >
+                  {t("chat_message.attached_send_cancelled")}
+                </div>
+              )}
+
+              {!loading && hasDeliveryStatus && (
+                <CliDeliveryStatus
+                  conversationId={conversationId}
+                  message={message}
+                  timelineNodes={timelineNodes}
+                  onInsertDraft={onInsertDraft}
+                  onEditMessage={onEdit}
+                  onOpenContextUsage={onOpenContextUsage}
+                />
+              )}
               {!loading && !isUser && message.stopReason &&
-                !(historyStatus === "uncertain" && message.stopReason === "incomplete") ? (
+                !(hasDeliveryStatus && message.stopReason === "incomplete") ? (
                 <div
                   role="status"
                   data-stop-reason={message.stopReason}
@@ -1072,8 +1164,9 @@ export const ChatMessage = React.memo(
               loading={loading}
               isCliSession={isCliSession}
               alignRight={isUser}
-              confirmRegeneration={confirmRegeneration}
+              confirmRegeneration={matchingAttached ? false : confirmRegeneration}
               onQuote={onQuote}
+              onInsertDraft={onInsertDraft}
               resultVersion={resultVersion}
               onEdit={onEdit}
               onRegenerate={onRegenerate}

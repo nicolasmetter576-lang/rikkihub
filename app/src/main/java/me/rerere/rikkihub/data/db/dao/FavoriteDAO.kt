@@ -10,19 +10,22 @@ import me.rerere.rikkihub.data.db.entity.FavoriteEntity
 // 节点收藏的 ref_key 是 node:<会话 id>:<节点 id>，会话 id 是 36 位 UUID。
 // 收藏和会话没有外键：会话软删除期间收藏只是不列出（撤销删除后回来），
 // 物理删除或节点被移除后由 deleteOrphanNodeFavorites / deleteByRefKeys 删掉。
-private const val NOT_IN_DELETED_CONVERSATION =
-    "NOT (type = 'node' AND EXISTS (SELECT 1 FROM conversationentity c " +
-        "WHERE c.id = substr(favorites.ref_key, 6, 36) AND c.deleted_at IS NOT NULL))"
+private const val VISIBLE_FAVORITE =
+    "NOT (type = 'node' AND (EXISTS (SELECT 1 FROM conversationentity c " +
+        "WHERE c.id = substr(favorites.ref_key, 6, 36) AND c.deleted_at IS NOT NULL) OR EXISTS (" +
+        "SELECT 1 FROM reply_tail_node t JOIN reply_tail p ON p.conversation_id=t.conversation_id AND p.tail_id=t.tail_id " +
+        "WHERE t.conversation_id=substr(favorites.ref_key, 6, 36) AND t.node_id=substr(favorites.ref_key, 43) " +
+        "AND p.undo_token IS NOT NULL)))"
 
 @Dao
 interface FavoriteDAO {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(favorite: FavoriteEntity)
 
-    @Query("SELECT * FROM favorites WHERE $NOT_IN_DELETED_CONVERSATION ORDER BY created_at DESC")
+    @Query("SELECT * FROM favorites WHERE $VISIBLE_FAVORITE ORDER BY created_at DESC")
     fun listAll(): Flow<List<FavoriteEntity>>
 
-    @Query("SELECT * FROM favorites WHERE type = :type AND $NOT_IN_DELETED_CONVERSATION ORDER BY created_at DESC")
+    @Query("SELECT * FROM favorites WHERE type = :type AND $VISIBLE_FAVORITE ORDER BY created_at DESC")
     fun listByType(type: String): Flow<List<FavoriteEntity>>
 
     @Query("SELECT ref_key FROM favorites WHERE type = :type")

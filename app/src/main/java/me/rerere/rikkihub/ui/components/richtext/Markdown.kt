@@ -38,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -57,6 +58,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -69,6 +72,7 @@ import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.withAnnotation
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -101,7 +105,10 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.ui.components.table.DataTable
+import me.rerere.rikkihub.ui.components.ui.LONG_LINE_CHARS
 import me.rerere.rikkihub.ui.components.ui.LocalExportContext
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
+import me.rerere.rikkihub.ui.components.ui.withLongLineParagraphs
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.modifier.onClick
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
@@ -312,6 +319,42 @@ internal fun OriginalBlockTheme(content: @Composable () -> Unit) {
     }
 }
 
+// Only the composed list item owns the layout objects. Drafts store offsets into displayed text.
+internal class MessageTextLayout(val message: kotlin.uuid.Uuid) {
+    var item: LayoutCoordinates? = null
+    val paragraphs = mutableSetOf<Paragraph>()
+    var revision by mutableStateOf(Any())
+    val parsing = mutableSetOf<Int>()
+
+    inner class Paragraph(val part: Int, val start: Int, val sourceHash: Int) {
+        var coordinates: LayoutCoordinates? = null
+        var result: TextLayoutResult? = null
+
+        fun measured(layout: TextLayoutResult) {
+            result = layout
+            revision = Any()
+        }
+    }
+}
+
+internal val LocalMessageTextLayout = compositionLocalOf<MessageTextLayout?> { null }
+
+private class ReadingBody(val layout: MessageTextLayout, val part: Int, val source: String)
+private val LocalReadingBody = compositionLocalOf<ReadingBody?> { null }
+
+@Composable
+private fun rememberParagraphLayout(body: ReadingBody?, start: Int): MessageTextLayout.Paragraph? {
+    if (body == null) return null
+    val paragraph = remember(body, start) {
+        body.layout.Paragraph(body.part, start, body.source.hashCode())
+    }
+    DisposableEffect(paragraph) {
+        body.layout.paragraphs.add(paragraph)
+        onDispose { body.layout.paragraphs.remove(paragraph) }
+    }
+    return paragraph
+}
+
 @Composable
 internal fun ChatMessageBody(
     content: String,
@@ -319,8 +362,13 @@ internal fun ChatMessageBody(
     style: TextStyle = LocalTextStyle.current,
     onClickCitation: (String) -> Unit = {},
     isStreaming: Boolean = false,
+    readingPart: Int? = null,
 ) {
     val display = LocalSettings.current.displaySetting
+    val layout = LocalMessageTextLayout.current
+    val body = remember(layout, readingPart, content, isStreaming) {
+        if (layout != null && readingPart != null && !isStreaming) ReadingBody(layout, readingPart, content) else null
+    }
     val bodyStyle = style.copy(
         color = if (LocalMessageShell.current == null) style.color else MaterialTheme.colorScheme.onSurface,
         fontWeight = FontWeight(display.chatFontWeight),
@@ -333,7 +381,10 @@ internal fun ChatMessageBody(
         },
     )
     if (display.renderChatMarkdown) {
-        CompositionLocalProvider(LocalParagraphSpacingRatio provides display.chatParagraphSpacingRatio) {
+        CompositionLocalProvider(
+            LocalParagraphSpacingRatio provides display.chatParagraphSpacingRatio,
+            LocalReadingBody provides body,
+        ) {
             MarkdownBlock(
                 content = content,
                 modifier = modifier,
@@ -343,13 +394,63 @@ internal fun ChatMessageBody(
             )
         }
     } else {
-        val quoteStyle = rememberQuotedTextStyle()
-        val findStyle = rememberFindHighlightStyle()
-        val text = remember(content, quoteStyle, findStyle) {
-            AnnotatedString(content).withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
-        }
-        Text(text = text, style = bodyStyle, modifier = modifier.padding(horizontal = 4.dp))
+        PlainBody(content, modifier, bodyStyle, body)
     }
+}
+
+@Composable
+private fun PlainBody(content: String, modifier: Modifier, style: TextStyle, body: ReadingBody?) {
+    val paragraph = rememberParagraphLayout(body, -1)
+    val quoteStyle = rememberQuotedTextStyle()
+    val findStyle = rememberFindHighlightStyle()
+    val text = remember(content, quoteStyle, findStyle) {
+        AnnotatedString(content).withQuotedTextHighlight(quoteStyle).withFindHighlight(findStyle)
+            .withLongLineParagraphs()
+    }
+    Text(
+        text = text,
+        style = style,
+        modifier = modifier.padding(horizontal = 4.dp).trackPosition(paragraph),
+        onTextLayout = { paragraph?.measured(it) },
+    )
+}
+
+/** 有超长行的正文按纯文本分段显示。围栏代码由代码块自己分段，内嵌图片的数据不当文字排版，都不算在内。 */
+internal fun hasLongProseLine(content: String): Boolean {
+    if (content.length <= LONG_LINE_CHARS) return false
+    var fence: String? = null
+    var start = 0
+    while (start < content.length) {
+        val end = content.indexOf('\n', start).let { if (it < 0) content.length else it }
+        if (end - start > LONG_LINE_CHARS) {
+            if (fence == null && end - start - inlineImageChars(content, start, end) > LONG_LINE_CHARS) return true
+        } else {
+            // 引用和列表里的围栏前面还有标记
+            val line = content.substring(start, end).trim().trimStart('>', '-', '*', '+', ' ', '\t')
+            val open = fence
+            if (open != null) {
+                if (line.length >= open.length && line.startsWith(open) && line.all { it == open[0] }) fence = null
+            } else if (line.startsWith("```") || line.startsWith("~~~")) {
+                val marker = line.takeWhile { it == line[0] }
+                if (marker[0] == '~' || '`' !in line.substring(marker.length)) fence = marker
+            }
+        }
+        start = end + 1
+    }
+    return false
+}
+
+private fun inlineImageChars(content: String, start: Int, end: Int): Int {
+    var total = 0
+    var at = content.indexOf("data:image/", start)
+    while (at in start until end) {
+        var stop = at
+        while (stop < end && !content[stop].isWhitespace() && content[stop] !in ")\"'>") stop++
+        val embedded = content.startsWith("](", at - 2) || content.startsWith("src=", at - 5)
+        if (stop < end && embedded) total += stop - at
+        at = content.indexOf("data:image/", stop)
+    }
+    return total
 }
 
 @Composable
@@ -360,6 +461,11 @@ fun MarkdownBlock(
     onClickCitation: (String) -> Unit = {},
     isStreaming: Boolean = false,
 ) {
+    val body = LocalReadingBody.current?.takeIf { it.source == content }
+    if (remember(content) { hasLongProseLine(content) }) {
+        PlainBody(content, modifier, style, body)
+        return
+    }
     val exporting = LocalExportContext.current
     val syncParsed = remember(content, isStreaming, exporting) {
         SettledMarkdownAstCache.get(content) ?: if (exporting || (!isStreaming && content.length <= SYNC_SETTLED_PARSE_LIMIT)) {
@@ -422,9 +528,16 @@ fun MarkdownBlock(
     val parsed = snapshot?.result
     when {
         parsed == null -> {
+            if (body != null) DisposableEffect(body) {
+                body.layout.parsing.add(body.part)
+                onDispose {
+                    body.layout.parsing.remove(body.part)
+                    body.layout.revision = Any()
+                }
+            }
             ProvideTextStyle(style) {
                 Text(
-                    text = content,
+                    text = rememberLongLineText(content),
                     modifier = modifier.padding(horizontal = 4.dp),
                 )
             }
@@ -451,7 +564,9 @@ fun MarkdownBlock(
                         // A fresh AST can still contain unchanged literal paragraphs. Give Compose their stable text.
                         val leaf = if (child.type == MarkdownElementTypes.PARAGRAPH) child.children.singleOrNull() else null
                         if (leaf is LeafASTNode && leaf.type == MarkdownTokenTypes.TEXT) {
-                            PlainParagraph(leaf.getTextInNode(parsed.preprocessed), child !== children.last())
+                            PlainParagraph(leaf.getTextInNode(parsed.preprocessed), child !== children.last(), body, child.startOffset)
+                        } else if (child.type == MarkdownElementTypes.PARAGRAPH) {
+                            Paragraph(child, parsed.preprocessed, onClickCitation = onClickCitation, modifier = Modifier, body = body)
                         } else {
                             MarkdownNode(
                                 node = child, content = parsed.preprocessed, onClickCitation = onClickCitation
@@ -972,7 +1087,7 @@ private class ParagraphRendered(
 private fun String.replaceBreakTags() = if ('<' in this) replace(BREAK_LINE_REGEX, "\n") else this
 
 @Composable
-private fun PlainParagraph(text: String, hasNext: Boolean) {
+private fun PlainParagraph(text: String, hasNext: Boolean, body: ReadingBody?, start: Int) {
     val quoteStyle = rememberQuotedTextStyle()
     val findStyle = rememberFindHighlightStyle()
     val rendered = remember(text, quoteStyle, findStyle) {
@@ -982,7 +1097,7 @@ private fun PlainParagraph(text: String, hasNext: Boolean) {
             hasInlineMath = false,
         )
     }
-    ParagraphText(rendered, hasNext, Modifier)
+    ParagraphText(rendered, hasNext, Modifier, rememberParagraphLayout(body, start))
 }
 
 @Composable
@@ -992,6 +1107,7 @@ private fun Paragraph(
     trim: Boolean = false,
     onClickCitation: (String) -> Unit = {},
     modifier: Modifier,
+    body: ReadingBody? = null,
 ) {
     // dumpAst(node, content)
     if (node.findChildOfTypeRecursive(MarkdownElementTypes.IMAGE, GFMElementTypes.BLOCK_MATH) != null) {
@@ -1051,11 +1167,19 @@ private fun Paragraph(
         )
     }
     val hasNext = node.parent?.let { it.children.lastOrNull() !== node } == true
-    ParagraphText(rendered, hasNext, modifier)
+    ParagraphText(rendered, hasNext, modifier, rememberParagraphLayout(body, node.startOffset))
 }
 
+private fun Modifier.trackPosition(paragraph: MessageTextLayout.Paragraph?): Modifier =
+    if (paragraph == null) this else onPlaced { paragraph.coordinates = it }
+
 @Composable
-private fun ParagraphText(rendered: ParagraphRendered, hasNext: Boolean, modifier: Modifier) {
+private fun ParagraphText(
+    rendered: ParagraphRendered,
+    hasNext: Boolean,
+    modifier: Modifier,
+    paragraph: MessageTextLayout.Paragraph?,
+) {
     FlowRow(
         modifier = modifier.then(
             if (hasNext) Modifier.padding(bottom = LocalTextStyle.current.fontSize.toDp() * LocalParagraphSpacingRatio.current)
@@ -1064,7 +1188,8 @@ private fun ParagraphText(rendered: ParagraphRendered, hasNext: Boolean, modifie
     ) {
         Text(
             text = rendered.text,
-            modifier = Modifier,
+            modifier = Modifier.trackPosition(paragraph),
+            onTextLayout = { paragraph?.measured(it) },
             inlineContent = rendered.inlineContents,
             softWrap = true,
             overflow = TextOverflow.Visible,

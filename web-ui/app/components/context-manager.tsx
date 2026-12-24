@@ -10,9 +10,12 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { ContextJournal, omissionLabel } from "~/components/context-journal";
+import { HistorySelection } from "~/components/history-choice";
+import { WorkspaceDestination } from "~/components/workspace-send";
+import { afterBinding, type useWorkspaceBinding } from "~/lib/workspace-binding";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import api, { ApiError } from "~/services/api";
-import type { MessageNodeDto, UIMessagePart } from "~/types";
+import type { AttachedSendDto, ConversationDto, HistoryChoice, HistoryPreview, MessageNodeDto, QueuedMessageDto, UIMessagePart, WorkspaceTarget } from "~/types";
 
 interface TemporaryContext {
   replacement?: string | null;
@@ -72,6 +75,7 @@ interface ContextMeter {
 }
 
 export interface ContextPreview {
+  historyPreview?: HistoryPreview | null;
   scriptChanges?: ScriptChangesSummary;
   freehand?: FreehandMemorySummary | null;
   role: string;
@@ -110,6 +114,7 @@ export interface ContextTarget {
   tab: Tab;
   anchor?: string;
   role?: string;
+  reconnect?: true | QueuedMessageDto | AttachedSendDto;
 }
 
 interface ManagerProps {
@@ -128,6 +133,15 @@ interface ManagerProps {
   freehandAgy?: boolean;
   compactSupported?: boolean;
   onAppSummary?: () => Promise<void>;
+  expectedWorkspace?: WorkspaceTarget;
+  binding?: ReturnType<typeof useWorkspaceBinding>;
+  historyStatus?: ConversationDto["historyStatus"];
+  historyChoice?: HistoryChoice;
+  onHistoryChoice?: (choice: HistoryChoice, target: WorkspaceTarget) => Promise<void>;
+  onReviewPending?: () => void;
+  onCancelSend?: () => Promise<void>;
+  historyItemChanged?: boolean;
+  reviewingQuestion?: boolean;
 }
 
 export function contextAdjustDraftKey(conversationId: string, role: string, branch = ""): string {
@@ -1337,8 +1351,32 @@ export function ContextManager({
   freehandAgy,
   compactSupported,
   onAppSummary,
+  expectedWorkspace,
+  binding,
+  historyStatus,
+  historyChoice,
+  onHistoryChoice,
+  onReviewPending,
+  onCancelSend,
+  historyItemChanged,
+  reviewingQuestion,
 }: ManagerProps) {
   const { t } = useTranslation("page", { keyPrefix: "context" });
+  const { t: workspaceText } = useTranslation("input", { keyPrefix: "workspace" });
+  const [selecting, setSelecting] = React.useState(false);
+  const reconnect = onHistoryChoice && (target.reconnect || selecting);
+  const held = typeof reconnect === "object" ? reconnect : undefined;
+  const [opening] = React.useState(() => binding && expectedWorkspace ? { binding, expectedWorkspace } : null);
+  const linked = useQuery({
+    queryKey: ["context-binding", conversationId, opening?.binding.operation],
+    queryFn: () => afterBinding(opening!.expectedWorkspace, opening!.binding),
+    enabled: !!opening,
+    retry: false,
+    gcTime: 0,
+    staleTime: Infinity,
+  });
+  const waiting = !!binding || (!!opening && !linked.isSuccess);
+  const destination = opening ? linked.data : expectedWorkspace;
   const [tab, setTab] = React.useState<Tab>(target.tab);
   const initialRole = target.role ?? "main";
   const [role, setRole] = React.useState(initialRole);
@@ -1385,11 +1423,16 @@ export function ContextManager({
 
   const managed = !!freehandAgy && role === "main";
   const parts = role === initialRole ? draft : [];
+  const ticketChoice = role === "main" && destination ? historyChoice : undefined;
   const preview = useQuery({
-    queryKey: ["context-preview", path, role, managed],
+    queryKey: ["context-preview", path, role, managed, destination, ticketChoice],
     queryFn: ({ signal }) =>
-      api.post<ContextPreview>(`${path}/preview`, { role, parts }, { signal, cache: "no-store", retry: 0 }),
-    enabled: tab !== "records",
+      api.post<ContextPreview>(`${path}/preview`, {
+        role, parts, expectedWorkspace: destination,
+        ...(ticketChoice && { historyChoice: ticketChoice }),
+        ...(ticketChoice?.mode === "SELECTED" && { historySelection: ticketChoice.selected }),
+      }, { signal, cache: "no-store", retry: 0 }),
+    enabled: tab !== "records" && !waiting && !reconnect,
     gcTime: 0,
     staleTime: Infinity,
     retry: false,
@@ -1471,8 +1514,11 @@ export function ContextManager({
   }
 
   const current = initialRole === role;
+  const selectionChanged = ticketChoice?.mode === "SELECTED" && data &&
+    data.historyPreview?.selectionStamp !== ticketChoice.selectionStamp;
   const sendingAllowed =
-    current && !!onSend && !!parts.length && !!data?.token && !busy && !pending && !preview.isFetching && !preview.error;
+    current && !!onSend && !!parts.length && !!data?.token && !selectionChanged &&
+    !waiting && !busy && !pending && !preview.isFetching && !preview.error;
 
   function switchRole(nextRole: string) {
     if (nextRole === role || pending) return;
@@ -1555,6 +1601,32 @@ export function ContextManager({
     data?.freehand != null &&
     (data.freehand.active || Boolean(data.freehand.pending) || data.freehand.canUndo);
 
+  if (reconnect && nodes && destination && onHistoryChoice) {
+    const attached = held && "messageId" in held ? held.messageId : undefined;
+    return (
+      <Dialog open onOpenChange={open => { if (!open) close(); }}>
+        <DialogContent className="flex h-[min(90dvh,50rem)] min-w-0 flex-col gap-2 p-3 sm:max-w-2xl sm:p-4">
+          <HistorySelection
+            key={held?.runId ?? (attached || "draft")}
+            path={path}
+            nodes={nodes}
+            target={destination}
+            parts={held ? "parts" in held ? held.parts : [] : draft}
+            question={attached}
+            choice={held ? undefined : historyChoice}
+            pending={waiting}
+            nextQuestion={!held && !reviewingQuestion}
+            changedItem={historyItemChanged}
+            previous={held && (held.workspace ?? null)}
+            onSubmit={onHistoryChoice}
+            onCancelSend={held ? onCancelSend : undefined}
+            cancel={() => target.reconnect ? close() : setSelecting(false)}
+          />
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog open onOpenChange={open => { if (!open) close(); }}>
       <DialogContent
@@ -1600,13 +1672,19 @@ export function ContextManager({
               )}
             </Button>
           ))}
+          {role === "main" && onHistoryChoice && (
+            <Button variant="ghost" size="sm" disabled={waiting || pending}
+              onClick={onReviewPending ?? (() => setSelecting(true))}>
+              {workspaceText("reconnect")}
+            </Button>
+          )}
           {tab !== "records" && (
             <Button
               aria-label={t("refresh")}
               size="icon-sm"
               variant="ghost"
               className="ml-auto"
-              disabled={preview.isFetching || pending}
+              disabled={preview.isFetching || pending || waiting}
               onClick={() => {
                 setUiError(null);
                 void preview.refetch();
@@ -1616,7 +1694,11 @@ export function ContextManager({
             </Button>
           )}
         </div>
-        {tab === "records" ? (
+        {waiting && tab !== "records" ? (
+          <div role="status" className="text-sm">
+            {workspaceText(linked.isError ? "preview_failed" : "wait_preview")}
+          </div>
+        ) : tab === "records" ? (
           <ContextJournal
             path={path}
             initialAnchor={target.anchor}
@@ -1627,6 +1709,17 @@ export function ContextManager({
         ) : (
           <>
             {activeError && <ErrorBanner error={activeError} />}
+            {ticketChoice && (
+              <p role="status" className="text-xs">
+                {workspaceText(selectionChanged ? "review" : ticketChoice.mode === "SELECTED" ? "next_selected" : "next_current")}
+              </p>
+            )}
+            {role === "main" && historyStatus && destination && (
+              <div className="space-y-1 text-xs">
+                <p>{workspaceText(`history.${historyStatus}`)}</p>
+                <WorkspaceDestination target={destination} />
+              </div>
+            )}
             {preview.error ? null : preview.isFetching || !data ? (
               <p role="status" className="text-xs text-muted-foreground">
                 {t("loading")}

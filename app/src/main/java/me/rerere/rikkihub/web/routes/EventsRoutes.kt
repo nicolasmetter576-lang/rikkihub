@@ -20,7 +20,11 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
 import me.rerere.rikkihub.data.cli.AcpSessionManager
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliProcessState
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
@@ -36,6 +40,24 @@ import me.rerere.rikkihub.web.dto.FolderListEvent
 import me.rerere.rikkihub.web.dto.toDto
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
+
+internal fun AcpSessionManager.webRuntime(
+    process: CliProcessState,
+    cli: ConversationCliSession?,
+    runtime: AcpRuntimeInfo = process.runtime.value,
+): AcpRuntimeInfo {
+    if (process.agentId != CliAgent.AGY) return runtime
+    val channel = liveChannel(process.conversationId)?.takeIf {
+        it.isOpen && it.sessionId == cli?.acpSessionId && processState(process.conversationId)?.runtime === process.runtime
+    }
+    return runtime.copy(
+        currentModelId = runtime.currentModelId.takeUnless { channel == null || channel.modelUnconfirmed },
+        currentModeId = runtime.currentModeId.takeUnless { channel == null || channel.isChoiceUnconfirmed("mode") },
+        configOptions = runtime.configOptions.map {
+            if (channel == null || channel.isChoiceUnconfirmed(it.id)) it.copy(currentValue = "") else it
+        },
+    )
+}
 
 /**
  * Multiplexed server-sent events stream.
@@ -163,8 +185,8 @@ fun Route.eventsRoutes(
         val skillEvents = creatorSkill?.revision?.map {
             EventPayload("configuration_results", "{}")
         } ?: emptyFlow()
-        val cliRuntimeEvents = acpSessionManager?.state
-            ?.flatMapLatest { processState ->
+        val cliRuntimeEvents = if (acpSessionManager == null) emptyFlow() else
+            acpSessionManager.state.flatMapLatest { processState ->
                 if (processState == null) {
                     flowOf(
                         EventPayload(
@@ -175,7 +197,9 @@ fun Route.eventsRoutes(
                 } else {
                     var commandRevision = Uuid.random().toString()
                     var previous = processState.runtime.value
-                    processState.runtime.map { runtime ->
+                    processState.runtime.map { update ->
+                        val cli = chatService.getConversationIfLoaded(processState.conversationId)?.cliSession
+                        val runtime = acpSessionManager.webRuntime(processState, cli, update)
                         if (runtime.commandsReady != previous.commandsReady || runtime.commands != previous.commands ||
                             runtime.configOptions != previous.configOptions || runtime.models != previous.models ||
                             runtime.modes != previous.modes
@@ -192,7 +216,8 @@ fun Route.eventsRoutes(
                                     commandsReady = runtime.commandsReady,
                                     commandRevision = commandRevision,
                                     currentModelId = runtime.effectiveModelId,
-                                    currentModeId = runtime.configOptions.firstOrNull { it.category == "mode" }?.currentValue ?: runtime.currentModeId,
+                                    currentModeId = runtime.configOptions.firstOrNull { it.category == "mode" }
+                                        ?.currentValue?.takeIf { it.isNotBlank() } ?: runtime.currentModeId,
                                     usedTokens = runtime.usedTokens,
                                     contextTokens = runtime.contextTokens,
                                     title = runtime.title,
@@ -247,7 +272,7 @@ fun Route.eventsRoutes(
             workspaceEvents,
             presetEvents,
             skillEvents,
-            cliRuntimeEvents ?: emptyFlow(),
+            cliRuntimeEvents,
             sharedRuntimeEvents,
         ).collect { payload ->
             send(data = payload.json, event = payload.event)

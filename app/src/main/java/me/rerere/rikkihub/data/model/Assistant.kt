@@ -94,18 +94,20 @@ data class Assistant(
     val defaultGenericSubagentEnabled: Boolean? = null,
 ) {
     /** 更新助手绑定的工作区；实际更换/解绑工作区时清空默认 CLI 与其审批覆盖，未变更（含 null -> null）时保留。 */
-    fun withWorkspace(newWorkspaceId: Uuid?): Assistant = copy(
-        workspaceId = newWorkspaceId,
-        subagents = if (newWorkspaceId == workspaceId) subagents else
-            subagents.copy(
+    fun withWorkspace(newWorkspaceId: Uuid?): Assistant {
+        if (newWorkspaceId == workspaceId) return this
+        return copy(
+            workspaceId = newWorkspaceId,
+            subagents = subagents.copy(
                 legacyWorkspaceId = null,
                 genericDefaults = subagents.genericDefaults.takeUnless { subagents.followWorkspaceDefaults },
                 followWorkspaceDefaults = false,
                 revision = subagents.revision + 1,
             ),
-        defaultCliAgentId = if (newWorkspaceId != workspaceId) null else defaultCliAgentId,
-        defaultCliPermissionMode = if (newWorkspaceId != workspaceId) null else defaultCliPermissionMode,
-    )
+            defaultCliAgentId = null,
+            defaultCliPermissionMode = null,
+        )
+    }
 }
 
 @Serializable

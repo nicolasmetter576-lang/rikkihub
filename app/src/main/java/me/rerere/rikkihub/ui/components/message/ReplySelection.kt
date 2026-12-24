@@ -27,6 +27,8 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tavern.TavernRegexes
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.ui.components.ui.LongLineOutput
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.TabletState
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceReplyTarget
@@ -147,7 +149,7 @@ internal fun ReplySelection(
                         }
                     }
                     BasicTextField(
-                        state = state, readOnly = true,
+                        state = state, readOnly = true, outputTransformation = LongLineOutput,
                         modifier = Modifier.fillMaxWidth().weight(1f).focusRequester(focus).testTag("tablet_reply_text"),
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = LocalContentColor.current),
                     )
@@ -176,10 +178,10 @@ internal fun ReplySelection(
                     }
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                         Text(stringResource(R.string.tablet_before), color = MaterialTheme.colorScheme.error)
-                        Text(if (showSpaces) reviewText(destination.selection) else destination.selection, fontFamily = FontFamily.Monospace)
+                        Text(rememberLongLineText(if (showSpaces) reviewText(destination.selection) else destination.selection), fontFamily = FontFamily.Monospace)
                         HorizontalDivider(Modifier.padding(vertical = 12.dp))
                         Text(stringResource(R.string.tablet_after), color = MaterialTheme.colorScheme.primary)
-                        Text(if (showSpaces) reviewText(replacement) else replacement, fontFamily = FontFamily.Monospace)
+                        Text(rememberLongLineText(if (showSpaces) reviewText(replacement) else replacement), fontFamily = FontFamily.Monospace)
                     }
                     Button(modifier = Modifier.fillMaxWidth().testTag("tablet_confirm_replace"), enabled = !busy,
                         onClick = { commit(replacement, true) }) {

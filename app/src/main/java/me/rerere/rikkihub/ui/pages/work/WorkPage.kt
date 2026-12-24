@@ -399,6 +399,7 @@ private fun WorkContent(work: WorkCoordinator, route: Screen.Work, current: Scre
                 WorkPanel(
                     work, route.conversationId.orEmpty(), global = route.target != "local",
                     openDocuments = { id -> open(Screen.Work("vault", id, if (id == null) "documents" else "local")) },
+                    onOpenOriginal = { chat, node, _ -> nav.navigate(chatScreen(chat, nodeId = node)) },
                     initialTask = task, onInspect = null, onDismiss = back,
                 )
             } else TextButton(onClick = back) { Text(stringResource(R.string.work_empty)) }

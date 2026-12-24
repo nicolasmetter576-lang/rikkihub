@@ -190,6 +190,7 @@ import me.rerere.rikkihub.ui.pages.extensions.QuickMessagesSheet
 import androidx.compose.material3.DropdownMenuItem
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Tick01
+import me.rerere.rikkihub.ui.components.ui.LongLineOutput
 
 private val LocalNarrowComposer = compositionLocalOf { false }
 
@@ -257,7 +258,8 @@ internal fun ChatInput(
     onLongSendClick: () -> Unit,
     onLongCancelClick: (() -> Unit)? = null,
     messageQueue: MessageQueueState = MessageQueueState(),
-    onRemoveQueuedMessage: (Uuid) -> Unit = {},
+    onRemoveQueuedMessage: (QueuedMessage) -> Unit = {},
+    onReviewQueuedMessage: (QueuedMessage) -> Unit = {},
     onBeginEditQueuedMessage: (Uuid) -> QueuedMessage? = { null },
     onFinishEditQueuedMessage: (Uuid, List<UIMessagePart>?) -> Unit = { _, _ -> },
     onResumeMessageQueue: () -> Unit = {},
@@ -283,9 +285,13 @@ internal fun ChatInput(
     commandRunning: Boolean = false,
 ) {
     val toaster = LocalToaster.current
+    val context = LocalContext.current
     val polishing = polishState is PromptPolishState.Running
     LaunchedEffect(state) {
-        snapshotFlow { state.textContent.text.toString() }.collect { onPolishTextChanged(it) }
+        snapshotFlow { state.textContent.text.toString() }.collect {
+            state.syncManualTextEdit(it)
+            onPolishTextChanged(it)
+        }
     }
 
     val navController = LocalNavController.current
@@ -416,11 +422,34 @@ internal fun ChatInput(
                     CodexNotices(assistiveConversationId, codexDialog, modelListState::open)
                 }
             }
+            if (state.canUndoDraftInsert) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = {
+                            if (state.undoLastDraftInsert()) {
+                                toaster.show(context.getString(R.string.draft_insert_undone), type = ToastType.Info)
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 30.dp).testTag("chat_input_undo_insert"),
+                    ) {
+                        Text(
+                            stringResource(R.string.draft_undo_insert),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+            }
             if (messageQueue.messages.isNotEmpty()) {
                 Box(Modifier.padding(horizontal = 8.dp)) {
                     MessageQueuePanel(
                         state = messageQueue,
                         onRemove = onRemoveQueuedMessage,
+                        onReview = onReviewQueuedMessage,
                         onBeginEdit = onBeginEditQueuedMessage,
                         onFinishEdit = onFinishEditQueuedMessage,
                         onResume = onResumeMessageQueue,
@@ -905,6 +934,7 @@ internal fun ChatComposerField(
         TextField(
             state = state,
             readOnly = readOnly,
+            outputTransformation = LongLineOutput,
             modifier = modifier.weight(1f).heightIn(min = 44.dp),
             textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
             contentPadding = PaddingValues(

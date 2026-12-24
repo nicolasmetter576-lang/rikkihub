@@ -152,6 +152,9 @@ interface WorkDAO {
     @Update
     suspend fun update(operation: WorkOperation)
 
+    @Query("DELETE FROM work_operation WHERE task_id = :taskId AND operation_id = :operationId")
+    suspend fun deleteOperation(taskId: String, operationId: String)
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(block: WorkBlock)
 

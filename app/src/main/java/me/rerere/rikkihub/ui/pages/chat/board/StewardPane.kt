@@ -61,6 +61,9 @@ import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.BoardStewardMessageEntity
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.ui.components.message.CliDeliveryStatusSection
+import me.rerere.rikkihub.ui.components.message.hasCliDeliveryStatus
 import me.rerere.rikkihub.ui.components.message.ChatMessageContextCheckpoint
 import me.rerere.rikkihub.ui.pages.chat.ChatVolumePaging
 import me.rerere.rikkihub.ui.pages.chat.CompanionOriginal
@@ -78,6 +81,7 @@ import me.rerere.rikkihub.ui.components.ai.ChatInputTools
 import me.rerere.rikkihub.ui.components.ai.ChatModelButton
 import me.rerere.rikkihub.ui.components.ai.ChatSendButton
 import me.rerere.rikkihub.ui.components.ai.CompressReviewDialog
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.ui.theme.LocalReadingColors
 import me.rerere.rikkihub.ui.theme.ReadingTheme
 
@@ -186,6 +190,8 @@ internal fun StewardPane(
     legacyBoard: Boolean = true,
     onOpenInbox: (String) -> Unit = {},
     conversationId: Uuid? = null,
+    turnNodes: List<MessageNode> = emptyList(),
+    onInsertDraft: ((String) -> Boolean)? = null,
     onContinue: (() -> Unit)? = null,
 ) {
     val isAgy = backend is CompanionEngine.StewardBackend.Agy
@@ -278,6 +284,8 @@ internal fun StewardPane(
                     is StewardDisplayItem.Reply -> {
                         val reply = item.withLiveReply(liveReply)
                         StewardReplyRow(
+                            turnNodes = turnNodes,
+                            onInsertDraft = onInsertDraft,
                             item = reply,
                             conversationId = conversationId,
                             assistant = assistant,
@@ -365,7 +373,7 @@ private fun StewardFeedRow(text: String, onCopy: (String) -> Unit, roleChange: B
                 )
                 if (!expanded && snippet.isNotEmpty()) {
                     Text(
-                        text = snippet,
+                        text = snippet.take(512),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -393,7 +401,7 @@ private fun StewardFeedRow(text: String, onCopy: (String) -> Unit, roleChange: B
                 ) {
                     SelectionContainer {
                         Text(
-                            text = text,
+                            text = rememberLongLineText(text),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -500,9 +508,9 @@ private fun StewardUserRow(
                     CompanionOriginal(expanded, Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
                 } else SelectionContainer {
                     Text(
-                        text = if (!button || reveal) text else stringResource(
+                        text = rememberLongLineText(if (!button || reveal) text else stringResource(
                             if (text.contains("设计看板")) R.string.board_request_design else R.string.board_request_update
-                        ) + " ›",
+                        ) + " ›"),
                         style = MaterialTheme.typography.bodyMedium,
                         color = paper?.ink ?: if (pending) colors.onSurface else colors.onPrimaryContainer,
                         modifier = Modifier.then(if (button) Modifier.clickable { reveal = !reveal } else Modifier)
@@ -552,6 +560,8 @@ private fun StewardUserRow(
 @Composable
 private fun StewardReplyRow(
     conversationId: Uuid?,
+    turnNodes: List<MessageNode>,
+    onInsertDraft: ((String) -> Boolean)?,
     item: StewardDisplayItem.Reply,
     assistant: Assistant,
     settings: Settings,
@@ -565,7 +575,8 @@ private fun StewardReplyRow(
     val statusBadge = when (item.status) {
         CompanionEngine.STATUS_INTERRUPTED -> stringResource(R.string.board_steward_status_interrupted) to true
         CompanionEngine.STATUS_FAILED -> stringResource(R.string.board_steward_status_failed) to true
-        CompanionEngine.STATUS_STOPPED -> stringResource(R.string.board_steward_status_stopped) to false
+        CompanionEngine.STATUS_STOPPED -> if (item.message.stopped == null)
+            stringResource(R.string.board_steward_status_stopped) to false else null
         CompanionEngine.STATUS_PARTIAL -> stringResource(R.string.companion_partial_reply) to false
         else -> null
     }
@@ -623,6 +634,16 @@ private fun StewardReplyRow(
                 loading = loading,
                 isCliSession = isAgy,
                 conversationId = conversationId,
+            )
+        }
+        if (!loading && hasCliDeliveryStatus(item.message)) {
+            CliDeliveryStatusSection(
+                message = item.message,
+                turnNodes = turnNodes,
+                conversationId = null,
+                onInsertDraft = onInsertDraft,
+                onEditUserMessage = null,
+                onOpenContextBreakdown = null,
             )
         }
         val problem = errors.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
@@ -719,6 +740,11 @@ internal fun StewardInputBar(
         tools = tools,
         placeholder = placeholder,
         onMoreClick = onMoreClick,
+        beforePanel = if (state.canUndoDraftInsert) ({
+            TextButton(onClick = { state.undoLastDraftInsert() }) {
+                Text(stringResource(R.string.draft_undo_insert))
+            }
+        }) else null,
         moreTag = "steward_more_button",
         collaborationButton = collaborationButton,
         model = {

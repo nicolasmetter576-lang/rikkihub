@@ -28,4 +28,6 @@ class CodedApiException(
     status: HttpStatusCode,
     errorCode: String,
     message: String,
+    /** The message the client has to resolve first, when the condition is about one. */
+    val messageId: String? = null,
 ) : ApiException(message, status, errorCode)

@@ -7,8 +7,13 @@ import android.util.Log
 import androidx.core.net.toFile
 import androidx.core.net.toUri
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,12 +31,19 @@ import me.rerere.common.android.Logging
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.repository.FilesRepository
+import me.rerere.rikkihub.data.workspace.resolveSafeLocalFile
+import me.rerere.rikkihub.data.workspace.workspacePath
+import me.rerere.rikkihub.service.agyFileDigest
+import me.rerere.rikkihub.service.agyFileUrl
+import me.rerere.rikkihub.service.attachmentDigest
+import me.rerere.rikkihub.service.identifiedFile
 import me.rerere.rikkihub.utils.exportImage
 import me.rerere.rikkihub.utils.isAllowedFileType
 import me.rerere.rikkihub.utils.exportImageFile
 import me.rerere.rikkihub.utils.getActivity
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.uuid.Uuid
 
 class FilesManager(
     private val context: Context,
@@ -303,6 +315,77 @@ class FilesManager(
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
 
+    internal suspend fun copyForkPart(part: UIMessagePart, copies: MutableMap<String, String>): UIMessagePart {
+        if (part is UIMessagePart.Tool) {
+            return part.copy(output = part.output.map { copyForkPart(it, copies) })
+        }
+        val url = part.agyFileUrl ?: return part
+        if (!url.startsWith("file:") && !url.startsWith("content:")) return part
+        val uri = url.toUri()
+        val name = (part as? UIMessagePart.Document)?.fileName ?: part.workspacePath?.substringAfterLast('/')
+            ?: uri.lastPathSegment ?: "file"
+        val expected = part.agyFileDigest
+        // A missing slot still carries its name and saved digest, never a live URL into the source.
+        fun missing(): UIMessagePart {
+            val leaf = name.substringAfterLast('/').takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
+            return part.identifiedFile(expected, File(context.cacheDir, "missing-${Uuid.random()}/$leaf").toUri().toString())
+        }
+        val source = if (uri.scheme == "content") null else {
+            val file = resolveSafeLocalFile(url, listOf(
+                uploadDir(), context.filesDir.resolve("images"), context.filesDir.resolve(FileFolders.MEDIA_CREATION),
+                context.filesDir.resolve(FileFolders.COMPANION_MATERIALS), context.filesDir.resolve(FileFolders.LIBRARY),
+            )) ?: return missing()
+            val relative = getRelativePathInFilesDir(file) ?: return missing()
+            if (!attachmentLeases.track(relative) { file.isFile }) return missing()
+            file
+        }
+        val temp = File.createTempFile("fork-", null, context.cacheDir)
+        try {
+            val input = try {
+                source?.inputStream() ?: context.contentResolver.openInputStream(uri) ?: return missing()
+            } catch (_: IOException) {
+                return missing()
+            } catch (_: SecurityException) {
+                return missing()
+            }
+            val hash = MessageDigest.getInstance("SHA-256")
+            DigestInputStream(input, hash).use { stream ->
+                temp.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                    output.fd.sync()
+                }
+            }
+            val digest = hash.digest().toHexString()
+            if (expected != null && expected != digest) return missing()
+            val mime = (part as? UIMessagePart.Document)?.mime ?: getFileMimeType(uri) ?: guessMimeType(temp, name)
+            val copy = copies.getOrPut("${part::class.simpleName}:$digest:$mime:$name") {
+                if (temp.attachmentDigest() != digest) throw IOException("Attachment changed during copy")
+                currentCoroutineContext().ensureActive()
+                val target = createTargetFile(FileFolders.UPLOAD, source?.name ?: name, mime)
+                val path = buildRelativePath(FileFolders.UPLOAD, target)
+                attachmentLeases.track(path)
+                Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE)
+                try {
+                    withContext(NonCancellable) { createManagedFileEntity(FileFolders.UPLOAD, target, name, mime) }
+                } catch (failure: Throwable) {
+                    attachmentLeases.release(path)
+                    target.delete()
+                    throw failure
+                }
+                target.toUri().toString()
+            }
+            return part.identifiedFile(digest, copy)
+        } finally {
+            temp.delete()
+        }
+    }
+
     fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
         val newUris = mutableListOf<Uri>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
@@ -518,8 +601,8 @@ class FilesManager(
      * Releases attachments that a caller stopped referencing. Managed upload files are
      * NOT deleted here: they enter the durable `attachment_retention` window and the
      * startup sweep deletes them only after re-checking every reference source. This
-     * keeps shared/branch/queued references and Undo intact. Other files under filesDir
-     * keep the historical immediate delete; files outside filesDir are never touched.
+     * keeps shared/branch/queued references and Undo intact. Other locations are owned
+     * by their respective libraries, boards, workspaces or tools.
      */
     fun deleteChatFiles(uris: List<Uri>) {
         val relativePaths = mutableSetOf<String>()
@@ -527,7 +610,8 @@ class FilesManager(
         uris.filter { it.toString().startsWith("file:") }.forEach { uri ->
             val file = uri.toFile()
             val relative = getRelativePathInFilesDir(file) ?: return@forEach
-            if (retentionDao != null && relative.startsWith("${FileFolders.UPLOAD}/")) {
+            if (!relative.startsWith("${FileFolders.UPLOAD}/")) return@forEach
+            if (retentionDao != null) {
                 retained[relative] = uri.toString()
                 return@forEach
             }

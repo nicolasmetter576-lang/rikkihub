@@ -18,6 +18,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -28,6 +30,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import me.rerere.ai.provider.ModelType
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextInputDelivery
 import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoEvent
@@ -112,6 +116,13 @@ data class TuiqiaoSlotErrorEvent(val slot: String, val code: String, val message
 
 @Serializable
 data class TuiqiaoErrorEvent(val code: String, val message: String)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+private data class TuiqiaoDoneEvent(
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputDelivery: LongTextInputDelivery? = null,
+)
 
 @Serializable
 data class TuiqiaoRoleDto(
@@ -341,8 +352,21 @@ fun Route.tuiqiaoRoutes(settingsStore: SettingsStore, handler: TuiqiaoHandler) {
                             TuiqiaoHandler.resolveModel(settings, it.role, prepared.modelId)?.id
                         }, settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
                         longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
-                            runTuiqiaoStream(prepared, handler.events(settings, prepared, task),
-                                if (cli) Duration.INFINITE else TUIQIAO_STREAM_TIMEOUT, write)
+                            val deliveryLock = Any()
+                            var latestDelivery: LongTextInputDelivery? = null
+                            val trackedTask = if (cli) task.copy(onProgress = { progress ->
+                                synchronized(deliveryLock) {
+                                    latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
+                                }
+                                task.onProgress(progress)
+                            }) else task
+                            runTuiqiaoStream(
+                                prepared = prepared,
+                                events = handler.events(settings, prepared, trackedTask),
+                                streamTimeout = if (cli) Duration.INFINITE else TUIQIAO_STREAM_TIMEOUT,
+                                inputDelivery = { synchronized(deliveryLock) { latestDelivery } },
+                                sendEvent = write,
+                            )
                         }
                     },
                 )
@@ -377,6 +401,7 @@ internal suspend fun runTuiqiaoStream(
     prepared: TuiqiaoPrepared,
     events: Flow<TuiqiaoEvent>,
     streamTimeout: Duration = TUIQIAO_STREAM_TIMEOUT,
+    inputDelivery: () -> LongTextInputDelivery? = { null },
     sendEvent: suspend (eventName: String, jsonData: String) -> Unit,
 ) {
     sendEvent("prepared", JsonInstant.encodeToString(TuiqiaoPreparedEvent(
@@ -415,7 +440,8 @@ internal suspend fun runTuiqiaoStream(
             val (code, message) = slotFailureCode(failures.first())
             sendErrorSafely(sendEvent, code, message)
         } else {
-            sendEvent("done", "{}")
+            val delivery = inputDelivery()
+            sendEvent("done", if (delivery != null) JsonInstant.encodeToString(TuiqiaoDoneEvent(delivery)) else "{}")
         }
     } catch (e: TimeoutCancellationException) {
         sendErrorSafely(sendEvent, "TIMEOUT", "Timed out")

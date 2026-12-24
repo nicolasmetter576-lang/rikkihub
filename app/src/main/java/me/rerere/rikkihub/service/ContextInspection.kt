@@ -9,8 +9,12 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.markedAsStepStart
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.ai.AutoCompressMode
 import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY
+import me.rerere.rikkihub.data.ai.tools.matchesApprovalTarget
+import me.rerere.rikkihub.data.ai.tools.review
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
@@ -49,32 +53,66 @@ internal data class ContextPolicy(
         if (variables.isNotEmpty()) append("\n\n").append(variables)
     })
 
-    internal fun selectedExclusions(conversation: Conversation): ContextPolicy {
-        if (conversation.cliSession?.agentId != me.rerere.rikkihub.data.cli.CliAgent.AGY || excluded.isEmpty()) return this
+    internal fun selectedExclusions(conversation: Conversation, previous: Conversation? = null): ContextPolicy {
+        if (conversation.cliSession?.agentId != CliAgent.AGY || excluded.isEmpty()) return this
         val current = excluded.toMutableSet()
+        val toolKeys = excluded.filter { "/tool/" in it }.groupBy { it.substringBefore('/') }
+        val old = previous?.messageNodes?.associateBy { it.id }.orEmpty()
         for (node in conversation.messageNodes) {
-            if (node.messages.any { it.id.toString() in excluded }) {
-                for (message in node.messages) current.remove(message.id.toString())
-                current.add(node.currentMessage.id.toString())
+            val prior = old[node.id]
+            val versions = prior?.messages ?: node.messages
+            val next = node.currentMessage
+            if (node.id !in conversation.replyAnchorIds && versions.any { it.id.toString() in excluded }) {
+                for (message in versions) current.remove(message.id.toString())
+                current.add(next.id.toString())
+            } else if (prior != null && prior.currentMessage.id.toString() in excluded &&
+                versions.none { it.id == next.id } && node.messages.any { it.id == prior.currentMessage.id }
+            ) {
+                // A local edit adds a version to the same tail. Keep the rule on the original as well.
+                current.add(next.id.toString())
+            }
+            if (toolKeys.isEmpty()) continue
+            for (message in versions) {
+                if (message.id == next.id || message.cliToolScope != next.cliToolScope) continue
+                for (key in toolKeys[message.id.toString()].orEmpty()) {
+                    val original = message.toolGroups()[key] ?: continue
+                    val selected = next.toolGroups().entries.singleOrNull { (_, candidate) ->
+                        candidate.count() == original.count() && original.all { index ->
+                            val oldPart = message.parts[index]
+                            val newPart = next.parts[candidate.first + (index - original.first)]
+                            oldPart.sameToolCall(newPart)
+                        }
+                    } ?: continue
+                    current.remove(key)
+                    current.add(selected.key)
+                }
             }
         }
         return if (excluded == current) this else copy(excluded = current)
     }
 
     fun project(conversation: Conversation): Conversation {
+        val agy = conversation.cliSession?.agentId == CliAgent.AGY
+        val summaries = agy && conversation.messageNodes.any { it.currentMessage.isContextCheckpoint }
         if (excluded.isEmpty() && corrections.isEmpty() && invalidated.isEmpty() &&
             temporary.keys.none { it.startsWith("message/") } && conversation.messageNodes.none {
-                it.currentMessage.isContextCheckpoint && it.currentMessage.cliHistoryStatus == "stale"
+                (it.currentMessage.isContextCheckpoint && (it.currentMessage.cliHistoryStatus == "stale" ||
+                    agy && it.currentMessage.agySummarySource != null)) ||
+                    it.currentMessage.isCancelledUnsent
             }
         ) return conversation
         val history = conversation.messageNodes
+        val effective = if (agy) selectedExclusions(conversation) else this
         fun local(index: Int): Boolean {
             val node = history.getOrNull(index) ?: return false
             return AcpParts.isLocalRecord(node.currentMessage, history.getOrNull(index + 1)?.currentMessage)
         }
         val nodes = history.mapIndexedNotNull { index, node ->
             val message = node.currentMessage
-            if (message.isContextCheckpoint && message.cliHistoryStatus == "stale") return@mapIndexedNotNull null
+            if ((message.isContextCheckpoint && message.cliHistoryStatus == "stale" &&
+                    (!agy || message.agySummarySource == null)) || message.isCancelledUnsent) {
+                return@mapIndexedNotNull null
+            }
             if (message.isClearContextCheckpoint) return@mapIndexedNotNull node
             val id = message.id.toString()
             val paired = when {
@@ -83,21 +121,30 @@ internal data class ContextPolicy(
                 history.getOrNull(index - 1)?.role == MessageRole.USER && local(index - 1) -> index - 1
                 else -> index
             }
-            if (id in excluded || id in invalidated ||
-                conversation.cliSession?.agentId == me.rerere.rikkihub.data.cli.CliAgent.AGY &&
-                excluded.isNotEmpty() && node.messages.any { it.id.toString() in excluded } ||
-                paired != null && history.getOrNull(paired)?.currentMessage?.id?.toString() in excluded
+            if (id in effective.excluded || id in invalidated ||
+                paired != null && history.getOrNull(paired)?.currentMessage?.id?.toString() in effective.excluded
             ) return@mapIndexedNotNull null
             if (paired != null) return@mapIndexedNotNull node
-            val projected = message.projectTemporary(this)?.projectTools(this) ?: return@mapIndexedNotNull null
+            val projected = message.projectTemporary(this)?.projectTools(effective) ?: return@mapIndexedNotNull null
             val note = corrections[id]?.takeIf(String::isNotBlank)
             if (projected === message && note == null) return@mapIndexedNotNull node
             val messages = node.messages.toMutableList()
-            messages[node.selectIndex] = if (note == null) projected else
-                projected.copy(parts = projected.parts + UIMessagePart.Text("\n\n[Correction] $note"))
+            messages[node.selectIndex] = if (note == null) projected else {
+                val slots = projected.sourceSlots
+                projected.copy(
+                    parts = projected.parts + UIMessagePart.Text("\n\n[Correction] $note"),
+                    sourceSlots = List(projected.parts.size + 1) { index ->
+                        when {
+                            index == projected.parts.size -> null
+                            slots == null -> index
+                            else -> slots.getOrNull(index)
+                        }
+                    },
+                )
+            }
             node.copy(messages = messages)
         }
-        return conversation.copy(messageNodes = nodes)
+        return conversation.copy(messageNodes = if (summaries) conversation.validAgySummaries(nodes) else nodes)
     }
 
     fun filter(snapshot: ChatToolSnapshot): ChatToolSnapshot {
@@ -167,6 +214,7 @@ internal data class ContextPreview(
     val rebuild: Boolean = false,
     val freehand: me.rerere.rikkihub.data.freehand.FreehandMemorySummary? = null,
     val scriptChanges: ScriptChanges? = null,
+    val historyPreview: HistoryPreview? = null,
 ) {
     @Serializable
     data class ScriptChanges(val added: Int, val removed: Int, val edited: Int, val history: List<HistoryEdit>)
@@ -174,6 +222,14 @@ internal data class ContextPreview(
     @Serializable
     data class HistoryEdit(val floor: Int, val before: Int, val after: Int?)
 }
+
+@Serializable
+internal data class HistoryPreview(
+    val selectionStamp: String,
+    val selected: List<HistoryRef>,
+    val target: WorkspaceTarget,
+    val mayRepeat: Boolean,
+)
 
 @Serializable
 internal data class ContextPreferences(
@@ -303,9 +359,24 @@ internal fun List<UIMessage>.afterContextClear(): List<UIMessage> {
     return if (first == 0) this else subList(first, size)
 }
 
+// Call IDs may repeat across attempts. Only an edit retaining the same calls can inherit a group exclusion.
+private fun UIMessagePart.sameToolCall(other: UIMessagePart): Boolean = when {
+    this === other -> true
+    this is UIMessagePart.Tool && other is UIMessagePart.Tool ->
+        toolCallId == other.toolCallId && toolName == other.toolName && input == other.input &&
+            startedAt == other.startedAt && approvalState == other.approvalState &&
+            metadata?.get(WORKSPACE_TOOL_IDENTITY) == other.metadata?.get(WORKSPACE_TOOL_IDENTITY) &&
+            (metadata?.get(AcpParts.META_KEY) as? JsonObject)?.get("commandOrigin") ==
+            (other.metadata?.get(AcpParts.META_KEY) as? JsonObject)?.get("commandOrigin") &&
+            (review?.matchesApprovalTarget(other.review) ?: (other.review == null))
+    this is UIMessagePart.ServerTool && other is UIMessagePart.ServerTool ->
+        toolCallId == other.toolCallId && toolName == other.toolName && input == other.input
+    else -> false
+}
+
 // Part positions belong to the stored version. Do not shift approval indices or split legacy call/result pairs.
 @Suppress("DEPRECATION")
-private fun UIMessage.toolGroups(): Map<String, IntRange> {
+internal fun UIMessage.toolGroups(): Map<String, IntRange> {
     if (role != MessageRole.ASSISTANT || parts.any {
             when (it) {
                 is UIMessagePart.Tool -> !it.isExecuted || AcpParts.isLocalCommand(it)
@@ -337,7 +408,9 @@ private fun UIMessage.toolGroups(): Map<String, IntRange> {
                 else -> continue
             }
             val hash = UUID.nameUUIDFromBytes(callId.toByteArray())
-            put("$id/tool/$start/$hash", start until index)
+            val slots = sourceSlots
+            val slot = if (slots == null) start else slots.getOrNull(start) ?: continue
+            put("$id/tool/$slot/$hash", start until index)
         }
     }
 }
@@ -349,11 +422,16 @@ internal fun UIMessage.projectTools(policy: ContextPolicy): UIMessage? {
     val removed = toolGroups().filterKeys { it in policy.excluded }.values.flatten().toSet()
     if (removed.isEmpty()) return this
     var boundary = false
+    val original = sourceSlots
+    val slots = mutableListOf<Int?>()
+    val references = linkedSetOf<Int>()
     val kept = parts.mapIndexedNotNull { index, part ->
         if (index in removed) {
             if (part !is UIMessagePart.Tool || part.startsStep) boundary = true
             return@mapIndexedNotNull null
         }
+        if (index in referenceSlots) references += slots.size
+        slots += if (original == null) index else original.getOrNull(index)
         val retained = if (boundary && part is UIMessagePart.Tool && !part.startsStep) part.markedAsStepStart() else part
         boundary = false
         retained
@@ -361,7 +439,7 @@ internal fun UIMessage.projectTools(policy: ContextPolicy): UIMessage? {
     if (policy.corrections[id.toString()].isNullOrBlank() &&
         kept.all { it is UIMessagePart.Reasoning || it is UIMessagePart.Text && it.text.isBlank() }
     ) return null
-    return copy(parts = kept)
+    return copy(parts = kept, sourceSlots = slots, referenceSlots = references)
 }
 
 internal fun UIMessage.toolSections(policy: ContextPolicy, parentOmitted: String? = null): List<ContextSection> =

@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.ReadingFiles
+import me.rerere.workspace.WorkspaceSafeDelete
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -31,6 +32,8 @@ internal class PendingRestore(
     private val beforeDatabaseInstall: () -> Unit = {},
 ) {
     private val pending get() = File(root, "pending")
+    private val databasePath = "database/${databaseFile.name}"
+    private val sidecars = listOf("-wal", "-shm", "-journal").map { databasePath + it }
 
     fun hasPending(): Boolean = pending.isDirectory
 
@@ -52,14 +55,14 @@ internal class PendingRestore(
         // Completed restores must never be replayed, even if cleanup was interrupted.
         root.listFiles()?.filter {
             it.name.startsWith("completed-") || it.name.startsWith("preparing-")
-        }?.forEach { it.deleteRecursively() }
+        }?.forEach { WorkspaceSafeDelete.deleteTreeNoFollow(it) }
         if (!pending.isDirectory) return false
 
         val metadata = readMetadata()
         val journal = File(pending, "journal.json")
         val entries = if (journal.exists()) {
             // An existing journal may describe an interrupted installation.
-            try {
+            val recorded = try {
                 Json.decodeFromString<List<RestoreEntry>>(journal.readText())
             } catch (e: Exception) {
                 // The journal is unreadable, so the interrupted install cannot be resumed.
@@ -77,6 +80,7 @@ internal class PendingRestore(
                 )
                 throw RestoreFailedException(e)
             }
+            resumeEntries(recorded)
         } else {
             try {
                 buildEntries().also { writeDurably(journal, Json.encodeToString(it)) }
@@ -96,14 +100,15 @@ internal class PendingRestore(
         }
         val settings = File(pending, "settings.json")
         val hasSettings = settings.isFile
-        val databaseEntry = entries.firstOrNull { it.install && it.path == "database/${databaseFile.name}" }
+        val databaseEntry = entries.firstOrNull { it.install && it.path == databasePath }
         val restoredDatabase = databaseEntry != null
         val restoredFilesCount = entries.count {
             it.install && it.path.startsWith("files/") && !isCharacterBookSource(it.path.removePrefix("files/"))
         }
 
         try {
-            // A file-only restore may also replace a pinned source. Never reuse an old generation on rollback.
+            // File replacement invalidates pinned sources even on rollback. A settings-only restore
+            // rotates assistant bindings in SettingsStore without breaking unrelated file links.
             if (restoredDatabase || restoredFilesCount > 0) {
                 writeDurably(File(root, "generation"), UUID.randomUUID().toString())
             }
@@ -166,7 +171,7 @@ internal class PendingRestore(
             restoredFilesCount = restoredFilesCount,
             errorMessage = null,
         )
-        completed.deleteRecursively()
+        WorkspaceSafeDelete.deleteTreeNoFollow(completed)
         return true
     }
 
@@ -207,18 +212,49 @@ internal class PendingRestore(
         }
     }
 
+    private fun resumeEntries(recorded: List<RestoreEntry>): List<RestoreEntry> {
+        val duplicates = recorded.filter { it.install && it.path in sidecars }
+        if (duplicates.isEmpty()) return recorded
+
+        // An interrupted legacy rollback could have returned the original WAL next to the
+        // incoming DB, then moved both into payload. Separate them before opening either DB.
+        val database = recorded.single { it.install && it.path == databasePath }
+        val staged = File(pending, "payload/$databasePath")
+        val saved = File(pending, "originals/$databasePath")
+        val moves = duplicates.mapNotNull { entry ->
+            val original = File(pending, "originals/${entry.path}")
+            val prior = recorded.single { !it.install && it.path == entry.path }
+            check(prior.hadOriginal == entry.hadOriginal) { "Inconsistent restore journal for ${entry.path}" }
+            if (!entry.hadOriginal || original.isFile) return@mapNotNull null
+            check(database.hadOriginal && listOf(databaseFile, staged, saved).count { it.isFile } == 2) {
+                "Cannot identify the original and incoming databases"
+            }
+            val live = targetFile(entry.path)
+            val incoming = File(pending, "payload/${entry.path}")
+            val source = when {
+                !saved.exists() && live.isFile -> return@mapNotNull null
+                saved.isFile && live.isFile && !incoming.exists() -> live
+                staged.isFile && !live.exists() && incoming.isFile -> incoming
+                else -> error("Cannot identify original database sidecar ${entry.path}")
+            }
+            source to original
+        }
+        // Keep the journal and every copy on ambiguity. Retrying an interrupted move is safe.
+        moves.forEach { (source, original) -> move(source, original) }
+        return recorded.filterNot { it.install && it.path in sidecars }
+    }
+
     private fun buildEntries(): List<RestoreEntry> {
         val payload = File(pending, "payload")
+        // prepareDatabase consumes the staged WAL. Only the resulting standalone database is installed.
         val paths = payload.walkTopDown().filter { it.isFile }.map {
             it.relativeTo(payload).invariantSeparatorsPath
-        }.toList().sorted()
+        }.filterNot { it in sidecars }.toList().sorted()
         val entries = paths.map { path ->
             RestoreEntry(path, install = true, hadOriginal = targetFile(path).exists())
         }.toMutableList()
-        if (paths.contains("database/${databaseFile.name}")) {
-            // The new database is standalone. Keep the old DB's sidecars with the old DB only.
-            for (suffix in listOf("-wal", "-shm", "-journal")) {
-                val path = "database/${databaseFile.name}$suffix"
+        if (databasePath in paths) {
+            for (path in sidecars) {
                 entries.add(0, RestoreEntry(path, install = false, hadOriginal = targetFile(path).exists()))
             }
         }
@@ -231,7 +267,7 @@ internal class PendingRestore(
             if (dir.exists()) {
                 if (stashed.exists()) {
                     // Interrupted retry left an earlier stash; remove the re-created live dir so the stash stays authoritative.
-                    check(dir.deleteRecursively()) { "Cannot clear ${dir.name} before database restore" }
+                    check(WorkspaceSafeDelete.deleteTreeNoFollow(dir)) { "Cannot clear ${dir.name} before database restore" }
                 } else {
                     move(dir, stashed)
                 }
@@ -245,11 +281,11 @@ internal class PendingRestore(
             if (!stashed.exists()) continue
             if (bestEffort) {
                 runCatching {
-                    if (dir.exists()) dir.deleteRecursively()
+                    WorkspaceSafeDelete.deleteTreeNoFollow(dir)
                     move(stashed, dir)
                 }
             } else {
-                if (dir.exists()) check(dir.deleteRecursively()) { "Cannot restore ${dir.name} during rollback" }
+                check(WorkspaceSafeDelete.deleteTreeNoFollow(dir)) { "Cannot restore ${dir.name} during rollback" }
                 move(stashed, dir)
             }
         }
@@ -263,9 +299,9 @@ internal class PendingRestore(
             if (entry.install && !source.exists() && target.exists() && (!entry.hadOriginal || original.exists())) {
                 move(target, source)
                 if (target == databaseFile) {
-                    for (suffix in listOf("-wal", "-shm", "-journal")) {
-                        val sidecar = File(target.path + suffix)
-                        if (sidecar.exists()) move(sidecar, File(source.path + suffix))
+                    for (path in sidecars) {
+                        val sidecar = targetFile(path)
+                        if (sidecar.exists()) move(sidecar, File(pending, "payload/$path"))
                     }
                 }
             }
@@ -292,10 +328,7 @@ internal class PendingRestore(
         return when {
             path.startsWith("database/") -> {
                 val name = path.removePrefix("database/")
-                require(name in listOf(
-                    databaseFile.name, databaseFile.name + "-wal",
-                    databaseFile.name + "-shm", databaseFile.name + "-journal"
-                )) {
+                require(path == databasePath || path in sidecars) {
                     "Invalid restore database path"
                 }
                 File(databaseFile.parentFile, name)

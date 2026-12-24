@@ -41,6 +41,42 @@ class StreamChunkHandlerTest {
     }
 
     @Test
+    fun `reset discards failed attempt output while preserving earlier step parts`() {
+        val priorTool = UIMessagePart.Tool(
+            toolCallId = "call-0",
+            toolName = "read_file",
+            input = "{}",
+            output = listOf(UIMessagePart.Text("ok")),
+        )
+        val priorAssistant = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(priorTool),
+            annotations = listOf(UIMessageAnnotation.UrlCitation(title = "prior", url = "https://example.com")),
+        )
+        var messages = listOf(UIMessage.user("go"), priorAssistant)
+        val handler = StreamChunkHandler(model)
+
+        messages = handler.handle(messages, StreamChunk.ReasoningStart("r1"))
+        messages = handler.handle(messages, StreamChunk.ReasoningDelta("r1", "discarded thought"))
+        messages = handler.handle(messages, StreamChunk.TextStart("t1"))
+        messages = handler.handle(messages, StreamChunk.TextDelta("t1", "HALF_DROP_1"))
+        messages = handler.handle(messages, StreamChunk.Annotations(listOf(UIMessageAnnotation.UrlCitation(title = "drop", url = "https://drop.test"))))
+        messages = handler.handle(messages, StreamChunk.Reset)
+
+        assertEquals(listOf(priorTool), messages.last().parts)
+        assertEquals(1, messages.last().annotations.size)
+
+        messages = handler.handle(messages, StreamChunk.TextStart("t2"))
+        messages = handler.handle(messages, StreamChunk.TextDelta("t2", "FINAL_OK"))
+        messages = handler.handle(messages, StreamChunk.TextEnd("t2"))
+        messages = handler.handle(messages, StreamChunk.Finish(finishReason = "end_turn"))
+
+        assertEquals(2, messages.last().parts.size)
+        assertEquals(priorTool, messages.last().parts[0])
+        assertEquals("FINAL_OK", (messages.last().parts[1] as UIMessagePart.Text).text)
+    }
+
+    @Test
     fun `reasoning tool and usage events should preserve semantic order`() {
         var messages = listOf(UIMessage.user("use a tool"))
         val handler = StreamChunkHandler(model)

@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.cli
 
 import android.database.sqlite.SQLiteDatabase
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.nio.file.Files
@@ -10,6 +11,11 @@ import kotlin.uuid.Uuid
 
 /** Operates exclusively on an unpublished, session-local copy. Discard the entire copy on any error. */
 internal object AgyHistoryRewriter {
+    @kotlinx.serialization.Serializable
+    data class MediaSlot(val node: Uuid, val kind: String, val digest: String, val reference: String? = null)
+
+    class RestoredMedia(val items: List<ByteArray>, val log: JsonObject, val references: Map<Int, List<ByteArray>>)
+
     data class Entry(
         val assistant: Boolean,
         val before: String,
@@ -26,8 +32,28 @@ internal object AgyHistoryRewriter {
         val historyCopy: String? = null,
         val deleted: Boolean = false,
         val turnIndex: Int? = null,
+        val removedToolIds: Set<String> = emptySet(),
+        val originalToolIds: List<String> = emptyList(),
+        val retainedMedia: List<Int>? = null,
+        val toolOutputChanges: Map<String, Pair<String, String>> = emptyMap(),
+        val stoppedByUser: Boolean = false,
+        val forkOriginal: Entry? = null,
+        val media: List<MediaSlot> = emptyList(),
+        val restoreMedia: List<MediaSlot>? = null,
+        val restoredMedia: RestoredMedia? = null,
+        val detachedDocuments: Map<Int, String> = emptyMap(),
+        val historyAccess: CliPrompts.HistoryAccess? = null,
     ) {
-        val changed get() = before != after || earlier != null || interrupted != stoppedAfter
+        val bodyChanged get() = before != after || earlier != null || interrupted != stoppedAfter ||
+            textParts.isNotEmpty() && originalTextParts.isNotEmpty() && textParts != originalTextParts
+        val mediaChanged get() = retainedMedia != null || restoreMedia != null
+        val changed get() = bodyChanged || removedToolIds.isNotEmpty() || mediaChanged || toolOutputChanges.isNotEmpty()
+
+        fun original() = Entry(
+            assistant, before, mixed = mixed, interrupted = interrupted, transcriptNumber = transcriptNumber,
+            originalTextParts = originalTextParts, historyCopy = historyCopy, turnIndex = turnIndex,
+            originalToolIds = originalToolIds, stoppedByUser = stoppedByUser, media = media,
+        )
     }
 
     data class Step(val index: Int, val kind: Int, val row: JsonObject, val payload: AgyProto) {
@@ -38,6 +64,25 @@ internal object AgyHistoryRewriter {
             val source = payload.message(5)?.number(3)
             return if (source != null) source == 4L else row.str("source")?.let { it == "USER_EXPLICIT" }
                 ?: (payload.message(19) != null)
+        }
+
+        val terminalResult: String? get() = if (kind != 132) null else when (payload.number(4)) {
+            3L -> "DONE"
+            4L -> "INVALID"
+            7L -> "ERROR"
+            else -> null
+        }
+
+        fun receiptOf(call: AgyProto, execution: String): Boolean {
+            val status = terminalResult ?: return false
+            if (row.str("status")?.let { it != status } == true || status == "DONE" && payload.bytes(31) != null) return false
+            val meta = payload.message(5) ?: return false
+            val owner = meta.message(4) ?: return false
+            if (meta.text(12) != execution || owner.text(1) != call.text(1) || owner.text(2) != call.text(2)) return false
+            val args = owner.text(3)
+            val request = call.text(3)
+            return args == request || args != null && request != null &&
+                Json.parseToJsonElement(args) == Json.parseToJsonElement(request)
         }
     }
 
@@ -53,15 +98,18 @@ internal object AgyHistoryRewriter {
         keepTurns: Int? = null,
     ): Int {
         require((history.isNotEmpty() || keepTurns == 0) && start in 0..history.size)
-        return withCopy(root, sessionId, SQLiteDatabase.OPEN_READWRITE) { copy ->
+        return editCopy(root, sessionId) { copy ->
+            if (keepTurns == null) AgyMixedHistory.rewrite(copy, history, start, revoke, conversationId)
+            else AgyMixedHistory.truncate(copy, history, keepTurns, conversationId, start)
+        }
+    }
+
+    internal fun <T> editCopy(root: File, sessionId: String, edit: (WorkingCopy) -> T): T =
+        withCopy(root, sessionId, SQLiteDatabase.OPEN_READWRITE) { copy ->
             val db = copy.db
             db.beginTransaction()
-            val removed = try {
-                val result = if (keepTurns == null) {
-                    AgyMixedHistory.rewrite(copy, history, start, revoke, conversationId)
-                } else AgyMixedHistory.truncate(copy, history, keepTurns)
-                db.setTransactionSuccessful()
-                result
+            val result = try {
+                edit(copy).also { db.setTransactionSuccessful() }
             } finally {
                 db.endTransaction()
             }
@@ -71,9 +119,8 @@ internal object AgyHistoryRewriter {
                 require(it.moveToFirst() && it.getInt(0) == 0)
             }
             require(db.isDatabaseIntegrityOk)
-            removed
+            result
         }
-    }
 
     fun mixedReplay(
         root: File,
@@ -134,6 +181,7 @@ internal object AgyHistoryRewriter {
                 buildList {
                     while (cursor.moveToNext()) {
                         val index = cursor.getInt(0)
+                        require(index == this.size) { "Incomplete native trajectory at step ${this.size}" }
                         val payload = blob("steps", "step_payload", index, cursor.getInt(2))
                         add(Step(index, cursor.getInt(1), rows[index] ?: JsonObject(emptyMap()), AgyProto(payload)))
                     }
@@ -145,9 +193,10 @@ internal object AgyHistoryRewriter {
             db.compileStatement("SELECT count(*) FROM $table").use { it.simpleQueryForLong().toInt() }
 
         fun blob(table: String, column: String, index: Int, bytes: Int? = null): ByteArray {
-            val length = bytes ?: db.compileStatement("SELECT length($column) FROM $table WHERE idx=?").use {
-                it.bindLong(1, index.toLong())
-                it.simpleQueryForLong().toInt()
+            // A killed CLI leaves rows missing; that is incomplete data, not a storage failure worth retrying.
+            val length = bytes ?: db.rawQuery("SELECT length($column) FROM $table WHERE idx=?", arrayOf(index.toString())).use {
+                require(it.moveToFirst())
+                it.getInt(0)
             }
             val result = ByteArray(length)
             var offset = 0

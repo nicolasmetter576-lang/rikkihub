@@ -85,6 +85,54 @@ class AntigravityCliInputTest {
         assertTrue(runCatching { bare.checkEnd(end, false) }.isFailure)
     }
 
+    @Test fun responseResetsAcrossRetryStepsAndRejectsOutputLimitExecutorError() {
+        val end = AcpPromptResult("end_turn", null)
+        fun chunk(messageId: String, text: String, kind: String = "message") = Json.parseToJsonElement(
+            """{"sessionUpdate":"agent_${kind}_chunk","messageId":"$messageId","content":{"type":"text","text":${Json.encodeToString(text)}}}"""
+        ).jsonObject
+
+        // 1. Midstream drop or MAX_TOKENS retry followed by clean recovery drops earlier attempt & leading retry newlines.
+        val recoveredChunks = mutableListOf<StreamChunk>()
+        val recovered = CliResponse(recoveredChunks::add)
+        recovered.update(chunk("step-1", "HALF_DROP_1"))
+        recovered.update(chunk("step-3", "\n\nFINAL_OK_AFTER_DROP"))
+        recovered.checkEnd(end, false)
+        assertTrue(recoveredChunks.any { it === StreamChunk.Reset })
+        val afterReset = recoveredChunks.dropWhile { it !== StreamChunk.Reset }.drop(1)
+            .filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text }
+        assertEquals("FINAL_OK_AFTER_DROP", afterReset)
+
+        // 2. Exhausted MAX_TOKENS retries ending in multi-line executor error step throws CliOutputTruncatedException without emitting raw error.
+        val truncatedChunks = mutableListOf<StreamChunk>()
+        val truncated = CliResponse(truncatedChunks::add)
+        truncated.update(chunk("step-1", "HALF_MAXTOK"))
+        truncated.update(chunk("step-3", "\n\nHALF_MAXTOK"))
+        truncated.update(
+            chunk(
+                "step-10",
+                "\n⚠ agent executor error: generating and executing: A response attempt was discarded because its combined reasoning and output exceeded the output token limit\nOutput retries exhausted after 4 attempts\n",
+            ),
+        )
+        val failure = runCatching { truncated.checkEnd(end, false) }.exceptionOrNull()
+        assertTrue("Expected CliOutputTruncatedException, got $failure", failure is CliOutputTruncatedException)
+        assertTrue(truncatedChunks.filterIsInstance<StreamChunk.TextDelta>().none { "agent executor error" in it.text })
+
+        // 3. Short warning symbol that is not an executor error flushes cleanly on end_turn.
+        val shortChunks = mutableListOf<StreamChunk>()
+        val shortReply = CliResponse(shortChunks::add)
+        shortReply.update(chunk("step-1", "⚠"))
+        shortReply.checkEnd(end, false)
+        assertEquals("⚠", shortChunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+
+        // 4. Legitimate model quote verified by answerHash flushes and succeeds.
+        val quotedText = "⚠ agent executor error: quoted literally"
+        val quoteChunks = mutableListOf<StreamChunk>()
+        val quoteReply = CliResponse(quoteChunks::add)
+        quoteReply.update(chunk("step-1", quotedText))
+        quoteReply.checkEnd(end, false, answerHash = CliPrompts.hash(quotedText))
+        assertEquals(quotedText, quoteChunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+    }
+
     @Test fun singleInvalidImageNeverProducesAPartialPrompt() {
         val message = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("keep"),
             UIMessagePart.Image("data:image/png;base64,AQID"), UIMessagePart.Image("data:image/png;base64,!!")))

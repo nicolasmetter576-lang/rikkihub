@@ -118,6 +118,8 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.components.ui.ExtensionSelector
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
+import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
 import me.rerere.ai.provider.ModelAbility
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -138,7 +140,8 @@ internal fun FilesPicker(
     mcpManager: McpManager,
     onOpenCompressDialog: () -> Unit,
     onUpdateAssistant: (Assistant) -> Unit,
-    onUpdateConversation: (Conversation) -> Unit,
+    onChangeWorkspace: (Uuid?) -> Unit,
+    onChangeDirectory: (ConversationMetadataPatch) -> Unit,
     onDismiss: () -> Unit,
     onTakePic: () -> Unit,
     onPickVideo: () -> Unit,
@@ -392,7 +395,8 @@ internal fun FilesPicker(
         }
 
         val showWorkspaceRow = !isStewardView && workspaces.isNotEmpty()
-        val showCwdRow = !isStewardView && boundWorkspace != null && boundWorkspace.filesReady
+        val showCwdRow = !isStewardView && boundWorkspace != null && boundWorkspace.filesReady &&
+            WorkspaceSelection.pendingFor(assistant.id) == null
         val showMcpRow = !isStewardView && settings.mcpServers.isNotEmpty()
         if (showWorkspaceRow || showCwdRow || showMcpRow) {
             val groupShape = RoundedCornerShape(CardGroupCorner)
@@ -406,10 +410,8 @@ internal fun FilesPicker(
                 if (showWorkspaceRow) {
                     WorkspacePickerListItem(
                         assistant = assistant,
-                        conversation = conversation,
                         workspaces = workspaces,
-                        onUpdateAssistant = onUpdateAssistant,
-                        onUpdateConversation = onUpdateConversation,
+                        onChangeWorkspace = onChangeWorkspace,
                         onOpenTerminal = { id ->
                             onDismiss()
                             navController.navigate(Screen.WorkspaceTerminal(id))
@@ -470,18 +472,20 @@ internal fun FilesPicker(
                             Switch(
                                 checked = conversation.workspaceCwdScoped,
                                 onCheckedChange = { checked ->
-                                    onUpdateConversation(conversation.copy(workspaceCwdScoped = checked))
+                                    onChangeDirectory(ConversationMetadataPatch(workspaceCwdScoped = checked))
                                 },
                                 modifier = Modifier.scale(0.86f),
                             )
                         }
                     }
                     if (showCwdSheet) {
+                        val original = remember { boundWorkspace.id to conversation.workspaceCwd }
+                        val applyDirectory = remember { onChangeDirectory }
                         WorkspaceCwdPickerSheet(
-                            workspaceId = boundWorkspace.id,
-                            currentCwd = conversation.workspaceCwd,
+                            workspaceId = original.first,
+                            currentCwd = original.second,
                             onSelectCwd = { newCwd ->
-                                onUpdateConversation(conversation.copy(workspaceCwd = newCwd))
+                                applyDirectory(ConversationMetadataPatch(patchedWorkspaceCwd = true, workspaceCwd = newCwd))
                             },
                             onDismiss = { showCwdSheet = false },
                         )
@@ -515,10 +519,8 @@ internal fun FilesPicker(
 @Composable
 private fun WorkspacePickerListItem(
     assistant: Assistant,
-    conversation: Conversation,
     workspaces: List<WorkspaceEntity>,
-    onUpdateAssistant: (Assistant) -> Unit,
-    onUpdateConversation: (Conversation) -> Unit,
+    onChangeWorkspace: (Uuid?) -> Unit,
     onOpenTerminal: (String) -> Unit,
     onNavigateToDetail: (String) -> Unit,
     onNavigateToManage: () -> Unit,
@@ -527,6 +529,7 @@ private fun WorkspacePickerListItem(
     val boundWorkspace = remember(workspaces, assistant.workspaceId) {
         workspaces.find { it.id == assistant.workspaceId?.toString() }
     }
+    val pending = WorkspaceSelection.pendingFor(assistant.id)
 
     CompactListItem(
         leadingContent = {
@@ -541,7 +544,15 @@ private fun WorkspacePickerListItem(
         },
         supportingContent = {
             Text(
-                text = boundWorkspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
+                text = if (pending == null) {
+                    boundWorkspace?.name ?: stringResource(
+                        if (assistant.workspaceId == null) R.string.assistant_page_workspace_unbound else R.string.workspace_binding_updating,
+                    )
+                } else {
+                    val name = workspaces.firstOrNull { it.id == pending.workspaceId?.toString() }?.name
+                    if (name == null) stringResource(R.string.workspace_binding_updating)
+                    else stringResource(R.string.workspace_binding_progress, name)
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -591,18 +602,7 @@ private fun WorkspacePickerListItem(
             assistant = assistant,
             workspaces = workspaces,
             onSelect = { workspaceId ->
-                val newId = workspaceId?.let { Uuid.parse(it) }
-                if (newId != assistant.workspaceId) {
-                    onUpdateAssistant(assistant.withWorkspace(newId))
-                    if (conversation.workspaceCwd != null || !conversation.workspaceCwdScoped) {
-                        onUpdateConversation(
-                            conversation.copy(
-                                workspaceCwd = null,
-                                workspaceCwdScoped = true,
-                            )
-                        )
-                    }
-                }
+                onChangeWorkspace(workspaceId?.let(Uuid::parse))
                 showSheet = false
             },
             onManage = {

@@ -111,5 +111,17 @@
   "请检查本机 CLI 环境并刷新": "Check environment",
   "本机 CLI 启动超时": "Startup timed out",
   "请先安装 curl": "Install curl on your phone for command checks",
-  "CLI 响应超时，其余句子已保留本地改法": "The CLI timed out. Local edits were kept for the remaining sentences."
+  "CLI 响应超时，其余句子已保留本地改法": "The CLI timed out. Local edits were kept for the remaining sentences.",
+  "deliveryPartial": "Only part of the source arrived",
+  "deliveryMissing": "Source text did not arrive",
+  "deliveryReference": "Only a reference was sent",
+  "deliveryUnknown": "Source delivery unconfirmed",
+  "deliveryKindText": "Text",
+  "deliveryKindDocument": "Document",
+  "deliveryKindHistory": "History",
+  "deliveryKindWork": "Work material",
+  "deliveryKindTool": "Tool result",
+  "deliveryKindReference": "Reference",
+  "deliveryKindRequest": "Request",
+  "deliveryKindOther": "Input"
 }

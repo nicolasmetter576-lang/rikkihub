@@ -74,6 +74,7 @@ class TranslationRunner internal constructor(
                 targetLanguage = targetLanguage,
                 sensitiveContent = sensitiveContent,
                 task = task,
+                allowGlobalArchive = true,
             )
         },
         recordHistory = { sourceText, translatedText, targetLanguage, modelId ->

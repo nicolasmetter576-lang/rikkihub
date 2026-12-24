@@ -1,7 +1,10 @@
 package me.rerere.rikkihub.data.cli
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
@@ -52,6 +55,7 @@ data class CliAgentDefaultConfig(
  * The CLI state of one conversation. Written only through `ChatService.updateSessionMetadata`
  * (its own column); full conversation saves keep the stored value.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ConversationCliSession(
     val agentId: String,
@@ -74,7 +78,7 @@ data class ConversationCliSession(
     val workspaceAgentName: String? = null,
     /** Whether `WORKSPACE_AGENT` mode replaces the main agent's Markdown body with RikkiHub's assistant prompt in an isolated copy. */
     val replaceWorkspaceAgentBody: Boolean = true,
-    /** Deterministic SHA-256 fingerprint of the generated `/.rikkihub-agy` profile; changes trigger `session/new` hot reload. */
+    /** Launch identity of the generated profile. Transport changes can reopen the same native session. */
     val agentProfileHash: String? = null,
     /** True when this CLI conversation borrows the global shared `agy` container in isolated pure-chat mode. */
     val usesSharedWorkspace: Boolean = false,
@@ -107,11 +111,59 @@ data class ConversationCliSession(
     val agyRestoreStamp: String? = null,
     val agyUnsettled: List<String> = emptyList(),
     val agyForkFromSid: String? = null,
+    /** Names in the transcript retain their owner across resets and forks, without carrying any grants. */
+    val mcpAliases: Map<String, String> = emptyMap(),
+    val agyBindingId: String? = null,
+    val agyLoginSource: String? = null,
+    val agySelectionHash: String? = null,
+    val agyBindingSource: BindingSource? = null,
+    val agyBindingStatus: String? = null,
+    /** Only a choice made for this chat survives a change of defaults as an override. */
+    val permissionModeExplicit: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val agyAppliedProfile: AppliedProfile? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val agyProfileSource: ProfileSource? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val agyProjectionBase: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val agyFragmentCopies: Map<String, String> = emptyMap(),
 ) {
+    /** Declarations accepted on this native session, independent of the current settings preview. */
+    @Serializable
+    data class AppliedProfile(val agent: String, val append: String, val skills: String, val tools: String)
+
+    @Serializable
+    data class ProfileSource(val owner: BindingSource, val profileHash: String?, val applied: AppliedProfile?)
+
+    /** The former native owner stays outside the target's mounts. A revision key also locates its saved window. */
+    @Serializable
+    data class BindingSource(
+        val bindingId: String?,
+        val targetBindingId: String,
+        val workspaceCwd: String?,
+        val workspaceCwdScoped: Boolean,
+        val hostKey: String?,
+        val runtimeGeneration: String?,
+        val loginSource: String?,
+        val acpSessionId: String,
+        val localBinding: String?,
+        val agyRevision: String?,
+        val agyRevisionProof: String?,
+        val agySelectionHash: String?,
+        val historyFingerprint: String?,
+        val agyFirstNode: String?,
+    )
+
     val isFreehandAgy: Boolean
         get() = agentId == CliAgent.AGY && (profileMode == AgyProfileMode.FREEHAND || !freehandWorkspaceId.isNullOrBlank())
 
     internal fun pendingTurns(): List<String> = agyPendingTurn?.let { agyUnsettled + it } ?: agyUnsettled
+
+    internal fun agyChoiceHash(): String? {
+        if (agentId != CliAgent.AGY) return null
+        val choices = configValues.filterValues { it.isNotBlank() }.toSortedMap()
+        modelId?.takeIf { it.isNotBlank() }?.let { choices["model"] = it }
+        modeId?.takeIf { it.isNotBlank() }?.let { choices["mode"] = it }
+        if (inheritedThoughtLevel) choices.remove("thought_level")
+        return if (choices.isEmpty()) null else CliPrompts.hash(Json.encodeToString<Map<String, String>>(choices))
+    }
 
     internal fun rebuildHistory() = reset().copy(
         agyUnsettled = pendingTurns(), agyPreviousSid = acpSessionId ?: agyPreviousSid,
@@ -129,19 +181,107 @@ data class ConversationCliSession(
     internal fun commandNeedsApproval(workspace: WorkspaceEntity): Boolean =
         permissionMode == CliPermissionMode.ASK || resolveFreehandBashApproval(workspace.toolApprovalOverrides(), false)
 
+    internal fun withPermissionChoice(mode: CliPermissionMode?): ConversationCliSession =
+        if (mode == null) this else copy(permissionMode = mode, permissionModeExplicit = true)
+
+    internal fun forWorkspacePermission(settings: Settings, assistant: Assistant): ConversationCliSession {
+        if (agentId != CliAgent.AGY || isFreehandAgy || assistant.workspaceId == null ||
+            permissionModeExplicit || permissionMode == CliPermissionMode.ASK
+        ) return this
+        // Binding clears the former assistant override. An inherited AUTO needs a current default.
+        val current = assistant.defaultCliPermissionMode ?: settings.defaultCliPermissionMode
+        return if (permissionMode == current) this else copy(permissionMode = current)
+    }
+
     /** Only for checking reuse of a channel. Tasks and approvals retain the complete execution identity. */
     internal fun forChannelReuse(): ConversationCliSession = if (agentId == CliAgent.AGY) copy(
         modelId = null,
         modeId = null,
         configValues = emptyMap(),
         inheritedThoughtLevel = false,
+        permissionMode = CliPermissionMode.ASK,
+        permissionModeExplicit = false,
     ) else this
+
+    internal fun selectAgyOptions(
+        live: AcpSession.Channel?,
+        cached: CliAgentCatalog?,
+        model: String?,
+        mode: String?,
+        option: Pair<String, String>?,
+    ): ConversationCliSession {
+        val runtime = live?.runtime?.value
+        val catalogue = runtime ?: cached?.let {
+            AcpRuntimeInfo(configOptions = it.configOptions, models = it.models, currentModelId = it.defaultModelId)
+        }
+        val options = catalogue?.configOptions.orEmpty()
+        val category = options.firstOrNull { it.id == option?.first }?.category ?: option?.first
+        val values = configValues.toMutableMap()
+        val thought = catalogue?.option("thought_level")
+        var inherited = inheritedThoughtLevel
+
+        fun select(key: String, legacy: String?, requested: String?): String? {
+            val value = if (category == key) option?.second else requested
+            if (value.isNullOrBlank()) return legacy
+            val group = catalogue?.option(key)
+            val stored = legacy ?: group?.let { values[it.id] } ?: values[key]
+            // Reapplying a saved value must not change its wire field when the catalogue is incomplete.
+            if (value == stored) return legacy
+            values.remove(key)
+            group?.let { values.remove(it.id) }
+            val configId = if (category == key) option?.first else group?.takeIf { field ->
+                field.options.any { it.id == value } || field.currentValue == value
+            }?.id
+            if (configId != null) values[configId] = value
+            if (key == "model") {
+                val previous = thought?.let { values.remove(it.id) } ?: values["thought_level"]
+                values.remove("thought_level")
+                val complete = configId == null &&
+                    (catalogue?.currentModelId == value || catalogue?.models?.any { it.id == value } == true)
+                if (!complete) {
+                    val level = previous ?: thought?.currentValue?.takeIf {
+                        it.isNotBlank() && live != null && !live.modelUnconfirmed &&
+                            !live.isChoiceUnconfirmed(thought.id) && (stored == null || runtime?.matchesModel(stored) == true)
+                    }
+                    if (level != null) values["thought_level"] = level
+                }
+                inherited = "thought_level" in values
+            }
+            return value.takeIf { configId == null }
+        }
+
+        var nextModel = select("model", modelId, model)
+        val nextMode = select("mode", modeId, mode)
+        if (option != null && category != "model" && category != "mode") {
+            val (id, value) = option
+            if (category == "thought_level") {
+                if ((values[id] ?: values["thought_level"]) == value) return this
+                val field = catalogue?.option("model")
+                val selected = nextModel ?: field?.let { values[it.id] } ?: values["model"]
+                val family = selected?.let { catalogue?.variantFamily(it) }
+                if (field != null && family != null) {
+                    nextModel = null
+                    values.remove("model")
+                    values[field.id] = family
+                }
+                values.remove("thought_level")
+                thought?.let { values.remove(it.id) }
+                inherited = false
+            }
+            values[id] = value
+        }
+        return copy(modelId = nextModel, modeId = nextMode, configValues = values, inheritedThoughtLevel = inherited)
+    }
 
     internal fun withConfirmedThoughtLevel(runtime: AcpRuntimeInfo): ConversationCliSession {
         if (agentId != CliAgent.AGY || !inheritedThoughtLevel) return this
-        val level = runtime.configOptions.firstOrNull { it.id == "thought_level" }
-            ?.currentValue?.takeIf { it.isNotBlank() } ?: return this
-        return copy(configValues = configValues + ("thought_level" to level))
+        val (requested, replacement) = runtime.adjustedThoughtLevel ?: return this
+        val option = runtime.option("thought_level") ?: return this
+        val model = modelId ?: runtime.option("model")?.let { configValues[it.id] } ?: configValues["model"]
+        if (model != null && !runtime.matchesModel(model)) return this
+        val key = if (option.id in configValues) option.id else "thought_level"
+        if (configValues[key] != requested || option.currentValue != replacement) return this
+        return copy(configValues = configValues + (key to replacement))
     }
 
     /** Forget the agent-side session; the next turn opens a new one seeded with the history. */
@@ -164,6 +304,15 @@ data class ConversationCliSession(
         agyRestoreStamp = null,
         agyUnsettled = emptyList(),
         agyForkFromSid = null,
+        agyBindingId = null,
+        agyLoginSource = null,
+        agySelectionHash = null,
+        agyBindingSource = null,
+        agyBindingStatus = null,
+        agyAppliedProfile = null,
+        agyProfileSource = null,
+        agyProjectionBase = null,
+        agyFragmentCopies = emptyMap(),
         systemPromptHash = null,
         agentProfileHash = null,
         hostKey = null,
@@ -184,6 +333,7 @@ internal const val FREEHAND_AGY_UNAVAILABLE = "当前工作区不能继续使用
 internal sealed interface AgyReuseAction {
     data object ReuseLiveChannel : AgyReuseAction
     data class ReconnectSameSession(val restartProcess: Boolean) : AgyReuseAction
+    data object PrepareChangedProfile : AgyReuseAction
     data class RebuildNewSession(val reasons: List<String>) : AgyReuseAction
 }
 
@@ -204,6 +354,8 @@ internal data class AgySessionReuseInput(
     val liveChannelSystemAppend: String? = null,
     val desiredSystemAppend: String? = null,
     val legacyProfileHashes: Set<String> = emptySet(),
+    val appliedTarget: ConversationCliSession.AppliedProfile? = null,
+    val previousProfileChanged: Boolean = false,
 )
 
 internal data class AgySessionReuseDecision(
@@ -223,20 +375,24 @@ internal fun resolveAgySessionReuse(input: AgySessionReuseInput): AgySessionReus
     val generationDiverged = cli.runtimeGeneration != null &&
         input.effectiveRuntimeGeneration != null &&
         cli.runtimeGeneration != input.effectiveRuntimeGeneration
-    val profileIdentityDiverged = when {
-        cli.acpSessionId == null -> false
+    val domainChanged = cli.usesSharedWorkspace != input.usesSharedWorkspace ||
+        cli.isFreehandAgy != (input.effectiveMode == AgyProfileMode.FREEHAND) ||
+        cli.agyAppliedProfile != null && !input.isManagedAgy ||
+        cli.profileMode != null && (cli.profileMode == AgyProfileMode.RAW_AGY) != (input.effectiveMode == AgyProfileMode.RAW_AGY)
+    // The first pass has no target yet. It only decides whether to defer the history tool.
+    val profileChanged = input.isManagedAgy && input.processLaunchHash.isNotEmpty() && when {
+        input.appliedTarget != null && cli.agyAppliedProfile != null -> cli.agyAppliedProfile != input.appliedTarget
+        input.previousProfileChanged -> true
+        cli.agentProfileHash == input.processLaunchHash ||
+            cli.agentProfileHash != null && cli.agentProfileHash in input.legacyProfileHashes -> false
+        cli.isFreehandAgy -> cli.agentProfileHash != null
         cli.profileMode != null && cli.profileMode != input.effectiveMode -> true
-        cli.usesSharedWorkspace != input.usesSharedWorkspace -> true
-        cli.isFreehandAgy != (input.effectiveMode == AgyProfileMode.FREEHAND) -> true
-        cli.isFreehandAgy && input.processLaunchHash.isNotEmpty() &&
-            cli.agentProfileHash != null &&
-            cli.agentProfileHash != input.processLaunchHash &&
-            cli.agentProfileHash !in input.legacyProfileHashes -> true
-        input.effectiveMode == AgyProfileMode.WORKSPACE_AGENT &&
-            ((cli.workspaceAgentName != null && cli.workspaceAgentName != input.resolvedWorkspaceAgentName) ||
-                cli.replaceWorkspaceAgentBody != input.replaceWorkspaceAgentBody) -> true
+        input.effectiveMode == AgyProfileMode.WORKSPACE_AGENT ->
+            (cli.workspaceAgentName != null && cli.workspaceAgentName != input.resolvedWorkspaceAgentName) ||
+                cli.replaceWorkspaceAgentBody != input.replaceWorkspaceAgentBody
         else -> false
     }
+    val profileIdentityDiverged = domainChanged || profileChanged
     val historyDiverged = cli.acpSessionId != null && cli.historyFingerprint != input.canonicalHistoryFingerprint
 
     if (cli.acpSessionId == null) {
@@ -259,7 +415,9 @@ internal fun resolveAgySessionReuse(input: AgySessionReuseInput): AgySessionReus
     }
     if (reasons.isNotEmpty()) {
         return AgySessionReuseDecision(
-            action = AgyReuseAction.RebuildNewSession(reasons),
+            action = if (profileChanged && !domainChanged && !hostKeyDiverged && !generationDiverged && !cli.needsHistorySeed) {
+                AgyReuseAction.PrepareChangedProfile
+            } else AgyReuseAction.RebuildNewSession(reasons),
             reasons = reasons,
             hostKeyDiverged = hostKeyDiverged,
             generationDiverged = generationDiverged,
@@ -415,6 +573,7 @@ data class CliAgent(
             usesSharedWorkspace: Boolean = false,
             profileMode: AgyProfileMode? = null,
             freehandWorkspaceId: String? = null,
+            currentPermissionExplicit: Boolean = false,
         ): ConversationCliSession {
             val seeded = agentDefaults.firstOrNull { it.id == agentId }
             val resolvedPermission = explicitPermissionMode
@@ -424,6 +583,8 @@ data class CliAgent(
             return ConversationCliSession(
                 agentId = agentId,
                 permissionMode = resolvedPermission,
+                permissionModeExplicit = explicitPermissionMode != null ||
+                    currentPermissionMode != null && currentPermissionExplicit,
                 modelId = seeded?.modelId?.takeIf { it.isNotBlank() },
                 modeId = seeded?.modeId?.takeIf { it.isNotBlank() },
                 configValues = seeded?.configValues.orEmpty(),

@@ -120,12 +120,12 @@ private const val MAX_INLINE_PREVIEW_CHARS = 12_000
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AgyGuardSheet(
+internal fun AgyGuardSheet(
     conversationId: Uuid,
     workspaceId: String,
     workspace: WorkspaceEntity?,
     assistant: Assistant,
-    curlAvailable: Boolean?,
+    hooks: WorkspaceRepository.AgyHookCapabilities?,
     onDismiss: () -> Unit,
     onOpenTerminal: (command: String?) -> Unit,
     onBuildPreview: suspend () -> Pair<AgyContextPreview, AgyTranscriptTrace>?,
@@ -338,7 +338,7 @@ fun AgyGuardSheet(
                                 config = config,
                                 workspace = workspace,
                                 usesSharedWorkspace = usesSharedWorkspace,
-                                curlAvailable = curlAvailable,
+                                hooks = hooks,
                                 syncedTools = syncedTools,
                                 allowedSubagents = previewData?.first?.allowedSubagents?.toSet()
                                     ?: (config.allowedWorkspaceSubagents + config.customAllowedSubagents).toSet(),
@@ -404,13 +404,16 @@ private fun GuardAndToolsTab(
     config: AgyGuardConfig,
     workspace: WorkspaceEntity?,
     usesSharedWorkspace: Boolean,
-    curlAvailable: Boolean?,
+    hooks: WorkspaceRepository.AgyHookCapabilities?,
     syncedTools: List<String>,
     allowedSubagents: Set<String>,
     onUpdateConfig: (AgyGuardConfig) -> Unit,
     onOpenTerminal: (command: String?) -> Unit,
 ) {
-    if (curlAvailable == false) {
+    if (config.enabled && hooks?.bash == false) {
+        Text(stringResource(R.string.cli_guard_no_bash), style = MaterialTheme.typography.bodySmall)
+    }
+    if (config.enabled && hooks?.fileOnly == true && !hooks.files) {
         Surface(
             color = MaterialTheme.colorScheme.errorContainer,
             shape = MaterialTheme.shapes.medium,
@@ -421,7 +424,7 @@ private fun GuardAndToolsTab(
                 verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
             ) {
                 Text(
-                    text = stringResource(R.string.cli_agy_curl_banner_missing),
+                    text = stringResource(R.string.cli_guard_no_callback),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                 )

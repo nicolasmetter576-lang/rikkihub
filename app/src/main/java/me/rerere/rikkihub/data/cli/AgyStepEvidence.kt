@@ -95,7 +95,7 @@ Start with the compact transcript; if a step has `truncated_fields`, read only t
             logged.utf8Size(0, end) in 49149L..49152L && full.utf8Size(end) == marker.groupValues[1].toLongOrNull()
     }
 
-    private fun checkpoint(step: JsonObject, checkpoint: AgyProto, model: String): JsonObject? {
+    internal fun checkpoint(step: JsonObject, checkpoint: AgyProto, model: String?): JsonObject? {
         val text = step.str("content") ?: return null
         val summary = checkpoint.text(5) ?: return null
         val requests = checkpoint.messages(30)
@@ -105,11 +105,19 @@ Start with the compact transcript; if a step has `truncated_fields`, read only t
         val start = "The following were user requests from the truncated conversation in chronological order:\n"
         val header = text.substringBefore(start, "")
         if (!header.startsWith("# Resuming from a compaction\n") || !header.endsWith("\n# User Requests\n")) return null
-        val long = usesLongBudget(model)
-        val list = renderList(lines, if (long) LONG_BUDGET else SHORT_BUDGET)
-        val full = "$header$start$list\n\n$summary\n\n$LOGS"
-        if (full != text && !matchesClipped(text, full)) return null
-        val other = renderList(lines, if (long) SHORT_BUDGET else LONG_BUDGET)
+        val long = model != null && usesLongBudget(model)
+        val primary = renderList(lines, if (long) LONG_BUDGET else SHORT_BUDGET)
+        val alternate = renderList(lines, if (long) SHORT_BUDGET else LONG_BUDGET)
+        fun matches(list: String): Boolean {
+            val full = "$header$start$list\n\n$summary\n\n$LOGS"
+            return full == text || matchesClipped(text, full)
+        }
+        val list = when {
+            matches(primary) -> primary
+            model == null && matches(alternate) -> alternate
+            else -> return null
+        }
+        val other = if (list == primary) alternate else primary
         fun render(requestsText: String) = """<CONTEXT_SUMMARY>
 The following is a summary of the conversation history that has been truncated to fit within the context window:
 

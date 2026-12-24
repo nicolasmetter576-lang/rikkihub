@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
 import java.nio.file.AtomicMoveNotSupportedException
@@ -25,6 +26,7 @@ data class CliAgentCatalog(
     val modes: List<AcpChoice> = emptyList(),
     val defaultModeId: String? = null,
     val updatedAtMillis: Long = 0L,
+    internal val sourceHash: String? = null,
 ) {
     val hasChoices: Boolean
         get() = configOptions.isNotEmpty() || models.isNotEmpty() || modes.isNotEmpty()
@@ -32,11 +34,17 @@ data class CliAgentCatalog(
     internal fun contentEqualsIgnoringTimestamp(other: CliAgentCatalog): Boolean =
         agentId == other.agentId &&
             hostKey == other.hostKey &&
+            sourceHash == other.sourceHash &&
             configOptions == other.configOptions &&
             models == other.models &&
             defaultModelId == other.defaultModelId &&
             modes == other.modes &&
             defaultModeId == other.defaultModeId
+}
+
+private fun catalogSource(agentId: String, generation: String?, loginSource: String?): String? {
+    if (agentId != CliAgent.AGY || generation == null && loginSource == null) return null
+    return CliPrompts.hash(Json.encodeToString(listOf(generation, loginSource)))
 }
 
 @Serializable
@@ -46,9 +54,19 @@ data class CliCatalogSnapshot(
     /** Exact `(agentId, hostKey)` match first; falls back to the most recent observation for [agentId]. */
     fun resolve(agentId: String, hostKey: String? = null): CliAgentCatalog? {
         if (!hostKey.isNullOrBlank()) {
-            entries.firstOrNull { it.agentId == agentId && it.hostKey == hostKey }?.let { return it }
+            entries.filter { it.agentId == agentId && it.hostKey == hostKey }
+                .maxByOrNull { it.updatedAtMillis }?.let { return it }
         }
         return entries.filter { it.agentId == agentId }.maxByOrNull { it.updatedAtMillis }
+    }
+
+    /** A discovery fallback from another host or login is never this conversation's option list. */
+    fun resolveForSession(cli: ConversationCliSession, hostKey: String? = cli.hostKey): CliAgentCatalog? {
+        if (cli.agentId != CliAgent.AGY) return resolve(cli.agentId, hostKey)
+        val host = hostKey ?: cli.hostKey ?: return null
+        if (cli.hostKey != null && cli.hostKey != host) return null
+        val source = catalogSource(cli.agentId, cli.runtimeGeneration, cli.agyLoginSource)
+        return entries.firstOrNull { it.agentId == cli.agentId && it.hostKey == host && it.sourceHash == source }
     }
 
     /**
@@ -62,7 +80,7 @@ data class CliCatalogSnapshot(
         hostKey: String? = null,
     ): String? {
         runtime?.currentModelName?.takeIf { it.isNotBlank() }?.let { return it }
-        val catalog = resolve(cli.agentId, hostKey)
+        val catalog = resolveForSession(cli, hostKey)
         if (catalog != null && catalog.configOptions.isNotEmpty()) {
             val modelOpt = catalog.configOptions.firstOrNull { it.category == "model" }
             if (modelOpt != null) {
@@ -101,7 +119,7 @@ data class CliCatalogSnapshot(
         runtime?.currentModeName?.takeIf { it.isNotBlank() }?.let { return it }
         if (cli != null) {
             resolveModelLabel(cli, runtime = null, hostKey = hostKey)?.let { return it }
-            val catalog = resolve(cli.agentId, hostKey)
+            val catalog = resolveForSession(cli, hostKey)
             val explicitModeId = cli.modeId?.takeIf { it.isNotBlank() }
             if (explicitModeId != null) {
                 return catalog?.modes?.firstOrNull { it.id == explicitModeId }?.name?.ifBlank { explicitModeId }
@@ -133,9 +151,19 @@ class CliCatalogStore(
     fun resolve(agentId: String, hostKey: String? = null): CliAgentCatalog? =
         _catalogs.value.resolve(agentId, hostKey)
 
-    suspend fun record(agentId: String, hostKey: String, runtime: AcpRuntimeInfo): CliAgentCatalog? {
+    fun resolveForSession(cli: ConversationCliSession, hostKey: String? = cli.hostKey): CliAgentCatalog? =
+        _catalogs.value.resolveForSession(cli, hostKey)
+
+    suspend fun record(
+        agentId: String,
+        hostKey: String,
+        runtime: AcpRuntimeInfo,
+        runtimeGeneration: String? = null,
+        loginSource: String? = null,
+    ): CliAgentCatalog? {
         if (!runtime.hasCatalogChoices) return null
         val normalizedHost = hostKey.trim()
+        val source = catalogSource(agentId, runtimeGeneration, loginSource)
         val incoming = CliAgentCatalog(
             agentId = agentId,
             hostKey = normalizedHost,
@@ -145,15 +173,18 @@ class CliCatalogStore(
             modes = runtime.modes,
             defaultModeId = runtime.currentModeId,
             updatedAtMillis = nowMillis(),
+            sourceHash = source,
         )
         return mutex.withLock {
             val current = loadLocked()
-            val existing = current.entries.firstOrNull { it.agentId == agentId && it.hostKey == normalizedHost }
+            // Independent probes have no session owner. Keep their discovery slot separate.
+            fun sameSlot(entry: CliAgentCatalog) = entry.agentId == agentId && entry.hostKey == normalizedHost &&
+                (entry.sourceHash == null) == (source == null)
+            val existing = current.entries.firstOrNull(::sameSlot)
             if (existing != null && existing.contentEqualsIgnoringTimestamp(incoming)) {
                 return@withLock existing
             }
-            val nextEntries = current.entries
-                .filterNot { it.agentId == agentId && it.hostKey == normalizedHost } + incoming
+            val nextEntries = current.entries.filterNot(::sameSlot) + incoming
             val next = CliCatalogSnapshot(entries = nextEntries)
             val persisted = withContext(Dispatchers.IO) { writeSnapshotAtomic(next) }
             if (persisted) {

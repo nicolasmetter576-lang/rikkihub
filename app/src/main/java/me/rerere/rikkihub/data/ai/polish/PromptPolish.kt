@@ -21,12 +21,14 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkihub.data.cli.AgyDraftSlice
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.service.backgroundTextGenerationParams
 import kotlin.uuid.Uuid
+import me.rerere.rikkihub.service.isCancelledUnsent
 
 /**
  * 润色设置（`Settings.promptPolish`，存一个 JSON 偏好键）。[modelId] 为 null = 当前助手的对话模型；
@@ -88,7 +90,7 @@ object PromptPolish {
     fun contextBlock(config: PromptPolishConfig, messages: List<UIMessage>): String {
         if (!config.includeContext) return ""
         val lines = messages
-            .filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+            .filter { (it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT) && !it.isCancelledUnsent }
             .map { it.summaryAsText(maxLength = MAX_CONTEXT_MESSAGE_CHARS) }
             .filter { it.substringAfter(": ").isNotBlank() }
             .takeLast(config.effectiveContextMessages)
@@ -103,13 +105,37 @@ object PromptPolish {
     fun buildPrompt(config: PromptPolishConfig, input: String, context: List<UIMessage>): String =
         buildPrompt(config, input, contextBlock(config, context))
 
-    internal fun buildPrompt(config: PromptPolishConfig, input: String, block: String): String {
+    internal fun buildPrompt(config: PromptPolishConfig, input: String, block: String): String =
+        buildPromptWithInputOffset(config, input, block).first
+
+    internal fun buildPromptWithInputOffset(config: PromptPolishConfig, input: String, block: String): Pair<String, Int> {
         val template = config.effectivePrompt
-        val body = PLACEHOLDER.replace(template) { match ->
-            if (match.groupValues[1] == "input") input else block
+        var firstInputOffset = -1
+        val sb = StringBuilder(template.length + input.length + block.length)
+        var cursor = 0
+        for (match in PLACEHOLDER.findAll(template)) {
+            sb.append(template, cursor, match.range.first)
+            if (match.groupValues[1] == "input") {
+                if (firstInputOffset < 0) firstInputOffset = sb.length
+                sb.append(input)
+            } else {
+                sb.append(block)
+            }
+            cursor = match.range.last + 1
         }
-        val withInput = if ("{input}" in template) body else "$body\n\n$input"
-        return if (block.isNotEmpty() && "{context}" !in template) "${block.trim()}\n\n$withInput" else withInput
+        sb.append(template, cursor, template.length)
+        val withInput = if ("{input}" in template) {
+            sb.toString()
+        } else {
+            firstInputOffset = sb.length + 2
+            sb.append("\n\n").append(input).toString()
+        }
+        return if (block.isNotEmpty() && "{context}" !in template) {
+            val prefix = "${block.trim()}\n\n"
+            (prefix + withInput) to (prefix.length + firstInputOffset)
+        } else {
+            withInput to firstInputOffset
+        }
     }
 
     /** 去首尾空白；整段被一对代码围栏包住时剥掉围栏。 */
@@ -151,25 +177,24 @@ class PromptPolishHandler(
             val params = backgroundTextGenerationParams(model, conversationId, ReasoningLevel.OFF).copy(
                 cliEffort = if (settings.promptPolish.modelId == model.id) settings.promptPolish.cliEffort else settings.chatEffort())
             val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.POLISH, conversationId = conversationId),
-                provider, params, task, 180_000)
+                provider, params, task, 180_000, conversationId = conversationId, allowGlobalArchive = false)
             val recent = PromptPolish.contextBlock(settings.promptPolish, context)
             val fixed = PromptPolish.buildPrompt(settings.promptPolish, "", recent)
             val background = if (recent.isEmpty() || CliLongText.fits(listOf(UIMessage.user(fixed)), "")) recent
                 else cli.background(recent, input, "", false).first
-            val literals = Regex("""(?ms)^[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n.*?^[ \t]*\1[ \t]*$|`[^`\r\n]+`|“[^”\r\n]+”|(?:[A-Za-z]:)?[/\\][^\s，。]+|\d+(?:\.\d+)?|(?m)^\s*[$>]\s+[^\r\n]+""")
             val result = cli.run(input, longTextKey(conversationId, fixed), "改写",
                 prompt = { part, done ->
                     val prompt = PromptPolish.buildPrompt(settings.promptPolish, part.input, background)
                     listOf(UIMessage.system("仅润色当前段。逐字保留命令、代码、路径、数字、引文和换行。仅供衔接的已改末尾：${done.takeLast(400)}"),
                         UIMessage.user(prompt))
                 }, decode = { part, output ->
-                    val body = if (CliSegment.fenceLines.containsMatchIn(part.input)) output else PromptPolish.clean(output)
-                    check(literals.findAll(part.input.replace("\r\n", "\n")).map { it.value }.toList() ==
-                        literals.findAll(body.replace("\r\n", "\n")).map { it.value }.toList()) {
-                        "润色改变了受保护的内容，已保留原文"
-                    }
-                    body
-                }, preview = { emit(it) })
+                    if (CliSegment.fenceLines.containsMatchIn(part.input)) output else PromptPolish.clean(output)
+                }, preview = { emit(it) }, originalSlice = { part, messages ->
+                    val (_, inputOffset) = PromptPolish.buildPromptWithInputOffset(settings.promptPolish, part.input, background)
+                    if (inputOffset >= 0 && part.original.isNotEmpty()) {
+                        AgyDraftSlice(messages.last().id, inputOffset + part.prefix.length, part.original)
+                    } else null
+                })
             emit(result)
             return@flow
         }

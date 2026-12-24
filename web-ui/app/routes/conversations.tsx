@@ -27,6 +27,7 @@ import {
 } from "~/components/board/board-pane";
 import { useBoard } from "~/hooks/use-board";
 import { copyTextToClipboard } from "~/lib/clipboard";
+import type { InsertDraft } from "~/lib/draft-insertion";
 
 import {
   ConversationQuickJump,
@@ -34,14 +35,15 @@ import {
   scrollToConversationMessage,
   scrollToMatch,
 } from "~/components/conversation-quick-jump";
-import { ConversationQueuePanel } from "~/components/conversation-queue-panel";
+import { ConversationQueuePanel, SendWait, useQueueWithdrawal } from "~/components/conversation-queue-panel";
+import { continueWorkspaceKey, WorkspaceDestination, WorkspaceSends } from "~/components/workspace-send";
 import {
   AgySpecialistPreview, CompanionDraftProvider, CompanionFrame, CompanionReports, CompanionRevisionLabel, CompanionToggle,
 } from "~/components/companion-panel";
 import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
 import { useCompanion } from "~/hooks/use-companion";
 import { WorkPanel, WorkProgress, WorkToggle } from "~/components/work-panel";
-import { useWork, WorkContactContext, type WorkVersion } from "~/hooks/use-work";
+import { useWork, WorkContactContext, type WorkDetail, type WorkVersion } from "~/hooks/use-work";
 import { ReadingSurface } from "~/components/reading-surface";
 import { ConversationSettingsMenu } from "~/components/conversation-settings-menu";
 import { NewConversationDelegation } from "~/components/collaboration-settings";
@@ -53,6 +55,7 @@ import {
   ConversationScrollButton,
 } from "~/components/extended/conversation";
 import { ChatInput } from "~/components/input/chat-input";
+import { EditRecovery, rawMessageText } from "~/components/edit-recovery";
 import { CliPicker } from "~/components/cli-picker";
 import { CompressDialog, CompressReviewDialog, compressErrorKey, compressionRunKey, formatCompressResultMeta } from "~/components/compress-dialog";
 import { ContextRecordsDialog } from "~/components/context-records-dialog";
@@ -76,6 +79,7 @@ import { ConversationNotices } from "~/components/conversation-notices";
 import { conversationSizeInfo, lastContextTokens } from "~/lib/conversation-size";
 import { MessageParts } from "~/components/message/message-part";
 import { ChatMessage } from "~/components/message/chat-message";
+import type { ToolApprovalHandler, ToolApprovalTargetOptions } from "~/components/message/parts/codemode-tool-part";
 import { useConfigurationResults } from "~/components/message/configuration-result";
 import { WorkspaceImageProvider } from "~/components/markdown/workspace-image-context";
 import { workspaceImageContext } from "~/lib/workspace-image";
@@ -89,6 +93,8 @@ import { TypingIndicator } from "~/components/ui/typing-indicator";
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "~/components/ui/sidebar";
 import { useIsMobile } from "~/hooks/use-mobile";
 import { toConversationSummaryUpdate, useConversationList } from "~/hooks/use-conversation-list";
+import { useConversationFork } from "~/hooks/use-conversation-fork";
+import { getPanelDraft, panelSession, setPanelDraft, usePanelDraft } from "~/hooks/use-panel-draft";
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { useFolders } from "~/hooks/use-folders";
 import { useCurrentModel } from "~/hooks/use-current-model";
@@ -106,6 +112,7 @@ import {
   fetchCliChoices,
   fetchCliRuntime,
   requestCliCompact,
+  type CliOptionGroup,
   type CliPanelSection,
   type CliRuntimeSnapshot,
   type ConversationCliPreviewResponse,
@@ -121,10 +128,12 @@ import { convertConversationToMarkdown, downloadMarkdown } from "~/lib/export-ma
 import { readSidebarOpen, writeSidebarOpen } from "~/lib/sidebar-state";
 import { fitPanelLayout, widenPanelLayout } from "~/lib/panel-layout";
 import { cn } from "~/lib/utils";
-import { extractErrorMessage } from "~/lib/error";
+import { extractErrorMessage, workspaceErrorText } from "~/lib/error";
 import api, { ApiError, sse } from "~/services/api";
 import { subscribeToEvent } from "~/services/events";
 import { createConversationStream } from "~/lib/conversation-stream";
+import { sameTarget, useWorkspaceBinding, workspaceTarget } from "~/lib/workspace-binding";
+import { recoverPendingSends, submitWorkspaceSend } from "~/lib/workspace-send";
 import { type Draft, useChatInputStore, useAppStore, useSettingsStore } from "~/stores";
 import type { EditingSession } from "~/stores/slices/types";
 import { conversationDraftKey, selectedBranch } from "~/stores/slices/chat-input-slice";
@@ -138,17 +147,25 @@ import {
 } from "~/components/workbench/workbench-context";
 import {
   type AgyProfileMode,
+  type AttachedSendDto,
   type CliRuntimeEvent,
   type CompressStateDto,
   type ConversationCliSession,
+  type ConversationDto,
   type CustomCliAgentConfig,
+  type HistoryChoice,
+  type HistoryRef,
   type MessageNodeDto,
+  type MessageQueueDto,
   type UploadFilesResponseDto,
+  type MessageDeletionImpact,
   type MessageDto,
   type ProviderModel,
+  type QueuedMessageDto,
   type SendMessageRequest,
   type Settings,
   type UIMessagePart,
+  type WorkspaceTarget,
 } from "~/types";
 import { Check, Folder, Loader2, LogOut, MessageSquare, RotateCw, Terminal, UsersRound, X } from "lucide-react";
 import Logo from "~/components/logo";
@@ -181,6 +198,32 @@ const WorkbenchHost = React.lazy(() =>
 interface SelectedNodeMessage {
   node: MessageNodeDto;
   message: MessageNodeDto["messages"][number];
+}
+
+interface MessageLocation {
+  visible: boolean;
+  node: MessageNodeDto;
+  path: HistoryRef[];
+  replyEpoch: number;
+  pathStamp: string;
+}
+
+interface MessageUndo {
+  token: string;
+  edited: boolean;
+  expires: number;
+}
+
+function replyExpectations({ replyEpoch, pathStamp }: ConversationDto | MessageLocation) {
+  return { expectedReplyEpoch: replyEpoch, expectedPathStamp: pathStamp };
+}
+
+function followingReply(detail: ConversationDto, messageId: string) {
+  const messages = detail.messages.map(node => node.messages[node.selectIndex]);
+  const index = messages.findIndex(item => item.id === messageId);
+  const reply = messages[index]?.role === "USER" && messages[index + 1]?.role === "ASSISTANT" &&
+    !messages[index + 1].isContextCheckpoint ? index + 1 : index;
+  return messages.slice(reply + 1).map(item => item.id);
 }
 type ConversationSummaryUpdater = (update: ReturnType<typeof toConversationSummaryUpdate>) => void;
 
@@ -471,6 +514,9 @@ function buildHistoryEditedParts(
   if (session.history?.originalSummary !== undefined) {
     return [{ type: "text", text: fragmentTexts[0] ?? "" }];
   }
+  if (session.history?.textSlots) {
+    return fragmentTexts.map(text => ({ type: "text", text }));
+  }
 
   const boundary = editableBoundary(session.sourceParts);
   const retainedAttachmentIndexes = new Set<number>();
@@ -587,6 +633,8 @@ function useConversationDetail(
     detailError: !detail && syncing && state.status !== "connecting" ? syncError : null,
     selectedNodeMessages,
     queue: state.queue,
+    scopedRuntime: state.cliRuntime,
+    attachedSend: state.attachedSend,
     cacheWarm: state.cacheWarm,
     compressState: state.compressState,
     compressSuggestion: state.compressSuggestion,
@@ -604,14 +652,67 @@ function useConversationDetail(
   };
 }
 
+interface BlockedSend {
+  attached: AttachedSendDto | null;
+  owner: string;
+  draft: Draft;
+  answer: boolean;
+  previewToken?: string;
+  target?: WorkspaceTarget;
+  binding?: ReturnType<typeof useWorkspaceBinding>;
+  operation?: string;
+}
+
+function releaseCancelledAttempt(owner: string, operation: string) {
+  const state = useChatInputStore.getState();
+  const attempt = state.drafts[owner]?.webAttempt;
+  if (attempt?.operation !== operation) return;
+  if (attempt.replaced) {
+    state.keepPrevious(owner, operation, { text: attempt.text, parts: attempt.parts, webAttempt: attempt }, "withdrawn");
+  } else state.clearDraft("previous:" + operation);
+  useChatInputStore.setState(({ drafts }) => ({
+    drafts: { ...drafts, [owner]: { ...drafts[owner], webAttempt: undefined } },
+  }));
+}
+
+function blockedSendChanged(
+  original: BlockedSend,
+  owner: string | null,
+  draft: Draft | undefined,
+  attached: AttachedSendDto | null | undefined,
+  target: WorkspaceTarget | undefined,
+  binding: ReturnType<typeof useWorkspaceBinding>,
+) {
+  if (original.owner !== owner || original.draft !== draft || !original.attached) return true;
+  if (original.attached.runId || attached) {
+    if (original.attached.messageId !== attached?.messageId || original.attached.runId !== attached.runId) return true;
+  }
+  if (!original.target) return !!target || !!binding;
+  if (!target || !original.attached.runId || (binding && binding !== original.binding)) return true;
+  if (original.binding && !binding) {
+    const saved = useSettingsStore.getState().settings?.assistants.find(item => item.id === target.assistantId);
+    return saved?.workspaceBindingOperation !== original.binding.operation || !sameTarget(target, {
+      ...original.target, bindingId: saved.workspaceBindingId!, workspaceId: original.binding.workspaceId,
+      workspaceCwd: null, workspaceCwdScoped: true,
+    });
+  }
+  return !sameTarget(target, original.target);
+}
+
 function useDraftInputController({
   activeId,
   routeId,
   currentAssistantId,
   expectedCliAgentId,
   expectedFreehand,
+  expectedWorkspace,
+  binding,
+  agy,
+  onHistoryReview,
   pureText,
   onCliConflict,
+  attachedSend,
+  onAttachedSendBlocked,
   homeDraftId,
   mainKey,
   branch,
@@ -628,8 +729,14 @@ function useDraftInputController({
   currentAssistantId: string | null;
   expectedCliAgentId: string;
   expectedFreehand: boolean;
+  expectedWorkspace?: WorkspaceTarget;
+  binding: ReturnType<typeof useWorkspaceBinding>;
+  agy: boolean;
+  onHistoryReview: () => void;
   pureText: boolean;
   onCliConflict: () => void;
+  attachedSend?: AttachedSendDto | null;
+  onAttachedSendBlocked?: (blocked: BlockedSend) => void;
   homeDraftId: string;
   mainKey?: string;
   branch?: string;
@@ -643,6 +750,12 @@ function useDraftInputController({
   refreshList: () => void;
 }) {
   const ready = useChatInputStore(state => state.draftsReady);
+  React.useEffect(() => {
+    if (!ready) return;
+    recoverPendingSends();
+    window.addEventListener("online", recoverPendingSends);
+    return () => window.removeEventListener("online", recoverPendingSends);
+  }, [ready]);
   const draftKey = ready ? editKey ?? mainKey ?? (!routeId && currentAssistantId ? homeDraftId : null) : null;
   const attachmentDraftKey = ready ? attachmentKey ?? draftKey : null;
   const draft = useChatInputStore(
@@ -662,13 +775,17 @@ function useDraftInputController({
     if (!old) return;
     const controller = new AbortController();
     const check = async () => {
-      const status = await api.get<{ accepted: boolean }>(
+      const status = await api.get<{ accepted: boolean; phase?: string }>(
         `conversations/${old.conversation}/send-receipt/${old.operation}`,
         { signal: controller.signal, retry: 0 },
       ).catch(() => undefined);
       if (controller.signal.aborted) return;
       const state = useChatInputStore.getState();
       const current = state.drafts[draftKey];
+      if (status?.phase === "CANCELLED") {
+        releaseCancelledAttempt(draftKey, old.operation);
+        return;
+      }
       if (!status?.accepted) {
         if (current?.webAttempt?.operation === old.operation && !current.webAttempt.handled && !state.drafts["previous:" + old.operation]) {
           state.keepPrevious(draftKey, old.operation, { text: old.text, parts: old.parts, webAttempt: old }, status ? "missing" : "unknown");
@@ -743,24 +860,47 @@ function useDraftInputController({
     [attachmentDraftKey, removeDraftPart],
   );
 
+  const latestAttached = React.useRef(attachedSend);
+  latestAttached.current = attachedSend;
   const handleSubmit = React.useCallback(
-    async (answer = true, previewToken?: string) => {
+    async (answer = true, previewToken?: string, skip?: BlockedSend) => {
       if (!draftKey || editKey || (!activeId && !currentAssistantId)) return;
       const source = visit.current;
       if (!source || source.changing) throw new Error(i18n.t("page:conversations.cli.picker_changed"));
 
       const store = useChatInputStore.getState();
+      if (skip && blockedSendChanged(skip, draftKey, store.drafts[draftKey], latestAttached.current, expectedWorkspace, binding)) {
+        throw new Error(i18n.t("input:workspace.blocked_changed"));
+      }
       const parts = store.getSubmitParts(draftKey);
       if (parts.length === 0) return;
+      if (binding && !expectedWorkspace) throw new Error(i18n.t("input:workspace.wait_preview"));
+
+      if (activeId && !skip && attachedSend && onAttachedSendBlocked) {
+        onAttachedSendBlocked({
+          attached: attachedSend, owner: draftKey, draft: store.drafts[draftKey], answer, previewToken,
+          target: expectedWorkspace, binding,
+        });
+        return;
+      }
 
       let submitted = store.drafts[draftKey];
-      const track = currentAssistantId &&
+      const history = answer ? submitted.history : undefined;
+      if (history && (history.review || binding || !expectedWorkspace || !sameTarget(history.target, expectedWorkspace))) {
+        onHistoryReview();
+        return;
+      }
+      const historyChoice = history?.choice;
+      const staged = !!expectedWorkspace && (agy || !!binding || !!historyChoice);
+      const track = staged || currentAssistantId &&
         useSettingsStore.getState().settings?.assistants.some(item => item.id === currentAssistantId && item.tavernMode);
-      const key = track ? JSON.stringify([currentAssistantId, parts, answer, previewToken, submitted.title,
-        submitted.modeInjectionIds, submitted.lorebookIds, submitted.diceIds]) : "";
+      const key = staged ? JSON.stringify([expectedWorkspace, historyChoice, binding?.operation, answer, previewToken]) :
+        track ? JSON.stringify([currentAssistantId, parts, answer, previewToken, submitted.title,
+          submitted.modeInjectionIds, submitted.lorebookIds, submitted.diceIds, ...(expectedWorkspace ? [expectedWorkspace] : [])]) : "";
       const retry = key && submitted.webAttempt?.key === key && !submitted.webAttempt.replaced ? submitted.webAttempt : undefined;
       const conversationId = activeId ?? retry?.conversation ?? source.scriptChat ?? uuidv4();
-      const webOperation = track ? retry?.operation ?? uuidv4() : undefined;
+      if (binding && !activeId) source.scriptChat = conversationId;
+      const webOperation = track ? skip?.operation ?? history?.operation ?? retry?.operation ?? uuidv4() : undefined;
       // Track the submitted prefix before the first await. Deleting and then
       // retyping the same characters creates a new draft, even after reload.
       if (webOperation) {
@@ -768,36 +908,93 @@ function useDraftInputController({
           key, operation: webOperation, conversation: conversationId, text: submitted.text, parts: submitted.parts,
           position: store.draftPositions[draftKey],
         } };
-        useChatInputStore.setState(state => ({ drafts: { ...state.drafts, [draftKey]: submitted } }));
+        if (!staged) useChatInputStore.setState(state => ({ drafts: { ...state.drafts, [draftKey]: submitted } }));
       }
       protectSubmittedUploads(parts);
       source.sends++;
       const recovery = sendRecovery(pureText, answer, previewToken, expectedCliAgentId, expectedFreehand);
-      await api.post<{ status: string }>(`conversations/${conversationId}/${recovery ? "cli/" : ""}messages`, {
+      const request = {
         ...recovery,
         parts,
         answer,
+        ...(skip?.attached && { skipAttachedMessageId: skip.attached.messageId }),
+        ...(skip?.attached?.runId && { expectedRunId: skip.attached.runId }),
         ...(answer && !recovery && currentAssistantId && scriptVisitFor(conversationId, currentAssistantId)),
-        ...(webOperation && !recovery && { webOperation }),
+        ...(webOperation && (!recovery || staged) && { webOperation }),
+        expectedWorkspace,
+        historyChoice,
         previewToken,
         expectedCliAgentId,
         expectedFreehand,
-        ...(activeId && !recovery && branch !== undefined && { expectedBranch: branch }),
+        ...(activeId && (!recovery || staged) && branch !== undefined && { expectedBranch: branch }),
         ...(!activeId && currentAssistantId ? { expectedAssistantId: currentAssistantId } : {}),
         ...(!activeId && submitted.title ? { initialTitle: submitted.title } : {}),
         ...(!activeId && folderId ? { folderId } : {}),
         ...(!activeId && useConversationPromptInjection
           ? store.getPromptInjectionIds(draftKey)
           : {}),
-      } satisfies SendMessageRequest & { expectedFreehand: boolean }).catch(async error => {
-        if (webOperation && !recovery && (!(error instanceof ApiError) || error.code >= 500)) {
-          const checkDelivery = () => api.get<{ accepted: boolean }>(
+      } satisfies SendMessageRequest & { expectedFreehand: boolean };
+      const path = `conversations/${conversationId}/${recovery ? "cli/" : ""}messages`;
+      if (staged) captureReadingPosition.get(draftKey)?.();
+      let submittedTarget = expectedWorkspace;
+      const send = staged && expectedWorkspace
+        ? submitWorkspaceSend(draftKey, submitted, expectedWorkspace, binding, answer,
+            destination => {
+              submittedTarget = destination;
+              return api.post(path, { ...request, expectedWorkspace: destination }, { retry: 0 });
+            })
+        : api.post<{ status: string }>(path, request, { retry: 0 }).then(receipt => {
+            if (receipt.status !== "cancelled") return true;
+            if (webOperation) releaseCancelledAttempt(draftKey, webOperation);
+            return false;
+          });
+      const complete = send.catch(async error => {
+        if (error instanceof ApiError && (error.errorCode === "HISTORY_CHOICE" ||
+            (historyChoice && error.errorCode === "CONTEXT_CHANGED"))) {
+          if (source === visit.current && useChatInputStore.getState().drafts[draftKey]?.history?.review) onHistoryReview();
+          else toast.info(i18n.t("input:workspace.review"));
+          return false;
+        }
+        if (error instanceof ApiError && (error.errorCode === "WORKSPACE_CHANGED" || error.errorCode === "WORKSPACE_CWD_CHANGED")) {
+          if (source === visit.current) onCliConflict();
+          throw new Error(i18n.t(error.errorCode === "WORKSPACE_CHANGED" ? "input:workspace.changed" : "input:workspace.cwd_changed"));
+        }
+        if (error instanceof ApiError && error.errorCode === "ATTACHED_SEND_PENDING") {
+          if (source !== visit.current || (staged && useChatInputStore.getState().drafts[draftKey]?.parts !== submitted.parts)) {
+            toast.info(i18n.t("page:conversations.cli.attached_send_blocking_title"));
+            return false;
+          }
+          const messageId = error.details?.messageId;
+          onAttachedSendBlocked?.({
+            // The page may not know the blocking question yet; the server names it.
+            attached: latestAttached.current?.messageId === messageId ? latestAttached.current ?? null : (typeof messageId === "string"
+              ? { messageId, operationId: messageId, canContinueDirectly: false, canContinueWithConfirm: true }
+              : null),
+            owner: draftKey,
+            draft: useChatInputStore.getState().drafts[draftKey],
+            target: submittedTarget,
+            operation: webOperation,
+            answer,
+            previewToken,
+          });
+          return false;
+        }
+        if (error instanceof ApiError && error.errorCode === "ATTACHED_SEND_EXCLUDE_FAILED") {
+          throw new Error(i18n.t("page:conversations.cli.attached_send_cannot_exclude"));
+        }
+        if (!staged && webOperation && !recovery && (!(error instanceof ApiError) || error.code >= 500)) {
+          const checkDelivery = () => api.get<{ accepted: boolean; phase?: string }>(
             `conversations/${conversationId}/send-receipt/${webOperation}`, { retry: 0 },
-          ).then(result => result.accepted).catch(() => undefined);
+          ).then(result => {
+            if (result.phase !== "CANCELLED") return result.accepted;
+            releaseCancelledAttempt(draftKey, webOperation);
+            return null;
+          }).catch(() => undefined);
           const received = await checkDelivery();
+          if (received === null) return false;
           if (received) {
             toast.info(i18n.t("tavern:scripts.alreadyReceived"));
-            return;
+            return true;
           }
           store.keepPrevious(draftKey, webOperation, submitted, received === undefined ? "unknown" : "missing");
           if (received === undefined) {
@@ -814,7 +1011,7 @@ function useDraftInputController({
           }
           throw new Error(i18n.t("tavern:scripts.checkDelivery"));
         }
-        if (webOperation && !recovery) store.keepPrevious(draftKey, webOperation, submitted, "missing");
+        if (!staged && webOperation && !recovery) store.keepPrevious(draftKey, webOperation, submitted, "missing");
         if (error instanceof ApiError && error.errorCode === "BRANCH_CHANGED") {
           throw new Error(i18n.t("page:conversations.cli.picker_changed"));
         }
@@ -825,38 +1022,50 @@ function useDraftInputController({
           if (source === visit.current) onCliConflict();
           throw new Error(i18n.t("input:chat.cli_send_changed"));
         }
+        if (error instanceof ApiError) {
+          const message = workspaceErrorText(error.message, error.errorCode);
+          if (message !== error.message) throw new Error(message);
+        }
         throw error;
       }).finally(() => {
         source.sends--;
-      });
+      }).then(accepted => {
+        if (!accepted) return;
 
-      if (activeId) {
-        store.finishDraftSubmission(draftKey, draftKey, submitted);
-        return;
-      }
+        if (activeId) {
+          if (!staged) store.finishDraftSubmission(draftKey, draftKey, submitted);
+          return;
+        }
 
-      if (!currentAssistantId) return;
-      const sameHome = visit.current === source;
-      const { drafts, firstSends } = useChatInputStore.getState();
-      const current = drafts[draftKey];
-      if (!current) return;
-      const targetDraft = drafts[conversationId];
-      // Only plain follow-up typing in the still-visible composer should move to the new chat.
-      const keepHome = current !== submitted && (!sameHome || !!targetDraft || current.title !== submitted.title ||
-        current.modeInjectionIds !== submitted.modeInjectionIds || current.lorebookIds !== submitted.lorebookIds ||
-        current.diceIds !== submitted.diceIds);
-      if (!keepHome) store.finishDraftSubmission(draftKey, conversationId, submitted);
-      useChatInputStore.setState({
-        firstSends: { ...firstSends, [conversationId]: { assistantId: currentAssistantId, draft: submitted } },
+        if (!currentAssistantId) return;
+        const sameHome = visit.current === source;
+        const { drafts, firstSends } = useChatInputStore.getState();
+        const current = drafts[draftKey];
+        if (!staged && !current) return;
+        const targetDraft = drafts[conversationId];
+        // Only plain follow-up typing in the still-visible composer should move to the new chat.
+        const keepHome = current && current !== submitted && (!sameHome || !!targetDraft || current.title !== submitted.title ||
+          current.modeInjectionIds !== submitted.modeInjectionIds || current.lorebookIds !== submitted.lorebookIds ||
+          current.diceIds !== submitted.diceIds);
+        if (!keepHome) {
+          if (staged) store.moveDraft(draftKey, conversationId);
+          else store.finishDraftSubmission(draftKey, conversationId, submitted);
+        }
+        useChatInputStore.setState({
+          firstSends: { ...firstSends, [conversationId]: { assistantId: currentAssistantId, draft: submitted } },
+        });
+        if (!sameHome) return;
+        if (targetDraft) {
+          toast.info(i18n.t("input:chat.draft_conflict"));
+        } else {
+          if (!keepHome) setHomeDraftId(createHomeDraftId());
+          navigate(`/c/${conversationId}`);
+        }
+        refreshList();
       });
-      if (!sameHome) return;
-      if (targetDraft) {
-        toast.info(i18n.t("input:chat.draft_conflict"));
-      } else {
-        if (!keepHome) setHomeDraftId(createHomeDraftId());
-        navigate(`/c/${conversationId}`);
-      }
-      refreshList();
+      if (binding && staged) {
+        void complete.catch(error => toast.error(extractErrorMessage(error, i18n.t("input:chat.send_failed"))));
+      } else await complete;
     },
     [
       activeId,
@@ -866,8 +1075,14 @@ function useDraftInputController({
       editKey,
       expectedCliAgentId,
       expectedFreehand,
+      expectedWorkspace,
+      binding,
+      agy,
+      onHistoryReview,
       pureText,
       onCliConflict,
+      attachedSend,
+      onAttachedSendBlocked,
       folderId,
       navigate,
       refreshList,
@@ -999,8 +1214,11 @@ export function CliSessionBadge({
   const effectiveProfileMode: AgyProfileMode =
     snapshot?.effectiveProfileMode ?? (isFreehandAgy(cliSession) ? "freehand" : cliSession.profileMode) ??
     (!cliSession.usesSharedWorkspace && cliSession.acpSessionId ? "raw_agy" : "native_aligned");
-  const modelId = cliSession.modelId?.trim() || cliSession.configValues?.model?.trim() || null;
-  const modeId = cliSession.modeId?.trim() || cliSession.configValues?.mode?.trim() || null;
+  const selected = isBuiltinAgy ? snapshot?.selected : null;
+  const modelId = selected ? selected.modelId || selected.configValues?.model
+    : cliSession.modelId?.trim() || cliSession.configValues?.model?.trim();
+  const modeId = selected ? selected.modeId || selected.configValues?.mode
+    : cliSession.modeId?.trim() || cliSession.configValues?.mode?.trim();
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
   const summary = formatCliSessionSummary(
     effectiveProfileMode === "freehand" ? { ...cliSession, profileMode: "freehand" } : cliSession,
@@ -1090,6 +1308,30 @@ export function CliSessionBadge({
   }, [onExit, runControl, t]);
 
   const groups = snapshot?.optionControl ? cliOptionGroups(snapshot) : [];
+  const applyChoice = (group: CliOptionGroup, value: string) => {
+    if (!conversationId || !snapshot) return;
+    void runControl("option", async () => {
+      const latest = await fetchCliRuntime(conversationId);
+      const current = cliOptionGroups(latest).find((item) => item.kind === group.kind && item.id === group.id);
+      if (latest.conversationId !== conversationId || latest.agentId !== cliSession.agentId || latest.effectiveProfileMode !== snapshot.effectiveProfileMode ||
+          latest.revision == null || !current || current.currentValue !== group.currentValue ||
+          (current.savedValue !== value && !current.options.some((choice) => choice.id === value))) {
+        onRefresh?.();
+        throw new Error(t("conversations.cli.unavailable"));
+      }
+      const updated = await api.post<CliRuntimeSnapshot>(`conversations/${conversationId}/cli/option`, {
+        agentId: cliSession.agentId, expectedRevision: latest.revision, kind: group.kind, optionId: group.id, value,
+      }, { retry: 0 });
+      if (group.section === "model" && updated.runtime && updated.conversationId === conversationId) {
+        const previous = latest.runtime?.configOptions.find((o) => o.id === "thought_level")?.currentValue;
+        const level = updated.runtime.configOptions.find((o) => o.id === "thought_level")?.currentValue;
+        if (previous && level && level !== previous) {
+          toast.info(t("conversations.cli.level_adjusted", { previous, level }));
+        }
+      }
+      setPreviewData(null);
+    });
+  };
   const visibleGroups = focus === "status" ? groups : groups.filter((group) => group.section === focus);
   const controlsDisabled = pendingAction !== null || busy;
   // A paused queue can still need a different model on the same agent.
@@ -1139,13 +1381,13 @@ export function CliSessionBadge({
             <dd className="truncate font-medium text-foreground">{agentName}</dd>
             {modelId ? (
               <>
-                <dt className="text-muted-foreground">{t("conversations.cli.model")}</dt>
+                <dt className="text-muted-foreground">{t(selected ? "conversations.cli.selected_model" : "conversations.cli.model")}</dt>
                 <dd className="truncate font-mono text-foreground">{modelId}</dd>
               </>
             ) : null}
             {modeId ? (
               <>
-                <dt className="text-muted-foreground">{t("conversations.cli.mode")}</dt>
+                <dt className="text-muted-foreground">{t(selected ? "conversations.cli.selected_mode" : "conversations.cli.mode")}</dt>
                 <dd className="truncate text-foreground">{modeId}</dd>
               </>
             ) : null}
@@ -1174,39 +1416,30 @@ export function CliSessionBadge({
               </div>
               {visibleGroups.length === 0 && <span className="text-muted-foreground">{t("conversations.cli.options_empty")}</span>}
               {visibleGroups.map((group) => (
-                <label key={group.kind + group.id} className="flex min-w-0 items-center gap-2">
+                <div key={group.kind + group.id} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="max-w-[36%] truncate">{group.name || t(`conversations.cli.${group.section}`)}</span>
-                  <select disabled={controlsDisabled} className="min-w-0 flex-1 rounded border bg-background px-1 py-1"
+                  <select aria-label={group.name || t(`conversations.cli.${group.section}`)}
+                    disabled={controlsDisabled} className="min-w-0 flex-1 rounded border bg-background px-1 py-1"
                     value={group.currentValue}
                     onChange={(event) => {
                       const value = event.target.value;
-                      void runControl("option", async () => {
-                        const latest = await fetchCliRuntime(conversationId!);
-                        const current = cliOptionGroups(latest).find((item) => item.kind === group.kind && item.id === group.id);
-                        if (latest.agentId !== cliSession.agentId || latest.effectiveProfileMode !== snapshot.effectiveProfileMode ||
-                            latest.revision == null || !current || current.currentValue !== group.currentValue ||
-                            !current.options.some((choice) => choice.id === value)) {
-                          onRefresh?.();
-                          throw new Error(t("conversations.cli.unavailable"));
-                        }
-                        const updated = await api.post<CliRuntimeSnapshot>(`conversations/${conversationId}/cli/option`, {
-                          agentId: cliSession.agentId, expectedRevision: latest.revision, kind: group.kind, optionId: group.id, value,
-                        }, { retry: 0 });
-                        if (group.section === "model" && updated.runtime && updated.conversationId === conversationId) {
-                          const previous = latest.runtime?.configOptions.find((o) => o.id === "thought_level")?.currentValue;
-                          const level = updated.runtime.configOptions.find((o) => o.id === "thought_level")?.currentValue;
-                          if (previous && level && level !== previous) {
-                            toast.info(t("conversations.cli.level_adjusted", { previous, level }));
-                          }
-                        }
-                        setPreviewData(null);
-                      });
+                      applyChoice(group, value);
                     }}>
                     {!group.options.some((choice) => choice.id === group.currentValue) &&
                       <option value={group.currentValue} disabled>{group.currentValue || "—"}</option>}
                     {group.options.map((choice) => <option key={choice.id} value={choice.id}>{choice.name || choice.id}</option>)}
                   </select>
-                </label>
+                  {selected && (group.savedValue || group.appliedValue) && <span className="w-full wrap-anywhere text-muted-foreground">
+                    {group.savedValue && t("conversations.cli.selected_value", { value: group.savedValue })}{" "}
+                    {group.appliedValue
+                      ? t("conversations.cli.applied_value", { value: group.appliedValue })
+                      : t("conversations.cli.not_confirmed")}
+                    {group.savedValue && group.savedValue !== group.appliedValue && (
+                      <Button size="xs" variant="link" disabled={controlsDisabled}
+                        onClick={() => applyChoice(group, group.savedValue!)}>{t("conversations.cli.apply_again")}</Button>
+                    )}
+                  </span>}
+                </div>
               ))}
               <span className="block text-muted-foreground">
                 {snapshot.runtime?.commandsReady
@@ -1441,39 +1674,102 @@ export function CliSessionBadge({
   );
 }
 
-function ReadingPosition({ id, branch }: { id: string; branch: string }) {
-  const { scrollRef, stopScroll } = useStickToBottomContext();
+const captureReadingPosition = new Map<string, () => void>();
+type ReadingAnchor = { anchorId: string; nodeId?: string; offset: number };
+
+function ReadingPosition({ id, branch, legacy, previous, busy }: {
+  busy: boolean;
+  id: string;
+  branch: string;
+  legacy?: string;
+  previous: React.MutableRefObject<{ id: string; anchor: ReadingAnchor } | null>;
+}) {
+  const { scrollRef, stopScroll, state } = useStickToBottomContext();
+  const canFollow = React.useEffectEvent(() => !busy && useChatInputStore.getState().jump?.id !== id);
   React.useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (!viewport) return;
-    const saved = useChatInputStore.getState().readingPositions[branch];
+    const positions = useChatInputStore.getState().readingPositions;
+    const session = panelSession();
+    const key = "chat-reading/" + branch;
+    const saved = positions[branch] ?? getPanelDraft<ReadingAnchor>(key) ??
+      (legacy && (positions[legacy] ?? getPanelDraft<ReadingAnchor>("chat-reading/" + legacy))) ??
+      (previous.current?.id === id ? previous.current.anchor : null);
     const jumping = useChatInputStore.getState().jump?.id === id;
-    if (saved || jumping) stopScroll();
+    if (saved?.anchorId || jumping) stopScroll();
     let rendered = false;
     const frame = requestAnimationFrame(() => {
       rendered = true;
-      if (jumping || !saved) return;
-      const anchor = document.getElementById(saved.anchorId);
+      if (jumping || !saved?.anchorId) return;
+      const anchor = document.getElementById(saved.anchorId) ??
+        (saved.nodeId && viewport.querySelector(`[data-chat-node="${CSS.escape(saved.nodeId)}"]`));
       if (anchor && viewport.contains(anchor)) {
         stopScroll();
         viewport.scrollTop += anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top - saved.offset;
       }
     });
-    return () => {
-      cancelAnimationFrame(frame);
+    // The stick library observes message content. The composer changes only the viewport.
+    const atBottom = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 4;
+    let height = viewport.clientHeight;
+    let bottom = atBottom() ? viewport.scrollTop : null;
+    const keepBottom = () => {
+      if (bottom === null || !rendered || !state.isAtBottom || !canFollow()) return false;
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && selection.containsNode(viewport, true)) return false;
+      return viewport.scrollTop === bottom || (viewport.clientHeight > height && atBottom());
+    };
+    const measure = () => {
+      const next = viewport.clientHeight;
+      if (next === height) return;
+      if (keepBottom()) {
+        state.scrollTop = state.calculatedTargetScrollTop;
+        bottom = viewport.scrollTop;
+      } else {
+        bottom = null;
+      }
+      height = next;
+    };
+    // A growing viewport can clamp scrollTop before ResizeObserver runs. Let the
+    // library recognize that adjustment before it handles the scroll as a user escape.
+    const onScroll = (event: Event) => {
+      if (event.target !== viewport) return;
+      measure();
+      bottom = atBottom() ? viewport.scrollTop : null;
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    viewport.addEventListener("scroll", onScroll, true);
+    const capture = () => {
       if (!rendered) return;
       const top = viewport.getBoundingClientRect().top;
-      const atEnd = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 4;
+      // Crossing the mobile breakpoint can unmount the old pane before its resize callback.
+      const atEnd = atBottom() || (viewport.clientHeight !== height && keepBottom());
       const anchor = !atEnd && Array.from(viewport.querySelectorAll('[id^="message-anchor-"]'))
         .find(element => element.getBoundingClientRect().bottom > top);
       useChatInputStore.setState(state => {
         const readingPositions = { ...state.readingPositions };
-        if (anchor) readingPositions[branch] = { anchorId: anchor.id, offset: anchor.getBoundingClientRect().top - top };
+        if (anchor) readingPositions[branch] = {
+          anchorId: anchor.id, nodeId: anchor.getAttribute("data-chat-node") ?? undefined,
+          offset: anchor.getBoundingClientRect().top - top,
+        };
         else delete readingPositions[branch];
         return { readingPositions };
       });
+      const position = useChatInputStore.getState().readingPositions[branch];
+      previous.current = position ? { id, anchor: position } : null;
+      setPanelDraft(key, position ?? { anchorId: "", offset: 0 }, { persist: true, expectedSession: session });
     };
-  }, [id, branch, scrollRef, stopScroll]);
+    window.addEventListener("pagehide", capture);
+    captureReadingPosition.set(branch, capture);
+    return () => {
+      window.removeEventListener("pagehide", capture);
+      viewport.removeEventListener("scroll", onScroll, true);
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      captureReadingPosition.delete(branch);
+      capture();
+    };
+  }, [id, branch, legacy, previous, scrollRef, stopScroll, state]);
   return null;
 }
 
@@ -1481,6 +1777,7 @@ const ConversationTimeline = React.memo(
   ({
     activeId,
     readingKey,
+    legacyReadingKey,
     isHomeRoute,
     detailLoading,
     detailError,
@@ -1488,14 +1785,21 @@ const ConversationTimeline = React.memo(
     refine,
     isGenerating,
     replyMessageId,
+    reversible,
+    waiting,
     revisionBusy,
     isCliSession = false,
+    attachedSend = null,
+    onContinueAttachedSend,
+    onCancelAttachedSend,
     settings,
     conversationAssistantId,
     linkedTavernSources,
     translatingIds,
     contentClassName,
     onQuote,
+    onInsertDraft,
+    expectedWorkspace,
     onEdit,
     onDelete,
     onFork,
@@ -1511,6 +1815,7 @@ const ConversationTimeline = React.memo(
   }: {
     activeId: string | null;
     readingKey?: string;
+    legacyReadingKey?: string;
     isHomeRoute: boolean;
     detailLoading: boolean;
     detailError: string | null;
@@ -1518,16 +1823,23 @@ const ConversationTimeline = React.memo(
     refine: RefineProgress | null;
     isGenerating: boolean;
     replyMessageId?: string | null;
+    reversible: boolean;
+    waiting?: MessageQueueDto["wait"];
     revisionBusy: boolean;
     isCliSession?: boolean;
+    attachedSend?: AttachedSendDto | null;
+    onContinueAttachedSend?: (state: AttachedSendDto) => void | Promise<void>;
+    onCancelAttachedSend?: (messageId: string) => void | Promise<void>;
     settings: Settings | null;
     conversationAssistantId: string | null;
     linkedTavernSources?: string[];
     translatingIds: ReadonlySet<string>;
     contentClassName?: string;
     onQuote: (text: string) => void;
+    onInsertDraft?: InsertDraft;
+    expectedWorkspace?: WorkspaceTarget;
     onEdit?: (message: MessageDto) => void | Promise<void>;
-    onDelete: (messageId: string) => Promise<void>;
+    onDelete: (messageId: string, impact?: MessageDeletionImpact) => Promise<void>;
     onFork: (messageId: string) => Promise<void>;
     onRegenerate: (messageId: string) => Promise<void>;
     onRerollDice: (messageId: string) => Promise<void>;
@@ -1538,18 +1850,13 @@ const ConversationTimeline = React.memo(
     onToggleFavorite: (nodeId: string) => Promise<void>;
     onTranslate: (messageId: string, language: string) => Promise<void>;
     onClearTranslation: (messageId: string) => Promise<void>;
-    onToolApproval: (
-      toolCallId: string,
-      approved: boolean,
-      reason: string,
-      answer?: string,
-      options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
-    ) => Promise<void>;
+    onToolApproval: ToolApprovalHandler;
     onOpenContextUsage?: (messageId: string) => void;
     ambientBackground?: (state: { showImage: boolean; pureBlack: boolean }) => React.ReactNode;
   }) => {
     const { t } = useTranslation("page");
     const visible = Boolean(activeId) && !detailLoading && !detailError;
+    const previousReading = React.useRef<{ id: string; anchor: ReadingAnchor } | null>(null);
     const results = useConfigurationResults(activeId);
     const canQuickJump = visible && selectedNodeMessages.length > 1;
     const assistant = React.useMemo(() => {
@@ -1634,10 +1941,17 @@ const ConversationTimeline = React.memo(
             selectedNodeMessages.map(({ node, message }, index) => {
               const model = message.modelId ? (modelById.get(message.modelId) ?? null) : null;
               const isLocalCommand = isCliSession && isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message);
+              const waitingTools = waiting?.replyId === message.id && !waiting.operationId &&
+                (waiting.reason === "approval" || waiting.reason === "write")
+                ? message.parts.flatMap((part, index) => part.type === "tool" && !part.output.length &&
+                    part.approvalState.type !== "denied" && (waiting.reason === "write" || part.approvalState.type === "pending")
+                  ? [index] : []) : [];
+              const toolWait = waiting && waitingTools.length === 1 ? { index: waitingTools[0], reason: waiting.reason } : undefined;
 
               return (
                 <div
                   key={message.id}
+                  data-chat-node={node.id}
                   id={getConversationMessageAnchorId(message.id)}
                   className="scroll-mt-24"
                 >
@@ -1649,12 +1963,19 @@ const ConversationTimeline = React.memo(
                       resultVersion={results && node.messages.length > 1 && !results.has(message.id)
                         ? node.messages.reduce((last, version, i) => results.has(version.id) ? i : last, -1) : -1}
                       onQuote={onQuote}
+                      onInsertDraft={onInsertDraft}
+                      expectedWorkspace={expectedWorkspace}
                       node={node}
+                      timelineNodes={timelineNodes}
                       message={message}
                       loading={isGenerating && index === selectedNodeMessages.length - 1}
                       codexGenerating={replyMessageId === message.id}
                       isLastMessage={index === selectedNodeMessages.length - 1}
                       isCliSession={isCliSession}
+                      attachedSend={waiting?.messageId === attachedSend?.messageId && waiting?.runId &&
+                        waiting.runId === attachedSend?.runId ? null : attachedSend}
+                      onContinueAttachedSend={onContinueAttachedSend}
+                      onCancelAttachedSend={onCancelAttachedSend}
                       assistant={assistant}
                       model={model}
                       translating={translatingIds.has(message.id)}
@@ -1664,6 +1985,7 @@ const ConversationTimeline = React.memo(
                       onFork={onFork}
                       onOpenContextUsage={onOpenContextUsage}
                       onRegenerate={isLocalCommand ? undefined : onRegenerate}
+                      confirmRegeneration={reversible ? false : undefined}
                       onRerollDice={
                         !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
                       }
@@ -1672,8 +1994,12 @@ const ConversationTimeline = React.memo(
                       onTranslate={onTranslate}
                       onClearTranslation={onClearTranslation}
                       onToolApproval={onToolApproval}
+                      toolWait={toolWait}
                     />
                   </PreviewMessageContext>
+                  {waiting && !toolWait && message.id === (waiting.messageId ?? waiting.replyId) && (
+                    <SendWait key={waiting.runId ?? message.id} conversationId={activeId} wait={waiting} disabled={revisionBusy} />
+                  )}
                   {refine?.messageId === message.id && <RefineStatus progress={refine} id={activeId} />}
                   {message.role === "ASSISTANT" && <>
                     <CompanionRevisionLabel key={message.id} node={node} generatingId={isGenerating ? replyMessageId : null}
@@ -1690,7 +2016,9 @@ const ConversationTimeline = React.memo(
           )}
         </ConversationContent>
 
-        {visible && activeId && readingKey && <ReadingPosition id={activeId} branch={readingKey} />}
+        {visible && activeId && readingKey && <ReadingPosition id={activeId} branch={readingKey}
+          busy={isGenerating || revisionBusy || !!refine || translatingIds.size > 0}
+          legacy={legacyReadingKey} previous={previousReading} />}
         {visible && refine && <RefineAnchor key={refine.messageId} messageId={getConversationMessageAnchorId(refine.messageId)}
           version={selectedNodeMessages.find(({ message }) => message.id === refine.messageId)?.message} />}
         {canQuickJump ? (
@@ -1990,7 +2318,8 @@ function ConversationsPageInner() {
   );
   const translatingTimersRef = React.useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const jump = useChatInputStore(state => state.jump);
-  const [preview, setPreview] = React.useState<{ id: string; nodeId: string; messageId: string; query?: string } | null>(null);
+  const [preview, setPreview] = React.useState<{ id: string; nodeId: string; messageId?: string; query?: string } | null>(null);
+  const [locating, setLocating] = React.useState(false);
   const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = React.useState(false);
   const [sidebarOpen, setSidebarOpen] = React.useState(() => readSidebarOpen());
   const handleSidebarOpenChange = React.useCallback((open: boolean) => {
@@ -2040,6 +2369,8 @@ function ConversationsPageInner() {
     detailError,
     selectedNodeMessages,
     queue,
+    scopedRuntime,
+    attachedSend,
     cacheWarm,
     compressState,
     compressSuggestion,
@@ -2051,34 +2382,174 @@ function ConversationsPageInner() {
     syncStatus,
     syncNotice,
   } = useConversationDetail(activeId, updateConversationSummary, clearTranslating);
+  const beforeGeneration = React.useRef<ConversationDto | null>(null);
+  const lastSettled = React.useRef<ConversationDto | null>(null);
+  React.useEffect(() => {
+    if (detail?.isGenerating) {
+      beforeGeneration.current ??= lastSettled.current;
+      return;
+    }
+    const before = beforeGeneration.current;
+    beforeGeneration.current = null;
+    lastSettled.current = detail;
+    if (!before || !detail || before.id !== detail.id || before.generation !== detail.generation ||
+        detail.replyEpoch == null) return;
+    const previous = new Map(before.messages.map((node, index) => [node.id, { node, index }]));
+    for (const node of detail.messages) {
+      const prior = previous.get(node.id);
+      if (!prior || node.messages.length <= prior.node.messages.length) continue;
+      const former = new Set(prior.node.messages.map(item => item.id));
+      const selected = node.messages[node.selectIndex];
+      if (selected.role !== "ASSISTANT") continue;
+      if (node.messages.some(item => item !== selected && item.stoppedBodySlots?.length && !former.has(item.id))) {
+        toast.info(t("conversations.cli.stopped_version"));
+      } else if (!former.has(selected.id) && prior.index < before.messages.length - 1) {
+        toast.info(t("conversations.cli.following_saved"));
+      }
+    }
+  }, [detail, t]);
   const branch = activeId && detail?.id === activeId ? selectedBranch(detail) : undefined;
-  const mainKey = detail && branch !== undefined ? conversationDraftKey(detail, branch) : undefined;
+  const mainKey = detail && branch !== undefined ? conversationDraftKey(detail, detail.replyPathKey ?? branch) : undefined;
+  const legacyKey = detail?.replyPathKey != null && branch != null && branch !== detail.replyPathKey
+    ? conversationDraftKey(detail, branch) : undefined;
   const draftsReady = useChatInputStore(state => state.draftsReady);
+  const draftStorageError = useChatInputStore(state => state.draftStorageError);
+  const localSelectionRef = React.useRef<{ chatId: string; target: string } | null>(null);
+  const prevMainKeyRef = React.useRef<string | undefined>(undefined);
   React.useLayoutEffect(() => {
     if (!draftsReady || !activeId || !mainKey) return;
+    if (legacyKey) {
+      const state = useChatInputStore.getState();
+      const editor = state.editors[legacyKey];
+      state.moveDraft(legacyKey, mainKey, editor);
+      if (editor && !state.editors[mainKey]) {
+        const editors = { ...state.editors, [mainKey]: { ...editor, replyPathKey: detail?.replyPathKey } };
+        delete editors[legacyKey];
+        useChatInputStore.setState({ editors });
+      }
+    }
     // Follow-up text typed during the first send initially only knows the new chat id.
     useChatInputStore.getState().moveDraft(activeId, mainKey);
-  }, [activeId, draftsReady, mainKey]);
-  const retained = mainKey ? historyEditors[mainKey] : undefined;
+  }, [activeId, draftsReady, mainKey, legacyKey, detail?.replyPathKey]);
+  React.useLayoutEffect(() => {
+    const previousKey = prevMainKeyRef.current;
+    prevMainKeyRef.current = mainKey;
+    if (!activeId || !detail || detail.id !== activeId || !mainKey) return;
+    const localSelection = localSelectionRef.current;
+    if (localSelection && localSelection.chatId !== activeId) {
+      localSelectionRef.current = null;
+    } else if (
+      localSelection &&
+      detail.messages.some(node => (node.messages[node.selectIndex] ?? node.messages[0])?.id === localSelection.target)
+    ) {
+      localSelectionRef.current = null;
+      if (previousKey && previousKey !== mainKey) {
+        const prevEditor = useChatInputStore.getState().editors[previousKey];
+        if (prevEditor && !prevEditor.history && !prevEditor.paused && !prevEditor.detached) {
+          setHistoryEditors(state =>
+            state[previousKey] === prevEditor
+              ? { ...state, [previousKey]: { ...prevEditor, detached: true } }
+              : state,
+          );
+        }
+      }
+    }
+    const direct = useChatInputStore.getState().editors[mainKey];
+    if (direct?.detached) {
+      setHistoryEditors(state =>
+        state[mainKey] === direct ? { ...state, [mainKey]: { ...direct, detached: false } } : state,
+      );
+    }
+  }, [activeId, detail, mainKey, setHistoryEditors]);
+  const activeEditorEntry = React.useMemo<[string, EditingSession] | null>(() => {
+    if (!activeId || !detail || detail.id !== activeId || !mainKey) return null;
+    const direct = historyEditors[mainKey];
+    if (direct && direct.conversationId === activeId) return [mainKey, direct];
+    const prefix = `${activeId}/${detail.assistantId}/${detail.generation ?? 0}/`;
+    for (const [key, editor] of Object.entries(historyEditors)) {
+      if (editor.conversationId !== activeId || editor.detached) continue;
+      if (editor.replyPathKey != null && detail.replyPathKey !== editor.replyPathKey &&
+          !detail.messages.some(node => node.messages.some(version => version.id === editor.messageId))) continue;
+      if (key.startsWith(prefix)) return [key, editor];
+      if (
+        editor.history &&
+        editor.history.assistantId === detail.assistantId &&
+        editor.history.generation === (detail.generation ?? 0)
+      ) {
+        return [key, editor];
+      }
+    }
+    return null;
+  }, [activeId, detail, historyEditors, mainKey]);
+  const editOwnerKey = activeEditorEntry?.[0];
+  const retained = activeEditorEntry?.[1];
+  const pausedEditor = retained?.paused ? retained : null;
+  const activeRetained = retained && !retained.paused ? retained : undefined;
   const setEditingSession = React.useCallback((next: React.SetStateAction<EditingSession | null>) => {
-    if (!mainKey) return;
-    const previous = useChatInputStore.getState().editors[mainKey] ?? null;
+    const targetKey = editOwnerKey ?? mainKey;
+    if (!targetKey) return;
+    const previous = useChatInputStore.getState().editors[targetKey] ?? null;
     const session = typeof next === "function" ? next(previous) : next;
     if (session === previous) return;
     if (previous) closeHistoryEditor(previous);
-    if (session) setHistoryEditors(state => ({ ...state, [mainKey]: { ...session, branch } }));
-  }, [mainKey, branch, closeHistoryEditor, setHistoryEditors]);
-  const historyEditor = retained?.history && detail?.id === activeId && detail?.cliSession?.agentId === "builtin:agy" &&
-    retained.history.assistantId === detail?.assistantId && retained.history.generation === (detail?.generation ?? 0)
-    ? retained : null;
-  const editingSession = historyEditor ?? (retained && !retained.history && retained.conversationId === activeId ? retained : null);
+    if (session && mainKey) {
+      setHistoryEditors(state => ({
+        ...state, [mainKey]: { ...session, branch, replyPathKey: detail?.replyPathKey, paused: false, detached: false },
+      }));
+    }
+  }, [editOwnerKey, mainKey, branch, detail?.replyPathKey, closeHistoryEditor, setHistoryEditors]);
+  const historyEditor = activeRetained?.history && detail?.id === activeId && detail?.cliSession?.agentId === "builtin:agy" &&
+    activeRetained.history.assistantId === detail?.assistantId && activeRetained.history.generation === (detail?.generation ?? 0)
+    ? activeRetained : null;
+  const editingSession = historyEditor ?? (activeRetained && !activeRetained.history && activeRetained.conversationId === activeId ? activeRetained : null);
+  const pauseHeldEdit = React.useCallback(() => {
+    if (!editOwnerKey) return;
+    setHistoryEditors(state => {
+      const current = state[editOwnerKey];
+      if (!current) return state;
+      return { ...state, [editOwnerKey]: { ...current, paused: true, detached: false } };
+    });
+  }, [editOwnerKey, setHistoryEditors]);
+  const resumeHeldEdit = React.useCallback(() => {
+    if (!editOwnerKey) return;
+    setHistoryEditors(state => {
+      const current = state[editOwnerKey];
+      if (!current) return state;
+      return { ...state, [editOwnerKey]: { ...current, paused: false, detached: false } };
+    });
+  }, [editOwnerKey, setHistoryEditors]);
+  const visiblePreview = preview && detail?.id === preview.id ? detail.messages.find(n => n.id === preview.nodeId) : null;
+  const hiddenPreview = useQuery({
+    queryKey: ["message-location", preview?.id, detail?.generation, preview?.nodeId, preview?.messageId],
+    enabled: !!preview && preview.id === activeId && !visiblePreview && detail?.replyEpoch != null,
+    gcTime: 0,
+    retry: false,
+    queryFn: ({ signal }) => api.get<MessageLocation>(
+      `conversations/${preview!.id}/nodes/${preview!.nodeId}/location`,
+      { searchParams: preview!.messageId ? { messageId: preview!.messageId } : undefined, signal, cache: "no-store", retry: 0 },
+    ),
+  });
+  const targetLocation = !visiblePreview && preview?.id === activeId ? hiddenPreview.data : undefined;
+  const previewNode = visiblePreview ?? targetLocation?.node;
+  const previewMessage = preview?.messageId ? previewNode?.messages.find(m => m.id === preview.messageId)
+    : previewNode?.messages[previewNode.selectIndex];
+  const divergence = React.useMemo(() => {
+    if (!targetLocation || !detail) return null;
+    const versions = new Map(targetLocation.path.map(item => [item.nodeId, item.messageId]));
+    for (const node of detail.messages) {
+      const id = versions.get(node.id);
+      if (!id || node.messages[node.selectIndex].id === id) continue;
+      const index = node.messages.findIndex(item => item.id === id);
+      return index < 0 ? null : { node, index };
+    }
+    return null;
+  }, [detail, targetLocation]);
   React.useEffect(() => {
-    if (retained?.history && (syncStatus === "not-found" ||
-        (detail?.id === activeId && (retained.history.assistantId !== detail?.assistantId ||
-          retained.history.generation !== (detail?.generation ?? 0))))) closeHistoryEditor(retained);
-  }, [activeId, detail?.id, detail?.assistantId, detail?.generation, retained, closeHistoryEditor, syncStatus]);
-  const previewNode = preview && detail?.id === preview.id ? detail.messages.find(n => n.id === preview.nodeId) : null;
-  const previewMessage = previewNode?.messages.find(m => m.id === preview?.messageId);
+    if (preview && !visiblePreview && hiddenPreview.isError) {
+      toast.info(t("conversations.jump_target_missing"));
+      setPreview(null);
+    }
+  }, [preview, visiblePreview, hiddenPreview.isError, t]);
   React.useEffect(() => {
     if (syncStatus === "not-found" && activeId === routeId) {
       if (activeId && useChatInputStore.getState().firstSends[activeId]) {
@@ -2131,8 +2602,9 @@ function ConversationsPageInner() {
       setPureModels(state => { const next = { ...state }; delete next[activeId]; return next; });
     }
   }, [activeId, detail?.id, settings, pureModels, pureText]);
-  const retryMessageId = [...selectedNodeMessages].reverse().find(({ message }) =>
-    message.role === "USER" && !message.isContextCheckpoint)?.message.id;
+  const lastQuestion = [...selectedNodeMessages].reverse().find(({ message }) =>
+    message.role === "USER" && !message.isContextCheckpoint)?.message;
+  const retryMessageId = lastQuestion?.cliHistoryStatus === "cancelled" ? undefined : lastQuestion?.id;
   const localQueue = !!selected.cli || isCliModel(settings, settings?.ocrModelId) || isCliModel(settings, settings?.qubagu?.refineModelId);
   const isNewChat = isHomeRoute && !activeId;
   const queryClient = useQueryClient();
@@ -2178,25 +2650,45 @@ function ConversationsPageInner() {
   const runtimeQuery = useQuery({
     queryKey: runtimeKey,
     queryFn: ({ signal }) => fetchCliRuntime(activeId!, signal),
-    enabled: Boolean(activeId && cliAgent),
+    enabled: Boolean(activeId && cliAgent && !scopedRuntime),
     gcTime: 0,
     retry: false,
   });
-  const cliSnapshot = runtimeQuery.data?.conversationId === activeId &&
-    (!runtimeQuery.data?.agentId || runtimeQuery.data.agentId === cliAgent) ? runtimeQuery.data : null;
+  const latestRuntime = scopedRuntime ?? runtimeQuery.data;
+  const cliSnapshot = latestRuntime?.conversationId === activeId &&
+    (!latestRuntime?.agentId || latestRuntime.agentId === cliAgent) ? latestRuntime : null;
   const effectiveFreehand = isNewChat
     ? !!homeCliAgent && !!homeCli.data?.effectiveFreehand
     : isFreehandAgy(detail?.cliSession) || cliSnapshot?.effectiveProfileMode === "freehand";
+  const workspaceAssistant = isNewChat ? currentAssistant : conversationAssistant;
+  const binding = useWorkspaceBinding(workspaceAssistant?.id);
+  const expectedWorkspace = React.useMemo(() => workspaceTarget(
+    workspaceAssistant, detail, effectiveAgent ?? "", effectiveFreehand,
+  ), [workspaceAssistant, detail, effectiveAgent, effectiveFreehand]);
+  // A conversation snapshot and the workspace displayed by the picker can arrive in either order.
+  const inputConversation = React.useMemo(() => {
+    if (!detail || !expectedWorkspace || (detail.workspaceTarget && sameTarget(detail.workspaceTarget, expectedWorkspace))) {
+      return detail;
+    }
+    return {
+      ...detail, workspaceTarget: expectedWorkspace,
+      workspaceCwd: expectedWorkspace.workspaceCwd, workspaceCwdScoped: expectedWorkspace.workspaceCwdScoped,
+    };
+  }, [detail, expectedWorkspace]);
   const compactRequest = React.useRef<{ id: string; key: string; pending: boolean } | null>(null);
   const activeCli = React.useRef(activeId);
   activeCli.current = activeId;
 
-  async function compactCli(review: boolean, followUp = "", fileIds: number[] = [], appSummary = false): Promise<boolean> {
+  async function compactCli(review: boolean, {
+    followUp = "", fileIds = [], appSummary = false, expectedWorkspace,
+  }: {
+    followUp?: string; fileIds?: number[]; appSummary?: boolean; expectedWorkspace?: WorkspaceTarget;
+  } = {}): Promise<boolean> {
     if (!activeId || !cliSnapshot || (!cliSnapshot.compactSupported && !appSummary) || cliAgent !== "builtin:agy") {
       throw new Error(t("conversations.cli.unavailable"));
     }
     if (compactRequest.current?.pending) return false;
-    const key = JSON.stringify([activeId, review, followUp, fileIds, appSummary]);
+    const key = JSON.stringify([activeId, review, followUp, fileIds, appSummary, expectedWorkspace]);
     const attempt = {
       id: compactRequest.current?.key === key ? compactRequest.current.id : uuidv4(),
       key, pending: true,
@@ -2211,7 +2703,7 @@ function ConversationsPageInner() {
       }
       const accepted = await requestCliCompact(activeId, {
         operationId: attempt.id, expectedRevision: latest.revision, useAppSummary: appSummary || !!followUp,
-        followUp, fileIds, review,
+        followUp, fileIds, review, ...(expectedWorkspace && { expectedWorkspace }),
       }, (code, message) => activeCli.current === activeId && window.confirm(
         [message, t(code === "CLI_MULTIPLE_REQUESTS" ? "conversations.cli.multiple" : "conversations.cli.fallback")].join("\n"),
       ));
@@ -2239,7 +2731,7 @@ function ConversationsPageInner() {
     }
     setCliRuntime(null);
     return subscribeToEvent<CliRuntimeEvent>(EVENT_CLI_RUNTIME, (event) => {
-      setCliRuntime(event.active && event.conversationId === activeId ? event : null);
+      if (event.conversationId === activeId || (!event.active && !event.conversationId)) setCliRuntime(event.active ? event : null);
     });
   }, [activeId]);
 
@@ -2252,18 +2744,26 @@ function ConversationsPageInner() {
   const [contextTargetState, setContextTargetState] = React.useState<{
     conversationId: string;
     target: ContextTarget;
+    owner?: string;
   } | null>(null);
   const contextTarget =
     activeId && contextTargetState?.conversationId === activeId ? contextTargetState.target : null;
   const setContextTarget = React.useCallback(
     (next: ContextTarget | null) =>
-      setContextTargetState(next && activeId ? { conversationId: activeId, target: next } : null),
-    [activeId],
+      setContextTargetState(next && activeId ? { conversationId: activeId, target: next, owner: mainKey } : null),
+    [activeId, mainKey],
   );
   const setContextRecordsOpen = React.useCallback(
     (open: boolean) => setContextRecordsFor(open ? activeId : null),
     [activeId],
   );
+  const canReviewHistory = (reason?: AttachedSendDto["holdReason"]) =>
+    reason === "HISTORY_CHOICE" || (reason === "WAITING_SOURCE" && detail?.canRetryFork);
+  const waitingForHistory = attachedSend && canReviewHistory(attachedSend.holdReason) ? attachedSend :
+    queue?.messages.find(item => canReviewHistory(item.holdReason) && item.runId && !item.isEditing);
+  const reviewHistory = React.useCallback(() => setContextTarget({
+    tab: "preview", reconnect: waitingForHistory ?? true,
+  }), [waitingForHistory, setContextTarget]);
   const setContextUsageOpen = React.useCallback(
     (open: boolean) => setContextUsageFor(open ? activeId : null),
     [activeId],
@@ -2279,7 +2779,7 @@ function ConversationsPageInner() {
   function openContextCompression() {
     if (isCliSession) {
       setContextTarget(null);
-      void compactCli(false).catch(error => toast.error(extractErrorMessage(error, t("conversations.cli.control_failed"))));
+      void compactCli(false, { expectedWorkspace }).catch(error => toast.error(extractErrorMessage(error, t("conversations.cli.control_failed"))));
     } else setCompressDialogFor(activeId);
   }
   const [clearConfirmOpen, setClearConfirmOpen] = React.useState(false);
@@ -2296,8 +2796,20 @@ function ConversationsPageInner() {
     parts: ReturnType<typeof stripEditDraftMetadata>;
     affectedCount: number;
     affectedIds: string[];
+    expectedCurrentId?: string;
   } | null>(null);
+  const [compareEdit, setCompareEdit] = React.useState(false);
+  const [editSaveError, setEditSaveError] = React.useState<string | null>(null);
+  const [editSaving, setEditSaving] = React.useState(false);
+  const pendingConflictRefreshRef = React.useRef<string | null>(null);
+  const editingSessionKey = editingSession?.key ?? null;
+  React.useEffect(() => {
+    setCompareEdit(false);
+    setEditSaveError(null);
+    pendingConflictRefreshRef.current = null;
+  }, [editingSessionKey]);
   const [pendingStaleDelete, setPendingStaleDelete] = React.useState<{
+    conversationId: string;
     messageId: string;
     intent: string;
     affectedCount: number;
@@ -2306,6 +2818,14 @@ function ConversationsPageInner() {
     nodeId: string;
     laterCount: number;
   } | null>(null);
+  const [pendingAttachedConfirm, setPendingAttachedConfirm] = React.useState<{
+    messageId: string;
+    reason: string | null;
+    runId?: string | null;
+    workspace?: WorkspaceTarget | null;
+  } | null>(null);
+  const [pendingAttachedChoice, setPendingAttachedChoice] = React.useState<BlockedSend | null>(null);
+  const [attachedActionBusy, setAttachedActionBusy] = React.useState(false);
   const [staleActionBusy, setStaleActionBusy] = React.useState(false);
   const [compressFailure, setCompressFailure] = React.useState<CompressStateDto | null>(null);
   const [cancellingCompress, setCancellingCompress] = React.useState<string | null>(null);
@@ -2400,8 +2920,14 @@ function ConversationsPageInner() {
     currentAssistantId: activeId ? (detail?.id === activeId ? detail.assistantId : null) : currentAssistantId,
     expectedCliAgentId: effectiveAgent ?? "",
     expectedFreehand: effectiveFreehand,
+    expectedWorkspace,
+    binding,
+    agy: effectiveAgent === "builtin:agy" || (!effectiveAgent && !!selected.cli),
+    onHistoryReview: reviewHistory,
     pureText,
     onCliConflict: handleCliConflict,
+    attachedSend,
+    onAttachedSendBlocked: setPendingAttachedChoice,
     homeDraftId,
     mainKey,
     branch,
@@ -2415,6 +2941,8 @@ function ConversationsPageInner() {
   });
 
   const activeEditFragmentKeys = historyEditor?.history?.fragmentKeys;
+  const draftHistory = useChatInputStore(state => mainKey ? state.drafts[mainKey]?.history : undefined);
+  const blockedDraft = useChatInputStore(state => pendingAttachedChoice ? state.drafts[pendingAttachedChoice.owner] : undefined);
   const activeEditFragmentIndex = historyEditor?.textPartIndex ?? 0;
   const hasOtherEditText = useChatInputStore(
     React.useCallback(
@@ -2427,6 +2955,55 @@ function ConversationsPageInner() {
       [activeEditFragmentIndex, activeEditFragmentKeys],
     ),
   );
+  const editDraftFullText = useChatInputStore(
+    React.useCallback(
+      (state) => {
+        if (activeEditFragmentKeys && activeEditFragmentKeys.length > 0) {
+          return activeEditFragmentKeys.map((id) => state.drafts[id]?.text ?? "").join("\n");
+        }
+        return draftKey ? (state.drafts[draftKey]?.text ?? "") : "";
+      },
+      [activeEditFragmentKeys, draftKey],
+    ),
+  );
+  const editTargetNode = React.useMemo(() => {
+    if (!editingSession || !detail || detail.id !== activeId) return null;
+    if (editingSession.history) {
+      return detail.messages.find((item) => item.id === editingSession.history!.nodeId) ?? null;
+    }
+    return (
+      detail.messages.find((item) => item.messages.some((msg) => msg.id === editingSession.messageId)) ??
+      null
+    );
+  }, [activeId, detail, editingSession]);
+  const editCurrentMessage = editTargetNode
+    ? (editTargetNode.messages[editTargetNode.selectIndex] ?? editTargetNode.messages[0] ?? null)
+    : null;
+  const editOriginalSummary = editingSession?.history?.originalSummary ?? editingSession?.originalSummary;
+  const editHasConflict = Boolean(
+    editingSession &&
+      editCurrentMessage &&
+      (editCurrentMessage.id !== editingSession.messageId ||
+        (editOriginalSummary !== undefined && rawMessageText(editCurrentMessage) !== editOriginalSummary)),
+  );
+  const editCanSaveAsNewVersion = Boolean(
+    editingSession &&
+      editCurrentMessage &&
+      !editCurrentMessage.isContextCheckpoint &&
+      editTargetNode?.messages.some((msg) => msg.id === editingSession.messageId),
+  );
+  React.useEffect(() => {
+    if (syncStatus !== "live" || !pendingConflictRefreshRef.current) return;
+    if (pendingConflictRefreshRef.current !== editingSessionKey) {
+      pendingConflictRefreshRef.current = null;
+      return;
+    }
+    pendingConflictRefreshRef.current = null;
+    if (!editHasConflict) {
+      setCompareEdit(false);
+      setEditSaveError(t("conversations.cli.edit_failed"));
+    }
+  }, [syncStatus, editingSessionKey, editHasConflict, t]);
 
   const activeConversation = conversations.find((item) => item.id === activeId);
   const chatSuggestions = detail?.chatSuggestions ?? EMPTY_SUGGESTIONS;
@@ -2460,6 +3037,9 @@ function ConversationsPageInner() {
     setSummaryChoice(null);
     setMissingFile(null);
     setPendingCascadeCheckpoint(null);
+    setPendingAttachedConfirm(null);
+    setPendingAttachedChoice(null);
+    setAttachedActionBusy(false);
     setDiscardDraft(null);
     setPreview(null);
     setCompressDialogFor(null);
@@ -2474,15 +3054,21 @@ function ConversationsPageInner() {
 
   React.useEffect(() => {
     if (!jump || jump.id !== activeId || detail?.id !== jump.id) return;
-    useChatInputStore.setState({ jump: null });
-    const node = detail.messages.find(item => item.id === jump.nodeId);
+    const node = detail.messages.find(item => item.id === jump.nodeId ||
+      (jump.nodeId === jump.messageId && item.messages.some(version => version.id === jump.messageId)));
     const current = node?.messages[node.selectIndex] ?? node?.messages[0];
+    if (jump.afterEpoch !== undefined && detail.replyEpoch === jump.afterEpoch && current?.id !== jump.messageId) return;
+    useChatInputStore.setState({ jump: null });
     const hit = jump.messageId ? node?.messages.find(item => item.id === jump.messageId) : current;
     if (!hit || !current) {
+      if (!node && detail.replyEpoch != null) {
+        setPreview(jump);
+        return;
+      }
       toast.info(t("conversations.jump_target_missing"));
       return;
     }
-    if (hit.id !== current.id) setPreview({ ...jump, messageId: hit.id });
+    if (hit.id !== current.id) setPreview({ ...jump, nodeId: node!.id, messageId: hit.id });
     scrollToConversationMessage(current.id, { query: hit === current ? jump.query : undefined });
   }, [activeId, detail, jump, t]);
 
@@ -2522,7 +3108,7 @@ function ConversationsPageInner() {
       approved: boolean,
       reason: string,
       answer?: string,
-      options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
+      options?: ToolApprovalTargetOptions,
     ) => {
       if (!activeId) return;
       if (compressRunning) {
@@ -2540,7 +3126,8 @@ function ConversationsPageInner() {
           ...(options?.expectedScriptSha256
             ? { expectedScriptSha256: options.expectedScriptSha256 }
             : {}),
-        });
+        }, { retry: 0 });
+        return true;
       } catch (error) {
         if (error instanceof ApiError && error.code === 409) {
           toast.info(
@@ -2556,52 +3143,240 @@ function ConversationsPageInner() {
     [activeId, compressRunning, t],
   );
 
-  const handleRegenerate = React.useCallback(
-    async (messageId: string) => {
+  const continueHeld = React.useCallback(async (
+    item: QueuedMessageDto | (Partial<AttachedSendDto> & { messageId: string }),
+    confirmChanged: boolean,
+    historyChoice?: HistoryChoice,
+  ) => {
+    if (!activeId || binding) throw new Error(t("input:workspace.wait_preview"));
+    const attached = "messageId" in item;
+    const path = attached ? `messages/${item.messageId}` : `queue/${item.id}`;
+    await api.post(`conversations/${activeId}/${path}/continue-send`, {
+      ...(attached && { confirmChanged, operationId: uuidv4() }),
+      ...(item.runId && { expectedRunId: item.runId }),
+      expectedWorkspace,
+      historyChoice,
+    }, { retry: 0 });
+  }, [activeId, binding, expectedWorkspace, t]);
+
+  const withdrawQueued = useQueueWithdrawal(activeId ?? "", mainKey, queue, syncing);
+  const handleContinueQueuedSend = React.useCallback(async (item: QueuedMessageDto) => {
+    if (item.holdReason === "HISTORY_CHOICE") {
+      setContextTarget({ tab: "preview", reconnect: item });
+      return;
+    }
+    try {
+      await continueHeld(item, true);
+    } catch (error) {
+      if (error instanceof ApiError && error.errorCode === "HISTORY_CHOICE") {
+        setContextTarget({ tab: "preview", reconnect: item });
+      } else if (error instanceof ApiError && error.code === 409) {
+        handleCliConflict();
+        throw new Error(t("input:workspace.queue_changed"));
+      } else throw error;
+    }
+  }, [continueHeld, handleCliConflict, setContextTarget, t]);
+
+  const reviewedSend = typeof contextTarget?.reconnect === "object" ? contextTarget.reconnect : null;
+  const historyItemChanged = contextTargetState?.owner !== mainKey || (reviewedSend && ("messageId" in reviewedSend
+    ? attachedSend?.messageId !== reviewedSend.messageId || attachedSend.runId !== reviewedSend.runId
+    : !queue?.messages.some(item => item.id === reviewedSend.id && item.runId === reviewedSend.runId && !item.isEditing)));
+  const submitHistory = async (choice: HistoryChoice, destination: WorkspaceTarget) => {
+    if (!mainKey || !expectedWorkspace || binding || !sameTarget(expectedWorkspace, destination)) {
+      throw new Error(t("input:workspace.changed"));
+    }
+    if (reviewedSend) {
+      if (historyItemChanged) throw new Error(t("input:workspace.item_changed"));
+      await continueHeld(reviewedSend, true, choice);
+      setContextTargetState(current => current?.target === contextTarget ? null : current);
+      return;
+    }
+    if (waitingForHistory) {
+      reviewHistory();
+      return;
+    }
+    const current = useChatInputStore.getState().drafts[mainKey] ?? { text: "", parts: [] };
+    const operation = current.history?.operation;
+    useChatInputStore.setState(({ drafts }) => ({ drafts: { ...drafts, [mainKey]: {
+      ...current, history: { target: destination, choice, operation },
+    } } }));
+    setContextTarget(null);
+    if (operation && current.history?.review) await handleSubmit();
+  };
+
+  const handleContinueAttachedSend = React.useCallback(
+    async (target: Partial<AttachedSendDto> & { messageId: string }, confirmChanged = false) => {
       if (!activeId) return;
       if (compressRunning) {
         toast.info(t("conversations.compress.wait"));
         return;
       }
+      if (target.holdReason === "HISTORY_CHOICE" && attachedSend?.messageId === target.messageId) {
+        setContextTarget({ tab: "preview", reconnect: attachedSend });
+        return;
+      }
+      if (!confirmChanged && (target.targetChanged || target.holdReason === "WORKSPACE_CHANGED" || target.holdReason === "IMPORTED")) {
+        setPendingAttachedConfirm({
+          messageId: target.messageId,
+          reason: target.targetChanged ? t("conversations.cli.attached_send_target_changed") : target.reason ?? null,
+          workspace: target.workspace,
+          runId: target.runId,
+        });
+        return;
+      }
+      setAttachedActionBusy(true);
+      try {
+        await continueHeld(target, confirmChanged);
+        setPendingAttachedConfirm(null);
+      } catch (error) {
+        if (error instanceof ApiError && error.errorCode === "HISTORY_CHOICE" &&
+            attachedSend?.messageId === target.messageId) {
+          setPendingAttachedConfirm(null);
+          setContextTarget({ tab: "preview", reconnect: attachedSend });
+          return;
+        }
+        if (error instanceof ApiError && error.errorCode === "ATTACHED_SEND_CHANGED") {
+          setPendingAttachedConfirm({
+            messageId: target.messageId,
+            runId: target.runId,
+            workspace: target.workspace,
+            reason: t("conversations.cli.attached_send_target_changed"),
+          });
+          return;
+        }
+        toast.error(error instanceof ApiError && error.code === 409
+          ? t(error.errorCode === "WORKSPACE_CWD_CHANGED" ? "input:workspace.cwd_changed" : "input:workspace.queue_changed")
+          : extractErrorMessage(error, t("conversations.cli.attached_send_stale")));
+      } finally {
+        setAttachedActionBusy(false);
+      }
+    },
+    [activeId, compressRunning, attachedSend, setContextTarget, continueHeld, t],
+  );
+
+  const cancelAttached = React.useCallback(
+    async (messageId: string, runId?: string | null) => {
+      await api.post<{ status: string }>(
+        `conversations/${activeId}/messages/${messageId}/cancel-send`,
+        runId ? { expectedRunId: runId } : {},
+        { retry: 0 },
+      );
+    }, [activeId],
+  );
+  const handleCancelAttachedSend = React.useCallback(
+    async (messageId: string) => {
+      if (!activeId) return;
+      setAttachedActionBusy(true);
+      try {
+        if (attachedSend?.messageId !== messageId) throw new Error(t("input:workspace.item_changed"));
+        await cancelAttached(messageId, attachedSend.runId);
+        setPendingAttachedConfirm((current) => (current?.messageId === messageId ? null : current));
+        setPendingAttachedChoice((current) =>
+          current?.attached?.messageId === messageId ? null : current,
+        );
+      } catch (error) {
+        toast.error(t(error instanceof ApiError && error.code === 409
+          ? "input:workspace.queue_changed" : "input:workspace.cancel_unconfirmed"));
+      } finally {
+        setAttachedActionBusy(false);
+      }
+    },
+    [activeId, attachedSend, cancelAttached, t],
+  );
+
+  const handleRegenerate = React.useCallback(
+    async (messageId: string, expectedWorkspace?: WorkspaceTarget) => {
+      if (!activeId) return;
+      if (compressRunning) {
+        toast.info(t("conversations.compress.wait"));
+        return;
+      }
+      const expected = detail?.replyEpoch != null
+        ? { ...replyExpectations(detail), expectedFollowing: followingReply(detail, messageId) } : undefined;
       if (detail?.cliSession?.agentId === "builtin:agy") {
         const path = `conversations/${activeId}/regenerate`;
-        const request = { messageId, operationId: uuidv4() };
         const selected = detail.messages.map(node => node.messages[node.selectIndex]);
         const history = selected.filter((item, i) => !isAgyLocalCommand(item, selected[i + 1]));
         const index = history.findIndex(item => item.id === messageId);
+        const unanswered = history[index]?.role === "USER" && index === history.length - 1;
+        const request = { messageId, operationId: uuidv4(), expectedWorkspace, ...expected, ...(unanswered && { unanswered }) };
         const start = index + (history[index]?.role === "USER" && history[index + 1]?.role === "ASSISTANT" &&
           !history[index + 1]?.isContextCheckpoint ? 2 : 1);
         const following = history.slice(start).map(item => item.id);
         try {
           await sendWithAttachments(replacementFiles =>
-            api.post(path, { ...request, confirmedFollowing: [], replacementFiles }, { retry: 0 }), setMissingFile);
+            api.post(path, { ...request, ...(!expected && { confirmedFollowing: [] }), replacementFiles }, { retry: 0 }), setMissingFile);
         } catch (error) {
           if (!(error instanceof ApiError)) throw error;
+          if (error.errorCode === "ATTACHED_SEND_CHANGED") {
+            setPendingAttachedConfirm({
+              messageId,
+              reason: t("conversations.cli.attached_send_target_changed"),
+            });
+            return;
+          }
           if (error.errorCode === "AGY_NO_QUESTION") {
             toast.info(t("conversations.cli.question_missing"));
             return;
           }
           const includeOnce = error.errorCode === "AGY_EXCLUDED" || error.errorCode === "AGY_EXCLUDED_FOLLOWING";
           const removesLater = error.errorCode === "AGY_FOLLOWING" || error.errorCode === "AGY_EXCLUDED_FOLLOWING";
-          if (!includeOnce && !removesLater) throw error;
+          if ((!includeOnce && !removesLater) || (expected && removesLater)) throw error;
           const prompt = [
             includeOnce && t("conversations.cli.answer_once"),
             removesLater && t("conversations.cli.remove_following"),
           ].filter(Boolean).join("\n");
           if (window.confirm(prompt)) {
             await sendWithAttachments(replacementFiles =>
-              api.post(path, { ...request, includeOnce, confirmedFollowing: following, replacementFiles }, { retry: 0 }), setMissingFile);
+              api.post(path, { ...request, includeOnce, ...(!expected && { confirmedFollowing: following }), replacementFiles }, { retry: 0 }), setMissingFile);
           }
         }
         return;
       }
+      const lastNode = detail?.messages?.at(-1);
+      const lastSelected = lastNode?.messages[lastNode.selectIndex];
       await api.post<{ status: string }>(`conversations/${activeId}/${pureText ? "cli/" : ""}regenerate`, {
         messageId,
+        ...(expected && { ...expected, operationId: uuidv4() }),
+        ...(expectedWorkspace && { expectedWorkspace }),
+        ...(lastSelected?.role === "USER" && lastSelected.id === messageId && { unanswered: true }),
         ...(!pureText && detail?.assistantId && scriptVisitFor(activeId, detail.assistantId)),
         ...(pureText && { pureTextWithoutTools: true }),
       });
     },
     [activeId, compressRunning, detail, pureText, t],
+  );
+
+  const handleMessageRegenerate = React.useCallback(
+    async (messageId: string) => {
+      if (!activeId) return;
+      if (binding) {
+        toast.info(t("input:workspace.wait_preview"));
+        return;
+      }
+      if (compressRunning) {
+        toast.info(t("conversations.compress.wait"));
+        return;
+      }
+      if (attachedSend && attachedSend.messageId === messageId) {
+        await handleContinueAttachedSend(attachedSend);
+        return;
+      }
+      try {
+        await handleRegenerate(messageId, expectedWorkspace);
+      } catch (error) {
+        if (error instanceof ApiError && error.errorCode === "ATTACHED_SEND_CHANGED") {
+          setPendingAttachedConfirm({
+            messageId,
+            reason: t("conversations.cli.attached_send_target_changed"),
+          });
+          return;
+        }
+        toast.error(error instanceof ApiError && error.code === 409
+          ? t("message:chat_message.branch_changed") : extractErrorMessage(error, t("conversations.cli.regenerate_failed")));
+      }
+    },
+    [activeId, attachedSend, binding, compressRunning, expectedWorkspace, handleContinueAttachedSend, handleRegenerate, t],
   );
 
   const handleRerollDice = React.useCallback(
@@ -2613,30 +3388,38 @@ function ConversationsPageInner() {
       }
       try {
         const path = `conversations/${activeId}/messages/${messageId}/reroll-dice`;
+        const params = new URLSearchParams();
+        if (detail?.replyEpoch != null) {
+          params.set("expectedReplyEpoch", String(detail.replyEpoch));
+          if (detail.pathStamp) params.set("expectedPathStamp", detail.pathStamp);
+          const following = followingReply(detail, messageId);
+          for (const id of following.length ? following : [""]) params.append("expectedFollowing", id);
+        }
         if (detail?.cliSession?.agentId === "builtin:agy") {
-          const operationId = uuidv4();
+          params.set("operationId", uuidv4());
           await sendWithAttachments(files => {
-            const params = new URLSearchParams({ operationId });
-            for (const [index, id] of Object.entries(files)) params.append("file", `${index}:${id}`);
-            return api.post(`${path}?${params}`, undefined, { retry: 0 });
+            const query = new URLSearchParams(params);
+            for (const [index, id] of Object.entries(files)) query.append("file", `${index}:${id}`);
+            return api.post(`${path}?${query}`, undefined, { retry: 0 });
           }, setMissingFile);
-        } else await api.post<{ status: string }>(path);
+        } else await api.post<{ status: string }>(params.size ? `${path}?${params}` : path);
       } catch (error) {
         toast.error(extractErrorMessage(error, t("conversations.dice_reroll_failed")));
       }
     },
-    [activeId, compressRunning, detail?.cliSession?.agentId, t],
+    [activeId, compressRunning, detail, t],
   );
 
   const handleSelectBranch = React.useCallback(
-    async (nodeId: string, selectIndex: number, expected?: { expectedCurrentId: string; expectedTargetId: string }) => {
+    async (nodeId: string, selectIndex: number, expected?: { expectedCurrentId: string; expectedTargetId: string },
+      destination?: { locate: HistoryRef; location: MessageLocation }) => {
       if (!activeId) return;
       if (historyEditor) {
         toast.info(t("conversations.cli.edit_finish_first"));
         return;
       }
       let revoke;
-      if (expected && detail?.id === activeId && detail.cliSession?.agentId === "builtin:agy") {
+      if (!destination && expected && detail?.id === activeId && detail.cliSession?.agentId === "builtin:agy") {
         const affected = affectedCheckpointsForMessage(detail.messages, expected.expectedCurrentId, true, expected.expectedTargetId);
         if (affected.length > 0) {
           const ids = affected.map(item => item.messages[item.selectIndex].id);
@@ -2647,33 +3430,106 @@ function ConversationsPageInner() {
         }
       }
       const path = `conversations/${activeId}/nodes/${nodeId}/select`;
+      const request = {
+        selectIndex, ...expected,
+        ...(detail?.replyEpoch != null && replyExpectations(destination?.location ?? detail)),
+        ...(destination && { locate: destination.locate }),
+      };
       try {
-        await api.post<{ status: string }>(path, { selectIndex, ...expected, ...revoke }, expected ? { retry: 0 } : undefined);
+        await api.post<{ status: string }>(path, { ...request, ...revoke }, expected ? { retry: 0 } : undefined);
       } catch (error) {
         if (!expected || revoke || !(error instanceof ApiError) || error.errorCode !== "AGY_NATIVE_SUMMARY") throw error;
         if (!window.confirm(t("conversations.cli.edit_revoke"))) return;
         await api.post(path, {
-          selectIndex, ...expected, revokeAffectedCheckpoints: true, expectedAffectedCheckpoints: [],
+          ...request, revokeAffectedCheckpoints: true, expectedAffectedCheckpoints: [],
         }, { retry: 0 });
       }
+      return true;
     },
     [activeId, detail, historyEditor, t],
   );
 
+  const handleTimelineSelectBranch = React.useCallback(
+    async (nodeId: string, selectIndex: number, expected?: { expectedCurrentId: string; expectedTargetId: string }) => {
+      if (editSaving || savingHistory.current.size > 0) {
+        toast.info(t("conversations.cli.edit_finish_first"));
+        return;
+      }
+      const target = expected?.expectedTargetId ?? null;
+      if (activeId && target) localSelectionRef.current = { chatId: activeId, target };
+      try {
+        await handleSelectBranch(nodeId, selectIndex, expected);
+      } catch (error) {
+        if (target && localSelectionRef.current?.chatId === activeId && localSelectionRef.current?.target === target) {
+          localSelectionRef.current = null;
+        }
+        throw error;
+      }
+    },
+    [activeId, editSaving, handleSelectBranch, t],
+  );
+
+  const switchToPreview = async () => {
+    if (!detail || !preview || !previewNode || !previewMessage || locating) return;
+    const { node, index } = divergence ?? { node: previewNode, index: previewNode.messages.indexOf(previewMessage) };
+    const locate = { nodeId: previewNode.id, messageId: previewMessage.id };
+    const visit = assistantSwitch.current;
+    setLocating(true);
+    try {
+      const accepted = await handleSelectBranch(node.id, index, {
+        expectedCurrentId: node.messages[node.selectIndex].id, expectedTargetId: node.messages[index].id,
+      }, targetLocation && { locate, location: targetLocation });
+      if (!accepted || visit !== assistantSwitch.current) return;
+      setPreview(null);
+      useChatInputStore.setState({ jump: { ...preview, ...locate, afterEpoch: detail.replyEpoch } });
+    } catch {
+      toast.error(t("message:chat_message.branch_changed"));
+      if (targetLocation) void hiddenPreview.refetch();
+    } finally {
+      setLocating(false);
+    }
+  };
+
   const deleteBlocked = Boolean(detail?.isGenerating);
   const deletableNodes = deleteBlocked ? undefined : detail?.messages;
-  const showDeleteUndo = React.useCallback((conversationId: string, token: string) => {
-    toast(t("conversations.cli.removed"), {
-      action: {
-        label: t("message:configuration.restore_message"),
-        onClick: () => { void api.post(`conversations/${conversationId}/messages/restore/${token}`, {}, { retry: 0 })
-          .then(() => queryClient.invalidateQueries({ queryKey: ["configuration-results", conversationId] }))
-          .catch((error) => toast.error(extractErrorMessage(error, t("message:configuration.restore_failed")))); },
-      },
-    });
-  }, [queryClient, t]);
+  const [undos, setUndos] = usePanelDraft<MessageUndo[]>("message-undo/" + activeId, { persist: true });
+  const undoSession = panelSession();
+  const showDeleteUndo = React.useCallback((conversationId: string, token: string, edited = false) => {
+    setPanelDraft<MessageUndo[]>("message-undo/" + conversationId,
+      previous => [...(previous ?? []), { token, edited, expires: Date.now() + 30_000 }],
+      { persist: true, expectedSession: undoSession });
+  }, [undoSession]);
+  React.useEffect(() => {
+    if (!activeId || !undos?.length) return;
+    const session = panelSession();
+    for (const { token, edited, expires } of undos) {
+      const remove = () => setUndos(previous => {
+        const remaining = previous?.filter(item => item.token !== token && item.expires > Date.now());
+        return remaining?.length ? remaining : undefined;
+      });
+      if (expires <= Date.now()) {
+        remove();
+        continue;
+      }
+      toast(t(edited ? "conversations.cli.edit_saved" : "conversations.cli.removed"), {
+        id: token, duration: expires - Date.now(), onDismiss: remove, onAutoClose: remove,
+        action: {
+          label: t(edited ? "conversations.cli.undo_edit" : "message:configuration.restore_message"),
+          onClick: () => {
+            if (session !== panelSession()) return;
+            void api.post(`conversations/${activeId}/messages/restore/${token}`, {}, { retry: 0 })
+              .then(() => {
+                remove();
+                return queryClient.invalidateQueries({ queryKey: ["configuration-results", activeId] });
+              })
+              .catch(error => toast.error(extractErrorMessage(error, t("message:configuration.restore_failed"))));
+          },
+        },
+      });
+    }
+  }, [activeId, undos, setUndos, queryClient, t]);
   const handleDeleteMessage = React.useCallback(
-    async (messageId: string) => {
+    async (messageId: string, impact?: MessageDeletionImpact) => {
       if (!activeId) return;
       // Deleting while a generation is in flight corrupts the turn (same guard
       // as the app, ChatPage onDelete).
@@ -2684,9 +3540,16 @@ function ConversationsPageInner() {
       const nodes = deletableNodes ?? [];
       const targetNode = nodes.find((node) => node.messages.some((msg) => msg.id === messageId));
       const targetMsg = targetNode?.messages.find((msg) => msg.id === messageId);
+      if (impact && targetNode?.messages[targetNode.selectIndex]?.id !== messageId) {
+        toast.error(t("message:chat_message.delete_changed"));
+        return;
+      }
       const isAgy = detail?.cliSession?.agentId === "builtin:agy";
       const intent = targetNode
-        ? `?intent=${targetNode.messages.length === 1 ? "message" : "version"}&selected=${targetNode.messages[targetNode.selectIndex].id}`
+        ? `?intent=${targetNode.messages.length === 1 ? "message" : "version"}&selected=${targetNode.messages[targetNode.selectIndex].id}` +
+          (detail?.replyEpoch != null ? "&" + new URLSearchParams({
+            expectedReplyEpoch: String(detail.replyEpoch), ...(detail.pathStamp && { expectedPathStamp: detail.pathStamp }),
+          }) : "") + (impact ? "&expectedDeletionImpact=" + encodeURIComponent(impact.stamp) : "")
         : "";
       if (targetMsg?.isContextCheckpoint) {
         const info = laterCheckpointsForCheckpointMessage(nodes, messageId);
@@ -2694,11 +3557,13 @@ function ConversationsPageInner() {
           setPendingCascadeCheckpoint({ nodeId: info.nodeId, laterCount: info.laterCount });
           return;
         }
-      } else {
+      } else if (!impact) {
+        // A confirmed exclusive suffix already includes all later checkpoints on the selected path.
         const affected = affectedCheckpointsForMessage(nodes, messageId, isAgy,
           targetNode?.messages.filter(item => item.id !== messageId)[Math.min(targetNode.selectIndex, targetNode.messages.length - 2)]?.id);
         if (affected.length > 0) {
           setPendingStaleDelete({
+            conversationId: activeId,
             messageId,
             intent: intent + (isAgy && intent ? "&checkpoints=" + affected.map(item => item.messages[item.selectIndex].id).join(",") : ""),
             affectedCount: affected.length,
@@ -2707,14 +3572,38 @@ function ConversationsPageInner() {
         }
       }
       try {
-        const result = await api.delete<{ status: string; undo?: string }>(`conversations/${activeId}/messages/${messageId}${intent}`);
+        const result = await api.delete<{ status: string; undo?: string }>(`conversations/${activeId}/messages/${messageId}${intent}`, { retry: 0 });
         if (result?.undo) showDeleteUndo(activeId, result.undo);
-      } catch {
-        toast.error(t("conversations.cli.delete_failed"));
+      } catch (error) {
+        toast.error(t(error instanceof ApiError && error.errorCode === "HISTORY_EDIT_CHANGED"
+          ? "message:chat_message.delete_changed" : "conversations.cli.delete_failed"));
       }
     },
-    [activeId, deleteBlocked, deletableNodes, detail?.cliSession?.agentId, showDeleteUndo, t],
+    [activeId, deleteBlocked, deletableNodes, detail, showDeleteUndo, t],
   );
+
+  const deleteBehindCheckpoint = async (revoke: boolean) => {
+    const pending = pendingStaleDelete;
+    if (!pending || pending.conversationId !== activeId) return;
+    const revokeQuery = revoke ? (pending.intent ? "&" : "?") + "revokeAffectedCheckpoints=true" : "";
+    setStaleActionBusy(true);
+    try {
+      const result = await api.delete<{ undo?: string }>(
+        `conversations/${pending.conversationId}/messages/${pending.messageId}${pending.intent}${revokeQuery}`, { retry: 0 },
+      );
+      if (result?.undo) showDeleteUndo(pending.conversationId, result.undo);
+      setPendingStaleDelete(current => current === pending ? null : current);
+    } catch (error) {
+      if (error instanceof ApiError && error.errorCode === "HISTORY_EDIT_CHANGED") {
+        setPendingStaleDelete(current => current === pending ? null : current);
+        toast.error(t("message:chat_message.delete_changed"));
+      } else {
+        toast.error(extractErrorMessage(error, t("conversations.cli.delete_failed")));
+      }
+    } finally {
+      setStaleActionBusy(false);
+    }
+  };
 
   const handleToggleFavorite = React.useCallback(
     async (nodeId: string) => {
@@ -2769,21 +3658,7 @@ function ConversationsPageInner() {
     [activeId, clearTranslating, t],
   );
 
-  const handleForkMessage = React.useCallback(
-    async (messageId: string) => {
-      if (!activeId) return;
-      const response = await api.post<{ conversationId: string }>(
-        `conversations/${activeId}/fork`,
-        {
-          messageId,
-        },
-      );
-      setActiveId(response.conversationId);
-      navigate(`/c/${response.conversationId}`);
-      refreshList();
-    },
-    [activeId, navigate, refreshList, setActiveId],
-  );
+  const { fork: handleForkMessage, notice: forkNotice } = useConversationFork(detail, handleSelect, refreshList);
 
   const handleStartEdit = React.useCallback(
     async (message: MessageDto) => {
@@ -2823,9 +3698,11 @@ function ConversationsPageInner() {
           return;
         }
         const boundary = message.role === "ASSISTANT" ? editableBoundary(message.parts) : 0;
-        const textParts = message.parts.slice(boundary).filter(
+        const textSlots = message.editableTextSlots;
+        const textParts = (textSlots ? textSlots.map(index => message.parts[index]) : message.parts.slice(boundary)).filter(
           (part): part is Extract<UIMessagePart, { type: "text" }> => part.type === "text",
         );
+        if (textSlots && message.role === "USER") store.addParts(key, toEditAttachments(message.parts));
         const fragments = textParts.length > 0 ? textParts : [{ type: "text" as const, text: "" }];
         const fragmentKeys = fragments.map((part, index) => {
           const id = index ? `${key}-${index}` : key;
@@ -2842,11 +3719,16 @@ function ConversationsPageInner() {
             generation: detail.generation ?? 0,
             sessionId: null,
             fragmentKeys,
+            textSlots: textSlots ?? undefined,
           },
           sourceParts: message.parts,
           textPartIndex: 0,
         };
         setEditingSession(session);
+        return;
+      }
+      if (retained?.paused) {
+        toast.info(t("conversations.cli.edit_finish_first"));
         return;
       }
       const draft = toEditDraft(message);
@@ -2860,6 +3742,9 @@ function ConversationsPageInner() {
         key,
         conversationId: activeId,
         messageId: message.id,
+        ...(message.isContextCheckpoint
+          ? { originalSummary: message.parts.map(p => p.type === "text" ? p.text : "").join("\n") }
+          : {}),
         sourceParts: draft.sourceParts,
         textPartIndex: draft.textPartIndex,
       });
@@ -2868,12 +3753,15 @@ function ConversationsPageInner() {
   );
 
   const handleCancelEdit = React.useCallback(() => {
+    if (editSaving) return;
     if (historyEditor) {
       if (savingHistory.current.has(historyEditor.key)) return;
       closeHistoryEditor(historyEditor);
     } else setEditingSession(null);
     setPendingStaleEdit(null);
-  }, [closeHistoryEditor, historyEditor, setEditingSession]);
+    setCompareEdit(false);
+    setEditSaveError(null);
+  }, [closeHistoryEditor, editSaving, historyEditor, setEditingSession]);
 
   const commitEditedMessage = React.useCallback(
     async (
@@ -2881,30 +3769,41 @@ function ConversationsPageInner() {
       strippedParts: ReturnType<typeof stripEditDraftMetadata>,
       revokeAffectedCheckpoints = false,
       expectedAffectedCheckpoints?: string[],
+      expectedCurrentId?: string,
     ) => {
       if (!activeId || !editingSession || editingSession.conversationId !== activeId ||
           editingSession.messageId !== messageId) throw new Error(t("conversations.cli.picker_changed"));
-      const followSavedBranch = (branch?: string) => {
-        if (!detail || branch === undefined || editingSession.branch === undefined || branch === editingSession.branch) return;
-        useChatInputStore.getState().moveDraft(conversationDraftKey(detail, editingSession.branch),
-          conversationDraftKey(detail, branch), editingSession);
+      const followSavedBranch = (receipt?: { branch?: string; replyPathKey?: string }) => {
+        const source = editingSession.replyPathKey ?? editingSession.branch;
+        const next = receipt?.replyPathKey ?? receipt?.branch;
+        if (!detail || next === undefined || source === undefined || next === source) return;
+        useChatInputStore.getState().moveDraft(conversationDraftKey(detail, source),
+          conversationDraftKey(detail, next), editingSession);
       };
       const target = editingSession.history;
       if (target) {
         const node = detail?.messages.find(item => item.id === target.nodeId);
-        const original = node?.messages[node.selectIndex];
+        const current = node?.messages[node.selectIndex];
+        const origin = node?.messages.find(item => item.id === messageId);
         if (detail?.id !== activeId || detail.assistantId !== target.assistantId ||
             (detail.generation ?? 0) !== target.generation || !detail.cliSession ||
-          !original || original.id !== messageId || (!original.isContextCheckpoint && agyEditableBody(original) === null) ||
-          target.originalSummary !== undefined &&
-            original.parts.map(p => p.type === "text" ? p.text : "").join("\n") !== target.originalSummary) {
+          !origin || !current || (!origin.isContextCheckpoint && agyEditableBody(origin) === null)) {
           throw new Error(t("conversations.cli.picker_changed"));
+        }
+        const expectedCurrent = expectedCurrentId ?? messageId;
+        const summaryChanged = target.originalSummary !== undefined &&
+          current.parts.map(p => p.type === "text" ? p.text : "").join("\n") !== target.originalSummary;
+        if (current.id !== expectedCurrent || summaryChanged) {
+          throw Object.assign(new Error(t("conversations.cli.agy_edit_conflict")), {
+            code: 409,
+            errorCode: "HISTORY_EDIT_CHANGED",
+          });
         }
         if (target.originalSummary !== undefined) {
           if (strippedParts.length !== 1 || strippedParts[0].type !== "text" || !strippedParts[0].text.trim()) {
             throw new Error(t("conversations.cli.edit_text_only"));
           }
-        } else {
+        } else if (!target.textSlots) {
           const hasContent = strippedParts.some(part =>
             part.type === "text" ? part.text.trim().length > 0 : isAttachmentPart(part),
           );
@@ -2912,34 +3811,91 @@ function ConversationsPageInner() {
             throw new Error(t("conversations.cli.edit_failed"));
           }
         }
-        const boundary = original.role === "ASSISTANT" ? editableBoundary(original.parts) : 0;
-        const payloadParts = strippedParts.map((part, index) =>
+        const boundary = origin.role === "ASSISTANT" ? editableBoundary(origin.parts) : 0;
+        let payloadParts = strippedParts.map((part, index) =>
           part.type === "text" && index >= boundary ? { type: "text" as const, text: part.text } : part,
         );
         const key = editingSession.key;
         if (savingHistory.current.has(key)) return;
         const keys = target.fragmentKeys ?? [key];
         const submitted = keys.map(id => useChatInputStore.getState().drafts[id]);
+        let textSlots: number[] | undefined;
+        let removedAttachmentSlots: number[] | undefined;
+        if (target.textSlots) {
+          if (origin.role === "USER") {
+            const retained = new Set(submitted[0].parts.map(getDraftSourceIndex));
+            removedAttachmentSlots = editingSession.sourceParts.flatMap((part, index) =>
+              isAttachmentPart(part) && !retained.has(index) ? [index] : []);
+          }
+          if (target.textSlots.length) {
+            const changed: number[] = [];
+            payloadParts = strippedParts.filter((part, index) => {
+              const slot = target.textSlots![index];
+              const original = editingSession.sourceParts[slot];
+              if (part.type !== "text" || original.type !== "text" || part.text === original.text) return false;
+              changed.push(slot);
+              return true;
+            });
+            textSlots = changed;
+          } else if (!submitted[0].text.trim()) {
+            payloadParts = [];
+          }
+          if (!payloadParts.length && !removedAttachmentSlots?.length) {
+            closeHistoryEditor(editingSession);
+            return;
+          }
+        }
         protectSubmittedUploads(payloadParts);
         savingHistory.current.add(key);
+        let undo: string | undefined;
         try {
-          const receipt = await api.post<{ status: string; branch?: string }>(
+          const receipt = await api.post<{ status: string; branch?: string; replyPathKey?: string; undo?: string }>(
             `conversations/${activeId}/messages/${messageId}/edit`,
             {
               ...(editingSession.branch !== undefined && { expectedBranch: editingSession.branch }),
               parts: payloadParts,
+              ...(textSlots?.length && { textSlots }),
+              ...(removedAttachmentSlots?.length && { removedAttachmentSlots }),
+              ...(detail.replyEpoch != null && replyExpectations(detail)),
               revokeAffectedCheckpoints,
               expectedNodeId: target.nodeId,
+              ...(expectedCurrentId ? { expectedCurrentId } : {}),
               ...(target.originalSummary !== undefined ? { expectedSummary: target.originalSummary } : {}),
               ...(expectedAffectedCheckpoints ? { expectedAffectedCheckpoints } : {}),
             },
             { retry: 0 },
           );
-          followSavedBranch(receipt?.branch);
+          followSavedBranch(receipt);
+          undo = receipt?.undo;
         } catch (error) {
-          if (!revokeAffectedCheckpoints && (error as ApiError)?.errorCode === "AGY_NATIVE_SUMMARY") {
-            setPendingStaleEdit({ messageId, parts: strippedParts, affectedCount: 1, affectedIds: [] });
+          const apiErr = error as { code?: number; errorCode?: string };
+          if (!revokeAffectedCheckpoints && apiErr?.errorCode === "AGY_NATIVE_SUMMARY") {
+            setPendingStaleEdit({
+              messageId,
+              parts: strippedParts,
+              affectedCount: 1,
+              affectedIds: [],
+              expectedCurrentId,
+            });
             return;
+          }
+          if (apiErr?.errorCode === "HISTORY_EDIT_CHANGED" || apiErr?.code === 409) {
+            throw Object.assign(new Error(t("conversations.cli.agy_edit_conflict")), {
+              code: 409,
+              errorCode: "HISTORY_EDIT_CHANGED",
+            });
+          }
+          if (apiErr?.errorCode === "STORAGE_FULL" || apiErr?.code === 507) {
+            throw Object.assign(new Error(t("conversations.cli.agy_edit_full")), {
+              code: 507,
+              errorCode: "STORAGE_FULL",
+            });
+          }
+          if (apiErr?.errorCode === "HISTORY_SAVE_FAILED") {
+            throw Object.assign(new Error(t("conversations.cli.agy_edit_save_failed")), {
+              code: apiErr.code ?? 500,
+              errorCode: "HISTORY_SAVE_FAILED",
+            });
           }
           throw new Error(t("conversations.cli.edit_failed"));
         } finally {
@@ -2948,18 +3904,170 @@ function ConversationsPageInner() {
         if (keys.every((id, index) => useChatInputStore.getState().drafts[id] === submitted[index])) {
           closeHistoryEditor(editingSession);
         }
-        return;
+        return undo;
+      }
+      if ((editingSession.branch !== undefined || editingSession.originalSummary !== undefined) && detail?.messages) {
+        const node = detail.messages.find(item => item.messages.some(m => m.id === messageId));
+        const current = node ? (node.messages[node.selectIndex] ?? node.messages[0]) : undefined;
+        const summaryChanged = editingSession.originalSummary !== undefined && current !== undefined &&
+          current.parts.map(p => p.type === "text" ? p.text : "").join("\n") !== editingSession.originalSummary;
+        if (current && (current.id !== (expectedCurrentId ?? messageId) || summaryChanged)) {
+          throw Object.assign(new Error(t("conversations.cli.agy_edit_conflict")), {
+            code: 409,
+            errorCode: "HISTORY_EDIT_CHANGED",
+          });
+        }
       }
       protectSubmittedUploads(strippedParts);
-      const receipt = await api.post<{ status: string; branch?: string }>(
-        `conversations/${activeId}/messages/${messageId}/edit`,
-        { parts: strippedParts, revokeAffectedCheckpoints,
-          ...(editingSession.branch !== undefined && { expectedBranch: editingSession.branch }) },
-      );
-      followSavedBranch(receipt?.branch);
+      let receipt: { status: string; branch?: string; replyPathKey?: string } | undefined;
+      try {
+        receipt = await api.post<{ status: string; branch?: string; replyPathKey?: string }>(
+          `conversations/${activeId}/messages/${messageId}/edit`,
+          {
+            parts: strippedParts,
+            ...(detail?.replyEpoch != null && replyExpectations(detail)),
+            revokeAffectedCheckpoints,
+            ...(editingSession.branch !== undefined && { expectedBranch: editingSession.branch }),
+            ...(expectedCurrentId ? { expectedCurrentId } : {}),
+            ...(editingSession.originalSummary !== undefined ? { expectedSummary: editingSession.originalSummary } : {}),
+          },
+        );
+      } catch (error) {
+        const apiErr = error as { code?: number; errorCode?: string };
+        if (apiErr?.errorCode === "HISTORY_EDIT_CHANGED" || apiErr?.code === 409) {
+          throw Object.assign(new Error(t("conversations.cli.agy_edit_conflict")), {
+            code: 409,
+            errorCode: "HISTORY_EDIT_CHANGED",
+          });
+        }
+        if (apiErr?.errorCode === "STORAGE_FULL" || apiErr?.code === 507) {
+          throw Object.assign(new Error(t("conversations.cli.agy_edit_full")), {
+            code: 507,
+            errorCode: "STORAGE_FULL",
+          });
+        }
+        if (apiErr?.errorCode === "HISTORY_SAVE_FAILED") {
+          throw Object.assign(new Error(t("conversations.cli.agy_edit_save_failed")), {
+            code: apiErr.code ?? 500,
+            errorCode: "HISTORY_SAVE_FAILED",
+          });
+        }
+        throw error;
+      }
+      followSavedBranch(receipt);
       setEditingSession(current => current === editingSession ? null : current);
     },
     [activeId, closeHistoryEditor, detail, editingSession, setEditingSession, t],
+  );
+
+  const executeEditCommit = React.useCallback(
+    async (
+      messageId: string,
+      strippedParts: ReturnType<typeof stripEditDraftMetadata>,
+      revokeAffectedCheckpoints = false,
+      expectedAffectedCheckpoints?: string[],
+      expectedCurrentId?: string,
+    ) => {
+      if (!editingSession) return;
+      setEditSaveError(null);
+      setEditSaving(true);
+      try {
+        const undo = await commitEditedMessage(
+          messageId,
+          strippedParts,
+          revokeAffectedCheckpoints,
+          expectedAffectedCheckpoints,
+          expectedCurrentId,
+        );
+        if (undo) showDeleteUndo(editingSession.conversationId, undo, true);
+        setCompareEdit(false);
+      } catch (error) {
+        const apiErr = error as { code?: number; errorCode?: string };
+        if (apiErr?.errorCode === "HISTORY_EDIT_CHANGED" || apiErr?.code === 409) {
+          const latestDetail = stream.getSnapshot().detail;
+          const latestNode = editingSession.history
+            ? latestDetail?.messages.find(item => item.id === editingSession.history!.nodeId)
+            : latestDetail?.messages.find(item => item.messages.some(msg => msg.id === messageId));
+          const latestCurrent = latestNode ? (latestNode.messages[latestNode.selectIndex] ?? latestNode.messages[0]) : undefined;
+          const expected = expectedCurrentId ?? messageId;
+          const summaryChanged =
+            editOriginalSummary !== undefined &&
+            latestCurrent !== undefined &&
+            rawMessageText(latestCurrent) !== editOriginalSummary;
+          if (!latestCurrent || (latestCurrent.id === expected && !summaryChanged)) {
+            pendingConflictRefreshRef.current = editingSession.key;
+            stream.reconnect();
+          }
+          setCompareEdit(true);
+          return;
+        }
+        setCompareEdit(false);
+        if (apiErr?.errorCode === "STORAGE_FULL" || apiErr?.code === 507) {
+          setEditSaveError(t("conversations.cli.agy_edit_full"));
+          return;
+        }
+        if (apiErr?.errorCode === "HISTORY_SAVE_FAILED") {
+          setEditSaveError(t("conversations.cli.agy_edit_save_failed"));
+          return;
+        }
+        setEditSaveError(error instanceof Error ? error.message : t("conversations.cli.edit_failed"));
+      } finally {
+        setEditSaving(false);
+      }
+    },
+    [commitEditedMessage, editOriginalSummary, editingSession, showDeleteUndo, stream, t],
+  );
+
+  const submitEdit = React.useCallback(
+    async (expectedCurrentId?: string) => {
+      if (!editingSession || !activeId) return;
+
+      const keys = editingSession.history?.fragmentKeys;
+      let nextParts: UIMessagePart[];
+      if (keys) {
+        const drafts = useChatInputStore.getState().drafts;
+        const fragmentTexts = keys.map(id => drafts[id]?.text ?? "");
+        const draftAttachments = drafts[editingSession.key]?.parts ?? [];
+        nextParts = buildHistoryEditedParts(editingSession, fragmentTexts, draftAttachments);
+      } else {
+        const draftParts = getCurrentSubmitParts();
+        if (draftParts.length === 0) return;
+        nextParts = buildEditedParts(editingSession, draftParts);
+      }
+      if (nextParts.every(part => part.type === "text" && part.text.trim().length === 0) &&
+          !useChatInputStore.getState().drafts[editingSession.key]?.parts.length) return;
+
+      const expected = expectedCurrentId ?? editingSession.messageId;
+      if (
+        editCurrentMessage &&
+        (editCurrentMessage.id !== expected ||
+          (editOriginalSummary !== undefined && rawMessageText(editCurrentMessage) !== editOriginalSummary))
+      ) {
+        setCompareEdit(true);
+        return;
+      }
+
+      const stripped = stripEditDraftMetadata(nextParts);
+      const affected = affectedCheckpointsForMessage(
+        detail?.messages ?? [],
+        expectedCurrentId ?? editingSession.messageId,
+        Boolean(editingSession.history),
+      );
+      if (affected.length > 0) {
+        setCompareEdit(false);
+        setPendingStaleEdit({
+          messageId: editingSession.messageId,
+          parts: stripped,
+          affectedCount: affected.length,
+          affectedIds: affected.map(item => item.messages[item.selectIndex].id),
+          expectedCurrentId,
+        });
+        return;
+      }
+
+      await executeEditCommit(editingSession.messageId, stripped, false, undefined, expectedCurrentId);
+    },
+    [activeId, detail?.messages, editCurrentMessage, editOriginalSummary, editingSession, executeEditCommit, getCurrentSubmitParts],
   );
 
   const handleSend = React.useCallback(async () => {
@@ -2968,39 +4076,8 @@ function ConversationsPageInner() {
       return;
     }
 
-    if (!activeId) return;
-
-    const keys = editingSession.history?.fragmentKeys;
-    let nextParts: UIMessagePart[];
-    if (keys) {
-      const drafts = useChatInputStore.getState().drafts;
-      const fragmentTexts = keys.map(id => drafts[id]?.text ?? "");
-      const draftAttachments = drafts[editingSession.key]?.parts ?? [];
-      nextParts = buildHistoryEditedParts(editingSession, fragmentTexts, draftAttachments);
-    } else {
-      const draftParts = getCurrentSubmitParts();
-      if (draftParts.length === 0) return;
-      nextParts = buildEditedParts(editingSession, draftParts);
-    }
-    if (
-      nextParts.length === 0 ||
-      nextParts.every(part => part.type === "text" && part.text.trim().length === 0)
-    ) return;
-
-    const stripped = stripEditDraftMetadata(nextParts);
-    const affected = affectedCheckpointsForMessage(detail?.messages ?? [], editingSession.messageId, Boolean(editingSession.history));
-    if (affected.length > 0) {
-      setPendingStaleEdit({
-        messageId: editingSession.messageId,
-        parts: stripped,
-        affectedCount: affected.length,
-        affectedIds: affected.map(item => item.messages[item.selectIndex].id),
-      });
-      return;
-    }
-
-    await commitEditedMessage(editingSession.messageId, stripped);
-  }, [activeId, commitEditedMessage, detail?.messages, editingSession, getCurrentSubmitParts, handleSubmit]);
+    await submitEdit();
+  }, [editingSession, handleSubmit, submitEdit]);
 
   const handleSendNoAnswer = React.useCallback(async () => {
     if (editingSession) return;
@@ -3165,7 +4242,7 @@ function ConversationsPageInner() {
       return;
     }
     const last = selectedNodeMessages.at(-1)?.message;
-    const reply = last?.role === "ASSISTANT" && !last.finishedAt ? last.id : undefined;
+    const reply = detail?.replyMessageId ?? (last?.role === "ASSISTANT" && !last.finishedAt ? last.id : undefined);
     await api.post(`conversations/${activeId}/stop`, undefined, {
       searchParams: reply ? { replyId: reply } : undefined, retry: 0, timeout: false,
     });
@@ -3259,7 +4336,174 @@ function ConversationsPageInner() {
   }, [selectedNodeMessages]);
 
   const quoteRef = React.useRef<((text: string) => void) | null>(null);
+  const insertDraftRef = React.useRef<InsertDraft | null>(null);
   const handleQuote = React.useCallback((text: string) => quoteRef.current?.(text), []);
+
+  const insertionOwner = React.useRef<symbol | null>(null);
+  const insertionDestination = JSON.stringify(expectedWorkspace);
+  const insertionKey = React.useMemo(() => Symbol(), [draftKey, mainKey, insertionDestination, detail?.replyEpoch]);
+  React.useLayoutEffect(() => {
+    insertionOwner.current = insertionKey;
+    return () => { insertionOwner.current = null; };
+  }, [insertionKey]);
+  const handleInsertDraft = React.useCallback<InsertDraft>((text, stoppedQuotes) => {
+    if (!text) return false;
+    if (editingSession || !mainKey || draftKey !== mainKey || insertionOwner.current !== insertionKey) {
+      toast.info(t("message:configuration.input_busy"));
+      return false;
+    }
+    const ok = insertDraftRef.current
+      ? insertDraftRef.current(text, stoppedQuotes)
+      : useChatInputStore.getState().insertIntoDraft(mainKey, text, undefined, stoppedQuotes);
+    if (!ok) return false;
+    toast.info(i18n.t("input:chat.inserted_unsent"), {
+      action: {
+        label: i18n.t("input:chat.undo_insert"),
+        onClick: () => {
+          if (useChatInputStore.getState().undoDraftInsert(mainKey)) {
+            toast.info(i18n.t("input:chat.insert_undone"));
+          }
+        },
+      },
+    });
+    return true;
+  }, [draftKey, editingSession, mainKey, insertionKey, t]);
+
+  const pendingDraftInsert = useChatInputStore(state => state.pendingDraftInsert);
+  React.useEffect(() => () => {
+    if (useChatInputStore.getState().pendingDraftInsert) {
+      useChatInputStore.getState().setPendingDraftInsert(null);
+    }
+  }, []);
+  React.useEffect(() => {
+    if (!pendingDraftInsert) return;
+    // Clear immediately if the user switched assistants or navigated to a different conversation.
+    if (
+      pendingDraftInsert.assistantId &&
+      currentAssistantId &&
+      currentAssistantId !== pendingDraftInsert.assistantId
+    ) {
+      useChatInputStore.getState().setPendingDraftInsert(null);
+      return;
+    }
+    const leftRoute =
+      (!activeId && pendingDraftInsert.fromConversationId !== null) ||
+      (Boolean(activeId) &&
+        activeId !== pendingDraftInsert.conversationId &&
+        activeId !== pendingDraftInsert.fromConversationId);
+    if (leftRoute) {
+      useChatInputStore.getState().setPendingDraftInsert(null);
+      return;
+    }
+    if (activeId === pendingDraftInsert.conversationId && detailError) {
+      useChatInputStore.getState().setPendingDraftInsert(null);
+      toast.error(t("work.supplementTargetMissing"));
+      return;
+    }
+    if (
+      !draftsReady ||
+      !mainKey ||
+      activeId !== pendingDraftInsert.conversationId ||
+      detail?.id !== pendingDraftInsert.conversationId
+    ) {
+      return;
+    }
+
+    const applyInsert = () => {
+      if (useChatInputStore.getState().pendingDraftInsert !== pendingDraftInsert) return;
+      const text = pendingDraftInsert.text;
+      useChatInputStore.getState().setPendingDraftInsert(null);
+      if (!editingSession && draftKey === mainKey && insertDraftRef.current) {
+        insertDraftRef.current(text);
+      } else {
+        useChatInputStore.getState().insertIntoDraft(mainKey, text);
+      }
+    };
+
+    if (!pendingDraftInsert.taskId) {
+      applyInsert();
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    void api
+      .get<WorkDetail>(`work/tasks/${pendingDraftInsert.taskId}`, {
+        signal: controller.signal,
+        cache: "no-store",
+        retry: 0,
+      })
+      .then(
+        (fresh) => {
+          if (cancelled || useChatInputStore.getState().pendingDraftInsert !== pendingDraftInsert) return;
+          const supp = fresh.supplement;
+          if (supp && (supp.mode !== "main_chat_draft" || supp.conversationId !== pendingDraftInsert.conversationId)) {
+            useChatInputStore.getState().setPendingDraftInsert(null);
+            const msgKey =
+              supp.mode === "blocked_redirected" ? "work.supplementRedirected"
+                : supp.mode === "blocked_revoked" ? "work.supplementRevoked"
+                  : supp.mode === "blocked_target_missing" ? "work.supplementTargetMissing"
+                    : supp.mode === "blocked_unconfirmed" ? "work.supplementUnconfirmed"
+                      : "work.supplementUnavailable";
+            toast.error(t(msgKey));
+            return;
+          }
+          applyInsert();
+        },
+        () => {
+          if (cancelled || controller.signal.aborted) return;
+          if (useChatInputStore.getState().pendingDraftInsert === pendingDraftInsert) {
+            useChatInputStore.getState().setPendingDraftInsert(null);
+            toast.error(t("work.supplementUnavailable"));
+          }
+        },
+      );
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeId, currentAssistantId, detail?.id, detailError, draftKey, draftsReady, editingSession, mainKey, pendingDraftInsert, t]);
+
+  const handleWorkInsertMainDraft = React.useCallback((
+    conversationId: string,
+    text: string,
+    meta?: { taskId: string; taskAttempt: number },
+  ): boolean => {
+    if (!conversationId || !text) return false;
+    if (conversationId === activeId) {
+      if (!mainKey) return false;
+      if (!editingSession && draftKey === mainKey && insertDraftRef.current) {
+        return insertDraftRef.current(text);
+      }
+      return useChatInputStore.getState().insertIntoDraft(mainKey, text);
+    }
+    if (conversations.length > 0 && !conversations.some((item) => item.id === conversationId)) {
+      return false;
+    }
+    useChatInputStore.getState().setPendingDraftInsert({
+      conversationId,
+      text,
+      fromConversationId: activeId ?? null,
+      assistantId: currentAssistantId ?? null,
+      taskId: meta?.taskId,
+      taskAttempt: meta?.taskAttempt,
+    });
+    navigate(`/c/${conversationId}`);
+    return true;
+  }, [activeId, conversations, currentAssistantId, draftKey, editingSession, mainKey, navigate]);
+
+  const handleWorkUndoMainDraft = React.useCallback((conversationId: string): boolean => {
+    if (!conversationId) return false;
+    if (conversationId === activeId && mainKey) {
+      return useChatInputStore.getState().undoDraftInsert(mainKey);
+    }
+    const pending = useChatInputStore.getState().pendingDraftInsert;
+    if (pending && pending.conversationId === conversationId) {
+      useChatInputStore.getState().setPendingDraftInsert(null);
+      return true;
+    }
+    return false;
+  }, [activeId, mainKey]);
 
   const handleBoardFill = React.useCallback(
     (text: string): boolean => {
@@ -3282,7 +4526,7 @@ function ConversationsPageInner() {
         return false;
       }
       if (
-        syncing || changing ||
+        syncing || changing || binding ||
         detail?.isGenerating ||
         compressRunning ||
         compressState?.status === "awaiting_review"
@@ -3299,6 +4543,7 @@ function ConversationsPageInner() {
             answer: true,
             ...(detail?.assistantId && scriptVisitFor(targetId, detail.assistantId)),
             expectedAssistantId: detail?.assistantId,
+            expectedWorkspace,
             expectedCliAgentId: effectiveAgent ?? "",
             expectedFreehand: effectiveFreehand,
           } satisfies SendMessageRequest & { expectedFreehand: boolean },
@@ -3330,6 +4575,8 @@ function ConversationsPageInner() {
       editingSession,
       effectiveAgent,
       effectiveFreehand,
+      expectedWorkspace,
+      binding,
       handleBoardFill,
       handleCliConflict,
       syncing,
@@ -3535,7 +4782,7 @@ function ConversationsPageInner() {
   const compactInput = isCliSession ? cliCompactInput(inputText) : null;
   const isCliAction = isCliSession && (parseCliInput(inputText).kind !== "prompt" || compactInput === "" ||
     (effectiveFreehand && compactInput !== null && !cliSnapshot?.compactSupported));
-  const contextBusy = syncing || changing || !!detail?.isGenerating || !!(queue?.messages.length ?? detail?.queueSize) ||
+  const contextBusy = syncing || changing || !!detail?.isGenerating || !!attachedSend || !!(queue?.messages.length ?? detail?.queueSize) ||
     compressRunning || compressState?.status === "awaiting_review";
   const companion = useCompanion(
     activeId && detail?.id === activeId ? activeId : undefined,
@@ -3543,6 +4790,11 @@ function ConversationsPageInner() {
     detail?.isGenerating ?? false,
     mainKey,
   );
+  const waiting = queue?.wait;
+  const chatWait = waiting && !queue.messages.some(item => waiting.operationId && waiting.runId &&
+    item.operationId === waiting.operationId && item.runId === waiting.runId) ? waiting : null;
+  const waitInTimeline = chatWait && selectedNodeMessages.some(({ message }) =>
+    message.id === (chatWait.messageId ?? chatWait.replyId));
 
   const chatContent = (
     <div
@@ -3558,7 +4810,8 @@ function ConversationsPageInner() {
             <ActiveCharacterContext.Provider value={activeCharacter}>
               <ConversationTimeline
                 activeId={activeId}
-                readingKey={mainKey}
+                readingKey={editingSession ? editOwnerKey : mainKey}
+                legacyReadingKey={legacyKey}
                 isHomeRoute={isHomeRoute}
                 detailLoading={detailLoading}
                 detailError={detailError}
@@ -3566,19 +4819,26 @@ function ConversationsPageInner() {
                 refine={refine}
                 isGenerating={!syncing && (detail?.isGenerating ?? false)}
                 replyMessageId={detail?.isGenerating ? detail.replyMessageId : null}
+                reversible={detail?.replyEpoch != null && (!detail.cliSession || detail.cliSession.agentId === "builtin:agy")}
+                waiting={waitInTimeline ? chatWait : null}
                 revisionBusy={syncing || compressRunning}
                 isCliSession={isCliSession}
+                attachedSend={attachedSend}
+                onContinueAttachedSend={handleContinueAttachedSend}
+                onCancelAttachedSend={handleCancelAttachedSend}
                 settings={settings}
                 conversationAssistantId={detail?.assistantId ?? null}
                 linkedTavernSources={detail?.linkedTavernSources}
                 translatingIds={translatingIds}
                 onEdit={handleStartEdit}
                 onQuote={handleQuote}
+                onInsertDraft={handleInsertDraft}
+                expectedWorkspace={expectedWorkspace}
                 onDelete={handleDeleteMessage}
                 onFork={handleForkMessage}
-                onRegenerate={handleRegenerate}
+                onRegenerate={handleMessageRegenerate}
                 onRerollDice={handleRerollDice}
-                onSelectBranch={handleSelectBranch}
+                onSelectBranch={handleTimelineSelectBranch}
                 onToggleFavorite={handleToggleFavorite}
                 onTranslate={handleTranslateMessage}
                 onClearTranslation={handleClearTranslation}
@@ -3636,10 +4896,13 @@ function ConversationsPageInner() {
           />
         ) : null}
         {activeId && detail?.id === activeId && !isCliSession && <>
-          {localQueue && detail.isGenerating && !refining && <CliQueue key={activeId} id={activeId} />}
+          {localQueue && detail.isGenerating && !refining && !waiting && <CliQueue key={activeId} id={activeId} />}
           {retryMessageId && recoveryErrors.map(error => <CliRecovery key={error.id} id={activeId}
             messageId={retryMessageId} assistantId={detail.assistantId} choice={choice} pure={pureText}
-            error={error} busy={detail.isGenerating || compressRunning || syncing}
+            expectedWorkspace={expectedWorkspace}
+            expectedReply={detail.replyEpoch != null ? { ...replyExpectations(detail), expectedFollowing: followingReply(detail, retryMessageId) } : undefined}
+            expectedRunId={attachedSend?.messageId === retryMessageId ? attachedSend.runId ?? undefined : undefined}
+            error={error} busy={detail.isGenerating || compressRunning || syncing || !!binding}
             onPure={() => { if (choice.modelId) setPureModels(state => ({ ...state, [activeId]: choice.modelId! })); }}
             onDismiss={() => handleDismissGenerationError(error.id)} />)}
           {selected.issue === "effortMissing" && generationErrors.some(e => e.affectsReply !== false) && retryMessageId &&
@@ -3647,10 +4910,13 @@ function ConversationsPageInner() {
               onClick={async () => {
                 try {
                   await saveModelSlot("assistant", { modelId: choice.modelId }, detail.assistantId);
-                  await handleRegenerate(retryMessageId);
+                  await handleMessageRegenerate(retryMessageId);
                 } catch (error) { toast.error(extractErrorMessage(error, t("cli:retry"))); }
               }}>{t("cli:resetRetry")}</button>}
         </>}
+        {activeId && chatWait && !waitInTimeline && <div className="mx-auto w-full max-w-3xl px-4">
+          <SendWait key={chatWait.runId ?? chatWait.reason} conversationId={activeId} wait={chatWait} disabled={syncing} />
+        </div>}
         {activeId ? (
           <ConversationQueuePanel
             key={`queue/${activeId}`}
@@ -3659,6 +4925,8 @@ function ConversationsPageInner() {
             queue={queue}
             queueSize={detail?.id === activeId ? (detail.queueSize ?? 0) : 0}
             queuePaused={detail?.id === activeId ? (detail.queuePaused ?? false) : false}
+            target={expectedWorkspace}
+            onContinue={binding ? undefined : handleContinueQueuedSend}
             disabled={syncing}
             className="pb-2"
           />
@@ -3692,6 +4960,7 @@ function ConversationsPageInner() {
           </DialogContent>
         </Dialog>
         <BoardDock controller={board} />
+        {forkNotice}
         {resolvingCli && (
           <div role="status" className="flex items-center justify-center gap-2 px-3 text-xs text-muted-foreground">
             {homeCli.isError ? <>
@@ -3705,36 +4974,68 @@ function ConversationsPageInner() {
         {historyEditor?.history?.fragmentKeys && historyEditor.history.fragmentKeys.length > 1 && (
           <div className="flex items-center gap-1 overflow-x-auto px-3">
             {historyEditor.history.fragmentKeys.map((id, index, keys) => (
-              <Button key={id} type="button" size="xs" disabled={staleActionBusy}
+              <Button key={id} type="button" size="xs" disabled={staleActionBusy || editSaving}
                 variant={index === historyEditor.textPartIndex ? "default" : "outline"}
                 aria-pressed={index === historyEditor.textPartIndex}
                 onClick={() => setHistoryEditors(state => ({
-                  ...state, [mainKey!]: { ...historyEditor, textPartIndex: index },
+                  ...state, [editOwnerKey!]: { ...historyEditor, textPartIndex: index },
                 }))}>
                 {index + 1}/{keys.length}
               </Button>
             ))}
           </div>
         )}
+        <EditRecovery
+          draftText={editDraftFullText}
+          failureMessage={
+            editSaveError ??
+            ((editingSession || editDraftFullText.length > 0) && draftStorageError
+              ? t(draftStorageError === "full" ? "conversations.cli.agy_edit_full" : "conversations.cli.agy_edit_draft_failed")
+              : null)
+          }
+          pausedEdit={Boolean(pausedEditor)}
+          isEditing={Boolean(editingSession)}
+          hasConflict={editHasConflict}
+          otherMessage={editCurrentMessage}
+          canSaveAsNewVersion={editCanSaveAsNewVersion}
+          compareOpen={compareEdit}
+          saving={editSaving || staleActionBusy}
+          syncing={syncing}
+          onCompareOpenChange={setCompareEdit}
+          onResumePausedEdit={resumeHeldEdit}
+          onKeepOther={() => {
+            setCompareEdit(false);
+            pauseHeldEdit();
+          }}
+          onSaveAsNewVersion={(expectedCurrentId) => {
+            void submitEdit(expectedCurrentId);
+          }}
+        />
+        {!editingSession && draftKey && (
+          <WorkspaceSends owner={draftKey} target={expectedWorkspace} wait={waiting}
+            retryFork={detail?.canRetryFork ? () => api.post(`conversations/${detail.id}/fork/retry`, {}, { retry: 0, timeout: false }) : undefined}
+            status={attachedSend?.holdReason && !detail?.canRetryFork ? undefined : detail?.historyStatus} onReview={reviewHistory} />
+        )}
         <ChatInput
           quoteRef={quoteRef}
+          insertDraftRef={insertDraftRef}
           value={inputText}
           attachments={inputAttachments}
-          conversation={detail}
+          conversation={inputConversation}
           homeCliAgentId={homeCliAgent}
           freehandAgy={effectiveFreehand}
           resolvingCli={resolvingCli}
           onBusyChange={setInputBusy}
           cliSnapshot={cliSnapshot}
           onOpenCliSection={(section) => setCliShortcut({ section })}
-          onCliCompact={compactCli}
+          onCliCompact={(review, followUp, fileIds) => compactCli(review, { expectedWorkspace, followUp, fileIds })}
           draftKey={draftKey}
           reserveScriptChat={reserveScriptChat}
           ready={draftKey !== null}
           isGenerating={!!detail?.isGenerating || refining}
           pureText={pureText}
           cacheWarm={cacheWarm}
-          disabled={syncing || changing || (Boolean(editingSession) && staleActionBusy)}
+          disabled={syncing || changing || (Boolean(editingSession) && (staleActionBusy || editSaving))}
           onValueChange={handleInputTextChange}
           onAddParts={handleAddInputParts}
           suggestions={editingSession ? EMPTY_SUGGESTIONS : displaySuggestions}
@@ -3774,15 +5075,30 @@ function ConversationsPageInner() {
             conversationId={activeId}
             branch={branch}
             target={contextTarget}
+            expectedWorkspace={expectedWorkspace}
+            binding={binding}
+            historyStatus={detail.historyStatus}
+            historyChoice={draftHistory?.choice}
+            reviewingQuestion={!!draftHistory?.operation}
+            historyItemChanged={!!historyItemChanged}
+            onReviewPending={waitingForHistory ? reviewHistory : undefined}
+            onCancelSend={reviewedSend ? async () => {
+              if (historyItemChanged) throw new Error(t("input:workspace.item_changed"));
+              if ("messageId" in reviewedSend) await cancelAttached(reviewedSend.messageId, reviewedSend.runId);
+              else if (!await withdrawQueued(reviewedSend.id, reviewedSend)) throw new Error(t("input:workspace.cancel_unconfirmed"));
+              setContextTargetState(current => current?.target === contextTarget ? null : current);
+            } : undefined}
+            onHistoryChoice={expectedWorkspace && cliAgent === "builtin:agy" && !editingSession && mainKey
+              ? submitHistory : undefined}
             nodes={detail.messages}
             draft={editingSession || isCliAction ? [] : getCurrentSubmitParts()}
             busy={contextBusy}
             freehandAgy={effectiveFreehand}
             compactSupported={cliSnapshot?.compactSupported === true}
             onAppSummary={cliAgent === "builtin:agy" && cliSnapshot && detail.messages.length > 0
-              ? async () => { if (await compactCli(true, "", [], true)) setContextTarget(null); }
+              ? async () => { if (await compactCli(true, { expectedWorkspace, appSummary: true })) setContextTarget(null); }
               : undefined}
-            close={() => setContextTarget(null)}
+            close={() => setContextTargetState(current => current?.target === contextTarget ? null : current)}
             onSend={editingSession || isCliAction ? undefined : token => handleSubmit(true, token)}
             onCompress={canCompress || canCompact ? openContextCompression : undefined}
             onCheckpoints={() => { setContextTarget(null); setContextRecordsOpen(true); }}
@@ -3881,7 +5197,7 @@ function ConversationsPageInner() {
           </DialogContent>
         </Dialog>
         {previewMessage && previewNode && (
-          <Dialog open onOpenChange={open => { if (!open) setPreview(null); }}>
+          <Dialog open onOpenChange={open => { if (!open && !locating) setPreview(null); }}>
             <DialogContent className="max-h-[85svh] sm:max-w-3xl" onOpenAutoFocus={event => {
               event.preventDefault();
               const body = document.getElementById("search-version-preview");
@@ -3889,7 +5205,8 @@ function ConversationsPageInner() {
               if (body && preview?.query) scrollToMatch(body, preview.query);
             }}>
               <DialogHeader>
-                <DialogTitle>{t("conversations.search_preview", {
+                <DialogTitle>{divergence ? t("conversations.cli.in_following", { index: divergence.index + 1 })
+                  : t("conversations.search_preview", {
                   index: previewNode.messages.indexOf(previewMessage) + 1,
                   total: previewNode.messages.length,
                 })}</DialogTitle>
@@ -3899,6 +5216,13 @@ function ConversationsPageInner() {
                 <MessageParts parts={previewMessage.parts} role={previewMessage.role} display={previewMessage.display}
                   charts={previewMessage.charts} isCliSession={isCliSession} />
               </div>
+              {detail?.replyEpoch != null && (divergence || visiblePreview) && (
+                <DialogFooter>
+                  <Button disabled={locating || syncing || detail.isGenerating || editSaving} onClick={() => void switchToPreview()}>
+                    {t("conversations.cli.switch_to_version")}
+                  </Button>
+                </DialogFooter>
+              )}
             </DialogContent>
           </Dialog>
         )}
@@ -3946,9 +5270,14 @@ function ConversationsPageInner() {
                   if (!pendingStaleEdit) return;
                   const current = pendingStaleEdit;
                   setStaleActionBusy(true);
-                  void commitEditedMessage(current.messageId, current.parts, false, historyEditor ? current.affectedIds : undefined)
+                  void executeEditCommit(
+                    current.messageId,
+                    current.parts,
+                    false,
+                    historyEditor ? current.affectedIds : undefined,
+                    current.expectedCurrentId,
+                  )
                     .then(() => setPendingStaleEdit(pending => pending === current ? null : pending))
-                    .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
                 data-testid="stale-edit-only"
@@ -3962,9 +5291,14 @@ function ConversationsPageInner() {
                   if (!pendingStaleEdit) return;
                   const current = pendingStaleEdit;
                   setStaleActionBusy(true);
-                  void commitEditedMessage(current.messageId, current.parts, true, current.affectedIds)
+                  void executeEditCommit(
+                    current.messageId,
+                    current.parts,
+                    true,
+                    current.affectedIds,
+                    current.expectedCurrentId,
+                  )
                     .then(() => setPendingStaleEdit(pending => pending === current ? null : pending))
-                    .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
                 data-testid="stale-edit-and-revoke"
@@ -3974,7 +5308,7 @@ function ConversationsPageInner() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
-        <Dialog open={pendingStaleDelete !== null} onOpenChange={(next) => !next && !staleActionBusy && setPendingStaleDelete(null)}>
+        <Dialog open={pendingStaleDelete !== null && pendingStaleDelete.conversationId === activeId} onOpenChange={(next) => !next && !staleActionBusy && setPendingStaleDelete(null)}>
           <DialogContent data-testid="stale-delete-dialog">
             <DialogHeader>
               <DialogTitle>{t("conversations.stale.delete_title")}</DialogTitle>
@@ -3990,18 +5324,7 @@ function ConversationsPageInner() {
                 type="button"
                 variant="secondary"
                 disabled={staleActionBusy}
-                onClick={() => {
-                  if (!pendingStaleDelete || !activeId) return;
-                  const current = pendingStaleDelete;
-                  setStaleActionBusy(true);
-                  void api.delete<{ undo?: string }>(`conversations/${activeId}/messages/${current.messageId}${current.intent}`)
-                    .then((result) => {
-                      if (result?.undo) showDeleteUndo(activeId, result.undo);
-                      setPendingStaleDelete(pending => pending === current ? null : pending);
-                    })
-                    .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
-                    .finally(() => setStaleActionBusy(false));
-                }}
+                onClick={() => void deleteBehindCheckpoint(false)}
                 data-testid="stale-delete-only"
               >
                 {t("conversations.stale.delete_only")}
@@ -4010,18 +5333,7 @@ function ConversationsPageInner() {
                 type="button"
                 variant="destructive"
                 disabled={staleActionBusy}
-                onClick={() => {
-                  if (!pendingStaleDelete || !activeId) return;
-                  const current = pendingStaleDelete;
-                  setStaleActionBusy(true);
-                  void api.delete<{ undo?: string }>(`conversations/${activeId}/messages/${current.messageId}${current.intent ? current.intent + "&" : "?"}revokeAffectedCheckpoints=true`)
-                    .then((result) => {
-                      if (result?.undo) showDeleteUndo(activeId, result.undo);
-                      setPendingStaleDelete(pending => pending === current ? null : pending);
-                    })
-                    .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
-                    .finally(() => setStaleActionBusy(false));
-                }}
+                onClick={() => void deleteBehindCheckpoint(true)}
                 data-testid="stale-delete-and-revoke"
               >
                 {t("conversations.stale.delete_and_revoke")}
@@ -4080,6 +5392,112 @@ function ConversationsPageInner() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+        <Dialog
+          open={pendingAttachedConfirm !== null}
+          onOpenChange={(next) => !next && !attachedActionBusy && setPendingAttachedConfirm(null)}
+        >
+          <DialogContent data-testid="attached-send-confirm-dialog">
+            <DialogHeader>
+              <DialogTitle>{t("conversations.cli.attached_send_confirm_title")}</DialogTitle>
+              <DialogDescription>
+                {pendingAttachedConfirm?.reason || t("conversations.cli.attached_send_target_changed")}
+              </DialogDescription>
+              {expectedWorkspace && pendingAttachedConfirm && (
+                <WorkspaceDestination before={pendingAttachedConfirm.workspace ?? null} target={expectedWorkspace} />
+              )}
+            </DialogHeader>
+            <DialogFooter className="flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={attachedActionBusy}
+                onClick={() => setPendingAttachedConfirm(null)}
+              >
+                {t("conversations.stale.cancel")}
+              </Button>
+              <Button
+                type="button"
+                disabled={attachedActionBusy || !!binding}
+                data-testid="attached-send-confirm-continue"
+                onClick={() => {
+                  if (!pendingAttachedConfirm) return;
+                  void handleContinueAttachedSend(pendingAttachedConfirm, true);
+                }}
+              >
+                {t(expectedWorkspace ? continueWorkspaceKey(pendingAttachedConfirm?.workspace, expectedWorkspace)
+                  : "conversations.cli.attached_send_confirm_action")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+        {(() => {
+          const blockingAttached = pendingAttachedChoice?.attached;
+          const changed = !!pendingAttachedChoice && blockedSendChanged(
+            pendingAttachedChoice, draftKey, blockedDraft, attachedSend, expectedWorkspace, binding,
+          );
+          return (
+            <Dialog
+              open={pendingAttachedChoice !== null}
+              onOpenChange={(next) => !next && !attachedActionBusy && setPendingAttachedChoice(null)}
+            >
+              <DialogContent data-testid="attached-send-blocking-dialog">
+                <DialogHeader>
+                  <DialogTitle>{t("conversations.cli.attached_send_blocking_title")}</DialogTitle>
+                  <DialogDescription>
+                    {t("conversations.cli.attached_send_blocking_body")}
+                  </DialogDescription>
+                  {pendingAttachedChoice?.answer === false && <p className="text-sm">{t("input:workspace.send_only")}</p>}
+                  {expectedWorkspace && <WorkspaceDestination
+                    before={changed ? pendingAttachedChoice?.target : undefined} target={expectedWorkspace} />}
+                  {changed && <p role="alert" className="text-sm">{t("input:workspace.blocked_changed")}</p>}
+                </DialogHeader>
+                <DialogFooter className="flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={attachedActionBusy}
+                    onClick={() => setPendingAttachedChoice(null)}
+                  >
+                    {t("conversations.stale.cancel")}
+                  </Button>
+                  {blockingAttached?.canContinueWithConfirm && blockingAttached.holdReason !== "WAITING_SOURCE" ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={attachedActionBusy || !!binding || changed}
+                      data-testid="attached-send-continue-original"
+                      onClick={() => {
+                        const target = blockingAttached;
+                        setPendingAttachedChoice(null);
+                        void handleContinueAttachedSend(target);
+                      }}
+                    >
+                      {t("conversations.cli.attached_send_continue_original")}
+                    </Button>
+                  ) : null}
+                  {blockingAttached?.messageId ? (
+                    <Button
+                      type="button"
+                      disabled={attachedActionBusy || changed}
+                      data-testid="attached-send-skip-and-send"
+                      onClick={() => {
+                        const choice = pendingAttachedChoice;
+                        if (!choice) return;
+                        setPendingAttachedChoice(null);
+                        setAttachedActionBusy(true);
+                        void handleSubmit(choice.answer, choice.previewToken, choice)
+                          .catch((error) => toast.error(extractErrorMessage(error, t("conversations.cli.attached_send_cannot_exclude"))))
+                          .finally(() => setAttachedActionBusy(false));
+                      }}
+                    >
+                      {t("conversations.cli.attached_send_skip_and_send")}
+                    </Button>
+                  ) : null}
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          );
+        })()}
       </div>
     </div>
   );
@@ -4088,9 +5506,13 @@ function ConversationsPageInner() {
   const cliDisplay = React.useMemo(
     () =>
       detail?.cliSession
-        ? resolveCliSessionDisplay(detail.cliSession, cliRuntime, activeId)
+        ? resolveCliSessionDisplay(detail.cliSession, scopedRuntime ? {
+            ...scopedRuntime,
+            currentModelId: scopedRuntime.runtime?.currentModelId,
+            currentModeId: scopedRuntime.runtime?.currentModeId,
+          } : cliRuntime, activeId)
         : null,
-    [activeId, cliRuntime, detail?.cliSession],
+    [activeId, cliRuntime, scopedRuntime, detail?.cliSession],
   );
   const cliSession = cliDisplay?.session ?? null;
   const cliBusy = cliDisplay?.busy ?? false;
@@ -4165,7 +5587,7 @@ function ConversationsPageInner() {
               snapshot={cliSnapshot}
               shortcut={cliShortcut}
               onRefresh={() => void runtimeQuery.refetch()}
-              onCompact={async (review) => { await compactCli(review); }}
+              onCompact={async (review) => { await compactCli(review, { expectedWorkspace }); }}
               onRecords={() => setContextTarget({ tab: effectiveFreehand ? "preview" : "records" })}
               cliSession={cliSession}
               customCliAgents={settings?.customCliAgents}
@@ -4300,7 +5722,14 @@ function ConversationsPageInner() {
       className="h-svh overflow-hidden"
       style={CONVERSATION_SIDEBAR_STYLE}
     >
-      <WorkPanel work={work} chats={conversations} companion={companion} />
+      <WorkPanel
+        work={work}
+        onLocate={handleSelect}
+        chats={conversations}
+        companion={companion}
+        onInsertMainDraft={handleWorkInsertMainDraft}
+        onUndoMainDraft={handleWorkUndoMainDraft}
+      />
       <ConversationSidebar
         conversations={conversations}
         activeId={activeId}

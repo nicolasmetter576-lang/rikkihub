@@ -212,7 +212,7 @@ class MemoryConsolidationScheduler(
         job.start()
     }
 
-    /** [fork] 是从另一个对话分叉出来的：复制过来的轮次由原对话负责整理，这里不再整理一遍 */
+    /** 与分支一起落库。传创建时的 [fork]，复制的轮次由原对话负责整理。 */
     suspend fun onConversationForked(fork: Conversation) {
         worker.markConsolidated(fork)
     }

@@ -47,6 +47,8 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ui.LongLineOutput
+import me.rerere.rikkihub.ui.components.ui.rememberLongLineText
 import me.rerere.rikkihub.utils.copyMessageToClipboard
 
 private object QuoteSelectionKey
@@ -140,6 +142,7 @@ fun ChatMessageCopySheet(
                 BasicTextField(
                     state = field,
                     readOnly = true,
+                    outputTransformation = LongLineOutput,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
                     modifier = Modifier.weight(1f).fillMaxWidth().appendTextContextMenuComponents {
                         val range = field.selection
@@ -161,7 +164,7 @@ fun ChatMessageCopySheet(
                     ) {
                         textParts.fastForEach { textPart ->
                             Text(
-                                text = textPart.text,
+                                text = rememberLongLineText(textPart.text),
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         }

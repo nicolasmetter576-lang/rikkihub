@@ -31,6 +31,16 @@ object ZaizaoPrompts {
         ZaizaoType.REWRITE -> "重写"
     }
 
+    internal fun selectionPrefix(fileName: String, before: String): String = buildString {
+        appendLine("你是一位文字编辑，正在按作者的要求再造文档里的一段文字。下面是作者正在写的文档，需要再造的部分用 <selection> 标出。")
+        appendLine()
+        appendLine("<document name=\"${fileName.replace("\"", "'")}\">")
+        append(before)
+        append("<selection>")
+    }
+
+    internal fun selectionOffset(fileName: String, before: String): Int = selectionPrefix(fileName, before).length
+
     /** 第一轮：角色说明、文档（后文开关关着时文档只到选区为止）、原文，再接本轮。 */
     fun first(
         config: ZaizaoConfig,
@@ -40,11 +50,7 @@ object ZaizaoPrompts {
         round: ZaizaoRound,
         avoid: List<String> = emptyList(),
     ): String = buildString {
-        appendLine("你是一位文字编辑，正在按作者的要求再造文档里的一段文字。下面是作者正在写的文档，需要再造的部分用 <selection> 标出。")
-        appendLine()
-        appendLine("<document name=\"${fileName.replace("\"", "'")}\">")
-        append(context.before)
-        append("<selection>")
+        append(selectionPrefix(fileName, context.before))
         append(context.selection)
         append("</selection>")
         append(context.after)

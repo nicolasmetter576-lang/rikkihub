@@ -46,8 +46,12 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import me.rerere.ai.core.MessageRole
@@ -75,7 +79,10 @@ import me.rerere.rikkihub.data.ai.qubagu.QubaguConfig
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
 import me.rerere.rikkihub.data.ai.zaizao.ZaizaoConfig
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import kotlinx.serialization.builtins.ListSerializer
+import me.rerere.rikkihub.data.datastore.SettingsLedger.WorkspaceOrigin
+import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV5Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV6Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV7Migration
@@ -231,6 +238,7 @@ class SettingsStore private constructor(
     scope: CoroutineScope,
     private val launchCounter: LaunchCounterStore = LaunchCounterStore(),
     private val templateInvalidator: (() -> Unit)? = null,
+    private val workspaceExists: suspend SettingsStore.(String) -> Boolean = { get<WorkspaceDAO>().getById(it) != null },
 ) : KoinComponent {
     constructor(context: Context, scope: AppScope) : this(
         dataStore = context.settingsStore,
@@ -300,12 +308,14 @@ class SettingsStore private constructor(
             runtime: MutationRuntime,
             scope: CoroutineScope,
             launchCountFile: java.io.File? = null,
+            workspaceExists: suspend SettingsStore.(String) -> Boolean = { true },
         ) = SettingsStore(
             dataStore = dataStore,
             mutationRuntime = runtime,
             scope = scope,
             launchCounter = LaunchCounterStore(launchCountFile),
             templateInvalidator = {},
+            workspaceExists = workspaceExists,
         )
         private val SETTINGS_MUTATION_LEDGER = stringPreferencesKey("settings_mutation_ledger")
         private const val RECEIPT_RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
@@ -387,19 +397,25 @@ class SettingsStore private constructor(
         val SPONSOR_ALERT_DISMISSED_AT = intPreferencesKey("sponsor_alert_dismissed_at")
 
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
-        internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings) {
+        internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, restoredDatabase: Boolean) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
-            persistSettings(context.settingsStore, settings.withAssistantDefaults())
-        }
-
-        private suspend fun persistSettings(
-            dataStore: DataStore<Preferences>,
-            settings: Settings,
-            old: Settings? = null,
-        ) {
-            // 与上一份 Settings 比较，只写发生变化的 key；old == null 时全量写入
-            // （首次写入 / restoreBeforeInitialization 全量恢复）。
-            dataStore.edit { preferences -> persistSettingsIn(preferences, settings, old) }
+            val restored = settings.withAssistantDefaults()
+            context.settingsStore.edit { preferences ->
+                val ledger = preferences[SETTINGS_MUTATION_LEDGER]?.let { JsonInstant.decodeFromString<SettingsLedger>(it) }
+                    ?: SettingsLedger()
+                // Only a retained database still owns the directories selected under the previous settings.
+                val before = if (restoredDatabase) null else restored.copy(
+                    assistants = preferences[ASSISTANTS]?.let {
+                        runCatching { JsonInstant.decodeFromString<List<Assistant>>(it) }.getOrNull()
+                    }.orEmpty(),
+                    sharedCliWorkspaceId = preferences[SHARED_CLI_WORKSPACE_ID]?.trim()?.takeIf { it.isNotEmpty() },
+                )
+                persistSettingsIn(preferences, restored)
+                preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(
+                    ledger.withWorkspaceChanges(before, restored, WorkspaceOrigin.RESTORE)
+                        .withAgyAuth(null, restored),
+                )
+            }
         }
 
         private fun persistSettingsIn(
@@ -724,7 +740,9 @@ class SettingsStore private constructor(
             settingsFlowRaw.collect { next ->
                 updateMutex.withLock {
                     val current = settingsFlow.value
-                    if (current.init || next.readEpoch != current.readEpoch || next.readRevision >= current.readRevision) {
+                    if (current.init || next.readEpoch > current.readEpoch ||
+                        next.readEpoch == current.readEpoch && next.readRevision >= current.readRevision
+                    ) {
                         settingsFlow.value = remember(next)
                     }
                 }
@@ -818,6 +836,15 @@ class SettingsStore private constructor(
     private fun Settings.stamped(ledger: SettingsLedger, epoch: Long): Settings = copy(
         readRevision = ledger.commitRevision,
         readEpoch = epoch,
+        workspaceBindingIds = ledger.workspaceBindings.mapValues { it.value.id },
+        workspaceBindingOperations = buildMap {
+            for ((id, change) in ledger.workspaceBindings) {
+                if (change.origin == WorkspaceOrigin.MANUAL.name && change.bindingOperation != null) {
+                    put(id, change.bindingOperation)
+                }
+            }
+        },
+        agyAuthGeneration = ledger.agyAuthGeneration,
         mcpRevisions = ledger.collections.filterKeys { it.startsWith("mcpGrant:") || it.startsWith("mcpBinding:") },
     )
 
@@ -848,7 +875,145 @@ class SettingsStore private constructor(
             val epoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS)
             SettingsReadSnapshot(stamped(preferences), epoch,
                 ledger.objects.keys.mapNotNull { key -> ledger.token(key, epoch)?.let { key to it } }.toMap(),
-                ledger.collections)
+                ledger.collections, ledger.workspaceBindings)
+        }
+    }
+
+    private suspend fun requireWorkspaceExists(id: Uuid?) {
+        if (id != null && !workspaceExists(id.toString())) throw MutationConflictException("WORKSPACE_CHANGED")
+    }
+
+    // Serialize removal with the existence check in a binding commit. No runtime or file work under this lock.
+    internal suspend fun deleteWorkspaceRow(dao: WorkspaceDAO, id: String): Int =
+        updateMutex.withLock { dao.deleteById(id) }
+
+    internal suspend fun <T> withCurrentWorkspaceBinding(
+        assistantId: Uuid,
+        bindingId: String,
+        block: suspend (Settings) -> T,
+    ): T = withWorkspaceBindingSnapshot(assistantId, bindingId) { current ->
+        requireWorkspaceExists(current.getAssistantById(assistantId)?.workspaceId)
+        block(current)
+    }
+
+    // Loading the local draft must still work if a restored workspace is unavailable here.
+    internal suspend fun <T> withWorkspaceBindingSnapshot(
+        assistantId: Uuid,
+        bindingId: String,
+        block: suspend (Settings) -> T,
+    ): T {
+        ensureInitialized()
+        return updateMutex.withLock {
+            val current = stamped(dataStore.data.first())
+            val assistant = current.getAssistantById(assistantId)
+            if (assistant == null || current.workspaceBinding(assistantId) != bindingId) {
+                throw MutationConflictException("WORKSPACE_CHANGED")
+            }
+            block(current)
+        }
+    }
+
+    internal data class WorkspaceExpectation(val workspaceId: Uuid?, val bindingId: String?)
+
+    internal data class WorkspaceCommit(val assistant: Assistant, val bindingId: String, val bindingOperation: String?)
+
+    internal suspend fun changeWorkspace(
+        assistantId: Uuid,
+        workspaceId: Uuid?,
+        expected: WorkspaceExpectation?,
+        bindingOperation: Uuid?,
+        edit: (Settings, Assistant) -> Assistant,
+    ): WorkspaceCommit = changeWorkspace(assistantId, workspaceId, expected, bindingOperation, null, edit)
+
+    internal suspend fun changeWorkspace(
+        assistantId: Uuid,
+        workspaceId: Uuid?,
+        expected: WorkspaceExpectation?,
+        bindingOperation: Uuid?,
+        editRequest: JsonObject?,
+        edit: (Settings, Assistant) -> Assistant,
+    ): WorkspaceCommit {
+        val write = WorkspaceWrite(assistantId, workspaceId, expected, bindingOperation?.toString(), editRequest, edit)
+        mutateInternal(
+            operationId = "workspace:${bindingOperation ?: Uuid.random()}",
+            actor = MutationActor.APP,
+            expected = ExpectedVersions.EMPTY,
+            requestFingerprint = write.fingerprint,
+            replaceAll = false,
+            workspaceOrigin = WorkspaceOrigin.MANUAL,
+            workspaceWrite = write,
+        ) { current -> write.apply(current) }
+        return write.commit
+    }
+
+    private class WorkspaceWrite(
+        val assistantId: Uuid,
+        val workspaceId: Uuid?,
+        val expected: WorkspaceExpectation?,
+        val operation: String?,
+        val editRequest: JsonObject?,
+        private val edit: (Settings, Assistant) -> Assistant,
+    ) {
+        lateinit var commit: WorkspaceCommit
+        var fingerprint = if (operation == null) "" else fingerprintOf(editRequest)
+        var editKeys: Set<String> = emptySet()
+
+        private fun fingerprintOf(fields: JsonObject?) = CreatorCanonicalizer.canonicalDigest(buildJsonObject {
+            put("assistantId", assistantId.toString())
+            put("workspaceId", workspaceId?.toString())
+            if (expected != null) {
+                put("expectedWorkspaceId", expected.workspaceId?.toString())
+                put("expectedWorkspaceBindingId", expected.bindingId)
+            }
+            if (fields != null) put(if (editRequest == null) "editedFields" else "request", fields)
+        })
+
+        fun apply(current: Settings, replay: SettingsOperationReceipt? = null): Settings {
+            val original = current.getAssistantById(assistantId) ?: throw MutationConflictException("WORKSPACE_CHANGED")
+            val binding = current.workspaceBinding(assistantId)
+            if (replay != null) {
+                if (replay.workspaceBindingId != binding || original.workspaceId != workspaceId) {
+                    throw MutationConflictException("WORKSPACE_CHANGED")
+                }
+                // The typed request already includes every submitted field, including removals.
+                if (editRequest != null) return current
+            } else if (expected != null && (original.workspaceId != expected.workspaceId ||
+                    expected.bindingId != null && binding != expected.bindingId)
+            ) {
+                throw MutationConflictException("WORKSPACE_CHANGED")
+            }
+
+            val bound = original.withWorkspace(workspaceId)
+            val edited = edit(current, bound).let { result ->
+                if (result === bound) bound else result.copy(
+                    id = assistantId,
+                    workspaceId = bound.workspaceId,
+                    defaultCliAgentId = bound.defaultCliAgentId,
+                    defaultCliPermissionMode = bound.defaultCliPermissionMode,
+                    collaboration = bound.collaboration,
+                    subagents = bound.subagents,
+                    defaultGenericSubagentEnabled = bound.defaultGenericSubagentEnabled,
+                )
+            }
+            // Local editors supply a transform. Fingerprint only its edited fields, even if they
+            // already have their submitted values on replay, and never persist a second assistant.
+            if (operation != null && editRequest == null && (edited != bound || !replay?.workspaceEditKeys.isNullOrEmpty())) {
+                val before = JsonInstant.encodeToJsonElement(Assistant.serializer(), bound).jsonObject
+                val after = JsonInstant.encodeToJsonElement(Assistant.serializer(), edited).jsonObject
+                editKeys = (before.keys + after.keys).filterTo(mutableSetOf()) { before[it] != after[it] } +
+                    replay?.workspaceEditKeys.orEmpty()
+                fingerprint = fingerprintOf(JsonObject(editKeys.associateWith { after[it] ?: JsonNull }))
+            }
+            if (replay != null || original == edited) return current
+            return current.copy(assistants = current.assistants.map { if (it.id == assistantId) edited else it })
+        }
+
+        fun capture(settings: Settings) {
+            commit = WorkspaceCommit(
+                assistant = settings.assistants.first { it.id == assistantId },
+                bindingId = settings.workspaceBinding(assistantId),
+                bindingOperation = settings.workspaceBindingOperation(assistantId),
+            )
         }
     }
 
@@ -871,12 +1036,22 @@ class SettingsStore private constructor(
         expected: ExpectedVersions = ExpectedVersions.EMPTY,
         requestFingerprint: String = "",
         block: (Settings) -> Settings,
+    ): MutationOutcome = mutate(WorkspaceOrigin.OTHER, operationId, actor, expected, requestFingerprint, block)
+
+    internal suspend fun mutate(
+        workspaceOrigin: WorkspaceOrigin,
+        operationId: String = Uuid.random().toString(),
+        actor: MutationActor = MutationActor.APP,
+        expected: ExpectedVersions = ExpectedVersions.EMPTY,
+        requestFingerprint: String = "",
+        block: (Settings) -> Settings,
     ): MutationOutcome = mutateInternal(
         operationId = operationId,
         actor = actor,
         expected = expected,
         requestFingerprint = requestFingerprint,
         replaceAll = false,
+        workspaceOrigin = workspaceOrigin,
         block = block,
     )
 
@@ -886,6 +1061,8 @@ class SettingsStore private constructor(
         expected: ExpectedVersions,
         requestFingerprint: String,
         replaceAll: Boolean,
+        workspaceOrigin: WorkspaceOrigin,
+        workspaceWrite: WorkspaceWrite? = null,
         block: (Settings) -> Settings,
     ): MutationOutcome {
         require(operationId.isNotBlank() && operationId.length <= 512)
@@ -893,6 +1070,7 @@ class SettingsStore private constructor(
         val hook = currentCoroutineContext()[BeforeCommit]?.takeIf { it.operationId == operationId }
         var outcome = MutationOutcome.APPLIED
         updateMutex.withLock {
+            if (replaceAll) mutationRuntime.epochs.bumpEpoch(MutationDomain.SETTINGS)
             var publication: Settings? = null
             var cleanBaseRef: Settings? = null
             val savedPrefs = dataStore.edit { preferences ->
@@ -900,7 +1078,17 @@ class SettingsStore private constructor(
                 val epoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS)
                 val ledger = readLedger(preferences)
                 ledger.receipts[operationId]?.let { previous ->
-                    if (previous.epoch != epoch || previous.requestFingerprint != requestFingerprint) {
+                    if (workspaceWrite != null) {
+                        if (previous.epoch != epoch) throw MutationConflictException("WORKSPACE_CHANGED")
+                        val current = preferences.decodeSettings().withDefaultBackfill().normalizedForPersistence()
+                            .stamped(ledger, epoch)
+                        workspaceWrite.apply(current, previous)
+                        if (previous.requestFingerprint != workspaceWrite.fingerprint) {
+                            throw MutationConflictException("WORKSPACE_CHANGED")
+                        }
+                        requireWorkspaceExists(workspaceWrite.workspaceId)
+                        workspaceWrite.capture(current)
+                    } else if (previous.epoch != epoch || previous.requestFingerprint != requestFingerprint) {
                         throw MutationConflictException("operation identity or storage epoch changed")
                     }
                     outcome = MutationOutcome.REPLAYED
@@ -931,21 +1119,41 @@ class SettingsStore private constructor(
                 val changedKeys = (objectsBefore.keys + objectsAfter.keys)
                     .filter { val b = objectsBefore[it]; val a = objectsAfter[it]; b !== a && b != a }.toSet()
                 mutationRuntime.checkWriteAdmission(MutationDomain.SETTINGS, changedKeys, operationId, actor)
+                if (workspaceWrite != null && workspaceWrite.editRequest == null) {
+                    requireWorkspaceExists(workspaceWrite.workspaceId)
+                } else if (!replaceAll) {
+                    for (key in changedKeys) {
+                        val assistant = objectsAfter[key] as? Assistant ?: continue
+                        val old = objectsBefore[key] as? Assistant
+                        // A legacy clone can carry an unavailable reference. Validate new choices, not copied data.
+                        if (old == null && workspaceOrigin == WorkspaceOrigin.OTHER) continue
+                        if (old?.workspaceId != assistant.workspaceId) requireWorkspaceExists(assistant.workspaceId)
+                    }
+                }
                 val oldCollections = settingsCollections(cleanBase)
                 val newCollections = settingsCollections(next)
                 val nextLedger = ledger.changed(objectsBefore, objectsAfter, oldCollections, newCollections)
+                    .withWorkspaceChanges(
+                        cleanBase, next, workspaceOrigin, workspaceWrite?.operation,
+                        legacyPickerCleanup = workspaceWrite != null &&
+                            workspaceWrite.editRequest == null && workspaceWrite.operation == null,
+                    )
+                    .withAgyAuth(cleanBase.takeUnless { replaceAll }, next)
                 val afterTokens = changedKeys.mapNotNull { key ->
                     nextLedger.token(key, epoch)?.let { key to it.encode() }
                 }.toMap()
                 val changedCollections = newCollections.keys.filter { key ->
                     val oc = oldCollections[key]; val nc = newCollections[key]; oc !== nc && oc != nc
                 }.associateWith { nextLedger.collections[it] ?: 0L }
-                val committed = SettingsOperationReceipt(operationId, requestFingerprint,
-                    System.currentTimeMillis(), epoch, afterTokens, changedCollections)
+                val fingerprint = workspaceWrite?.fingerprint ?: requestFingerprint
+                val committed = SettingsOperationReceipt(operationId, fingerprint,
+                    System.currentTimeMillis(), epoch, afterTokens, changedCollections,
+                    workspaceBindingId = workspaceWrite?.let { nextLedger.workspaceBindings[it.assistantId.toString()]?.id.orEmpty() },
+                    workspaceEditKeys = workspaceWrite?.editKeys.orEmpty())
                 hook?.capture(cleanBase, next)
                 persistSettingsIn(preferences, next, cleanBase)
                 preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(
-                    nextLedger.copy(receipts = retainedReceipts(ledger.receipts, committed, actor, requestFingerprint)))
+                    nextLedger.copy(receipts = retainedReceipts(ledger.receipts, committed, actor, fingerprint)))
                 publication = next.stamped(nextLedger, epoch)
             }
             // Publish before releasing the writer lock. No older writer can
@@ -985,6 +1193,7 @@ class SettingsStore private constructor(
                 }
                 lastCommitted = savedPrefs to canonicalPub
                 settingsFlow.value = remember(canonicalPub)
+                workspaceWrite?.capture(canonicalPub)
             }
         }
         return outcome
@@ -1069,14 +1278,13 @@ class SettingsStore private constructor(
     /** Closed import/restore path: replace the storage epoch, invalidate all old baselines. */
     suspend fun replaceForImport(settings: Settings) {
         require(!settings.init)
-        mutationRuntime.ensureReady()
-        mutationRuntime.epochs.bumpEpoch(MutationDomain.SETTINGS)
         mutateInternal(
             operationId = Uuid.random().toString(),
             actor = MutationActor.MAINTENANCE,
             expected = ExpectedVersions.EMPTY,
             requestFingerprint = "",
             replaceAll = true,
+            workspaceOrigin = WorkspaceOrigin.IMPORT,
         ) { settings.copy(appearance = settings.appearance.fromStorage()) }
     }
 
@@ -1652,6 +1860,7 @@ data class Settings(
     @Transient val readRevision: Long = -1,
     @Transient val readEpoch: Long = -1,
     @Transient internal val mcpRevisions: Map<String, Long> = emptyMap(),
+    @Transient internal val workspaceBindingIds: Map<String, String> = emptyMap(),
     val searchServices: List<SearchServiceOptions> = listOf(SearchServiceOptions.DEFAULT),
     val searchCommonOptions: SearchCommonOptions = SearchCommonOptions(),
     val searchServiceSelected: Int = 0,
@@ -1715,11 +1924,16 @@ data class Settings(
     /** 新开的 CLI 会话怎样拿到之前的聊天：开关和自定义引导语。 */
     val cliHistoryPrompt: CliHistoryPrompt = CliHistoryPrompt(),
     val sponsorAlertDismissedAt: Int = 0,
+    @Transient internal val workspaceBindingOperations: Map<String, String> = emptyMap(),
+    @Transient internal val agyAuthGeneration: String? = null,
 ) {
     // 备份暂存和最终安装都要读 settings.json，记录技能名已转换，避免再次添加 user:。
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault
     private val skillKeyVersion: Int = 1
+
+    internal fun workspaceBinding(assistantId: Uuid): String = workspaceBindingIds[assistantId.toString()].orEmpty()
+    internal fun workspaceBindingOperation(assistantId: Uuid): String? = workspaceBindingOperations[assistantId.toString()]
 
     companion object {
         const val SHARED_CLI_WORKSPACE_AUTO = "auto"

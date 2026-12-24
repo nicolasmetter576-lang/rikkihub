@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.LongTextCheckpoint
+import me.rerere.rikkihub.data.ai.LongTextInputDelivery
 import me.rerere.rikkihub.data.ai.LongTextProgress
 import me.rerere.rikkihub.data.ai.LongTextTask
 import me.rerere.rikkihub.data.ai.longTextKey
@@ -25,6 +26,7 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.utils.writeClipboardText
 import org.koin.compose.koinInject
+import java.text.NumberFormat
 import kotlin.uuid.Uuid
 
 internal fun Settings.translationOwner(file: String, text: String, language: String): String =
@@ -81,10 +83,59 @@ internal fun LongTextProgress.label(): String {
 }
 
 @Composable
+internal fun LongTextDeliveryNotice(delivery: LongTextInputDelivery?, modifier: Modifier = Modifier) {
+    if (delivery == null || delivery.status.equals("full", ignoreCase = true)) return
+    val status = delivery.status.lowercase()
+    val stateRes = when (status) {
+        "missing" -> R.string.cli_delivery_state_missing
+        "partial" -> R.string.cli_delivery_state_partial
+        "reference" -> R.string.cli_delivery_state_reference
+        else -> R.string.cli_delivery_state_unknown
+    }
+    val kindRes = when (delivery.kind) {
+        "document" -> R.string.cli_delivery_kind_document
+        "history" -> R.string.cli_delivery_kind_history
+        "work" -> R.string.cli_delivery_kind_work
+        "tool" -> R.string.cli_delivery_kind_tool
+        "reference" -> R.string.cli_delivery_kind_reference
+        "request" -> R.string.cli_delivery_kind_request
+        "text" -> R.string.cli_delivery_kind_text
+        else -> R.string.cli_delivery_kind_other
+    }
+    val isWarning = delivery.status == "partial" || delivery.status == "missing"
+    val formatter = remember { NumberFormat.getIntegerInstance() }
+    val detail = buildString {
+        append(stringResource(kindRes))
+        delivery.segment?.let { append(" #").append(it) }
+        append(" · ").append(stringResource(stateRes))
+        val retained = delivery.retainedBytes
+        val total = delivery.totalBytes
+        if (delivery.status == "partial" && retained != null && total != null && total > 0L) {
+            append(" (")
+            append(
+                stringResource(
+                    R.string.cli_delivery_bytes_ratio,
+                    "${formatter.format(retained)} B",
+                    "${formatter.format(total)} B",
+                ),
+            )
+            append(")")
+        }
+    }
+    Text(
+        text = detail,
+        modifier = modifier.fillMaxWidth().padding(vertical = 2.dp),
+        color = if (isWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
 internal fun LongTextActions(state: LongTextProgress, retry: (() -> Unit)? = null) {
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(state.label(), style = MaterialTheme.typography.labelMedium)
+        LongTextDeliveryNotice(state.inputDelivery)
         state.failedSegment?.let {
             Text(stringResource(R.string.agy_segment_failed, it, state.reason ?: stringResource(R.string.error_unknown)),
                 color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)

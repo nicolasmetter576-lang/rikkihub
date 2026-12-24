@@ -93,9 +93,11 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.ui.components.ui.longLineParagraphs
 import me.rerere.workspace.WorkspaceFileAlreadyExistsException
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.components.ui.withLongLineParagraphs
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.ui.context.Navigator
 import me.rerere.rikkihub.ui.modifier.onClick
@@ -312,7 +314,7 @@ private fun AsyncCodeHighlightText(
 
     Text(
         modifier = modifier,
-        text = annotatedString,
+        text = remember(annotatedString) { annotatedString.withLongLineParagraphs() },
         style = LocalTextStyle.current.copy(fontFeatureSettings = "'calt' 0, 'liga' 0, 'clig' 0"),
         fontSize = fontSize,
         fontFamily = fontFamily,
@@ -356,7 +358,9 @@ fun HighlightCodeBlock(
     var isExpanded by remember(settings.displaySetting.codeBlockAutoCollapse, forceExpanded) {
         mutableStateOf(forceExpanded || !settings.displaySetting.codeBlockAutoCollapse)
     }
-    val autoWrap = settings.displaySetting.codeBlockAutoWrap
+    // 超长行不换行时会宽过 Compose 的尺寸上限，也没法分段排版
+    val autoWrap = settings.displaySetting.codeBlockAutoWrap ||
+        remember(code) { longLineParagraphs(code).isNotEmpty() }
     val showLineNumbers = forceShowLineNumbers || settings.displaySetting.showLineNumbers
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
@@ -544,7 +548,9 @@ private fun CodeBlockWithLineNumbersWrapped(
                         )
                     }
                     Text(
-                        text = highlightedLines.getOrElse(index) { AnnotatedString(line) },
+                        text = remember(highlightedLines, index, line) {
+                            highlightedLines.getOrElse(index) { AnnotatedString(line) }.withLongLineParagraphs()
+                        },
                         style = codeLineStyle,
                         fontSize = textStyle.fontSize,
                         lineHeight = textStyle.lineHeight,

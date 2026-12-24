@@ -32,8 +32,79 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.UsageAccountSlot
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.withProviderQueue
+import java.io.File
 import java.io.IOException
 import kotlin.uuid.Uuid
+
+/** Installed only around the provider call, never around title generation or a tool invocation. */
+internal class AgyProviderAttempt(
+    val dispatch: AgyDispatch? = null,
+    val work: WorkRun? = null,
+    val conversationId: Uuid? = null,
+    val allowGlobalArchive: Boolean = false,
+    requireEvidence: Boolean = false,
+    val draftSlice: AgyDraftSlice? = null,
+    private val archiveEpoch: Long? = when {
+        conversationId != null -> ContextJournal.archiveEpoch(conversationId)
+        allowGlobalArchive -> ContextJournal.globalArchiveEpoch()
+        else -> null
+    },
+    // A text continuation still holds its task's slot, but must not settle its mail again.
+    val queueOwner: WorkRun? = work,
+) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<AgyProviderAttempt>
+
+    private val requestedEvidence = requireEvidence
+    @Volatile var origins: AntigravityCliInput.Origins? = null
+    @Volatile var requireEvidence = requestedEvidence
+        private set
+    @Volatile var attempted = false
+        private set
+    @Volatile var input: List<UIMessage.CliInput> = emptyList()
+    @Volatile var cliNotices: List<UIMessage.CliNotice> = emptyList()
+    @Volatile var verifyChoices: (() -> Unit)? = null
+    @Volatile var source: AgyPromptSource? = null
+    @Volatile var material: List<AgyPromptInput.Part> = emptyList()
+    @Volatile var answerHash: String? = null
+    @Volatile var delivery: WorkLedger.AgyDelivery? = null
+    @Volatile var historyOnlyClipped: Boolean = false
+
+    // The queue and tool steps can outlive a stop and restart of recording.
+    val archiveAuthorized: Boolean
+        get() = archiveEpoch != null && when {
+            conversationId != null -> ContextJournal.archiveEpoch(conversationId) == archiveEpoch
+            allowGlobalArchive -> ContextJournal.globalArchiveEpoch() == archiveEpoch
+            else -> false
+        }
+
+    fun resetBeforeRetry() {
+        check(!attempted) { "本次请求已经开始发送，请核对原操作。" }
+        requireEvidence = requestedEvidence
+        input = emptyList()
+        cliNotices = emptyList()
+        verifyChoices = null
+        source = null
+        material = emptyList()
+        answerHash = null
+        delivery = null
+        historyOnlyClipped = false
+    }
+
+    fun prepared(input: AntigravityCliInput) {
+        material = AgyPromptInput.projectDraftSlice(input.parts, draftSlice)
+        requireEvidence = requestedEvidence || input.requireEvidence
+    }
+
+    fun writing() {
+        check(!attempted) { "本次请求已经开始发送，请核对原操作。" }
+        attempted = true
+        dispatch?.writing()
+    }
+}
 
 internal class CliDeliveryGuard(private val valid: suspend () -> Boolean) :
     kotlin.coroutines.AbstractCoroutineContextElement(Key) {
@@ -91,22 +162,25 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
         val agent = runtime.requireCurrent(providerSetting)
         val received = UsageAccumulator()
         val request = Uuid.random().toHexString()
+        val attempt = currentCoroutineContext()[AgyProviderAttempt] ?: AgyProviderAttempt()
+        attempt.resetBeforeRetry()
         val server = "rk_$request"
         val events = CliResponse { trySend(it) }
         val guard = currentCoroutineContext()[CliDeliveryGuard]
-        val batch = runtime.queue.run(params.sessionId, params.cliBackground) { started ->
+        suspend fun runRequest(started: () -> Unit): Pair<List<AntigravityCliHandoff.Intent>, String> {
             guard?.verify()
             val handoff = AntigravityCliHandoff(server, params.tools)
             var activeTurn = handoff
-            val input = AntigravityCliInput.prepare(messages, server, handoff.exposed, params.cliRecentOnly)
-            try {
+            val prepared = AntigravityCliInput.Request(messages, attempt.origins)
+            val input = prepared.prepare(server, handoff.exposed, params.cliRecentOnly)
+            return try {
                 runtime.process(providerSetting, agent, params.sensitiveContent) { session, bridge, hooks ->
                     if (input.images > 0 && !session.agent.imagePrompts) throw CliImageException()
-                    val effective = cliTools(params, session.agent.canHandoff(hooks))
+                    val effective = cliTools(params, params.tools.isNotEmpty() && session.agent.canHandoff(hooks()))
                     val turn = if (effective.size == params.tools.size) handoff else AntigravityCliHandoff(server, effective)
                     activeTurn = turn
                     val material = if (turn === handoff) input else
-                        AntigravityCliInput.prepare(messages, server, turn.exposed, params.cliRecentOnly)
+                        prepared.prepare(server, turn.exposed, params.cliRecentOnly)
                     val meta = buildJsonObject {
                         putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", material.system) } }
                     }
@@ -116,6 +190,10 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
                         val channel = open(meta, JsonArray(servers))
                         try {
                             channel.selectCliModel(id, params.cliEffort)
+                            attempt.verifyChoices = {
+                                runtime.verifySource(providerSetting, agent)
+                                channel.verifyCliModel(id, params.cliEffort)
+                            }
                             route.context = ActiveTurnContext(turn.exposed, owner = currentCoroutineContext()[Job],
                                 sessionId = { channel.sessionId })
                             route.turn.intentions = turn
@@ -124,7 +202,16 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
                             guard?.verify()
                             started()
                             currentCoroutineContext()[UsageAccountSlot]?.cliUsage = received
-                            val result = channel.providerPrompt(material.blocks, onUpdate = {
+                            attempt.prepared(material)
+                            if (!params.sensitiveContent && (attempt.conversationId != null || attempt.allowGlobalArchive)) {
+                                attempt.source = AgyPromptSource(
+                                    task, File(task, "profile/antigravity-cli"), task, fresh = true, cursor = null,
+                                    conversationId = attempt.conversationId,
+                                    allowGlobalArchive = attempt.allowGlobalArchive,
+                                    transientChannel = transientChannel(request, channel),
+                                ).takeIf { attempt.archiveAuthorized }
+                            }
+                            val result = channel.providerPrompt(material.blocks, attempt = attempt, request = request, onUpdate = {
                                 turn.observe(it)
                                 events.update(it)
                             }, onUsage = { raw ->
@@ -138,9 +225,15 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
                                     ?.let { AcpPermissionOutcome.Selected(it.optionId) } ?: AcpPermissionOutcome.Cancelled
                             }
                             val calls = turn.finish(result)
-                            events.checkEnd(result, calls.isNotEmpty())
+                            events.checkEnd(result, calls.isNotEmpty(), attempt.answerHash)
                             calls to result.stopReason
                         } finally {
+                            if (attempt.attempted) {
+                                attempt.dispatch?.recordProviderInput(attempt.input)
+                                attempt.dispatch?.recordNotices(attempt.cliNotices)
+                            }
+                            attempt.verifyChoices = null
+                            attempt.source = null
                             withContext(NonCancellable) {
                                 route.endTurn()
                             }
@@ -170,24 +263,46 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
                     ?: "本机 CLI 请求未完成，请检查登录、型号和档位")
             }
         }
-        runtime.requireCurrent(providerSetting)
-        guard?.verify()
-        currentCoroutineContext().ensureActive()
-        for (intent in batch.first) {
-            send(StreamChunk.ToolCallStart(intent.id, intent.name, toolCallId = intent.id))
-            send(StreamChunk.ToolCallDelta(intent.id, inputDelta = intent.arguments.toString()))
-            send(StreamChunk.ToolCallEnd(intent.id))
+        try {
+            val batch = attempt.queueOwner.withProviderQueue { resume ->
+                runtime.queue.run(params.sessionId, params.cliBackground) { started ->
+                    resume()
+                    runRequest(started)
+                }
+            }
+            runtime.requireCurrent(providerSetting)
+            guard?.verify()
+            currentCoroutineContext().ensureActive()
+            for (intent in batch.first) {
+                send(StreamChunk.ToolCallStart(intent.id, intent.name, toolCallId = intent.id))
+                send(StreamChunk.ToolCallDelta(intent.id, inputDelta = intent.arguments.toString()))
+                send(StreamChunk.ToolCallEnd(intent.id))
+            }
+            send(StreamChunk.Finish(if (batch.first.isEmpty()) batch.second else "tool_calls", request, id))
+        } catch (failure: Throwable) {
+            val lateDelivery = attempt.delivery
+            if (attempt.attempted && attempt.work != null && lateDelivery != null) {
+                withContext(NonCancellable) { runCatching { attempt.work.supplementAgyEvidence(lateDelivery) } }
+            }
+            throw failure
         }
-        send(StreamChunk.Finish(if (batch.first.isEmpty()) batch.second else "tool_calls", request, id))
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 }
+
+class CliOutputTruncatedException(message: String = "本段输出已截断") : CliSourceException(message)
 
 internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
     private var part = 0
     private var reasoning: Boolean? = null
     private var visible = false
+    private var emittedAny = false
+    private var emittedMessageText = false
+    private var currentMessageId: String? = null
+    private var pendingRetryNewlines = 0
     private val body = StringBuilder()
+    private val pendingPrefix = StringBuilder()
     private var prose = false
+    private var executorError = false
 
     fun update(update: JsonObject) {
         val thought = when (update.str("sessionUpdate")) {
@@ -195,23 +310,79 @@ internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
             "agent_thought_chunk" -> true
             else -> return
         }
-        val text = update.obj("content")?.str("text") ?: return
-        if (!thought) {
-            visible = visible || text.hasVisibleAgyText()
-            if (!prose) {
-                if (body.length + text.length <= MAX_ERROR_BUFFER) {
-                    body.append(text)
-                    val trimmed = body.toString().trimStart()
-                    if (trimmed.isNotEmpty() && !couldBeBareExecutorError(trimmed)) {
-                        prose = true
-                        body.clear()
-                    }
-                } else {
-                    prose = true
-                    body.clear()
-                }
+        val rawText = update.obj("content")?.str("text") ?: return
+        val messageId = update.str("messageId")
+        if (messageId != null && currentMessageId != null && messageId != currentMessageId) {
+            closePart()
+            if (emittedAny) emit(StreamChunk.Reset)
+            pendingRetryNewlines = if (emittedMessageText) 2 else 0
+            visible = false
+            emittedAny = false
+            emittedMessageText = false
+            prose = false
+            executorError = false
+            body.clear()
+            pendingPrefix.clear()
+        }
+        if (messageId != null) currentMessageId = messageId
+
+        if (thought) {
+            emitChunk(thought = true, text = rawText)
+            return
+        }
+
+        val text = stripRetrySeparator(rawText)
+        if (text.isEmpty()) return
+
+        if (prose) {
+            emitChunk(thought = false, text = text)
+            return
+        }
+        if (executorError) {
+            appendBounded(body, text)
+            return
+        }
+
+        appendBounded(body, text)
+        pendingPrefix.append(text)
+        val trimmed = body.toString().trimStart()
+        when {
+            trimmed.hasAgyExecutorError() -> {
+                executorError = true
+                pendingPrefix.clear()
+            }
+            trimmed.isNotEmpty() && !couldBeBareExecutorError(trimmed) || body.length >= MAX_ERROR_BUFFER -> {
+                prose = true
+                val flushed = pendingPrefix.toString()
+                pendingPrefix.clear()
+                body.clear()
+                emitChunk(thought = false, text = flushed)
             }
         }
+    }
+
+    private fun stripRetrySeparator(raw: String): String {
+        if (pendingRetryNewlines <= 0) return raw
+        var index = 0
+        while (index < raw.length && pendingRetryNewlines > 0 && raw[index] == '\n') {
+            index++
+            pendingRetryNewlines--
+        }
+        if (index < raw.length) pendingRetryNewlines = 0
+        return if (index == 0) raw else raw.substring(index)
+    }
+
+    private fun appendBounded(target: StringBuilder, text: String) {
+        val room = MAX_ERROR_BUFFER - target.length
+        if (room > 0) target.append(text, 0, minOf(text.length, room))
+    }
+
+    private fun emitChunk(thought: Boolean, text: String) {
+        if (!thought) {
+            visible = visible || text.hasVisibleAgyText()
+            emittedMessageText = true
+        }
+        emittedAny = true
         if (thought != reasoning) {
             closePart()
             reasoning = thought
@@ -226,10 +397,27 @@ internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
         reasoning = null
     }
 
-    fun checkEnd(result: AcpPromptResult, tools: Boolean) {
+    fun checkEnd(result: AcpPromptResult, tools: Boolean, answerHash: String? = null) {
+        if (executorError) {
+            val errorText = body.toString()
+            val verifiedQuote = answerHash != null && CliPrompts.hash(errorText) == answerHash
+            if (verifiedQuote) {
+                emitChunk(thought = false, text = errorText)
+            } else if (errorText.isAgyInputBudgetError()) {
+                closePart()
+                throw CliSourceException("本次内容无法放入模型的上下文，未收到答复。请精简前文或减少本次材料后再试。")
+            } else if (!tools) {
+                closePart()
+                if (errorText.isAgyOutputLimitError()) throw CliOutputTruncatedException()
+                throw CliSourceException("本机 CLI 未返回完整答复")
+            }
+        } else if (pendingPrefix.isNotEmpty()) {
+            val flushed = pendingPrefix.toString()
+            pendingPrefix.clear()
+            emitChunk(thought = false, text = flushed)
+        }
         closePart()
-        val bareError = !tools && !prose && body.toString().hasAgyExecutorError()
-        if (bareError || !result.hasExplicitStopReason || result.stopReason !in setOf("end_turn", "max_tokens") ||
+        if (!result.hasExplicitStopReason || result.stopReason !in setOf("end_turn", "max_tokens") ||
             !visible && !tools
         ) throw CliSourceException("本机 CLI 未返回完整答复")
     }

@@ -11,7 +11,26 @@ export type MessageStopReason =
 export type CliHistoryStatus =
   | "restored" | "partial" | "disabled"
   | "lost" | "lost_partial" | "lost_restored"
-  | "uncertain" | "compressed" | "input_partial" | "stale" | "manual" | "action" | "unsent";
+  | "uncertain" | "compressed" | "input_partial" | "stale" | "manual" | "action" | "unsent" | "cancelled";
+
+export interface CliInputDto {
+  messageId?: string | null;
+  part?: number | null;
+  kind: string;
+  status: "full" | "partial" | "missing" | "reference" | "unknown" | (string & {});
+  retainedBytes?: number | null;
+  totalBytes: number;
+  role?: string | null;
+  call?: string;
+  scope?: string | null;
+  clipStamp?: string | null;
+  sourceKey?: string | null;
+}
+
+export interface CliNotice {
+  kind: string;
+  call: "initial" | "continuation";
+}
 
 /**
  * UI Message
@@ -32,6 +51,8 @@ export interface UIMessage {
   usageComplete?: boolean | null;
   stopReason?: MessageStopReason | null;
   cliHistoryStatus?: CliHistoryStatus | null;
+  cliInput?: CliInputDto[];
+  cliNotices?: CliNotice[];
   generationTimeMs?: number | null;
   lastUsage?: TokenUsage | null;
   stepCount?: number | null;

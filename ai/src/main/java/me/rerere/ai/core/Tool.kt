@@ -31,7 +31,7 @@ data class Tool(
      * 由生成循环合并写入该卡片 metadata（如 Codemode 的冻结能力快照与触发原因），
      * 绝不覆盖既有厂商签名字段。
      */
-    val prepareApprovalMetadata: ((JsonElement) -> JsonObject?)? = null,
+    val prepareApprovalMetadata: (suspend (JsonElement) -> JsonObject?)? = null,
     val execute: suspend (JsonElement) -> List<UIMessagePart>,
     /**
      * 可选的扩展入口。非空时生成循环优先调用它而不是 [execute], 让工具拿到

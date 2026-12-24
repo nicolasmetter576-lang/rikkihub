@@ -3,8 +3,10 @@ package me.rerere.rikkihub.data.db.dao
 import androidx.paging.PagingSource
 import androidx.room.Dao
 import androidx.room.Delete
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
@@ -81,13 +83,36 @@ interface ConversationDAO {
 
     @Query(
         "SELECT id FROM conversationentity WHERE deleted_at IS NULL AND (:excluded IS NULL OR id != :excluded) " +
-            "AND EXISTS (SELECT 1 FROM message_node WHERE conversation_id = conversationentity.id) " +
+            "AND EXISTS (SELECT 1 FROM message_node mn WHERE mn.conversation_id = conversationentity.id AND $ACTIVE_NODE) " +
             "ORDER BY update_at DESC LIMIT 1"
     )
     suspend fun latestNonEmptyConversationId(excluded: String?): String?
 
-    @Query("SELECT * FROM conversationentity WHERE id = :id AND deleted_at IS NULL")
-    suspend fun getConversationById(id: String): ConversationEntity?
+    data class ConversationRow(
+        @Embedded val item: ConversationEntity,
+        val cliBytes: Int,
+        val hasReplyTails: Boolean,
+        val hasInputs: Boolean,
+    )
+
+    // Legacy unsettled turns may contain entire replacement questions in cli_session.
+    @Query("""
+        SELECT id, assistant_id, title, nodes, create_at, update_at, suggestions, is_pinned,
+            custom_system_prompt, mode_injection_ids, lorebook_ids, dice_ids, workspace_cwd, workspace_cwd_scoped,
+            folder_id, tavern_metadata, character_id, compression, collaboration_override, revision, generation,
+            deleted_at, reply_epoch, length(CAST(cli_session AS BLOB)) AS cliBytes,
+            CASE WHEN length(CAST(cli_session AS BLOB)) <= :inlineBytes THEN cli_session ELSE '' END AS cli_session,
+            EXISTS(SELECT 1 FROM reply_tail WHERE conversation_id = c.id) AS hasReplyTails,
+            EXISTS(SELECT 1 FROM chat_send_input WHERE conversation_id = c.id) AS hasInputs
+        FROM conversationentity c WHERE id = :id AND (:includeDeleted OR deleted_at IS NULL)
+    """)
+    suspend fun conversationRow(id: String, includeDeleted: Boolean, inlineBytes: Int): ConversationRow?
+
+    @Query("SELECT substr(CAST(cli_session AS BLOB), :offset + 1, :size) FROM conversationentity WHERE id = :id")
+    suspend fun cliChunk(id: String, offset: Int, size: Int): ByteArray
+
+    @Transaction
+    suspend fun getConversationById(id: String): ConversationEntity? = readConversation(id, includeDeleted = false)
 
     @Query("""SELECT id FROM conversationentity WHERE deleted_at IS NULL AND
         (instr(cli_session, '"agyPendingTurn":"') > 0 OR instr(cli_session, '"agyUnsettled":["') > 0 OR
@@ -95,8 +120,8 @@ interface ConversationDAO {
     suspend fun pendingAgyChats(): List<String>
 
     /** 包括 tombstone（软删除）的行；恢复/ABA 校验专用，普通读路径不得用它。 */
-    @Query("SELECT * FROM conversationentity WHERE id = :id")
-    suspend fun getConversationByIdIncludingDeleted(id: String): ConversationEntity?
+    @Transaction
+    suspend fun getConversationByIdIncludingDeleted(id: String): ConversationEntity? = readConversation(id, includeDeleted = true)
 
     @Query("SELECT EXISTS(SELECT 1 FROM conversationentity WHERE id = :id AND deleted_at IS NULL)")
     suspend fun existsById(id: String): Boolean
@@ -118,7 +143,7 @@ interface ConversationDAO {
 
     /**
      * 乐观并发整行 CAS：会话行/节点/FTS/receipt 的同事务写入口。
-     * 仅在 (revision, generation) 与当前行一致且未删除时命中；返回受影响行数，
+     * 仅在 (revision, generation, reply_epoch) 与当前行一致且未删除时命中；返回受影响行数，
      * 0 = 并发冲突/已删除（调用方转 MutationConflictException）。
      */
     @Query(
@@ -127,8 +152,10 @@ interface ConversationDAO {
             "custom_system_prompt=:customSystemPrompt, mode_injection_ids=:modeInjectionIds, " +
             "lorebook_ids=:lorebookIds, dice_ids=:diceIds, workspace_cwd=:workspaceCwd, workspace_cwd_scoped=:workspaceCwdScoped, " +
             "folder_id=:folderId, tavern_metadata=:tavernMetadata, character_id=:characterId, " +
-            "cli_session=:cliSession, compression=:compression, collaboration_override=:collaborationOverride, revision=revision+1 " +
-            "WHERE id=:id AND revision=:expectedRevision AND generation=:expectedGeneration AND deleted_at IS NULL"
+            "cli_session=:cliSession, compression=:compression, collaboration_override=:collaborationOverride, " +
+            "reply_epoch=:replyEpoch, revision=revision+1 " +
+            "WHERE id=:id AND revision=:expectedRevision AND generation=:expectedGeneration " +
+            "AND reply_epoch=:expectedReplyEpoch AND deleted_at IS NULL"
     )
     suspend fun updateCas(
         id: String,
@@ -153,6 +180,8 @@ interface ConversationDAO {
         cliSession: String,
         compression: String,
         collaborationOverride: String?,
+        expectedReplyEpoch: Long = 0,
+        replyEpoch: Long = expectedReplyEpoch,
     ): Int
 
     /** 软删除（tombstone）：同事务置 deleted_at、generation+1（防 ABA）、revision+1。 */
@@ -309,6 +338,17 @@ interface ConversationDAO {
             "ORDER BY (deleted_at IS NOT NULL), update_at DESC LIMIT :limit OFFSET :offset"
     )
     suspend fun managedConversationPage(excludedAssistantId: String, filter: String, limit: Int, offset: Int): List<ManagedConversationRow>
+}
+
+private suspend fun ConversationDAO.readConversation(id: String, includeDeleted: Boolean): ConversationEntity? {
+    val inlineBytes = 256 * 1024
+    val row = conversationRow(id, includeDeleted, inlineBytes) ?: return null
+    val item = if (row.cliBytes <= inlineBytes) row.item else row.item.copy(
+        cliSession = readStoredText(row.cliBytes, "cli_session $id") { offset, size -> cliChunk(id, offset, size) }
+    )
+    item.hasReplyTails = row.hasReplyTails
+    item.hasInputs = row.hasInputs
+    return item
 }
 
 /** One row of [ConversationDAO.managedConversationPage]. */

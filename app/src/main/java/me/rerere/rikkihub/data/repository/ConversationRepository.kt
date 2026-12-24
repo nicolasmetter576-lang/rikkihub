@@ -1,6 +1,8 @@
 package me.rerere.rikkihub.data.repository
 
+import android.content.ContentValues
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.database.sqlite.SQLiteDatabase
 import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
@@ -10,15 +12,21 @@ import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.data.board.WorkArchive
 import me.rerere.rikkihub.data.board.WorkLedger
@@ -28,12 +36,16 @@ import me.rerere.rikkihub.data.cli.AgyPendingTurn
 import me.rerere.rikkihub.data.cli.AgyRevisionStore
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
+import me.rerere.rikkihub.data.db.fts.extractFtsText
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.db.fts.MessageSearchResult
 import me.rerere.rikkihub.data.projects.isProjectPart
-import me.rerere.rikkihub.data.projects.withoutProjectHistory
+import me.rerere.rikkihub.data.model.addLocalFileUrls
+import me.rerere.rikkihub.data.files.extractUploadRelativePath
+import me.rerere.rikkihub.service.effectiveHistory
 import me.rerere.rikkihub.data.db.fts.PersistedFtsEntry
 import me.rerere.rikkihub.data.db.dao.ConversationDAO
 import me.rerere.rikkihub.data.db.dao.ConversationInvalidationRow
@@ -45,8 +57,8 @@ import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
 import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
-import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
+import me.rerere.rikkihub.data.db.entity.ReplyTurnEntity
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.CollaborationConfig
@@ -56,8 +68,15 @@ import me.rerere.rikkihub.data.model.Folder
 import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.ReplyPoint
 import me.rerere.rikkihub.data.mutation.ConversationVersion
 import me.rerere.rikkihub.data.mutation.MutationConflictException
+import me.rerere.rikkihub.data.sync.detachedForImport
+import me.rerere.rikkihub.data.sync.refreshReplyPolicies
+import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.service.HistoryRef
+import me.rerere.rikkihub.service.agyQuestion
+import me.rerere.rikkihub.service.isAgyLocalCommand
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
 import java.lang.ref.WeakReference
@@ -74,6 +93,7 @@ class ConversationRepository(
     private val messageFtsManager: MessageFtsManager,
     noBackupDir: File? = null,
     private val agyProfiles: AgyProfileStore? = null,
+    private val settingsFlow: StateFlow<Settings>? = null,
     private val clearFreehand: (String) -> Unit = {},
 ) {
     private val revisions = noBackupDir?.let(::AgyRevisionStore)
@@ -118,12 +138,15 @@ class ConversationRepository(
         )
     }
 
-    private class PersistedConversationBaseline(
+    private data class PersistedConversationBaseline(
         val generation: Long,
+        val revision: Long,
+        val replyEpoch: Long,
         val nodes: Map<String, PersistedNodeSig>,
         val ftsByNode: Map<String, Map<String, PersistedFtsEntry>>?,
     )
 
+    internal val chatSends by lazy { ChatSendStore(database) }
     private val workLedger by lazy { WorkLedger(database) }
     private val baselineLock = Any()
     private var mutationSeq: Long = 0L
@@ -196,12 +219,12 @@ class ConversationRepository(
     // 其 message_nodes 已不完整，落库时禁止删节点重插，避免覆盖未读到的数据。
     private val dirtyConversationIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-    // dirty 会话已持久化节点的签名基线（nodeId -> encoded messages+selectIndex）：
+    // dirty 会话已持久化节点的签名基线（nodeId -> 内容摘要及选版）：
     // 增量写回只 upsert 签名变化/新出现的节点，不重排、不删除。
-    private val dirtyNodeSignatures = ConcurrentHashMap<String, MutableMap<String, String>>()
+    private val dirtyNodeSignatures = ConcurrentHashMap<String, Map<String, String>>()
 
     private fun nodeSignature(node: MessageNode): String =
-        JsonInstant.encodeToString(node.messages) + "#" + node.selectIndex
+        CliPrompts.hash(JsonInstant.encodeToString(node.messages)) + "#" + node.selectIndex
 
     /** dirty 会话判断（ChatService 命令层 BUSY/只读裁决用）。 */
     fun isDirtyConversation(conversationId: Uuid): Boolean =
@@ -209,7 +232,7 @@ class ConversationRepository(
 
     // Check all candidates, not only the selected branch. Only decode rows containing the serialized state.
     internal suspend fun hasStoredPendingApprovals(id: Uuid): Boolean =
-        messageNodeDAO.findNodesContaining(id.toString(), "\"pending\"").any { node ->
+        messageNodeDAO.findOriginalNodesContaining(id.toString(), "\"pending\"").any { node ->
             decodeStoredMessages(node.messages).any { message ->
                 message.parts.any { it is UIMessagePart.Tool && it.isPending }
             }
@@ -257,13 +280,14 @@ class ConversationRepository(
         before: String = "",
         after: String = "",
         errorCode: String = "",
+        domain: String = "ROOM_CONVERSATION",
     ) {
         if (operationId.isBlank()) return
         val now = System.currentTimeMillis()
         database.operationReceiptDao().upsert(
             OperationReceiptEntity(
                 operationId = operationId,
-                domain = "ROOM_CONVERSATION",
+                domain = domain,
                 objectKey = "conversation:$conversationId",
                 phase = phase,
                 beforeToken = before,
@@ -273,6 +297,85 @@ class ConversationRepository(
                 updatedAt = now,
             )
         )
+    }
+
+    @kotlinx.serialization.Serializable
+    internal data class WorkspaceBinding(
+        val bindingId: String,
+        val workspaceId: Uuid?,
+        @kotlinx.serialization.Transient val pendingSource: Boolean = false,
+        val protectCwd: Boolean = false,
+    )
+
+    internal suspend fun workspaceBinding(chat: Conversation): WorkspaceBinding? {
+        val receipt = database.operationReceiptDao().get("workspace-binding:${chat.id}") ?: return null
+        if (receipt.domain != "WORKSPACE_BINDING" || receipt.beforeToken != "${chat.assistantId}:${chat.generation}") return null
+        return JsonInstant.decodeFromString<WorkspaceBinding>(receipt.afterToken)
+            .copy(pendingSource = receipt.phase == "PENDING_SOURCE")
+    }
+
+    private suspend fun writeWorkspaceBinding(id: String, assistant: Uuid, generation: Long, binding: WorkspaceBinding) {
+        writeReceipt(
+            "workspace-binding:$id", id, if (binding.pendingSource) "PENDING_SOURCE" else "CURRENT",
+            before = "$assistant:$generation", after = JsonInstant.encodeToString(binding), domain = "WORKSPACE_BINDING",
+        )
+    }
+
+    private suspend fun adoptWorkspaceBinding(id: String, assistantId: Uuid, generation: Long) {
+        val settings = settingsFlow?.value?.takeUnless { it.init } ?: return
+        val assistant = settings.getAssistantById(assistantId) ?: return
+        writeWorkspaceBinding(id, assistantId, generation, WorkspaceBinding(settings.workspaceBinding(assistantId), assistant.workspaceId))
+    }
+
+    internal suspend fun commitWorkspaceBinding(
+        current: Conversation,
+        next: Conversation,
+        bindingId: String,
+        workspaceId: Uuid?,
+        pendingSource: Boolean = false,
+        protectCwd: Boolean = false,
+        freezeUnwrittenSends: Boolean = false,
+    ): ConversationVersion = database.withTransaction {
+        val id = current.id.toString()
+        val assistant = current.assistantId.toString()
+        val cliChanged = current.cliSession != next.cliSession
+        val changed = cliChanged || current.workspaceCwd != next.workspaceCwd || current.workspaceCwdScoped != next.workspaceCwdScoped
+        val revision = if (changed) current.revision + 1 else current.revision
+        val matched = if (changed) {
+            // Only these columns belong to the binding. A partial chat load must never rewrite message data.
+            val values = ContentValues(4).apply {
+                put("workspace_cwd", next.workspaceCwd.orEmpty())
+                put("workspace_cwd_scoped", next.workspaceCwdScoped)
+                if (cliChanged) put("cli_session", next.cliSession?.let { JsonInstant.encodeToString(it) }.orEmpty())
+                put("revision", revision)
+            }
+            database.openHelper.writableDatabase.update(
+                "conversationentity", SQLiteDatabase.CONFLICT_ABORT, values,
+                "id=? AND assistant_id=? AND generation=? AND revision=? AND reply_epoch=? AND deleted_at IS NULL",
+                arrayOf<Any>(id, assistant, current.generation, current.revision, current.replyEpoch),
+            ) == 1
+        } else {
+            val row = conversationDAO.getLightConversationsByIds(listOf(id)).singleOrNull()
+            row?.assistantId == assistant && row.generation == current.generation && row.revision == current.revision
+        }
+        if (!matched) throw MutationConflictException("Conversation $id changed or was deleted")
+        writeWorkspaceBinding(
+            id, current.assistantId, current.generation,
+            WorkspaceBinding(bindingId, workspaceId, pendingSource, protectCwd),
+        )
+        if (freezeUnwrittenSends) {
+            for (row in database.operationReceiptDao().inputs(id)) {
+                if (row.phase !in listOf("QUEUED", "PREPARING", "HELD", "EDITING", "ATTACHED")) continue
+                val target = JsonInstant.decodeFromString<ChatSendStore.Target>(row.target)
+                val prior = target.workspace
+                if (prior?.assistantId == current.assistantId && prior.generation == current.generation &&
+                    prior.bindingId == bindingId && prior.workspaceId == workspaceId &&
+                    prior.workspaceCwd == next.workspaceCwd && prior.workspaceCwdScoped == next.workspaceCwdScoped
+                ) continue
+                chatSends.hold(current.id, target, "WORKSPACE_CHANGED")
+            }
+        }
+        ConversationVersion(0, current.generation, revision)
     }
 
     /**
@@ -348,7 +451,8 @@ class ConversationRepository(
         database.operationReceiptDao().openOperationIds()
 
     suspend fun hasFileReference(fileUrl: String): Boolean =
-        messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))
+        messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl)) ||
+            database.operationReceiptDao().inputReferences(JsonInstant.encodeToString(fileUrl))
 
     /**
      * 存储清理专用的多形态引用检查（比 hasFileReference 更保守）：
@@ -359,7 +463,7 @@ class ConversationRepository(
      */
     suspend fun hasStorageFileReference(fileUrl: String, relativePath: String): Boolean {
         for (needle in storageFileReferenceNeedles(fileUrl, relativePath)) {
-            if (messageNodeDAO.hasRawFileReference(needle)) return true
+            if (messageNodeDAO.hasRawFileReference(needle) || database.operationReceiptDao().inputReferences(needle)) return true
         }
         val trimmedRel = relativePath.trim()
         if (trimmedRel.startsWith("upload/")) {
@@ -390,7 +494,7 @@ class ConversationRepository(
         fetchPage = { afterRowId, limit ->
             messageNodeDAO.getActiveUploadMessageRowsAfter(afterRowId, limit)
         },
-    )
+    ) + database.operationReceiptDao().inputUploads().flatMap { JsonInstant.decodeFromString<List<String>>(it) }
 
     /** Metadata-only rescue scan; does not load potentially large message trees. */
     internal suspend fun ifUnusedAssistant(id: Uuid, change: suspend () -> Boolean): Boolean =
@@ -604,9 +708,7 @@ class ConversationRepository(
     }
 
     suspend fun getConversationById(uuid: Uuid, seedBaseline: Boolean = true): Conversation? =
-        conversationDAO.getConversationById(uuid.toString())?.let { entity ->
-            conversationEntityToConversation(entity, loadMessageNodes(entity.id, seedBaseline))
-        }
+        readConversation(uuid.toString(), seedBaseline = seedBaseline)
 
     suspend fun existsConversationById(uuid: Uuid): Boolean {
         return conversationDAO.existsById(uuid.toString())
@@ -618,7 +720,7 @@ class ConversationRepository(
 
     /** Returns the durable version after the write (callers holding memory state must adopt it). */
     suspend fun insertConversation(conversation: Conversation): ConversationVersion =
-        ConversationVersion(0, conversation.generation, persistConversation(conversation))
+        ConversationVersion(0, conversation.generation, persistConversation(conversation).revision)
 
     /** Returns the durable version after the write (callers holding memory state must adopt it). */
     suspend fun updateConversation(
@@ -626,13 +728,421 @@ class ConversationRepository(
         deletedMessageIds: Set<Uuid> = emptySet(),
         retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
         agyOperations: Map<Uuid, Uuid> = emptyMap(),
+        freezeUnwrittenSends: Boolean = false,
+        invalidatedAttachedIds: Set<Uuid> = emptySet(),
+        cancelConflictingAttached: Boolean = false,
     ): ConversationVersion =
         ConversationVersion(0, conversation.generation, persistConversation(
-            conversation, deletedMessageIds = deletedMessageIds, retainedFiles = retainedFiles, agyOperations = agyOperations,
-        ))
+            conversation,
+            deletedMessageIds = deletedMessageIds,
+            retainedFiles = retainedFiles,
+            agyOperations = agyOperations,
+            freezeUnwrittenSends = freezeUnwrittenSends,
+            invalidatedAttachedIds = invalidatedAttachedIds,
+            cancelConflictingAttached = cancelConflictingAttached,
+        ).revision)
+
+    internal suspend fun updateConversationWithSend(
+        conversation: Conversation,
+        deletedMessageIds: Set<Uuid> = emptySet(),
+        retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
+        agyOperations: Map<Uuid, Uuid> = emptyMap(),
+        confirmedSend: ChatSendStore.Confirmation? = null,
+        freezeUnwrittenSends: Boolean = false,
+        invalidatedAttachedIds: Set<Uuid> = emptySet(),
+        cancelConflictingAttached: Boolean = false,
+        replyPlan: ReplyPlan? = null,
+        deletion: Deletion? = null,
+        undo: Deletion? = null,
+    ): ConversationVersion =
+        ConversationVersion(0, conversation.generation, persistConversation(
+            conversation,
+            deletedMessageIds = deletedMessageIds,
+            retainedFiles = retainedFiles,
+            agyOperations = agyOperations,
+            confirmedSend = confirmedSend,
+            freezeUnwrittenSends = freezeUnwrittenSends,
+            invalidatedAttachedIds = invalidatedAttachedIds,
+            cancelConflictingAttached = cancelConflictingAttached,
+            history = when {
+                replyPlan != null -> HistoryWrite.Reply(replyPlan, checkpoint = true)
+                deletion != null || undo != null -> HistoryWrite.Edit(deletion, undo)
+                else -> null
+            },
+        ).revision)
+
+    internal suspend fun cancelAttachedAndExclude(
+        conversation: Conversation,
+        messageId: Uuid,
+        expectedRunId: Uuid,
+    ): ConversationVersion =
+        ConversationVersion(0, conversation.generation, persistConversation(
+            conversation,
+            requireAttachedCancel = messageId to expectedRunId,
+        ).revision)
+
+    internal suspend fun attachQueuedMessage(chat: Conversation, target: ChatSendStore.Target): Long =
+        persistConversation(chat, queued = target).revision
 
     internal suspend fun commitRecoveredAgyTurn(chat: Conversation, pending: AgyPendingTurn): ConversationVersion =
-        ConversationVersion(0, chat.generation, persistConversation(chat, agyOperations = pending.operations, recovered = pending))
+        ConversationVersion(0, chat.generation, persistConversation(chat, agyOperations = pending.operations, recovered = pending).revision)
+
+    internal suspend fun insertFork(
+        sourceId: Uuid,
+        sourceVersion: ConversationVersion,
+        child: Conversation,
+        receipt: OperationReceiptEntity,
+        writeRelated: suspend () -> Unit,
+    ): ConversationVersion {
+        val created = persistConversation(child.copy(replyEpoch = 0, replyAnchorIds = emptySet())) {
+            val parent = conversationDAO.getConversationById(sourceId.toString()) ?: replyConflict()
+            if (parent.revision != sourceVersion.revision || parent.generation != sourceVersion.generation ||
+                parent.assistantId != child.assistantId.toString() || receipt.domain != "CHAT_FORK" ||
+                receipt.objectKey != "conversation:${child.id}" || !receipt.operationId.startsWith("fork:$sourceId:") ||
+                database.operationReceiptDao().get(receipt.operationId) != null
+            ) replyConflict()
+            database.operationReceiptDao().insert(receipt)
+            writeRelated()
+        }
+        return ConversationVersion(0, created.generation, created.revision)
+    }
+
+    internal suspend fun forkReceipt(child: Uuid): OperationReceiptEntity? =
+        database.operationReceiptDao().listByObject("conversation:$child").singleOrNull { it.domain == "CHAT_FORK" }
+
+    internal suspend fun updateFork(
+        chat: Conversation,
+        expected: OperationReceiptEntity,
+        next: OperationReceiptEntity,
+    ): Conversation = database.withTransaction {
+        val id = chat.id.toString()
+        val row = conversationDAO.getConversationById(id) ?: replyConflict()
+        val receipts = database.operationReceiptDao()
+        if (row.generation != chat.generation || row.revision != chat.revision || row.replyEpoch != chat.replyEpoch ||
+            row.assistantId != chat.assistantId.toString() || expected.domain != "CHAT_FORK" ||
+            expected.objectKey != "conversation:$id" || next.operationId != expected.operationId ||
+            next.objectKey != expected.objectKey || next.domain != expected.domain || next.beforeToken != expected.beforeToken ||
+            receipts.get(expected.operationId) != expected
+        ) replyConflict()
+        val cli = chat.cliSession?.let { JsonInstant.encodeToString(it) }.orEmpty()
+        if (conversationDAO.updateCliSessionIfCurrent(id, cli, row.revision, row.generation) != 1 ||
+            receipts.advanceReceipt(expected.operationId, expected.phase, expected.afterToken,
+                next.phase, next.afterToken, System.currentTimeMillis()) != 1
+        ) replyConflict()
+        chat.copy(revision = row.revision + 1)
+    }
+
+    internal suspend fun retainedReplySources(chatId: Uuid): Set<String> = withContext(Dispatchers.IO) {
+        val kept = messageNodeDAO.tails(chatId.toString()).mapNotNullTo(hashSetOf()) {
+            it.localSourceKey?.substringBefore(':')
+        }
+        val store = revisions ?: return@withContext kept
+        // Fork receipts are keyed by the child. A child waiting for its first materialisation
+        // can be the last user of an older revision of this parent.
+        val pending = database.openHelper.readableDatabase.query(
+            """SELECT c.id, r.operation_id, r.after_token
+               FROM operation_receipts r JOIN conversationentity c ON r.object_key='conversation:' || c.id
+               WHERE r.domain='CHAT_FORK' AND r.phase IN ('FORK_WAIT','FORK_CHOICE') AND r.operation_id LIKE ?""",
+            arrayOf("fork:$chatId:%"),
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    add(Triple(Uuid.parse(rows.getString(0)), Uuid.parse(rows.getString(1).substringAfterLast(':')), rows.getString(2)))
+                }
+            }
+        }
+        for ((child, operation, digest) in pending) {
+            val record = store.readFork(child, operation, digest) ?: continue
+            val data = JsonInstant.parseToJsonElement(record) as JsonObject
+            (data["revision"] as? JsonPrimitive)?.contentOrNull?.let(kept::add)
+        }
+        kept
+    }
+
+    private suspend fun originalNodes(chatId: Uuid, messageId: Uuid) =
+        messageNodeDAO.findOriginalNodesContaining(chatId.toString(), messageId.toString()).filter { row ->
+            decodeStoredMessages(row.messages).any { it.id == messageId }
+        }
+
+    internal suspend fun originalNodeId(chatId: Uuid, messageId: Uuid): Uuid? =
+        originalNodes(chatId, messageId).singleOrNull()?.id?.let(Uuid::parse)
+
+    internal suspend fun hasOriginalMessage(chatId: Uuid, messageId: Uuid): Boolean =
+        originalNodes(chatId, messageId).isNotEmpty()
+
+    internal suspend fun replyPath(chatId: Uuid, nodeId: Uuid, messageId: Uuid? = null): Conversation? =
+        replyPathWithSource(chatId, nodeId, messageId)?.first
+
+    internal suspend fun replyPathWithSource(
+        chatId: Uuid, nodeId: Uuid, messageId: Uuid? = null,
+    ): Pair<Conversation, String?>? = database.withTransaction {
+        val chat = readConversation(chatId.toString()) ?: return@withTransaction null
+        if (isDirtyConversation(chatId)) replyConflict()
+        val paths = ReplyPaths.read(database, chat)
+        val path = paths.locate(nodeId, messageId) ?: return@withTransaction null
+        path to paths.targetKey
+    }
+
+    internal suspend fun locateReplyPath(
+        chatId: Uuid, nodeId: Uuid, messageId: Uuid? = null,
+    ): List<HistoryRef>? {
+        val chat = replyPath(chatId, nodeId, messageId) ?: return null
+        return chat.messageNodes.take(chat.messageNodes.indexOfFirst { it.id == nodeId } + 1)
+            .map { HistoryRef(it.id, it.currentMessage.id) }
+    }
+
+    internal suspend fun refreshReplyPolicies(chat: Conversation) {
+        database.withTransaction {
+            val stored = readConversation(chat.id.toString()) ?: replyConflict()
+            if (isDirtyConversation(chat.id) || stored.generation != chat.generation || stored.assistantId != chat.assistantId ||
+                stored.replyEpoch != chat.replyEpoch || stored.replyPathStamp != chat.replyPathStamp
+            ) replyConflict()
+            messageNodeDAO.refreshReplyPolicies(stored)
+        }
+    }
+
+    private suspend fun ReplyTurnEntity.point(): ReplyPoint? {
+        val chat = conversationDAO.getConversationById(conversationId) ?: return null
+        if (generation != chat.generation || targetStamp.substringAfter(':').substringBefore(':') != chat.assistantId) return null
+        return ReplyPoint(
+            Uuid.parse(conversationId), generation, replyEpoch, Uuid.parse(chat.assistantId),
+            Uuid.parse(questionNodeId), Uuid.parse(questionId), Uuid.parse(anchorNodeId),
+            Uuid.parse(fromAnswerId), Uuid.parse(replyId), pathStamp,
+        )
+    }
+
+    internal suspend fun replyPoint(chatId: Uuid, operation: Uuid): ReplyPoint? = database.withTransaction {
+        val id = chatId.toString()
+        val owner = database.operationReceiptDao().get("agy:$id:$operation")
+            ?.takeIf { it.phase == "JOINED" }?.afterToken?.substringAfterLast(':') ?: operation.toString()
+        messageNodeDAO.turn(id, owner)?.point()
+    }
+
+    internal suspend fun replyPointForAnswer(chatId: Uuid, replyId: Uuid): ReplyPoint? = database.withTransaction {
+        val id = chatId.toString()
+        val turns = messageNodeDAO.turnsForReply(id, replyId.toString())
+        if (turns.isNotEmpty()) return@withTransaction turns.singleOrNull()?.point()
+
+        // Older receipts have no anchor. Accept only the intact, still selected original pair.
+        val chat = readConversation(id) ?: return@withTransaction null
+        val encoded = chat.cliSession?.agyPendingTurn ?: return@withTransaction null
+        val pending = JsonInstant.decodeFromString<AgyPendingTurn>(encoded)
+        if (pending.reply != replyId) return@withTransaction null
+        legacyReplyPoint(chat, pending)
+    }
+
+    private suspend fun legacyReplyPoint(chat: Conversation, pending: AgyPendingTurn): ReplyPoint? {
+        if (pending.workDelivery || pending.stoppedByUser || chat.replyEpoch != 0L || isDirtyConversation(chat.id) ||
+            pending.originalHistory != CliPrompts.historyFingerprint(chat.currentMessages)
+        ) return null
+        val position = chat.messageNodes.indices.singleOrNull {
+            chat.messageNodes[it].currentMessage.id == pending.question
+        } ?: return null
+        val question = chat.messageNodes[position]
+        val anchor = chat.messageNodes.drop(position + 1).firstOrNull { node ->
+            val message = node.currentMessage
+            !message.isSynthetic && !message.isContextCheckpoint && !chat.isAgyLocalCommand(message.id)
+        } ?: return null
+        if (anchor.currentMessage.role != MessageRole.ASSISTANT ||
+            chat.agyQuestion(anchor.currentMessage)?.id != pending.question
+        ) return null
+        if (chat.getMessageNodeByMessageId(pending.reply) != null) {
+            // DB62 stored a tool checkpoint on the original node without selecting it.
+            val partial = anchor.messages.singleOrNull { it.id == pending.reply } ?: return null
+            if (anchor.id in chat.replyAnchorIds || anchor.currentMessage.id == partial.id ||
+                partial.role != MessageRole.ASSISTANT || partial.stopped != null || partial.cliHistoryStatus != "uncertain" ||
+                chat.messageNodes.any { it.id != anchor.id && it.messages.any { message -> message.id == pending.reply } } ||
+                pending.attemptId.isNullOrBlank()
+            ) return null
+            val (operation, clicked) = pending.operations.entries.singleOrNull() ?: return null
+            val receipt = database.operationReceiptDao().get("agy:${chat.id}:$operation") ?: return null
+            if (clicked != pending.question && clicked != anchor.currentMessage.id ||
+                receipt.objectKey != "conversation:${chat.id}" || receipt.beforeToken != clicked.toString() ||
+                receipt.phase !in setOf("DISPATCHING", "UNCONFIRMED") ||
+                messageNodeDAO.turn(chat.id.toString(), operation.toString()) != null
+            ) return null
+        }
+        return ReplyPoint(chat.id, chat.generation, chat.replyEpoch, chat.assistantId, question.id, pending.question,
+            anchor.id, anchor.currentMessage.id, pending.reply, chat.replyPathStamp)
+    }
+
+    internal suspend fun acceptRegeneration(
+        point: ReplyPoint, operation: Uuid, clicked: Uuid, request: String,
+    ): String = database.withTransaction {
+        val id = point.chatId.toString()
+        val api = request.isEmpty() || request.startsWith("api:")
+        val key = if (api) "reply:$id:$operation" else "agy:$id:$operation"
+        val receipts = database.operationReceiptDao()
+        val prior = receipts.get(key)
+        val targetHash = CliPrompts.hash(request)
+        val turn = messageNodeDAO.turn(id, operation.toString())
+        if (prior != null) {
+            if (prior.beforeToken != clicked.toString() ||
+                turn != null && (turn.clickedId != clicked.toString() || turn.anchorNodeId != point.anchor.toString() ||
+                    turn.questionNodeId != point.questionNode.toString() || turn.questionId != point.question.toString() ||
+                    turn.fromAnswerId != point.from.toString() || turn.generation != point.generation ||
+                    turn.replyEpoch != point.epoch || turn.targetStamp.substringBefore(':') != targetHash)
+            ) replyConflict()
+            return@withTransaction prior.phase
+        }
+        if (turn != null) replyConflict()
+        val chat = readConversation(id) ?: replyConflict()
+        if (isDirtyConversation(chat.id) || clicked != point.question && clicked != point.from ||
+            point.stamp != chat.replyPathStamp
+        ) replyConflict()
+        val plan = ReplyPaths.read(database, chat).plan(point, operation)
+        if (!plan.regenerate || chat.getMessageNodeByMessageId(point.to) != null) replyConflict()
+        messageNodeDAO.insertTurn(ReplyTurnEntity(
+            conversationId = id, operationId = operation.toString(), generation = point.generation,
+            replyEpoch = point.epoch, pathStamp = point.stamp, targetStamp = "$targetHash:${point.assistantId}:${plan.stamp}",
+            clickedId = clicked.toString(), questionNodeId = point.questionNode.toString(),
+            questionId = point.question.toString(), anchorNodeId = point.anchor.toString(),
+            fromAnswerId = point.from.toString(), replyId = point.to.toString(),
+        ))
+        if (api) {
+            writeReceipt(key, id, "QUEUED", before = clicked.toString(), after = request, domain = "REPLY")
+            "QUEUED"
+        } else rememberAgyRequest(point.chatId, operation, clicked, "QUEUED", request)
+    }
+
+    internal suspend fun finishRegeneration(chatId: Uuid, operation: Uuid, phase: String) = database.withTransaction {
+        val receipts = database.operationReceiptDao()
+        val key = "reply:$chatId:$operation"
+        val receipt = receipts.get(key) ?: return@withTransaction
+        if (receipt.phase in setOf("QUEUED", "DISPATCHING") && phase in setOf("FAILED", "CANCELLED")) {
+            receipts.advanceReceipt(key, receipt.phase, receipt.afterToken, phase, "", System.currentTimeMillis())
+        }
+    }
+
+    internal suspend fun interruptedReplyPlan(chat: Conversation): ReplyPlan? = database.withTransaction {
+        val id = chat.id.toString()
+        val stored = readConversation(id) ?: return@withTransaction null
+        if (stored.cliSession != null || isDirtyConversation(chat.id) ||
+            stored.generation != chat.generation || stored.replyEpoch != chat.replyEpoch ||
+            stored.assistantId != chat.assistantId || stored.replyPathStamp != chat.replyPathStamp
+        ) return@withTransaction null
+        val pending = stored.messageNodes.asSequence().filter { it.id in stored.replyAnchorIds }
+            .flatMap { node -> node.messages.filter { message ->
+                message.id != node.currentMessage.id && message.stopped == null && message.getTools().any { it.isPending }
+            } }.singleOrNull() ?: return@withTransaction null
+        val turn = messageNodeDAO.turnsForReply(id, pending.id.toString()).singleOrNull() ?: return@withTransaction null
+        val operation = Uuid.parse(turn.operationId)
+        val receipt = database.operationReceiptDao().get("reply:$id:$operation") ?: return@withTransaction null
+        if (receipt.domain != "REPLY" || receipt.phase !in setOf("QUEUED", "DISPATCHING") ||
+            receipt.objectKey != "conversation:$id" || receipt.beforeToken != turn.clickedId ||
+            turn.replyEpoch != stored.replyEpoch || turn.pathStamp != stored.replyPathStamp
+        ) return@withTransaction null
+        val attempts = receipt.replyAttempts().ifEmpty { listOf(pending.id) }
+        val point = turn.point()?.copy(to = attempts.first()) ?: return@withTransaction null
+        val anchor = stored.getMessageNodeByMessageId(pending.id) ?: return@withTransaction null
+        if (anchor.id != point.anchor || anchor.currentMessage.id != point.from || pending.id != attempts.last() ||
+            attempts.any { id -> anchor.messages.none { it.id == id } } ||
+            stored.messageNodes.none { it.id == point.questionNode && it.currentMessage.id == point.question }
+        ) return@withTransaction null
+        val plan = ReplyPaths.read(database, stored).plan(point, operation, attempts = attempts)
+        if (plan.stamp != turn.targetStamp.substringAfterLast(':')) return@withTransaction null
+        val nodes = plan.target.messageNodes.map { node ->
+            val version = when (node.id) {
+                point.anchor -> pending.id
+                point.questionNode -> turn.replacementQuestionId?.let(Uuid::parse)
+                else -> null
+            } ?: return@map node
+            val index = node.messages.indexOfFirst { it.id == version }
+            if (index < 0) return@withTransaction null
+            node.copy(selectIndex = index)
+        }
+        plan.copy(target = plan.target.copy(messageNodes = nodes))
+    }
+
+    // API retries get new answer IDs. Only their own checkpoint may extend this ordered list.
+    private fun OperationReceiptEntity.replyAttempts(): List<Uuid> =
+        if (domain == "REPLY" && phase == "DISPATCHING") JsonInstant.decodeFromString(afterToken) else emptyList()
+
+    internal suspend fun planReplyChange(
+        current: Conversation, point: ReplyPoint, operation: Uuid? = null,
+    ): ReplyPlan = database.withTransaction {
+        val stored = readConversation(current.id.toString()) ?: replyConflict()
+        if (isDirtyConversation(current.id) || stored.generation != current.generation ||
+            stored.replyEpoch != current.replyEpoch || stored.assistantId != current.assistantId ||
+            stored.revision != current.revision && stored.replyStamp(point) != current.replyStamp(point)
+        ) replyConflict()
+        val owner = if (point.questionNode == null) null else {
+            messageNodeDAO.turnsForReply(current.id.toString(), point.to.toString()).singleOrNull()
+                ?.takeIf { it.replyEpoch == point.epoch && it.generation == point.generation }
+        }
+        val plan = ReplyPaths.read(database, stored).plan(point, owner?.operationId?.let(Uuid::parse) ?: operation)
+        validateReplyTurn(plan)
+        plan
+    }
+
+    private suspend fun validateReplyTurn(plan: ReplyPlan): OperationReceiptEntity? {
+        val operation = plan.operation ?: return null
+        val point = plan.point
+        val id = point.chatId.toString()
+        val receipts = database.operationReceiptDao()
+        val turn = messageNodeDAO.turn(id, operation.toString()) ?: return receipts.get("agy:$id:$operation")
+        val receipt = receipts.get("reply:$id:$operation") ?: receipts.get("agy:$id:$operation") ?: replyConflict()
+        val recorded = receipt.replyAttempts()
+        val latest = if (receipt.phase == "APPLIED") plan.attempts.last() else recorded.lastOrNull() ?: point.to
+        if (turn.point() != point.copy(to = latest) || turn.targetStamp.substringAfterLast(':') != plan.stamp ||
+            receipt.beforeToken != turn.clickedId || receipt.objectKey != "conversation:$id" ||
+            recorded != plan.attempts.take(recorded.size) || receipt.domain != "REPLY" && plan.attempts.size != 1 ||
+            receipt.phase !in setOf("QUEUED", "DISPATCHING", "UNCONFIRMED", "APPLIED")
+        ) replyConflict()
+        return receipt
+    }
+
+    internal suspend fun commitReplyChange(
+        plan: ReplyPlan,
+        prepared: Conversation,
+        agyOperations: Map<Uuid, Uuid> = emptyMap(),
+        confirmedSend: ChatSendStore.Confirmation? = null,
+        recovered: AgyPendingTurn? = null,
+        invalidatedAttachedIds: Set<Uuid> = emptySet(),
+    ): Conversation = withContext(NonCancellable) {
+        persistConversation(
+            prepared, history = HistoryWrite.Reply(plan), agyOperations = agyOperations,
+            confirmedSend = confirmedSend, recovered = recovered, invalidatedAttachedIds = invalidatedAttachedIds,
+        )
+    }
+
+    internal suspend fun archiveRecoveredReply(
+        current: Conversation, pending: AgyPendingTurn, reply: UIMessage,
+    ): Conversation = withContext(NonCancellable) {
+        persistConversation(current, recovered = pending, agyOperations = pending.operations, history = HistoryWrite.Archive(reply))
+    }
+
+    internal data class DeletionImpact(val count: Int, val stamp: String)
+
+    internal suspend fun messageDeletionImpact(chatId: Uuid, messageId: Uuid): DeletionImpact? =
+        database.withTransaction {
+            val id = chatId.toString()
+            if (messageNodeDAO.choices(id).none { it.answerId == messageId.toString() }) return@withTransaction null
+            val chat = readConversation(id) ?: return@withTransaction null
+            if (isDirtyConversation(chatId)) replyConflict()
+            ReplyPaths.read(database, chat).deletionImpact(messageId)
+        }
+
+    internal suspend fun commitMessageChange(
+        prepared: Conversation,
+        deletion: Deletion? = null,
+        undo: Deletion? = null,
+        invalidatedAttachedIds: Set<Uuid> = emptySet(),
+        freezeUnwrittenSends: Boolean = false,
+        operationId: String = "",
+        retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
+        deletedMessageIds: Set<Uuid> = emptySet(),
+        cancelConflictingAttached: Boolean = false,
+        expectedDeletionImpact: String? = null,
+        editedFrom: Uuid? = null,
+    ): Conversation = withContext(NonCancellable) {
+        persistConversation(
+            prepared, history = HistoryWrite.Edit(deletion, undo, expectedDeletionImpact, editedFrom),
+            invalidatedAttachedIds = invalidatedAttachedIds, freezeUnwrittenSends = freezeUnwrittenSends,
+            operationId = operationId, retainedFiles = retainedFiles, deletedMessageIds = deletedMessageIds,
+            cancelConflictingAttached = cancelConflictingAttached,
+        )
+    }
 
     /**
      * Import of a conversation whose id may have been used before (backup importers derive stable
@@ -641,18 +1151,8 @@ class ConversationRepository(
     suspend fun importConversation(conversation: Conversation) {
         if (CreatorAssistantDefinition.isCreator(conversation.assistantId)) return
         val id = conversation.id.toString()
-        // Grants belong to a live turn. Keep the marker so a same-name external tool cannot claim the call.
-        val grantKey = "rk_collaboration_grant"
         val importedNodes = conversation.messageNodes.map { node ->
-            node.copy(messages = node.messages.map { message ->
-                if (message.getTools().none { !it.isExecuted && it.metadata?.containsKey(grantKey) == true }) message
-                else message.copy(parts = message.parts.map { part ->
-                    val metadata = part.metadata
-                    if (part is UIMessagePart.Tool && !part.isExecuted && metadata != null && grantKey in metadata) {
-                        part.copy(metadata = JsonObject(metadata + (grantKey to JsonPrimitive(""))))
-                    } else part
-                })
-            })
+            node.copy(messages = node.messages.map { it.detachedForImport() })
         }
         val (_, mySeq) = beginBaselineWrite(id)
         var candidateLogs: Set<String> = emptySet()
@@ -660,36 +1160,47 @@ class ConversationRepository(
         var replaced = false
         var replacement: ConversationEntity? = null
         try {
-            database.withTransaction {
+            val imported = database.withTransaction {
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
-                val generation = if (existing?.deletedAt != null) {
+                if (existing != null && existing.deletedAt == null) return@withTransaction false
+                val generation = if (existing != null) {
                     replaced = true
                     candidateLogs = collectSubagentLogNames(listOf(id))
                     candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
                     workLedger.forgetConversation(id)
+                    val receipts = database.operationReceiptDao()
+                    val stale = receipts.listByObject("conversation:$id").filter {
+                        it.domain in setOf("CHAT_FORK", "MESSAGE_DELETE", "MESSAGE_DELETE_REFERENCES", "REPLY", "CHAT_SEND") ||
+                            it.operationId.startsWith("agy:$id:") || it.operationId.startsWith("web-send:$id:")
+                    }.map { it.operationId }
+                    (stale + listOf("workspace-binding:$id", "agy-restore:$id", "agy-search:$id"))
+                        .chunked(SQL_IN_CHUNK).forEach { receipts.deleteByIds(it) }
+                    database.codexDialogDao().remove(id)
                     conversationDAO.delete(existing)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
                     // An import can reuse the original id, creation time and title while a title request is in flight.
                     existing.generation + 1
                 } else conversation.generation
-                val cli = conversation.cliSession
-                val imported = conversation.copy(
+                val cli = conversation.cliSession?.detachedForImport()?.let { session ->
+                    val settings = settingsFlow?.value ?: return@let session
+                    val assistant = settings.getAssistantById(conversation.assistantId) ?: return@let session
+                    session.forWorkspacePermission(settings, assistant)
+                }
+                insertConversation(conversation.copy(
                     messageNodes = importedNodes,
                     generation = generation,
-                    cliSession = if (cli?.agentId == CliAgent.AGY) cli.reset() else cli,
-                )
-                insertConversation(if (cli?.isFreehandAgy == true) imported.copy(
-                    messageNodes = importedNodes.map { node ->
-                        node.copy(messages = node.messages.map {
-                            me.rerere.rikkihub.data.cli.AcpParts.detachFreehandCommands(it)
-                        })
-                    },
-                ) else imported)
+                    revision = 0,
+                    replyEpoch = 0,
+                    replyAnchorIds = emptySet(),
+                    cliSession = cli,
+                ))
                 if (replaced) replacement = conversationDAO.getConversationByIdIncludingDeleted(id)
+                true
             }
-            clearFreehand(id)
+            if (!imported) return
             if (replaced) {
+                clearFreehand(id)
                 me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
                 forgetLocalChatData(id)
             }
@@ -712,8 +1223,7 @@ class ConversationRepository(
 
     /** Full tree including a tombstoned row (management read projection only). */
     suspend fun managedTree(conversationId: Uuid): Conversation? =
-        conversationDAO.getConversationByIdIncludingDeleted(conversationId.toString())
-            ?.let { conversationEntityToConversation(it, loadMessageNodes(it.id, seedBaseline = false)) }
+        readConversation(conversationId.toString(), includeDeleted = true)
 
     /** Conversation page for the creator's read tools (all assistants except [excludedAssistantId]). */
     suspend fun managedConversationPage(excludedAssistantId: Uuid, filter: String, offset: Int, limit: Int) =
@@ -739,6 +1249,9 @@ class ConversationRepository(
         val prior = database.operationReceiptDao().get(key)
         if (prior != null) {
             if (prior.beforeToken != message.toString()) throw MutationConflictException("Regeneration target changed")
+            if (phase == "QUEUED" && prior.phase == "QUEUED" && prior.afterToken != selection) {
+                throw MutationConflictException("WORKSPACE_CHANGED")
+            }
             if (phase == "QUEUED" || prior.phase == "APPLIED") return@withTransaction prior.phase
         }
         val owner = if (phase == "JOINED") database.operationReceiptDao().get(selection) else null
@@ -768,7 +1281,7 @@ class ConversationRepository(
     /** Retention rows for managed upload files a command stopped referencing (never immediate deletion). */
     fun retentionForReleasedFiles(conversationId: Uuid, urls: Collection<String>, reason: String): List<AttachmentRetentionEntity> {
         val byPath = urls.mapNotNull { url ->
-            me.rerere.rikkihub.data.files.extractUploadRelativePath(url)?.let { it to url }
+            extractUploadRelativePath(url)?.let { it to url }
         }.toMap()
         return retentionEntries(conversationId.toString(), byPath.keys, byPath, reason, RETENTION_TTL_MILLIS)
     }
@@ -784,10 +1297,27 @@ class ConversationRepository(
         conversation: Conversation,
         operationId: String = "",
         retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
-    ) = persistConversation(conversation, operationId, retainedFiles)
+        freezeUnwrittenSends: Boolean = false,
+        cancelConflictingAttached: Boolean = false,
+    ) = persistConversation(
+        conversation,
+        operationId,
+        retainedFiles,
+        freezeUnwrittenSends = freezeUnwrittenSends,
+        cancelConflictingAttached = cancelConflictingAttached,
+    ).revision
+
+    private sealed interface HistoryWrite {
+        data class Reply(val plan: ReplyPlan, val checkpoint: Boolean = false) : HistoryWrite
+        data class Edit(
+            val deletion: Deletion?, val undo: Deletion?,
+            val expectedDeletionImpact: String? = null, val editedFrom: Uuid? = null,
+        ) : HistoryWrite
+        data class Archive(val reply: UIMessage) : HistoryWrite
+    }
 
     /**
-     * 单事务 upsert：会话行 + 节点重建 + FTS 索引 + revision 乐观并发。
+     * 单事务更新会话、路径、节点和搜索索引。
      *
      * - 已存在的活跃行：`updateCas(revision, generation)` ——并发写回退/越权写
      *   会命中 0 行并抛 [MutationConflictException]，不再静默覆盖。
@@ -798,22 +1328,37 @@ class ConversationRepository(
      *   调用方在提交前写；这里只记 APPLIED 相位，失败由调用方记 FAILED）。
      */
     private suspend fun persistConversation(
-        conversation: Conversation,
+        prepared: Conversation,
         operationId: String = "",
         retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
         deletedMessageIds: Set<Uuid> = emptySet(),
         agyOperations: Map<Uuid, Uuid> = emptyMap(),
         recovered: AgyPendingTurn? = null,
-    ): Long {
-        val conversationId = conversation.id.toString()
-        val dirty = conversationId in dirtyConversationIds
-        val deferSearch = conversation.cliSession?.agentId == CliAgent.AGY
-        val (prevBaseline, mySeq) = beginBaselineWrite(conversationId)
-        var newRevision = conversation.revision
+        queued: ChatSendStore.Target? = null,
+        confirmedSend: ChatSendStore.Confirmation? = null,
+        freezeUnwrittenSends: Boolean = false,
+        invalidatedAttachedIds: Set<Uuid> = emptySet(),
+        cancelConflictingAttached: Boolean = false,
+        requireAttachedCancel: Pair<Uuid, Uuid>? = null,
+        history: HistoryWrite? = null,
+        writeRelated: (suspend () -> Unit)? = null,
+    ): Conversation {
+        val conversationId = prepared.id.toString()
+        val replyPlan = (history as? HistoryWrite.Reply)?.plan
+        val edit = history as? HistoryWrite.Edit
+        val deletion = edit?.deletion
+        val undo = edit?.undo
+        val checkpoint = history is HistoryWrite.Reply && history.checkpoint
+        val changingPath = history is HistoryWrite.Edit || history is HistoryWrite.Reply && !checkpoint
+        val deferSearch = prepared.cliSession?.agentId == CliAgent.AGY
+        val (cached, mySeq) = beginBaselineWrite(conversationId)
+        var saved = prepared
+        var policies = emptyList<String>()
         var committed = false
         var nextBaseline: PersistedConversationBaseline? = null
-        var deferredIndex: (() -> Map<String, Map<String, PersistedFtsEntry>>?)? = null
-        fun index(write: () -> Map<String, Map<String, PersistedFtsEntry>>?): Map<String, Map<String, PersistedFtsEntry>>? {
+        var dirtyChanges: Pair<Map<String, String>, Map<String, String>>? = null
+        var deferredIndex: (suspend () -> Map<String, Map<String, PersistedFtsEntry>>?)? = null
+        suspend fun index(write: suspend () -> Map<String, Map<String, PersistedFtsEntry>>?): Map<String, Map<String, PersistedFtsEntry>>? {
             if (!deferSearch) return write()
             deferredIndex = write
             return null
@@ -821,9 +1366,25 @@ class ConversationRepository(
         val detachedCodemodeLogs = LinkedHashSet<String>()
         try {
             database.withTransaction {
+                if (operationId.startsWith("web-send:$conversationId:")) {
+                    val key = "chat-send:" + operationId.removePrefix("web-send:")
+                    if (database.operationReceiptDao().get(key)?.phase == "CANCELLED") {
+                        throw MutationConflictException("SEND_CANCELLED")
+                    }
+                }
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(conversationId)
                 val durableGeneration: Long
+                val newRevision: Long
+                var conversation = prepared
+                var dirty = conversationId in dirtyConversationIds
+                var previous = cached?.takeIf {
+                    existing != null && it.generation == existing.generation && it.revision == existing.revision &&
+                        it.replyEpoch == existing.replyEpoch
+                }
+                var parked = emptySet<String>()
+                var receipt: OperationReceiptEntity? = null
                 if (existing == null) {
+                    if (history != null || prepared.replyEpoch != 0L) replyConflict()
                     newRevision = 1
                     durableGeneration = conversation.generation
                     conversationDAO.insert(
@@ -833,6 +1394,96 @@ class ConversationRepository(
                     if (existing.deletedAt != null) {
                         throw MutationConflictException(
                             "conversation $conversationId is soft-deleted; restore it before writing"
+                        )
+                    }
+                    if (writeRelated != null || existing.generation != prepared.generation) replyConflict()
+                    if (replyPlan != null) receipt = validateReplyTurn(replyPlan)
+                    if (receipt?.phase == "APPLIED" || undo != null &&
+                        database.operationReceiptDao().get("message-delete:$conversationId:${undo.token}")?.phase == "ROLLED_BACK"
+                    ) {
+                        saved = readConversation(conversationId) ?: replyConflict()
+                        return@withTransaction
+                    }
+                    if (existing.replyEpoch != prepared.replyEpoch) {
+                        if (replyPlan != null && !replyPlan.regenerate && existing.replyEpoch == replyPlan.point.epoch + 1) {
+                            val point = replyPlan.point
+                            val current = readConversation(conversationId) ?: replyConflict()
+                            if (current.messageNodes.any { it.id == point.anchor && it.currentMessage.id == point.to }) {
+                                saved = current
+                                return@withTransaction
+                            }
+                        }
+                        replyConflict()
+                    }
+                    val reconcile = history != null || recovered != null || existing.hasReplyTails && !dirty &&
+                        previous?.let { sameVersionLayout(it, prepared) } != true
+                    if (reconcile || previous == null && !dirty) {
+                        val raw = linkedMapOf<String, PersistedNodeSig>()
+                        val loaded = conversationEntityToConversation(existing, loadMessageNodes(conversationId, raw))
+                        dirty = isDirtyConversation(loaded.id)
+                        if (dirty && (history != null || recovered != null)) replyConflict()
+                        if (!dirty && reconcile) {
+                            if (raw.size != loaded.messageNodes.size || loaded.messageNodes.any { node ->
+                                    raw.getValue(node.id.toString()).selectIndex !in node.messages.indices
+                                }) replyConflict()
+                            val paths = ReplyPaths.read(database, loaded)
+                            val before = paths.original
+                            if (recovered != null && history !is HistoryWrite.Archive) {
+                                val turns = messageNodeDAO.turnsForReply(conversationId, recovered.reply.toString())
+                                if (turns.isNotEmpty()) {
+                                    val turn = turns.singleOrNull() ?: replyConflict()
+                                    if (turn.generation != existing.generation || turn.replyEpoch != existing.replyEpoch ||
+                                        turn.attemptId != recovered.attemptId || turn.questionId != recovered.question.toString() ||
+                                        turn.operationId != replyPlan?.operation?.toString()
+                                    ) replyConflict()
+                                } else if (replyPlan != null) {
+                                    val encoded = before.cliSession?.agyPendingTurn ?: replyConflict()
+                                    if (JsonInstant.decodeFromString<AgyPendingTurn>(encoded) != recovered ||
+                                        replyPlan.operation != recovered.operations.keys.firstOrNull() ||
+                                        legacyReplyPoint(before, recovered) != replyPlan.point
+                                    ) replyConflict()
+                                } else {
+                                    val existingAnswer = before.getMessageNodeByMessageId(recovered.reply)
+                                    if (existingAnswer != null && existingAnswer.currentMessage.id != recovered.reply) replyConflict()
+                                }
+                            }
+                            if (replyPlan != null && !replyPlan.regenerate && before.messageNodes.any {
+                                    it.id == replyPlan.point.anchor && it.currentMessage.id == replyPlan.point.to
+                                }
+                            ) {
+                                saved = before
+                                return@withTransaction
+                            }
+                            conversation = when (history) {
+                                is HistoryWrite.Archive -> {
+                                    val (archived, owner) = archiveReply(paths, before, prepared, checkNotNull(recovered), history.reply)
+                                    receipt = owner
+                                    archived
+                                }
+                                is HistoryWrite.Reply -> {
+                                    val rebased = rebaseReply(history.plan, before, prepared)
+                                    paths.applyPlan(history.plan, rebased, checkpoint)
+                                }
+                                is HistoryWrite.Edit, null -> paths.edit(
+                                    prepared, deletion, undo, deletedMessageIds, edit != null,
+                                    edit?.expectedDeletionImpact, edit?.editedFrom,
+                                )
+                            }
+                            if (changingPath) conversation = conversation.copy(replyEpoch = existing.replyEpoch + 1)
+                            paths.save { encodeNode(it).second }
+                            parked = paths.parkedIds
+                            policies = paths.policies
+                            for ((position, selection, node) in paths.loaded) {
+                                raw[node.id.toString()] = PersistedNodeSig(position, selection, node.messages)
+                            }
+                            if (conversation.messageNodes.any { it.id.toString() in parked }) replyConflict()
+                            if (deletion != null) {
+                                val urls = before.localFileUrls() - conversation.localFileUrls()
+                                writeRetentionSync(retentionForReleasedFiles(before.id, urls, "message-delete"))
+                            }
+                        }
+                        if (!dirty) previous = PersistedConversationBaseline(
+                            existing.generation, existing.revision, existing.replyEpoch, raw, previous?.ftsByNode,
                         )
                     }
                     val entity = conversationToConversationEntity(conversation)
@@ -859,6 +1510,8 @@ class ConversationRepository(
                         cliSession = entity.cliSession,
                         compression = entity.compression,
                         collaborationOverride = entity.collaborationOverride,
+                        expectedReplyEpoch = prepared.replyEpoch,
+                        replyEpoch = conversation.replyEpoch,
                     )
                     if (updated == 0) {
                         throw MutationConflictException(
@@ -869,21 +1522,40 @@ class ConversationRepository(
                     newRevision = conversation.revision + 1
                     durableGeneration = existing.generation
                 }
+                if (existing?.assistantId != conversation.assistantId.toString()) {
+                    adoptWorkspaceBinding(conversationId, conversation.assistantId, durableGeneration)
+                }
                 if (dirty) {
                     // 增量写回——签名基线内未变节点跳过；不删除库内已有节点。
-                    val signatures = dirtyNodeSignatures.getOrPut(conversationId) { mutableMapOf() }
-                    val changed = conversation.messageNodes.filter { node ->
-                        signatures[node.id.toString()] != nodeSignature(node)
+                    val signatures = dirtyNodeSignatures.getOrPut(conversationId) { emptyMap() }
+                    val changed = mutableMapOf<String, String>()
+                    val batch = NodeBatch(messageNodeDAO::upsertChangedNodes)
+                    conversation.messageNodes.forEachIndexed { index, node ->
+                        val id = node.id.toString()
+                        val signature = nodeSignature(node)
+                        if (signatures[id] == signature) return@forEachIndexed
+                        val stored = messageNodeDAO.getNodeById(conversationId, id)
+                        if (existing?.hasReplyTails == true && stored != null) {
+                            val versions = decodeStoredMessages(stored.messages)
+                            if (stored.selectIndex != node.selectIndex || versions.map { it.id } != node.messages.map { it.id }) {
+                                replyConflict()
+                            }
+                        }
+                        if (stored != null && id !in signatures) replyConflict()
+                        val position = stored?.nodeIndex ?: index
+                        val (_, json) = encodeNode(node)
+                        batch.add(MessageNodeEntity(id, conversationId, position, json, node.selectIndex))
+                        changed[id] = signature
                     }
                     if (changed.isNotEmpty()) {
-                        val batch = NodeBatch(messageNodeDAO::upsertChangedNodes)
-                        changed.forEachIndexed { index, node ->
-                            val (_, json) = CodemodeRunLogStore.enforceNodeUtf8Budget(filesManager.filesDir(), node.messages)
-                            batch.add(MessageNodeEntity(node.id.toString(), conversationId, index, json, node.selectIndex))
-                        }
                         batch.flush()
-                        changed.forEach { signatures[it.id.toString()] = nodeSignature(it) }
-                        index { messageFtsManager.indexConversationSync(conversation) }
+                        dirtyChanges = signatures to changed
+                        index {
+                            messageFtsManager.indexConversationDeltaSync(
+                                conversationId, conversation.messageNodes.filter { it.id.toString() in changed },
+                                emptyList(), null,
+                            )
+                        }
                     } else {
                         Log.d(TAG, "dirty conversation $conversationId: no node changes to persist")
                     }
@@ -892,119 +1564,120 @@ class ConversationRepository(
                     val nextFts = index { messageFtsManager.insertNewConversationSync(conversation) }
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
+                        revision = newRevision,
+                        replyEpoch = conversation.replyEpoch,
                         nodes = nodes,
                         ftsByNode = nextFts,
                     )
-                } else if (prevBaseline != null && prevBaseline.generation == existing.generation) {
-                    val nextNodes = LinkedHashMap<String, PersistedNodeSig>(conversation.messageNodes.size * 2)
-                    val batch = NodeBatch(messageNodeDAO::insertAll)
-                    val contentUpsertNodes = mutableListOf<MessageNode>()
-                    val metaOnlyUpdates = mutableListOf<Triple<String, Int, Int>>()
-
-                    conversation.messageNodes.forEachIndexed { index, node ->
-                        val nodeId = node.id.toString()
-                        val prev = prevBaseline.nodes[nodeId]
-                        // 另一个读者仍可能持有等值副本。弱引用失效不能让未改动的旧大节点重新走写入预算。
-                        val previousMessages = prev?.let { signature ->
-                            signature.messages.get() ?: messageNodeDAO.getNodeById(conversationId, nodeId)
-                                ?.let { decodeStoredMessages(it.messages) }
-                        }
-                        if (prev != null && (previousMessages === node.messages || previousMessages == node.messages)) {
-                            val moved = prev.nodeIndex != index || prev.selectIndex != node.selectIndex
-                            if (moved) metaOnlyUpdates.add(Triple(nodeId, index, node.selectIndex))
-                            nextNodes[nodeId] = if (!moved && previousMessages === node.messages) {
-                                prev
-                            } else {
-                                prev.copy(
-                                    nodeIndex = index,
-                                    selectIndex = node.selectIndex,
-                                    messages = WeakReference(node.messages),
-                                )
-                            }
-                        } else {
-                            val (stored, json) = CodemodeRunLogStore.enforceNodeUtf8Budget(filesManager.filesDir(), node.messages)
-                            val next = PersistedNodeSig(index, node.selectIndex, node.messages, stored)
-                            if (prev != null && prev.codemodeLogs.isNotEmpty()) {
-                                detachedCodemodeLogs.addAll(prev.codemodeLogs - next.codemodeLogs)
-                            }
-                            nextNodes[nodeId] = next
-                            batch.add(MessageNodeEntity(nodeId, conversationId, index, json, node.selectIndex))
-                            contentUpsertNodes.add(node)
-                        }
-                    }
-                    batch.flush()
-
-                    val removedNodeIds = prevBaseline.nodes.keys.filter { it !in nextNodes }
-                    if (removedNodeIds.isNotEmpty()) {
-                        for (removedId in removedNodeIds) {
-                            detachedCodemodeLogs.addAll(prevBaseline.nodes.getValue(removedId).codemodeLogs)
-                        }
-                        removedNodeIds.chunked(SQL_IN_CHUNK).forEach { chunk ->
-                            messageNodeDAO.deleteByIds(conversationId, chunk)
-                        }
-                        removedNodeIds
-                            .map { NodeFavoriteAdapter.buildRefKey(conversationId, it) }
-                            .chunked(SQL_IN_CHUNK)
-                            .forEach { chunk -> favoriteDAO.deleteByRefKeys(chunk) }
-                    }
-
-                    for ((nodeId, nodeIndex, selectIndex) in metaOnlyUpdates) {
-                        messageNodeDAO.updatePositionAndSelection(conversationId, nodeId, nodeIndex, selectIndex)
-                    }
-
+                } else {
+                    val prevBaseline = checkNotNull(previous)
+                    val delta = writeActiveNodes(conversation, prevBaseline, parked, detachedCodemodeLogs)
                     val nextFts = index {
-                        messageFtsManager.indexConversationDeltaSync(
+                        if (undo != null || deletion != null || history is HistoryWrite.Archive) {
+                            messageFtsManager.indexConversationSync(conversation)
+                        } else messageFtsManager.indexConversationDeltaSync(
                             conversationId = conversationId,
-                            changedNodes = contentUpsertNodes,
-                            removedNodeIds = removedNodeIds,
+                            changedNodes = delta.changed,
+                            removedNodeIds = delta.removed,
                             currentFtsByNode = prevBaseline.ftsByNode,
-                            validNodeIds = nextNodes.keys,
+                            validNodeIds = if (existing.hasReplyTails || parked.isNotEmpty()) null else delta.nodes.keys,
                         )
                     }
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
-                        nodes = nextNodes,
-                        ftsByNode = nextFts,
-                    )
-                } else {
-                    messageNodeDAO.deleteByConversation(conversationId)
-                    val nodes = saveMessageNodes(conversationId, conversation.messageNodes)
-                    deleteFavoritesOfRemovedNodes(conversationId, conversation.messageNodes)
-                    val nextFts = index { messageFtsManager.indexConversationSync(conversation) }
-                    nextBaseline = PersistedConversationBaseline(
-                        generation = durableGeneration,
-                        nodes = nodes,
+                        revision = newRevision,
+                        replyEpoch = conversation.replyEpoch,
+                        nodes = delta.nodes,
                         ftsByNode = nextFts,
                     )
                 }
-                if (!dirty && existing != null && deletedMessageIds.isNotEmpty()) {
-                    val deleted = deletedMessageIds.toMutableSet()
+                val affected = deletedMessageIds + deletion?.affected.orEmpty()
+                if (!dirty && existing != null && affected.isNotEmpty()) {
+                    val deleted = affected.toMutableSet()
                     for (node in conversation.messageNodes) for (message in node.messages) deleted.remove(message.id)
-                    if (deleted.isNotEmpty()) {
-                        for (task in WorkArchive(database).forgetMessages(conversationId, deleted)) {
-                            if (task.status != WorkStatus.COMPLETED && task.status != WorkStatus.STOPPED &&
-                                task.resumeStatus != WorkStatus.COMPLETED
-                            ) workLedger.invalidateHistory(task)
+                    if (existing.hasReplyTails) {
+                        for (message in deleted.toList()) if (hasOriginalMessage(conversation.id, message)) deleted.remove(message)
+                        if (deletion != null) {
+                            for (tail in messageNodeDAO.tails(conversationId)) {
+                                if (tail.undoToken != deletion.token.toString()) continue
+                                var offset = 0
+                                while (offset < (tail.parkedCount ?: 0)) {
+                                    val page = messageNodeDAO.getTailNodesPaged(conversationId, tail.tailId, 16, offset)
+                                    if (page.isEmpty()) replyConflict()
+                                    for (row in page) decodeStoredMessages(row.messages).mapTo(deleted) { it.id }
+                                    offset += page.size
+                                }
+                            }
                         }
                     }
+                    forgetDeletedMessages(conversationId, deleted, retain = deletion != null)
                 }
                 if (deferredIndex != null) {
-                    if (database.operationReceiptDao().get("agy-search:$conversationId") != null) {
+                    if (!dirty && database.operationReceiptDao().get("agy-search:$conversationId") != null) {
                         deferredIndex = { messageFtsManager.indexConversationSync(conversation) }
                     }
                     markPendingIndex(conversationId, durableGeneration, newRevision)
                 }
                 writeRetentionSync(retainedFiles)
+                if (changingPath && existing?.hasInputs == true) {
+                    chatSends.holdChangedInTransaction(conversation)
+                }
+                if (freezeUnwrittenSends && history == null) {
+                    database.operationReceiptDao().suspendInputs(
+                        "conversation:$conversationId", "HELD", System.currentTimeMillis(),
+                    )
+                }
+                if (requireAttachedCancel != null) {
+                    val (msgId, runId) = requireAttachedCancel
+                    if (!chatSends.cancelAttachedStrictInTransaction(conversation.id, msgId, runId)) {
+                        throw MutationConflictException("Attached send changed or is no longer held")
+                    }
+                }
+                if (cancelConflictingAttached) {
+                    chatSends.cancelAttachedInTransaction(conversation.id, messageIds = null)
+                } else if (invalidatedAttachedIds.isNotEmpty()) {
+                    chatSends.cancelAttachedInTransaction(conversation.id, invalidatedAttachedIds)
+                }
+                if (queued != null) {
+                    chatSends.advance(conversation.id, queued, listOf("PREPARING"), if (queued.answer) "ATTACHED" else "APPLIED")
+                }
+                if (confirmedSend != null) {
+                    chatSends.confirmInTransaction(
+                        conversation.id, confirmedSend.target, confirmedSend.afterToken, confirmedSend.replyId,
+                    )
+                }
+                if (recovered != null && recovered.attemptId != null && recovered.candidate.acpSessionId != null) {
+                    chatSends.confirmRecoveredInTransaction(
+                        conversation.id, recovered.question, recovered.attemptId,
+                        recovered.candidate.acpSessionId, recovered.reply,
+                    )
+                }
                 if (recovered?.workId != null && recovered.workAttempt != null) {
                     workLedger.recoverAgyReply(recovered.workId, recovered.workAttempt,
-                        checkNotNull(recovered.candidate.acpSessionId), conversationId)
+                        checkNotNull(recovered.candidate.acpSessionId), conversationId, recovered.attemptId)
                 }
                 if (recovered != null && agyOperations.isEmpty()) {
                     database.operationReceiptDao().finishJoinedRequests("conversation:$conversationId",
                         "agy:$conversationId:${recovered.reply}", "APPLIED", "$durableGeneration:$newRevision", System.currentTimeMillis())
                 }
+                if (checkpoint && receipt?.domain == "REPLY") {
+                    val attempts = JsonInstant.encodeToString(checkNotNull(replyPlan).attempts)
+                    if (receipt.afterToken != attempts && database.operationReceiptDao().advanceReceipt(
+                            receipt.operationId, receipt.phase, receipt.afterToken, "DISPATCHING", attempts, System.currentTimeMillis(),
+                        ) != 1
+                    ) replyConflict()
+                } else if (receipt != null && !checkpoint) {
+                    val version = "$durableGeneration:$newRevision"
+                    val receipts = database.operationReceiptDao()
+                    val now = System.currentTimeMillis()
+                    if (receipts.advanceReceipt(receipt.operationId, receipt.phase, receipt.afterToken, "APPLIED", version, now) != 1) {
+                        replyConflict()
+                    }
+                    receipts.finishJoinedRequests("conversation:$conversationId", receipt.operationId, "APPLIED", version, now)
+                }
                 agyOperations.forEach { (operation, message) ->
                     val owner = "agy:$conversationId:$operation"
+                    if (replyPlan?.operation == operation || owner == receipt?.operationId) return@forEach
                     val version = "$durableGeneration:$newRevision"
                     writeReceipt(owner, conversationId, "APPLIED", before = message.toString(), after = version)
                     database.operationReceiptDao().finishJoinedRequests("conversation:$conversationId", owner,
@@ -1018,19 +1691,172 @@ class ConversationRepository(
                         after = "${conversation.generation}:$newRevision",
                     )
                 }
+                writeRelated?.invoke()
+                saved = conversation.copy(revision = newRevision)
             }
             committed = true
+            dirtyChanges?.let { (before, changed) ->
+                val updated = if (database.inTransaction()) before - changed.keys else before + changed
+                dirtyNodeSignatures.replace(conversationId, before, updated)
+            }
             deferredIndex?.let { write ->
-                val indexed = finishPendingIndex(conversationId, "${conversation.generation}:$newRevision", write)
-                nextBaseline = nextBaseline?.let { PersistedConversationBaseline(it.generation, it.nodes, indexed) }
+                val indexed = finishPendingIndex(conversationId, "${saved.generation}:${saved.revision}", write)
+                nextBaseline = nextBaseline?.copy(ftsByNode = indexed)
             }
         } finally {
             finishBaselineWrite(conversationId, mySeq, committed, nextBaseline)
         }
-        if (committed && !database.inTransaction() && detachedCodemodeLogs.isNotEmpty()) {
+        if (committed && deletion == null && !database.inTransaction() && detachedCodemodeLogs.isNotEmpty()) {
             cleanupOrphanCodemodeLogs(detachedCodemodeLogs)
         }
-        return newRevision
+        if (!database.inTransaction()) for (policy in policies) ContextJournal.restoreReplyPolicy(saved, policy)
+        return saved
+    }
+
+    private suspend fun archiveReply(
+        paths: ReplyPaths,
+        before: Conversation,
+        prepared: Conversation,
+        pending: AgyPendingTurn,
+        lateReply: UIMessage,
+    ): Pair<Conversation, OperationReceiptEntity> {
+        val conversationId = before.id.toString()
+        if (before.revision != prepared.revision || before.assistantId != prepared.assistantId ||
+            pending.reply != lateReply.id || pending.stoppedByUser
+        ) replyConflict()
+        val turn = messageNodeDAO.turnsForReply(conversationId, pending.reply.toString()).singleOrNull()
+            ?: replyConflict()
+        val point = turn.point() ?: replyConflict()
+        val owner = database.operationReceiptDao().get("agy:$conversationId:${turn.operationId}") ?: replyConflict()
+        if (turn.attemptId == null || turn.attemptId != pending.attemptId ||
+            owner.phase !in setOf("DISPATCHING", "UNCONFIRMED") ||
+            point.question != pending.question
+        ) replyConflict()
+        val cli = before.cliSession ?: replyConflict()
+        val encoded = cli.pendingTurns().singleOrNull {
+            val attempt = JsonInstant.decodeFromString<AgyPendingTurn>(it)
+            attempt.reply == pending.reply && attempt.attemptId == pending.attemptId && !attempt.stoppedByUser
+        } ?: replyConflict()
+        val archived = paths.archive(point, pending, lateReply).copy(cliSession = cli.copy(
+            agyPendingTurn = cli.agyPendingTurn?.takeUnless { it == encoded },
+            agyUnsettled = cli.agyUnsettled - encoded,
+        ))
+        return archived to owner
+    }
+
+    private data class NodeDelta(
+        val nodes: Map<String, PersistedNodeSig>,
+        val changed: List<MessageNode>,
+        val removed: List<String>,
+    )
+
+    private suspend fun writeActiveNodes(
+        conversation: Conversation,
+        prevBaseline: PersistedConversationBaseline,
+        parked: Set<String>,
+        detachedCodemodeLogs: MutableSet<String>,
+    ): NodeDelta {
+        val conversationId = conversation.id.toString()
+        val nextNodes = LinkedHashMap<String, PersistedNodeSig>(conversation.messageNodes.size * 2)
+        val batch = NodeBatch(messageNodeDAO::insertAll)
+        val contentUpsertNodes = mutableListOf<MessageNode>()
+        val metaOnlyUpdates = mutableListOf<Triple<String, Int, Int>>()
+
+        conversation.messageNodes.forEachIndexed { index, node ->
+            val nodeId = node.id.toString()
+            val prev = prevBaseline.nodes[nodeId]
+            // 另一个读者仍可能持有等值副本。弱引用失效不能让未改动的旧大节点重新走写入预算。
+            val previousMessages = prev?.let { signature ->
+                signature.messages.get() ?: messageNodeDAO.getNodeById(conversationId, nodeId)
+                    ?.let { decodeStoredMessages(it.messages) }
+            }
+            if (prev != null && (previousMessages === node.messages || previousMessages == node.messages)) {
+                val moved = prev.nodeIndex != index || prev.selectIndex != node.selectIndex
+                if (moved) metaOnlyUpdates.add(Triple(nodeId, index, node.selectIndex))
+                nextNodes[nodeId] = if (!moved && previousMessages === node.messages) {
+                    prev
+                } else {
+                    prev.copy(
+                        nodeIndex = index,
+                        selectIndex = node.selectIndex,
+                        messages = WeakReference(node.messages),
+                    )
+                }
+            } else {
+                val (stored, json) = encodeNode(node)
+                val next = PersistedNodeSig(index, node.selectIndex, node.messages, stored)
+                if (prev != null && prev.codemodeLogs.isNotEmpty()) {
+                    detachedCodemodeLogs.addAll(prev.codemodeLogs - next.codemodeLogs)
+                }
+                nextNodes[nodeId] = next
+                batch.add(MessageNodeEntity(nodeId, conversationId, index, json, node.selectIndex))
+                contentUpsertNodes.add(node)
+            }
+        }
+        batch.flush()
+
+        val removedNodeIds = prevBaseline.nodes.keys.filter { it !in nextNodes && it !in parked }
+        if (removedNodeIds.isNotEmpty()) {
+            for (removedId in removedNodeIds) {
+                detachedCodemodeLogs.addAll(prevBaseline.nodes.getValue(removedId).codemodeLogs)
+            }
+            removedNodeIds.chunked(SQL_IN_CHUNK).forEach { chunk ->
+                messageNodeDAO.deleteByIds(conversationId, chunk)
+            }
+            removedNodeIds
+                .map { NodeFavoriteAdapter.buildRefKey(conversationId, it) }
+                .chunked(SQL_IN_CHUNK)
+                .forEach { chunk -> favoriteDAO.deleteByRefKeys(chunk) }
+        }
+
+        for ((nodeId, nodeIndex, selectIndex) in metaOnlyUpdates) {
+            messageNodeDAO.updatePositionAndSelection(conversationId, nodeId, nodeIndex, selectIndex)
+        }
+
+        return NodeDelta(nextNodes, contentUpsertNodes, removedNodeIds)
+    }
+
+    private fun sameVersionLayout(baseline: PersistedConversationBaseline, chat: Conversation): Boolean {
+        val nodes = chat.messageNodes
+        if (nodes.size < baseline.nodes.size) return false
+        for ((index, entry) in baseline.nodes.entries.withIndex()) {
+            val node = nodes[index]
+            if (entry.key != node.id.toString() || entry.value.selectIndex != node.selectIndex) return false
+            val old = entry.value.messages.get() ?: return false
+            if (old !== node.messages && (old.size != node.messages.size ||
+                    old.indices.any { old[it].id != node.messages[it].id })) return false
+        }
+        return true
+    }
+
+    private fun rebaseReply(plan: ReplyPlan, current: Conversation, prepared: Conversation): Conversation {
+        val prior = plan.current
+        if (prior.id != prepared.id || prior.generation != prepared.generation || prior.assistantId != prepared.assistantId ||
+            prior.workspaceCwd != current.workspaceCwd || prior.workspaceCwdScoped != current.workspaceCwdScoped ||
+            prior.customSystemPrompt != current.customSystemPrompt || prior.tavernMetadata != current.tavernMetadata ||
+            prior.modeInjectionIds != current.modeInjectionIds || prior.lorebookIds != current.lorebookIds ||
+            prior.diceIds != current.diceIds || prior.characterId != current.characterId ||
+            prior.compression != current.compression || prior.collaborationOverride != current.collaborationOverride ||
+            prior.subagents != current.subagents
+        ) replyConflict()
+        val cli = prior.cliSession
+        if (cli != current.cliSession && cli?.copy(
+                agyPendingTurn = current.cliSession?.agyPendingTurn, agyUnsettled = current.cliSession?.agyUnsettled.orEmpty(),
+            ) != current.cliSession
+        ) replyConflict()
+        return prepared.copy(
+            revision = current.revision, title = current.title, isPinned = current.isPinned, folderId = current.folderId,
+            chatSuggestions = if (prior.chatSuggestions == prepared.chatSuggestions) current.chatSuggestions else prepared.chatSuggestions,
+        )
+    }
+
+    private suspend fun forgetDeletedMessages(id: String, deleted: Set<Uuid>, retain: Boolean = false) {
+        if (deleted.isEmpty()) return
+        for (task in WorkArchive(database).forgetMessages(id, deleted, retain = retain)) {
+            if (task.status != WorkStatus.COMPLETED && task.status != WorkStatus.STOPPED &&
+                task.resumeStatus != WorkStatus.COMPLETED
+            ) workLedger.invalidateHistory(task)
+        }
     }
 
     private suspend fun markPendingIndex(id: String, generation: Long, revision: Long) {
@@ -1044,7 +1870,7 @@ class ConversationRepository(
     private suspend fun finishPendingIndex(
         id: String,
         version: String? = null,
-        write: (() -> Map<String, Map<String, PersistedFtsEntry>>?)? = null,
+        write: (suspend () -> Map<String, Map<String, PersistedFtsEntry>>?)? = null,
     ): Map<String, Map<String, PersistedFtsEntry>>? = try {
         database.withTransaction {
             val dao = database.operationReceiptDao()
@@ -1054,8 +1880,11 @@ class ConversationRepository(
             val result = when {
                 current == null -> null
                 write != null && version == "${current.generation}:${current.revision}" -> write()
-                else -> messageFtsManager.indexConversationSync(
-                    conversationEntityToConversation(current, loadMessageNodes(id, seedBaseline = false)))
+                else -> {
+                    val snapshot = checkNotNull(readConversation(id))
+                    if (isDirtyConversation(snapshot.id)) return@withTransaction null
+                    messageFtsManager.indexConversationSync(snapshot)
+                }
             }
             dao.deleteByIds(listOf(pending.operationId))
             result
@@ -1158,6 +1987,28 @@ class ConversationRepository(
                 if (canDelete != null && !canDelete(conversationEntityToConversation(existing, emptyList()))) {
                     throw MutationConflictException("Conversation $id changed or is no longer idle")
                 }
+                val urls = linkedSetOf<String>()
+                val paths = retainRelativePaths.toMutableSet()
+                var offset = 0
+                while (true) {
+                    val page = if (existing.hasReplyTails) messageNodeDAO.getOriginalNodesPaged(id, 16, offset)
+                        else messageNodeDAO.getNodesOfConversationPaged(id, 16, offset)
+                    for (row in page) {
+                        if (FileFolders.UPLOAD !in row.messages) continue
+                        extractReferencedUploadPathsFromMessages(row.messages).mapNotNullTo(paths, ::extractUploadRelativePath)
+                        for (message in decodeStoredMessages(row.messages)) urls.addLocalFileUrls(message.parts)
+                    }
+                    if (page.size < 16) break
+                    offset += page.size
+                }
+                val sources = retainSourceUrls.toMutableMap()
+                for (url in urls) extractUploadRelativePath(url)?.let { sources[it] = url }
+                paths += sources.keys
+                if (existing.hasInputs) {
+                    for (uploads in database.operationReceiptDao().inputUploadsForChat(id)) {
+                        JsonInstant.decodeFromString<List<String>>(uploads).mapNotNullTo(paths, ::extractUploadRelativePath)
+                    }
+                }
                 val now = System.currentTimeMillis()
                 check(
                     conversationDAO.markDeletedCas(
@@ -1167,14 +2018,16 @@ class ConversationRepository(
                         deletedAt = now,
                     ) == 1
                 ) { "soft-delete CAS lost the row for $id" }
+                database.operationReceiptDao().suspendInputs("conversation:$id", "CANCELLED", now)
+                database.operationReceiptDao().clearInputs(id)
                 if (discardDocuments) workLedger.forgetConversation(id, deleteVersions = true)
                 else workLedger.freezeDeletedChat(id)
                 messageFtsManager.deleteConversationSync(id)
                 writeRetentionSync(
                     retentionEntries(
                         conversationId = id,
-                        relativePaths = retainRelativePaths,
-                        sourceUrls = retainSourceUrls,
+                        relativePaths = paths,
+                        sourceUrls = sources,
                         reason = "conversation-soft-delete",
                         ttlMillis = retentionTtlMillis,
                     )
@@ -1252,9 +2105,11 @@ class ConversationRepository(
                 ) == 1) {
                     "restore CAS lost the row for $id"
                 }
-                val nodes = loadMessageNodes(id, seedBaseline = false)
-                val entity = conversationDAO.getConversationByIdIncludingDeleted(id)!!
-                restored = conversationEntityToConversation(entity, nodes)
+                restored = checkNotNull(readConversation(id))
+                // Undo retains the old choice, even if the assistant changed workspace while this chat was in trash.
+                workspaceBinding(restored.copy(generation = existing.generation - 1))?.let { binding ->
+                    writeWorkspaceBinding(id, restored.assistantId, restored.generation, binding)
+                }
                 if (restored.cliSession?.agentId == CliAgent.AGY) markPendingIndex(id, restored.generation, restored.revision)
                 else messageFtsManager.indexConversationSync(restored)
                 if (operationId.isNotBlank()) {
@@ -1268,6 +2123,77 @@ class ConversationRepository(
         return restored
     }
 
+    internal suspend fun expireMessageDeletions(now: Long = System.currentTimeMillis()) {
+        val receipts = database.operationReceiptDao()
+        val logs = hashSetOf<String>()
+        val codemode = hashSetOf<String>()
+        for (receipt in receipts.expiredMessageDeletions(now)) {
+            database.withTransaction {
+                val key = receipt.operationId
+                if (receipts.get(key) != receipt) return@withTransaction
+                val token = key.substringAfterLast(':')
+                val id = receipt.objectKey.removePrefix("conversation:")
+                val chatId = Uuid.parse(id)
+                val ref = receipts.get("$key:refs")
+                val removed = ref?.let { JsonInstant.decodeFromString<ReplyPaths.References>(it.afterToken) }
+                val deleted = removed?.affected.orEmpty().toMutableSet()
+                logs += removed?.subagentLogs.orEmpty()
+                codemode += removed?.codemodeLogs.orEmpty()
+                val tails = messageNodeDAO.tails(id).filter { it.undoToken == token }.associateBy { it.tailId }.toMutableMap()
+                val members = messageNodeDAO.members(id).groupBy { it.tailId }
+                val urls = linkedSetOf<String>()
+                // Drop the deepest owners first. Never detach a membership before the original is gone.
+                while (tails.isNotEmpty()) {
+                    val anchors = tails.values.mapTo(hashSetOf()) { it.anchorNodeId }
+                    val leaves = tails.values.filter { tail -> members[tail.tailId].orEmpty().none { it.nodeId in anchors } }
+                    if (leaves.isEmpty()) replyConflict()
+                    for (tail in leaves) {
+                        val count = tail.parkedCount ?: 0
+                        val rows = members[tail.tailId].orEmpty()
+                        if (tail.expiresAt != receipt.afterToken.substringAfter(':').toLong() || count != rows.size) replyConflict()
+                        var offset = 0
+                        while (offset < count) {
+                            val page = messageNodeDAO.getTailNodesPaged(id, tail.tailId, NODE_BATCH_ROWS, offset)
+                            if (page.isEmpty()) replyConflict()
+                            for (row in page) {
+                                if (rows[offset].nodeId != row.id || rows[offset].ordinal != offset) replyConflict()
+                                for (message in decodeStoredMessages(row.messages)) {
+                                    urls.addLocalFileUrls(message.parts)
+                                    deleted.add(message.id)
+                                }
+                                logs.addAll(extractSubagentLogNamesFromMessages(row.messages))
+                                codemode.addAll(CodemodeRunLogStore.extractFileNamesFromRawJson(row.messages))
+                                offset++
+                            }
+                        }
+                        if (messageNodeDAO.deleteTailNodes(id, tail.tailId) != count ||
+                            messageNodeDAO.deleteMembers(id, tail.tailId) != count ||
+                            messageNodeDAO.deleteTail(id, tail.tailId) != 1
+                        ) replyConflict()
+                        tails.remove(tail.tailId)
+                    }
+                }
+                writeRetentionSync(retentionForReleasedFiles(chatId, urls, "message-delete"))
+                if (deleted.isNotEmpty()) {
+                    favoriteDAO.deleteOrphanNodeFavorites()
+                    var offset = 0
+                    while (deleted.isNotEmpty()) {
+                        val rows = messageNodeDAO.getOriginalNodesPaged(id, 16, offset)
+                        for (row in rows) decodeStoredMessages(row.messages).forEach { deleted.remove(it.id) }
+                        if (rows.size < 16) break
+                        offset += rows.size
+                    }
+                    forgetDeletedMessages(id, deleted)
+                }
+                receipts.deleteByIds(listOf(key, "$key:refs"))
+            }
+        }
+        if (!database.inTransaction()) {
+            if (logs.isNotEmpty()) cleanupOrphanSubagentLogs(logs)
+            if (codemode.isNotEmpty()) cleanupOrphanCodemodeLogs(codemode)
+        }
+    }
+
     /**
      * 删除的会话在附件保留期（[RETENTION_TTL_MILLIS]）内可撤销恢复；超过保留期的物理删除。
      * 启动维护时调用。
@@ -1275,6 +2201,7 @@ class ConversationRepository(
     suspend fun purgeExpiredDeletedConversations(now: Long = System.currentTimeMillis(), cleanBefore: Long = 0L): Int {
         val store = revisions
         if (store != null && !database.inTransaction()) {
+            expireMessageDeletions(now)
             val owners = withContext(Dispatchers.IO) {
                 runCatching { store.storedIds() }.getOrDefault(emptyList())
             }
@@ -1283,7 +2210,8 @@ class ConversationRepository(
                 if (row == null) clearAgyData(id)
                 else if (cleanBefore > 0L && row.deletedAt == null) withContext(Dispatchers.IO) {
                     val current = conversationEntityToConversation(row, emptyList())
-                    store.prune(current.id, current.cliSession, emptySet(), cleanBefore)
+                    if (row.cliSession.isNotEmpty() && current.cliSession == null) return@withContext
+                    store.prune(current.id, current.cliSession, emptySet(), cleanBefore, retainedReplySources(current.id))
                 }
             }
         }
@@ -1310,6 +2238,8 @@ class ConversationRepository(
                 if (expiredIds.isNotEmpty()) {
                     candidateLogs = collectSubagentLogNames(expiredIds)
                     candidateCodemodeLogs = collectCodemodeLogNames(expiredIds)
+                    expiredIds.flatMap { listOf("workspace-binding:$it", "agy-restore:$it") }
+                        .chunked(SQL_IN_CHUNK).forEach { database.operationReceiptDao().deleteByIds(it) }
                 }
                 purged = conversationDAO.purgeDeletedBefore(cutoff)
                 favoriteDAO.deleteOrphanNodeFavorites()
@@ -1334,16 +2264,6 @@ class ConversationRepository(
         return purged
     }
 
-    /** 节点从会话里移除后（删消息、删分支），它们的收藏一并删掉。 */
-    private suspend fun deleteFavoritesOfRemovedNodes(conversationId: String, nodes: List<MessageNode>) {
-        val kept = nodes.mapTo(HashSet()) { it.id.toString() }
-        favoriteDAO.getFavoriteNodeIdsOfConversation(conversationId)
-            .filterNot { it in kept }
-            .map { NodeFavoriteAdapter.buildRefKey(conversationId, it) }
-            .chunked(SQL_IN_CHUNK)
-            .forEach { favoriteDAO.deleteByRefKeys(it) }
-    }
-
     /** 物理删除一个已软删除的会话；活跃或不存在的 ID 不受影响。 */
     internal suspend fun purgeDeletedConversation(conversationId: Uuid) {
         val id = conversationId.toString()
@@ -1357,6 +2277,7 @@ class ConversationRepository(
                     candidateLogs = collectSubagentLogNames(listOf(id))
                     candidateCodemodeLogs = collectCodemodeLogNames(listOf(id))
                     workLedger.forgetConversation(id)
+                    database.operationReceiptDao().deleteByIds(listOf("workspace-binding:$id", "agy-restore:$id"))
                     conversationDAO.delete(entity)
                     messageFtsManager.deleteConversationSync(id)
                     favoriteDAO.deleteOrphanNodeFavorites()
@@ -1409,13 +2330,13 @@ class ConversationRepository(
                     val pageSize = 64
                     while (true) {
                         val ids = readNodePageOrSkip(
-                            read = { messageNodeDAO.getNodeIdsOfConversationPaged(conversationId, pageSize, offset) },
+                            read = { messageNodeDAO.getOriginalNodeIdsPaged(conversationId, pageSize, offset) },
                             onSkip = { _ -> },
                         ) ?: break
                         if (ids.isEmpty()) break
                         for (nodeId in ids) {
                             val node = readSingleNodeOrSkip(
-                                read = { messageNodeDAO.getNodeById(conversationId, nodeId) },
+                                read = { messageNodeDAO.getOriginalNodeById(conversationId, nodeId) },
                                 onSkip = { _ -> },
                             )
                             if (node != null) {
@@ -1431,12 +2352,33 @@ class ConversationRepository(
         return names
     }
 
+    private suspend fun pendingDeletionLogs(): Set<String>? {
+        if (revisions == null) return emptySet()
+        val receipts = database.operationReceiptDao()
+        return try {
+            buildSet {
+                for (receipt in receipts.expiredMessageDeletions(Long.MAX_VALUE)) {
+                    val ref = receipts.get("${receipt.operationId}:refs") ?: continue
+                    val removed = JsonInstant.decodeFromString<ReplyPaths.References>(ref.afterToken)
+                    addAll(removed.subagentLogs)
+                    addAll(removed.codemodeLogs)
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            Log.w(TAG, "Keeping logs while deletion references are unavailable", error)
+            null
+        }
+    }
+
     private suspend fun cleanupOrphanSubagentLogs(candidateNames: Set<String>) {
         if (candidateNames.isEmpty()) return
         val dir = File(filesManager.filesDir(), FileFolders.SUBAGENT_RUNS)
         if (!dir.isDirectory) return
+        val retainedLogs = pendingDeletionLogs() ?: return
         for (name in candidateNames) {
-            if (!SUBAGENT_LOG_NAME_GUARD.matches(name)) continue
+            if (name in retainedLogs || !SUBAGENT_LOG_NAME_GUARD.matches(name)) continue
             val stillReferenced = try {
                 messageNodeDAO.hasRawFileReference("/subagent_runs/$name")
             } catch (e: CancellationException) {
@@ -1475,8 +2417,9 @@ class ConversationRepository(
         val dir = CodemodeRunLogStore.runsDir(filesManager.filesDir())
         if (!dir.isDirectory) return
         val activeRunIds = CodemodeRunLogStore.activeRunIds
+        val retainedLogs = pendingDeletionLogs() ?: return
         for (name in candidateNames) {
-            if (!CodemodeRunLogStore.isValidLogFileName(name)) continue
+            if (name in retainedLogs || !CodemodeRunLogStore.isValidLogFileName(name)) continue
             val stem = name.substringBefore('.')
             if (stem in activeRunIds) continue
             val stillReferenced = try {
@@ -1543,25 +2486,11 @@ class ConversationRepository(
         val selection = expected ?: if (discardDocuments) {
             ConversationVersion(0, conversation.generation, conversation.revision)
         } else null
-        // 获取完整的 Conversation（包含 messageNodes）以收集保留附件清单
-        val fullConversation = if (conversation.messageNodes.isEmpty()) {
-            getConversationById(conversation.id, seedBaseline = false) ?: conversation
-        } else {
-            conversation
-        }
-        val sources = buildMap {
-            for (url in fullConversation.localFileUrls()) {
-                val path = me.rerere.rikkihub.data.files.extractUploadRelativePath(url) ?: continue
-                put(path, url)
-            }
-        }
         try {
             softDeleteConversation(
                 conversationId = conversation.id,
                 expected = selection,
                 discardDocuments = discardDocuments,
-                retainRelativePaths = sources.keys.toList(),
-                retainSourceUrls = sources,
                 canDelete = canDelete,
             )
         } catch (e: MutationConflictException) {
@@ -1614,26 +2543,41 @@ class ConversationRepository(
     }
 
     /** 只在 [assistantIds] 这些助手的对话里搜索 */
-    suspend fun searchMessagesOfAssistants(keyword: String, assistantIds: Set<Uuid>): List<MessageSearchResult> {
+    suspend fun searchMessagesOfAssistants(
+        keyword: String, assistantIds: Set<Uuid>, offset: Int = 0,
+    ): List<MessageSearchResult> {
         for (id in database.operationReceiptDao().pendingSearchIndexes()) finishPendingIndex(id)
-        return messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() })
+        return messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() }, offset)
     }
 
-    // An old FTS snippet may embed a CLI result. User search keeps its original record.
-    internal suspend fun modelSearchHits(hits: List<MessageSearchResult>): List<MessageSearchResult> {
-        if (hits.isEmpty()) return hits
-        val rows = messageNodeDAO.getNodesByIds(hits.map { it.nodeId }.distinct()).associateBy { it.id }
-        return hits.filter { hit ->
-            val row = rows[hit.nodeId]?.takeIf { it.conversationId == hit.conversationId } ?: return@filter false
-            val message = decodeStoredMessages(row.messages)
-                .firstOrNull { it.id.toString() == hit.messageId } ?: return@filter false
-            when {
-                message.parts.any { it.isProjectPart() } -> false
-                message.isContextCheckpoint -> getConversationById(Uuid.parse(hit.conversationId), seedBaseline = false)
-                    ?.withoutProjectHistory()?.getMessageNodeByMessageId(message.id)?.currentMessage?.parts == message.parts
-                else -> true
+    // The index covers every readable version. Model results must be rebuilt from the live selection.
+    internal suspend fun modelSearchHits(
+        hits: List<MessageSearchResult>, query: String = "", prefix: Conversation? = null,
+    ): List<MessageSearchResult> {
+        val terms = query.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val found = mutableMapOf<MessageSearchResult, String>()
+        for ((id, group) in hits.groupBy { it.conversationId }) {
+            val chat = readConversation(id) ?: continue
+            if (isDirtyConversation(chat.id)) continue
+            val limit = prefix?.takeIf { it.id == chat.id }
+            if (limit != null && (limit.assistantId != chat.assistantId || limit.generation != chat.generation ||
+                    limit.replyEpoch != chat.replyEpoch)) continue
+            val active = chat.messageNodes.associateBy { it.id.toString() }
+            val messages = (limit ?: chat).effectiveHistory().associateBy { it.id.toString() }
+            for (hit in group) {
+                val selected = active[hit.nodeId]?.currentMessage ?: continue
+                val message = messages[hit.messageId] ?: continue
+                if (selected.id != message.id || message.parts.any { it.isProjectPart() }) continue
+                val text = message.extractFtsText()
+                if (text.isBlank()) continue
+                val first = terms.minOfOrNull { text.indexOf(it, ignoreCase = true) } ?: 0
+                if (first < 0) continue
+                val start = (first - 80).coerceAtLeast(0)
+                val end = (start + 240).coerceAtMost(text.length)
+                found[hit] = text.substring(start, end)
             }
         }
+        return hits.mapNotNull { hit -> found[hit]?.let { hit.copy(snippet = it) } }
     }
 
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
@@ -1642,10 +2586,10 @@ class ConversationRepository(
         val allIds = conversationDAO.getAllIds()
         val total = allIds.size
         allIds.forEachIndexed { index, id ->
-            val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
-            val nodes = loadMessageNodes(entity.id, seedBaseline = false)
-            val conversation = conversationEntityToConversation(entity, nodes)
-            messageFtsManager.indexConversation(conversation)
+            database.withTransaction {
+                val conversation = readConversation(id) ?: return@withTransaction
+                if (!isDirtyConversation(conversation.id)) messageFtsManager.indexConversationSync(conversation)
+            }
             onProgress(index + 1, total)
         }
         clearBaselines()
@@ -1684,6 +2628,7 @@ class ConversationRepository(
             cliSession = conversation.cliSession?.let { JsonInstant.encodeToString(it) }.orEmpty(),
             compression = conversation.compression?.takeUnless { it.isEmpty }?.let { JsonInstant.encodeToString(it) }.orEmpty(),
             collaborationOverride = encodeCollaboration(conversation.collaborationOverride, conversation.subagents),
+            replyEpoch = conversation.replyEpoch,
         )
     }
 
@@ -1711,7 +2656,7 @@ class ConversationRepository(
             tavernMetadata = decodeTavernMetadata(conversationEntity.tavernMetadata),
             characterId = conversationEntity.characterId.ifEmpty { null }?.let { runCatching { Uuid.parse(it) }.getOrNull() },
             cliSession = conversationEntity.cliSession.ifEmpty { null }?.let {
-                runCatching { JsonInstant.decodeFromString<me.rerere.rikkihub.data.cli.ConversationCliSession>(it) }.getOrNull()
+                runCatching { JsonInstant.decodeFromString<ConversationCliSession>(it) }.getOrNull()
             },
             compression = conversationEntity.compression.ifEmpty { null }?.let {
                 runCatching { JsonInstant.decodeFromString<me.rerere.rikkihub.data.ai.ConversationCompressionOverride>(it) }.getOrNull()
@@ -1720,6 +2665,7 @@ class ConversationRepository(
             subagents = collaboration.subagents,
             revision = conversationEntity.revision,
             generation = conversationEntity.generation,
+            replyEpoch = conversationEntity.replyEpoch,
             deletedAt = conversationEntity.deletedAt,
         )
     }
@@ -1740,7 +2686,13 @@ class ConversationRepository(
 
     /** Moving between assistants atomically clears the old assistant's folder; nodes are untouched. */
     suspend fun updateConversationAssistant(conversationId: Uuid, assistantId: Uuid) {
-        conversationDAO.updateAssistant(conversationId.toString(), assistantId.toString())
+        val id = conversationId.toString()
+        database.withTransaction {
+            val current = conversationDAO.getLightConversationsByIds(listOf(id)).singleOrNull() ?: return@withTransaction
+            conversationDAO.updateAssistant(id, assistantId.toString())
+            database.operationReceiptDao().suspendInputs("conversation:$id", "HELD", System.currentTimeMillis())
+            if (current.assistantId != assistantId.toString()) adoptWorkspaceBinding(id, assistantId, current.generation)
+        }
     }
 
     /**
@@ -1753,12 +2705,12 @@ class ConversationRepository(
         resetWorkspaceFields: Boolean,
         workspaceCwd: String? = null,
         workspaceCwdScoped: Boolean = true,
-        cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession? = null,
+        cliSession: ConversationCliSession? = null,
         updateCliSession: Boolean = resetWorkspaceFields,
     ) {
         val id = conversationId.toString()
         database.withTransaction {
-            conversationDAO.updateAssistant(id, assistantId.toString())
+            updateConversationAssistant(conversationId, assistantId)
             if (resetWorkspaceFields) {
                 conversationDAO.updateWorkspaceCwd(id, workspaceCwd ?: "")
                 conversationDAO.updateWorkspaceCwdScoped(id, workspaceCwdScoped)
@@ -1823,18 +2775,37 @@ class ConversationRepository(
     /**
      * 单列更新某个消息节点当前选中的消息分支下标。
      */
-    suspend fun updateNodeSelectIndex(conversationId: Uuid, nodeId: Uuid, index: Int) {
+    suspend fun updateNodeSelectIndex(
+        conversationId: Uuid,
+        nodeId: Uuid,
+        index: Int,
+        invalidatedAttachedId: Uuid? = null,
+    ) {
         val id = conversationId.toString()
         val targetNodeId = nodeId.toString()
         val (prevBaseline, mySeq) = beginBaselineWrite(id)
         var committed = false
         var nextBaseline: PersistedConversationBaseline? = null
         try {
-            messageNodeDAO.updateSelectIndex(
-                conversationId = id,
-                nodeId = targetNodeId,
-                selectIndex = index,
-            )
+            val selection = database.withTransaction {
+                val row = conversationDAO.getConversationById(id) ?: replyConflict()
+                if (row.hasReplyTails || row.replyEpoch != 0L || row.hasInputs) {
+                    val chat = readConversation(id) ?: replyConflict()
+                    val node = chat.messageNodes.firstOrNull { it.id == nodeId } ?: replyConflict()
+                    val target = node.messages.getOrNull(index) ?: replyConflict()
+                    return@withTransaction planReplyChange(chat, ReplyPoint(
+                        conversationId, chat.generation, chat.replyEpoch, chat.assistantId,
+                        null, null, nodeId, node.currentMessage.id, target.id, chat.replyPathStamp,
+                    ))
+                }
+                messageNodeDAO.updateSelectIndex(id, targetNodeId, index)
+                if (invalidatedAttachedId != null) chatSends.cancelAttachedInTransaction(conversationId, setOf(invalidatedAttachedId))
+                null
+            }
+            if (selection != null) {
+                commitReplyChange(selection, selection.target, invalidatedAttachedIds = setOfNotNull(invalidatedAttachedId))
+                return
+            }
             if (prevBaseline != null) {
                 val prevSig = prevBaseline.nodes[targetNodeId]
                 if (prevSig != null) {
@@ -1842,6 +2813,8 @@ class ConversationRepository(
                     updatedNodes[targetNodeId] = prevSig.copy(selectIndex = index)
                     nextBaseline = PersistedConversationBaseline(
                         generation = prevBaseline.generation,
+                        revision = prevBaseline.revision,
+                        replyEpoch = prevBaseline.replyEpoch,
                         nodes = updatedNodes,
                         ftsByNode = prevBaseline.ftsByNode,
                     )
@@ -2003,23 +2976,56 @@ class ConversationRepository(
     }
 
     /** 单列更新会话的 CLI 状态；不碰消息节点。null = 关闭 CLI。 */
-    suspend fun updateCliSession(conversationId: Uuid, cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession?) {
+    suspend fun updateCliSession(conversationId: Uuid, cliSession: ConversationCliSession?) {
         conversationDAO.updateCliSession(
             id = conversationId.toString(),
             cliSession = cliSession?.let { JsonInstant.encodeToString(it) }.orEmpty(),
         )
     }
 
-    internal suspend fun updateCliSessionIfCurrent(current: Conversation, cli: me.rerere.rikkihub.data.cli.ConversationCliSession?): Long {
+    internal suspend fun updateCliSessionIfCurrent(current: Conversation, cli: ConversationCliSession?): Long {
         if (current.newConversation && current.revision == 0L && currentVersion(current.id) == null) return current.revision
-        val updated = conversationDAO.updateCliSessionIfCurrent(
-            id = current.id.toString(),
-            cliSession = cli?.let { JsonInstant.encodeToString(it) }.orEmpty(),
-            expectedRevision = current.revision,
-            expectedGeneration = current.generation,
-        )
-        if (updated != 1) throw MutationConflictException("Conversation ${current.id} changed or was deleted")
-        return current.revision + 1
+        val id = current.id.toString()
+        return database.withTransaction {
+            val owner = conversationDAO.getConversationById(id) ?: replyConflict()
+            if (owner.replyEpoch != current.replyEpoch || owner.assistantId != current.assistantId.toString()) replyConflict()
+            val stored = if (cli?.agyPendingTurn != null && cli.agyPendingTurn != current.cliSession?.agyPendingTurn) {
+                val pending = JsonInstant.decodeFromString<AgyPendingTurn>(cli.agyPendingTurn)
+                val turn = messageNodeDAO.turnsForReply(id, pending.reply.toString()).singleOrNull()
+                if (turn != null) {
+                    if (turn.questionId != pending.question.toString() || turn.replyEpoch != current.replyEpoch ||
+                        turn.generation != current.generation || turn.attemptId != null && turn.attemptId != pending.attemptId ||
+                        turn.replacementQuestionId != null && turn.replacementQuestionId != pending.questionId.toString()
+                    ) replyConflict()
+                    if (pending.isReroll) {
+                        val row = messageNodeDAO.getNodeById(id, turn.questionNodeId) ?: replyConflict()
+                        val node = decodeNodeOrSkip(row, emptySet()) { replyConflict() } ?: replyConflict()
+                        if (node.currentMessage.id != pending.question) replyConflict()
+                        if (node.messages.none { it.id == pending.questionId }) {
+                            val question = pending.rerolled ?: current.getMessageNodeByMessageId(pending.questionId)
+                                ?.messages?.singleOrNull { it.id == pending.questionId } ?: replyConflict()
+                            val encoded = encodeNode(node.copy(messages = node.messages + question)).second
+                            if (messageNodeDAO.updateActiveNode(id, row.id, row.nodeIndex, encoded, row.selectIndex) != 1) {
+                                replyConflict()
+                            }
+                            markPendingIndex(id, current.generation, current.revision + 1)
+                        }
+                    }
+                    val updated = turn.copy(attemptId = pending.attemptId,
+                        replacementQuestionId = pending.questionId.toString().takeIf { pending.isReroll })
+                    if (updated != turn && messageNodeDAO.updateTurn(updated) != 1) replyConflict()
+                }
+                if (turn == null || pending.rerolled == null) cli else cli.copy(
+                    agyPendingTurn = JsonInstant.encodeToString(pending.copy(rerolledId = pending.questionId, rerolled = null)),
+                )
+            } else cli
+            val updated = conversationDAO.updateCliSessionIfCurrent(
+                id = id, cliSession = stored?.let { JsonInstant.encodeToString(it) }.orEmpty(),
+                expectedRevision = current.revision, expectedGeneration = current.generation,
+            )
+            if (updated != 1) throw MutationConflictException("Conversation $id changed or was deleted")
+            current.revision + 1
+        }
     }
 
     private fun conversationSummaryToConversation(entity: LightConversationEntity): Conversation {
@@ -2038,148 +3044,157 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun loadMessageNodes(
+    private suspend fun readConversation(
         conversationId: String,
-        seedBaseline: Boolean = true,
-    ): List<MessageNode> {
-        val favoriteNodeIds = favoriteDAO
-            .getFavoriteNodeIdsOfConversation(conversationId)
-            .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
-            .toSet()
-
-        val (seqBefore, hadInFlight, cached) = if (seedBaseline) {
+        seedBaseline: Boolean = false,
+        includeDeleted: Boolean = false,
+    ): Conversation? {
+        val outside = !database.inTransaction()
+        val (seqBefore, hadInFlight, cached) = if (seedBaseline && outside) {
             synchronized(baselineLock) {
                 Triple(mutationSeq, (inFlightWrites[conversationId] ?: 0) > 0, persistedBaselines[conversationId])
             }
         } else {
             Triple(0L, true, null)
         }
+        var next: PersistedConversationBaseline? = null
+        var policies = emptyList<String>()
+        val result = database.withTransaction {
+            val entity = (if (includeDeleted) conversationDAO.getConversationByIdIncludingDeleted(conversationId)
+                else conversationDAO.getConversationById(conversationId)) ?: return@withTransaction null
+            val baseline = cached?.takeIf {
+                it.generation == entity.generation && it.revision == entity.revision && it.replyEpoch == entity.replyEpoch
+            }
+            val raw = if (!hadInFlight && (baseline == null || baseline.nodes.values.any { it.messages.get() == null })) {
+                LinkedHashMap<String, PersistedNodeSig>()
+            } else null
+            val nodes = loadMessageNodes(conversationId, raw)
+            if (raw != null && conversationId !in dirtyConversationIds) {
+                next = PersistedConversationBaseline(
+                    entity.generation, entity.revision, entity.replyEpoch, raw, baseline?.ftsByNode,
+                )
+            }
+            val chat = conversationEntityToConversation(entity, nodes)
+            if (!entity.hasReplyTails) return@withTransaction chat
+            val tails = messageNodeDAO.tails(conversationId)
+            if (outside && !includeDeleted) {
+                val active = nodes.mapTo(hashSetOf()) { it.id.toString() }
+                policies = tails.filter { it.anchorNodeId in active && it.parkedCount == null && it.undoToken == null }
+                    .mapNotNull { messageNodeDAO.readContext(conversationId, it.tailId, "policy", it.anchorNodeId) }
+            }
+            chat.copy(replyAnchorIds = tails.filter { it.undoToken == null }.mapTo(hashSetOf()) { Uuid.parse(it.anchorNodeId) })
+        } ?: return null
 
-        var baselineGeneration: Long? = null
-        val rawBaselineNodes = if (!hadInFlight && (cached == null || cached.nodes.values.any { it.messages.get() == null })) {
-            LinkedHashMap<String, PersistedNodeSig>()
-        } else null
+        if (!database.inTransaction()) {
+            next?.let { candidate ->
+                synchronized(baselineLock) {
+                    if ((inFlightWrites[conversationId] ?: 0) == 0 && seqBefore >= lastGlobalClearSeq &&
+                        persistedBaselines[conversationId] === cached && (lastWriteSeq[conversationId] ?: 0L) <= seqBefore
+                    ) persistedBaselines[conversationId] = candidate
+                }
+            }
+            for (policy in policies) ContextJournal.restoreReplyPolicy(result, policy)
+        }
+        return result
+    }
+
+    // The caller owns the transaction covering the parent, favourites and every page and chunk.
+    private suspend fun loadMessageNodes(
+        conversationId: String,
+        rawBaselineNodes: MutableMap<String, PersistedNodeSig>? = null,
+    ): List<MessageNode> {
+        val favoriteNodeIds = favoriteDAO.getFavoriteNodeIdsOfConversation(conversationId)
+            .mapNotNullTo(hashSetOf(), Uuid::parseOrNull)
         var skippedAnyRow = false
+        val loaded = mutableListOf<MessageNode>()
+        var offset = 0
+        val pageSize = 64
 
-        val nodes = database.withTransaction {
-            if (rawBaselineNodes != null) {
-                baselineGeneration = conversationDAO.getConversationById(conversationId)?.generation
-            }
-            val loaded = mutableListOf<MessageNode>()
-            var offset = 0
-            val pageSize = 64
+        fun acceptEntity(entity: MessageNodeEntity) {
+            val decoded = decodeNodeOrSkip(
+                entity = entity,
+                favoriteNodeIds = favoriteNodeIds,
+                onSkip = { e ->
+                    skippedAnyRow = true
+                    Log.w(TAG, "loadMessageNodes: skip corrupt node ${entity.id} in $conversationId", e)
+                },
+            ) ?: return
+            rawBaselineNodes?.put(
+                entity.id,
+                PersistedNodeSig(
+                    nodeIndex = entity.nodeIndex,
+                    selectIndex = entity.selectIndex,
+                    messages = decoded.messages,
+                ),
+            )
+            loaded.add(decoded)
+        }
 
-            fun acceptEntity(entity: MessageNodeEntity) {
-                val decoded = decodeNodeOrSkip(
-                    entity = entity,
-                    favoriteNodeIds = favoriteNodeIds,
-                    onSkip = { e ->
-                        skippedAnyRow = true
-                        Log.w(TAG, "loadMessageNodes: skip corrupt node ${entity.id} in $conversationId", e)
-                    },
-                ) ?: return
-                rawBaselineNodes?.put(
-                    entity.id,
-                    PersistedNodeSig(
-                        nodeIndex = entity.nodeIndex,
-                        selectIndex = entity.selectIndex,
-                        messages = decoded.messages,
-                    ),
-                )
-                loaded.add(decoded)
-            }
-
-            while (true) {
-                val page = readNodePageOrSkip(
-                    read = { messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset) },
-                    onSkip = { e ->
-                        val kind = if (e is SQLiteBlobTooBigException) "oversized" else "broken"
-                        Log.w(
-                            TAG,
-                            "loadMessageNodes: $kind 64-row window at offset=$offset for $conversationId, retrying row-by-row",
-                            e,
-                        )
-                    },
-                )
-                if (page != null) {
-                    if (page.isEmpty()) break
-                    page.forEach(::acceptEntity)
-                    offset += page.size
-                    if (page.size < pageSize) break
-                    continue
-                }
-
-                val pageIds = readNodePageOrSkip(
-                    read = { messageNodeDAO.getNodeIdsOfConversationPaged(conversationId, pageSize, offset) },
-                    onSkip = { e ->
-                        skippedAnyRow = true
-                        Log.w(TAG, "loadMessageNodes: failed reading node IDs at offset=$offset for $conversationId", e)
-                    },
-                )
-                if (pageIds == null) {
-                    offset += pageSize
-                    continue
-                }
-                if (pageIds.isEmpty()) break
-                for (nodeId in pageIds) {
-                    var readFailed = false
-                    val entity = readSingleNodeOrSkip(
-                        read = { messageNodeDAO.getNodeById(conversationId, nodeId) },
-                        onSkip = { e ->
-                            readFailed = true
-                            skippedAnyRow = true
-                            val kind = if (e is SQLiteBlobTooBigException) "oversized" else "broken"
-                            Log.w(TAG, "loadMessageNodes: skip $kind node $nodeId in $conversationId", e)
-                        },
+        while (true) {
+            val page = readNodePageOrSkip(
+                read = { messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset) },
+                onSkip = { e ->
+                    val kind = if (e is SQLiteBlobTooBigException) "oversized" else "broken"
+                    Log.w(
+                        TAG,
+                        "loadMessageNodes: $kind 64-row window at offset=$offset for $conversationId, retrying row-by-row",
+                        e,
                     )
-                    if (!readFailed && entity != null) {
-                        acceptEntity(entity)
-                    }
-                }
-                offset += pageIds.size
-                if (pageIds.size < pageSize) break
+                },
+            )
+            if (page != null) {
+                if (page.isEmpty()) break
+                page.forEach(::acceptEntity)
+                offset += page.size
+                if (page.size < pageSize) break
+                continue
             }
 
-            if (skippedAnyRow) {
-                dirtyConversationIds.add(conversationId)
-                dirtyNodeSignatures[conversationId] = loaded.associate {
-                    it.id.toString() to nodeSignature(it)
-                }.toMutableMap()
-            } else {
-                dirtyConversationIds.remove(conversationId)
-                dirtyNodeSignatures.remove(conversationId)
+            val pageIds = readNodePageOrSkip(
+                read = { messageNodeDAO.getNodeIdsOfConversationPaged(conversationId, pageSize, offset) },
+                onSkip = { e ->
+                    skippedAnyRow = true
+                    Log.w(TAG, "loadMessageNodes: failed reading node IDs at offset=$offset for $conversationId", e)
+                },
+            )
+            if (pageIds == null) {
+                offset += pageSize
+                continue
             }
-            loaded
+            if (pageIds.isEmpty()) break
+            for (nodeId in pageIds) {
+                var readFailed = false
+                val entity = readSingleNodeOrSkip(
+                    read = { messageNodeDAO.getNodeById(conversationId, nodeId) },
+                    onSkip = { e ->
+                        readFailed = true
+                        skippedAnyRow = true
+                        val kind = if (e is SQLiteBlobTooBigException) "oversized" else "broken"
+                        Log.w(TAG, "loadMessageNodes: skip $kind node $nodeId in $conversationId", e)
+                    },
+                )
+                if (!readFailed && entity != null) acceptEntity(entity) else skippedAnyRow = true
+            }
+            offset += pageIds.size
+            if (pageIds.size < pageSize) break
         }
 
         if (skippedAnyRow) {
-            synchronized(baselineLock) {
-                persistedBaselines.remove(conversationId)
+            dirtyConversationIds.add(conversationId)
+            dirtyNodeSignatures[conversationId] = loaded.associate {
+                it.id.toString() to nodeSignature(it)
             }
-        } else if (seedBaseline && !database.inTransaction()) {
-            val gen = baselineGeneration
-            val sigMap = rawBaselineNodes
-            if (gen != null && sigMap != null) {
-                synchronized(baselineLock) {
-                    if (
-                        !hadInFlight &&
-                        (inFlightWrites[conversationId] ?: 0) == 0 &&
-                        seqBefore >= lastGlobalClearSeq &&
-                        persistedBaselines[conversationId] === cached &&
-                        (lastWriteSeq[conversationId] ?: 0L) <= seqBefore
-                    ) {
-                        persistedBaselines[conversationId] = PersistedConversationBaseline(
-                            generation = gen,
-                            nodes = sigMap,
-                            ftsByNode = cached?.takeIf { it.generation == gen }?.ftsByNode,
-                        )
-                    }
-                }
-            }
+        } else {
+            dirtyConversationIds.remove(conversationId)
+            dirtyNodeSignatures.remove(conversationId)
         }
-
-        return nodes
+        if (skippedAnyRow) synchronized(baselineLock) { persistedBaselines.remove(conversationId) }
+        return loaded
     }
+
+    private fun encodeNode(node: MessageNode) = CodemodeRunLogStore.enforceNodeUtf8Budget(
+        filesManager.filesDir(), node.messages, extensions = node.storedExtensions,
+    )
 
     private suspend fun saveMessageNodes(
         conversationId: String,
@@ -2190,9 +3205,9 @@ class ConversationRepository(
         val batch = NodeBatch(messageNodeDAO::insertAll)
         nodes.forEachIndexed { index, node ->
             val id = node.id.toString()
-            val json = encodeStoredMessages(node.messages, CodemodeRunLogStore.MAX_NODE_UTF8_BYTES)
+            val (stored, json) = encodeNode(node)
             batch.add(MessageNodeEntity(id, conversationId, index, json, node.selectIndex))
-            signatures[id] = PersistedNodeSig(index, node.selectIndex, node.messages)
+            signatures[id] = PersistedNodeSig(index, node.selectIndex, node.messages, stored)
         }
         batch.flush()
         return signatures
@@ -2561,13 +3576,15 @@ internal fun decodeNodeOrSkip(
     favoriteNodeIds: Set<Uuid>,
     onSkip: (Throwable) -> Unit,
 ): MessageNode? = try {
-    val messages = decodeStoredMessages(entity.messages)
+    var extensions: Map<Uuid, JsonObject> = emptyMap()
+    val messages = decodeStoredMessages(entity.messages) { extensions = it }
     val nodeId = Uuid.parse(entity.id)
     MessageNode(
         id = nodeId,
         messages = messages,
         selectIndex = entity.selectIndex.coerceIn(0, (messages.size - 1).coerceAtLeast(0)),
         isFavorite = favoriteNodeIds.contains(nodeId),
+        storedExtensions = extensions,
     )
 } catch (e: CancellationException) {
     throw e

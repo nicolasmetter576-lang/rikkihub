@@ -1,0 +1,31 @@
+<resources>
+    <string name="agy_approval_expired">Approval expired or permissions changed. This action did not run.</string>
+    <string name="agy_approval_no_once">Single-use approval is unavailable. This action did not run.</string>
+    <string name="agy_approval_timeout">Approval timed out. This action did not run.</string>
+    <string name="agy_approval_allow_once">Allow once</string>
+    <string name="agy_approval_target_changed">The target changed while waiting. Review the updated details before approving.</string>
+    <string name="agy_approval_recipient">Target: %1$s</string>
+    <string name="agy_approval_path">Path: %1$s</string>
+    <string name="agy_approval_scope_once">Permission: this call only</string>
+    <string name="agy_approval_scope_dir">Directory scope: %1$s</string>
+    <string name="agy_approval_title_edit_count">Edit %1$s · %2$d</string>
+    <string name="agy_approval_title_edit_search">Find and replace · %1$s</string>
+    <string name="agy_approval_title_create">Create %1$s</string>
+    <string name="agy_approval_title_write">Overwrite %1$s</string>
+    <string name="agy_approval_title_append">Append to %1$s</string>
+    <string name="agy_approval_title_read">Read %1$s</string>
+    <string name="agy_approval_title_mcp">MCP · %1$s</string>
+    <string name="agy_approval_diff_excerpt">Showing excerpt around the change</string>
+    <string name="agy_approval_edit_unlocated">Exact match not located yet; will find and replace when executed.</string>
+    <string name="agy_approval_verified">Change verified</string>
+    <string name="agy_approval_unverified">Tool returned a result, but the final file state was not verified.</string>
+    <string name="agy_approval_undo">Undo change</string>
+    <string name="agy_approval_undone">Undone. Original file restored.</string>
+    <string name="agy_approval_external_changed">This file changed after the edit. Current content was kept.</string>
+    <string name="agy_approval_view_diff">Compare with original</string>
+    <string name="agy_approval_hide_diff">Hide diff</string>
+    <string name="agy_approval_save_copy">Save original as copy</string>
+    <string name="agy_approval_copied">Original saved to %1$s</string>
+    <string name="agy_approval_change_unknown">Result unconfirmed. Check the file before retrying.</string>
+    <string name="agy_approval_undo_unavailable">Original version is no longer available to undo here.</string>
+</resources>

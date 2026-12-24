@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.board
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -34,6 +35,7 @@ import me.rerere.rikkihub.data.cli.hasVisibleAgyText
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import java.security.MessageDigest
 import java.util.Base64
@@ -488,13 +490,17 @@ class BoardAgent(private val generationLoop: GenerationLoop) {
             streamOutput = true,
             contextMessageLimit = 0,
         )
+        val work = currentCoroutineContext()[WorkRun]?.takeIf { it.task.role == "board" }
+        val initialMessages = listOf(UIMessage.user(prompt)).let { base ->
+            if (work?.resuming == true) work.withResults(base) else base
+        }
         var transcript = emptyList<UIMessage>()
         var lastStep: GenerationChunk.StepFinished? = null
         var end: GenerationChunk.GenerationEnd? = null
         generationLoop.generateTextObserved(
             settings = settings,
             model = model,
-            messages = listOf(UIMessage.user(prompt)),
+            messages = initialMessages,
             assistant = worker,
             memories = emptyList(),
             tools = tools,
@@ -512,7 +518,7 @@ class BoardAgent(private val generationLoop: GenerationLoop) {
         check(transcript.lastOrNull()?.let { completedApiTurn(end, lastStep, it) } == true) {
             "模型未正常完成本轮维护，改动未提交"
         }
-        return transcript.drop(1)
+        return transcript.drop(initialMessages.size)
     }
 
     companion object {

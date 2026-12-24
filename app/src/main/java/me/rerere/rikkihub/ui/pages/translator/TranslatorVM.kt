@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import me.rerere.rikkihub.data.ai.LongTextInputDelivery
 import me.rerere.rikkihub.data.ai.TranslationRunner
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -80,6 +81,7 @@ class TranslatorVM(
 
     fun updateInputText(text: String) {
         _emptyResult.value = false
+        lastInputDelivery = null
         _inputText.value = text
     }
 
@@ -87,6 +89,7 @@ class TranslatorVM(
     fun useResultAsInput() {
         cancelTranslation()
         longText = null
+        lastInputDelivery = null
         _inputText.value = _translatedText.value
         _translatedText.value = ""
     }
@@ -98,6 +101,7 @@ class TranslatorVM(
     fun restoreHistory(entry: TranslationHistoryEntity) {
         cancelTranslation()
         longText = null
+        lastInputDelivery = null
         _emptyResult.value = false
         _inputText.value = entry.sourceText
         _translatedText.value = entry.translatedText
@@ -114,6 +118,8 @@ class TranslatorVM(
 
     internal var longText by mutableStateOf<LongTextRun?>(null)
         private set
+    internal var lastInputDelivery by mutableStateOf<LongTextInputDelivery?>(null)
+        private set
 
     fun translate(resume: String? = null) {
         val inputText = _inputText.value
@@ -123,6 +129,7 @@ class TranslatorVM(
         val work = if (current.providers.cliFor(current.translateModeId) == null) null
             else LongTextRun(current.translationOwner("translator", inputText, current.translateTargetLanguage), resume)
         longText = work
+        lastInputDelivery = null
         // 设置翻译中状态
         _emptyResult.value = false
         _translating.value = true
@@ -142,6 +149,7 @@ class TranslatorVM(
                         if (currentJob === activeJob) {
                             _emptyResult.value = finalText.isBlank()
                             _translatedText.value = finalText
+                            lastInputDelivery = work?.progress?.inputDelivery
                             longText = null
                             _translating.value = false
                             currentJob = null
@@ -157,7 +165,10 @@ class TranslatorVM(
                 throw e
             } catch (e: Exception) {
                 e.printStackTrace()
-                if (currentJob === activeJob) errorFlow.emit(e)
+                if (currentJob === activeJob) {
+                    _translatedText.value = work?.progress?.completedText.orEmpty()
+                    errorFlow.emit(e)
+                }
             } finally {
                 // 被新任务替换时不能把新任务的「翻译中」状态改掉
                 if (currentJob === activeJob) {

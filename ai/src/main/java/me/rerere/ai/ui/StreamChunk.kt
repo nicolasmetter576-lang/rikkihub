@@ -202,6 +202,11 @@ sealed class StreamChunk {
             get() = UsageAccumulator().apply { update(this@Usage.update) }.snapshot ?: TokenUsage()
     }
 
+    /** Discards parts emitted by an earlier failed internal retry within the same provider stream. */
+    @Serializable
+    @SerialName("reset")
+    data object Reset : StreamChunk()
+
     @Serializable
     @SerialName("finish")
     data class Finish(

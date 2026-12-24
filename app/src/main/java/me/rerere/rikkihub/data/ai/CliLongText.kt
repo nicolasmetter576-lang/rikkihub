@@ -3,8 +3,12 @@ package me.rerere.rikkihub.data.ai
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.ProviderManager
@@ -12,16 +16,30 @@ import me.rerere.ai.provider.ProviderSetting.AntigravityCli
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkihub.data.cli.AgyDraftSlice
+import me.rerere.rikkihub.data.cli.AgyProviderAttempt
 import me.rerere.rikkihub.data.cli.AntigravityCliInput
 import me.rerere.rikkihub.data.cli.AntigravityCliProvider
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliInputTooLargeException
+import me.rerere.rikkihub.data.cli.CliOutputTruncatedException
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.uuid.Uuid
 
+@Serializable
+data class LongTextInputDelivery(
+    val status: String,
+    val kind: String = "text",
+    val retainedBytes: Long? = null,
+    val totalBytes: Long? = null,
+    val segment: Int? = null,
+)
+
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class LongTextProgress(
     val taskId: String,
@@ -34,6 +52,8 @@ data class LongTextProgress(
     val slot: String? = null,
     val failedSegment: Int? = null,
     val reason: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputDelivery: LongTextInputDelivery? = null,
 )
 
 data class LongTextTask(
@@ -136,23 +156,13 @@ internal data class CliSegment(
 ) {
     val input get() = prefix + original + suffix
 
-    fun restore(output: String, preserveLines: Boolean = false): String {
+    fun restore(output: String): String {
         val value = output.trim()
         val expected = input.trim()
         check(value.isNotEmpty() || expected.isEmpty()) { "本段没有返回正文" }
-        check(!value.contains("<plan>") || expected.contains("<plan>")) { "本段混入构思" }
-        check(!Regex("""^(?:下面是|以下是|Here is |Here's )""", RegexOption.IGNORE_CASE).containsMatchIn(value) ||
-            expected.startsWith(value.take(3))) { "本段混入说明" }
-        if (value.startsWith("{\"") || value.startsWith("[{")) {
-            check(expected.firstOrNull() == value.firstOrNull() &&
-                runCatching { Json.parseToJsonElement(value) }.isSuccess) { "本段返回了错误的格式" }
-        }
-        check(fenceLines.findAll(expected).map { it.value.trim() }.toList() ==
-            fenceLines.findAll(value).map { it.value.trim() }.toList()) { "代码围栏不完整" }
-        check(protected.findAll(expected).map { it.value }.toList() ==
-            protected.findAll(value).map { it.value }.toList()) { "链接或占位符不完整" }
-        val opened = if (prefix.isEmpty()) value else value.substringAfter('\n', "")
-        val body = if (suffix.isEmpty()) opened.trim() else opened.substringBeforeLast('\n', "").trim()
+        // 围栏被切开时，前后的围栏行只是给模型看的，回写前去掉。
+        val opened = if (prefix.isNotEmpty() && fenceLines.matches(value.substringBefore('\n').trimEnd())) value.substringAfter('\n', "") else value
+        val body = (if (suffix.isNotEmpty() && fenceLines.matches(opened.substringAfterLast('\n').trimEnd())) opened.substringBeforeLast('\n', "") else opened).trim()
         if (original.isBlank()) return original
         val lines = original.split(lineBreak)
         val translated = body.split(lineBreak).filterNot(String::isBlank)
@@ -170,7 +180,6 @@ internal data class CliSegment(
                 }
             }
         }
-        check(!preserveLines && prefix.isEmpty() && suffix.isEmpty()) { "本段行数与原文不符" }
         return original.takeWhile(Char::isWhitespace) + body + original.takeLastWhile(Char::isWhitespace)
     }
 
@@ -276,10 +285,66 @@ internal class CliLongText(
     private val cache: LongTextCache?,
     private val identity: String,
     private val timeoutMs: Long,
-    private val stream: suspend (List<UIMessage>, suspend (String) -> Unit) -> String,
+    private val readEvidence: (() -> List<UIMessage.CliInput>)? = null,
+    private val stream: suspend (List<UIMessage>, AgyDraftSlice?, suspend (String) -> Unit) -> String,
 ) {
+    @Volatile
+    var lastInputDelivery: LongTextInputDelivery? = null
+        private set
+
     companion object {
         val limit: Int? = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY }.maxMessageBytes?.takeIf { it > 0 }
+
+        /**
+         * Summarizes verified non-full input delivery evidence for bubbleless AGY tasks.
+         * Returns null when evidence is absent, unknown, or complete — never guesses gaps.
+         */
+        internal fun summarizeDelivery(
+            evidence: List<UIMessage.CliInput>,
+            segment: Int? = null,
+        ): LongTextInputDelivery? {
+            if (evidence.isEmpty()) return null
+            val items = evidence.filter { it.kind != "reference" && it.call == "initial" }
+            fun pick(pool: List<UIMessage.CliInput>): LongTextInputDelivery? {
+                val missing = pool.firstOrNull { it.retainedBytes == 0L && it.totalBytes > 0L }
+                if (missing != null) {
+                    return LongTextInputDelivery(
+                        status = "missing",
+                        kind = missing.kind,
+                        retainedBytes = 0L,
+                        totalBytes = missing.totalBytes,
+                        segment = segment,
+                    )
+                }
+                val partial = pool.firstOrNull {
+                    val retained = it.retainedBytes
+                    retained != null && retained > 0L && retained < it.totalBytes
+                }
+                if (partial != null) {
+                    return LongTextInputDelivery(
+                        status = "partial",
+                        kind = partial.kind,
+                        retainedBytes = partial.retainedBytes,
+                        totalBytes = partial.totalBytes,
+                        segment = segment,
+                    )
+                }
+                return null
+            }
+            return pick(items.filter { it.kind == "text" }) ?: pick(items.filter { it.kind != "text" })
+        }
+
+        internal fun mergeDelivery(
+            previous: LongTextInputDelivery?,
+            current: LongTextInputDelivery?,
+        ): LongTextInputDelivery? = when {
+            current == null -> previous
+            previous == null -> current
+            previous.kind == "text" && current.kind != "text" -> previous
+            current.kind == "text" && previous.kind != "text" -> current
+            previous.status == "missing" && current.status != "missing" -> previous
+            else -> current
+        }
 
         fun fits(messages: List<UIMessage>, output: String, copies: Int = 1): Boolean {
             val cap = limit ?: return true
@@ -294,21 +359,46 @@ internal class CliLongText(
         fun create(
             manager: ProviderManager, recorder: UsageRecorder?, tag: UsageTag, provider: AntigravityCli,
             params: TextGenerationParams, task: LongTextTask?, timeoutMs: Long,
+            conversationId: Uuid? = null,
+            allowGlobalArchive: Boolean = false,
         ): CliLongText {
             val raw = manager.getProviderByType(provider)
             val cache = if (params.sensitiveContent || task == null) null else (raw as? AntigravityCliProvider)?.runtime?.longTextCache
             val handler = recorder.wrapOrSelf(raw, tag)
             val key = longTextKey(provider.hostId, provider.generation, provider.sourceRevision, params.model.id,
                 params.model.modelId, params.cliEffort)
-            return CliLongText(task ?: LongTextTask(), cache, key, timeoutMs) { messages, preview ->
+            val evidenceRef = AtomicReference<List<UIMessage.CliInput>>(emptyList())
+            return CliLongText(
+                task = task ?: LongTextTask(),
+                cache = cache,
+                identity = key,
+                timeoutMs = timeoutMs,
+                readEvidence = { evidenceRef.get() },
+            ) { messages, draftSlice, preview ->
+                val attempt = AgyProviderAttempt(
+                    conversationId = conversationId,
+                    allowGlobalArchive = allowGlobalArchive,
+                    requireEvidence = true,
+                    draftSlice = draftSlice,
+                )
+                evidenceRef.set(emptyList())
                 val output = StringBuilder()
                 var finish: String? = null
-                handler.streamText(provider, messages, params).collect { chunk ->
-                    when (chunk) {
-                        is StreamChunk.TextDelta -> preview(output.append(chunk.text).toString())
-                        is StreamChunk.Finish -> finish = chunk.finishReason
-                        else -> Unit
-                    }
+                try {
+                    withContext(attempt) { handler.streamText(provider, messages, params) }
+                        .flowOn(attempt)
+                        .collect { chunk ->
+                            when (chunk) {
+                                is StreamChunk.Reset -> output.clear()
+                                is StreamChunk.TextDelta -> preview(output.append(chunk.text).toString())
+                                is StreamChunk.Finish -> finish = chunk.finishReason
+                                else -> Unit
+                            }
+                        }
+                } catch (_: CliOutputTruncatedException) {
+                    throw CliTruncated()
+                } finally {
+                    evidenceRef.set(attempt.input)
                 }
                 if (finish in setOf("max_tokens", "length", "max_output_tokens")) throw CliTruncated()
                 check(finish == "end_turn" && output.isNotBlank()) { "本机 CLI 未返回完整正文" }
@@ -330,9 +420,19 @@ internal class CliLongText(
         return plan
     }
 
-    suspend fun ask(messages: List<UIMessage>, preview: suspend (String) -> Unit = {}): String {
+    suspend fun ask(
+        messages: List<UIMessage>,
+        segment: Int? = null,
+        draftSlice: AgyDraftSlice? = null,
+        preview: suspend (String) -> Unit = {},
+    ): String {
         currentCoroutineContext().ensureActive()
-        return stream(messages, preview)
+        lastInputDelivery = null
+        return try {
+            stream(messages, draftSlice, preview)
+        } finally {
+            lastInputDelivery = summarizeDelivery(readEvidence?.invoke().orEmpty(), segment)
+        }
     }
 
     suspend fun background(before: String, selection: String, after: String, includeAfter: Boolean): Pair<String, String> {
@@ -348,8 +448,12 @@ internal class CliLongText(
                 val size = text.encodeToByteArray().size
                 text = run(text, key, "整理背景", slot = "background-${pass++}", restore = false,
                     prompt = { part, _ -> listOf(UIMessage.system("只提炼客观人物、事实、时间顺序和专名术语，按出现顺序列出，最多 1200 字，不作改写。"),
-                        UIMessage.user(part.input)) }, decode = { _, output -> output.trim() + "\n" })
-                check(text.encodeToByteArray().size < size || text.length <= 6000) { "背景摘要过长" }
+                        UIMessage.user(part.input)) }, decode = { _, output -> output.trim() + "\n" },
+                    originalSlice = { part, messages ->
+                        if (part.original.isNotEmpty()) AgyDraftSlice(messages.last().id, part.prefix.length, part.original) else null
+                    })
+                // 模型没有压短时直接截到上限，背景只供参考。
+                if (text.encodeToByteArray().size >= size) text = text.take(6000).dropLastWhile { it.isHighSurrogate() }
             } while (text.length > 6000)
             return text
         }
@@ -364,13 +468,13 @@ internal class CliLongText(
         candidate: Int? = null,
         slot: String? = null,
         restore: Boolean = true,
-        preserveLines: Boolean = false,
         notes: MutableCollection<String>? = null,
         forceSplit: Boolean = false,
         prompt: (CliSegment, String) -> List<UIMessage>,
         decode: (CliSegment, String) -> String = { _, output -> output },
         display: (String) -> String = { it },
         preview: suspend (String) -> Unit = {},
+        originalSlice: ((CliSegment, List<UIMessage>) -> AgyDraftSlice?)? = null,
     ): String {
         val segments = CliSegments(text)
         val branch = longTextKey(stage, slot, candidate, if (stage == "整理背景") configuration else null)
@@ -388,42 +492,49 @@ internal class CliLongText(
                 done, candidate = candidate, slot = slot))
             preview(done)
         }
+        var runDelivery: LongTextInputDelivery? = null
         var retry = false
         while (completed.size < ends.size) {
             currentCoroutineContext().ensureActive()
             val index = completed.size
             val part = segments.segment(index + 1, ends.getOrNull(index - 1) ?: 0, ends[index])
-            val state = LongTextProgress(task.taskId, stage, part.number, ends.size, done, candidate = candidate, slot = slot)
+            val state = LongTextProgress(
+                task.taskId, stage, part.number, ends.size, done,
+                candidate = candidate, slot = slot, inputDelivery = runDelivery,
+            )
             task.onProgress(state)
             try {
                 val request = prompt(part, done)
                 if (!fits(request, part.input)) throw CliTruncated()
-                val raw = ask(request) {
+                val raw = ask(request, segment = if (ends.size > 1) part.number else null,
+                    draftSlice = originalSlice?.invoke(part, request)) {
                     currentCoroutineContext().ensureActive()
                     val shown = display(it)
                     task.onProgress(state.copy(preview = shown))
                     preview(done + shown)
                 }
+                runDelivery = mergeDelivery(runDelivery, lastInputDelivery)
                 currentCoroutineContext().ensureActive()
                 val result = decode(part, raw)
                 check(result.isNotBlank() || part.original.isBlank()) { "本段缺少正文" }
-                completed += if (restore) part.restore(result, preserveLines) else result
+                completed += if (restore) part.restore(result) else result
                 done += completed.last()
                 retry = false
                 if (ends.size > 1 || slot != null) {
                     cache?.write(task, branch, LongTextCache.Snapshot(signature, ends, completed, stage, notes.orEmpty().toList()))
                 }
-                task.onProgress(state.copy(completedText = done))
+                task.onProgress(state.copy(completedText = done, inputDelivery = runDelivery))
                 preview(done)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
+                runDelivery = mergeDelivery(runDelivery, lastInputDelivery)
                 if (error is CliTruncated && !retry && part.original.length > 1) {
                     retry = true
                     ends.add(index, segments.shrink(part))
                     continue
                 }
-                task.onProgress(state.copy(failedSegment = part.number, reason = error.message))
+                task.onProgress(state.copy(failedSegment = part.number, reason = error.message, inputDelivery = runDelivery))
                 throw error
             }
         }

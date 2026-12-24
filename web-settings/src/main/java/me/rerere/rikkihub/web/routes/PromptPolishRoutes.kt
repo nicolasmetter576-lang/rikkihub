@@ -18,6 +18,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -26,6 +28,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextInputDelivery
 import me.rerere.rikkihub.data.ai.polish.PromptPolish
 import me.rerere.rikkihub.data.ai.polish.PromptPolishConfig
 import me.rerere.rikkihub.data.ai.polish.PromptPolishException
@@ -65,6 +69,14 @@ data class PromptPolishHttpRequest(
 
 @Serializable
 data class PromptPolishTextEvent(val text: String)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class PromptPolishDoneEvent(
+    val text: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val inputDelivery: LongTextInputDelivery? = null,
+)
 
 @Serializable
 data class PromptPolishErrorEvent(val code: String, val message: String)
@@ -205,8 +217,17 @@ fun Route.promptPolishRoutes(
                             PromptPolish.buildPrompt(settings.promptPolish, "", context),
                             settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
                         longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
-                            runPromptPolishStream(handler.polish(settings, text, context, conversationId, task),
-                                if (cli) Duration.INFINITE else PROMPT_POLISH_STREAM_TIMEOUT, write)
+                            var latestDelivery: LongTextInputDelivery? = null
+                            val trackedTask = if (cli) task.copy(onProgress = { progress ->
+                                latestDelivery = CliLongText.mergeDelivery(latestDelivery, progress.inputDelivery)
+                                task.onProgress(progress)
+                            }) else task
+                            runPromptPolishStream(
+                                results = handler.polish(settings, text, context, conversationId, trackedTask),
+                                streamTimeout = if (cli) Duration.INFINITE else PROMPT_POLISH_STREAM_TIMEOUT,
+                                inputDelivery = { latestDelivery },
+                                sendEvent = write,
+                            )
                         }
                     },
                 )
@@ -241,6 +262,7 @@ fun Route.promptPolishRoutes(
 internal suspend fun runPromptPolishStream(
     results: Flow<String>,
     streamTimeout: Duration = PROMPT_POLISH_STREAM_TIMEOUT,
+    inputDelivery: () -> LongTextInputDelivery? = { null },
     sendEvent: suspend (eventName: String, jsonData: String) -> Unit,
 ) {
     var last: String? = null
@@ -255,7 +277,7 @@ internal suspend fun runPromptPolishStream(
         if (final == null) {
             sendPolishErrorSafely(sendEvent, PromptPolishException.Reason.EMPTY_RESULT.name, PromptPolishException.Reason.EMPTY_RESULT.name)
         } else {
-            sendOrAbort(sendEvent, "done", final)
+            sendDoneOrAbort(sendEvent, final, inputDelivery())
         }
     } catch (e: TimeoutCancellationException) {
         sendPolishErrorSafely(sendEvent, "TIMEOUT", "Timed out")
@@ -273,6 +295,20 @@ internal suspend fun runPromptPolishStream(
 private suspend fun sendOrAbort(sendEvent: suspend (String, String) -> Unit, name: String, text: String) {
     try {
         sendEvent(name, JsonInstant.encodeToString(PromptPolishTextEvent(text)))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        throw PromptPolishWriteFailedException(e)
+    }
+}
+
+private suspend fun sendDoneOrAbort(
+    sendEvent: suspend (String, String) -> Unit,
+    text: String,
+    inputDelivery: LongTextInputDelivery?,
+) {
+    try {
+        sendEvent("done", JsonInstant.encodeToString(PromptPolishDoneEvent(text, inputDelivery)))
     } catch (e: CancellationException) {
         throw e
     } catch (e: Throwable) {

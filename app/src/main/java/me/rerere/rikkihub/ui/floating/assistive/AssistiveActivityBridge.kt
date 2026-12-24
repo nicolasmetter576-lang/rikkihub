@@ -12,6 +12,7 @@ import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.RouteActivity
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.service.WorkspaceTarget
 import kotlin.uuid.Uuid
 
 internal sealed interface AssistiveRouteRequest {
@@ -29,7 +30,7 @@ internal sealed interface AssistiveChatCommand {
     data object DICTATE : AssistiveChatCommand
     data object SCROLL_BOTTOM : AssistiveChatCommand
     data class Context(val messageId: Uuid? = null) : AssistiveChatCommand
-    class Cli(val text: String, val accepted: () -> Unit) : AssistiveChatCommand
+    class Cli(val text: String, val target: WorkspaceTarget, val accepted: () -> Unit) : AssistiveChatCommand
 }
 
 internal class PendingAssistiveChatCommand(

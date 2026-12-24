@@ -25,6 +25,7 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceEpochs
 import me.rerere.rikkihub.data.workspace.WorkspacePolicyCancellationException
 import me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
@@ -257,6 +258,7 @@ data class WorkspaceToolCallAdmission(
     val expectedToolEpoch: Long = 0L,
     /** 由宿主按本次调用的实际参数判定，混合编辑器的 view 不占写许可。 */
     val writesFiles: Boolean = false,
+    val writeTargets: (suspend () -> Collection<WorkspaceRuntimeGate.WriteTarget>)? = null,
 )
 
 internal fun isWorkspaceEditorView(args: JsonElement): Boolean =
@@ -637,6 +639,8 @@ internal fun Tool.withWorkspaceExecutionGuard(
     loadWorkspace: suspend (String) -> WorkspaceEntity?,
     toolRunner: WorkspaceToolRunner?,
     caller: WorkspaceToolCaller,
+    workspaceRepository: WorkspaceRepository? = null,
+    filesScope: String? = null,
 ): Tool {
     val wireName = name
 
@@ -645,15 +649,26 @@ internal fun Tool.withWorkspaceExecutionGuard(
         args: JsonElement,
         body: suspend () -> List<UIMessagePart>,
     ): List<UIMessagePart> {
+        val writes = identity.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID ||
+            identity.stableId == BuiltinToolIds.WORKSPACE_SHELL || identity.stableId == BuiltinToolIds.BASH ||
+            workspaceToolWritesFiles(identity.stableId, args)
         val admission = WorkspaceToolCallAdmission(
             identity = identity,
             wireName = wireName,
             caller = caller,
             toolCallId = toolCallId,
             expectedToolEpoch = identity.activationEpoch,
-            writesFiles = identity.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID ||
-                workspaceToolWritesFiles(identity.stableId, args),
+            writesFiles = writes,
+            writeTargets = if (writes && workspaceRepository != null && args is JsonObject) suspend {
+                val workspace = loadWorkspace(identity.workspaceId)
+                if (workspace == null) emptyList() else ToolReview.writeTargets(
+                    workspaceRepository, workspace, identity.stableId, args, filesScope, cwd = null,
+                )
+            } else null,
         )
+        suspend fun execute() = body().also {
+            if (writes) currentCoroutineContext()[ToolReview.Execution]?.verifyWrite()
+        }
         val validate: suspend () -> Unit = {
             requireWorkspaceToolAdmissible(
                 identity = identity,
@@ -675,11 +690,11 @@ internal fun Tool.withWorkspaceExecutionGuard(
             }
             if (toolRunner != null) {
                 // gate 准入：validate 在 admission lock 内跑最新 DB 读
-                toolRunner.run(admission, validate, body)
+                toolRunner.run(admission, validate, ::execute)
             } else {
                 // 无 gate：守卫自行验证后直跑 body
                 validate()
-                body()
+                execute()
             }
         } catch (policyCancelled: WorkspacePolicyCancellationException) {
             // 强类型政策取消：已开始执行被配置变更打断 → outcome_unknown。

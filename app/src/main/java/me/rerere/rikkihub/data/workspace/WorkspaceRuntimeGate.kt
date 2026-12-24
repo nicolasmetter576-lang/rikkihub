@@ -11,12 +11,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import me.rerere.rikkihub.service.ToolResults
+import me.rerere.rikkihub.service.WorkCoordinator
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -140,39 +143,113 @@ class WorkspaceRuntimeGate(
     internal fun captureOperationContext(ctx: CoroutineContext): CoroutineContext =
         ctx[WorkspaceOpElement] ?: kotlin.coroutines.EmptyCoroutineContext
 
-    /**
-     * 按工作区互斥的写准入（全局无环锁序：CodemodeRwBarrier -> WorkspaceWriteMutex -> withOperation）。
-     * 已持有同一工作区写许可的子代理协程自动继承，不重入死锁。
-     */
-    suspend fun <T> withWorkspaceWriteAdmission(workspaceId: String, block: suspend () -> T): T {
-        val held = coroutineContext[WorkspaceWritePermitElement]
-        if (held != null && workspaceId in held.workspaceIds) {
-            return block()
+    /** A pathname survives replacement, a file key survives aliases, and a command owns its mount trees. */
+    class WriteTarget internal constructor(
+        private val path: String,
+        private val tree: Boolean,
+        private val fileKey: Any? = null,
+        private val entry: Pair<Any, String>? = null,
+    ) {
+        private fun contains(other: WriteTarget): Boolean =
+            tree && (other.path.startsWith("$path/") || fileKey != null && fileKey == other.entry?.first)
+
+        internal fun overlaps(other: WriteTarget): Boolean =
+            path == other.path || fileKey != null && fileKey == other.fileKey ||
+                entry != null && entry == other.entry || contains(other) || other.contains(this)
+    }
+
+    private class WriteRequest(val workspaceId: String, var targets: Collection<WriteTarget>) {
+        fun conflicts(other: WriteRequest): Boolean = workspaceId == other.workspaceId ||
+            targets.any { target -> other.targets.any(target::overlaps) }
+    }
+
+    /** Native permission can return long before the write finishes. Only its receipt or writer exit releases it. */
+    internal class WriteLease internal constructor(val command: Boolean, private val release: () -> Unit) : AutoCloseable {
+        private val closed = AtomicBoolean()
+        val isClosed get() = closed.get()
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) release()
         }
-        val gate = gate(workspaceId)
-        return gate.writeMutex.withLock {
-            val nextSet = (held?.workspaceIds.orEmpty()) + workspaceId
-            withContext(WorkspaceWritePermitElement(nextSet)) {
-                block()
+    }
+
+    private val writers = mutableSetOf<WriteRequest>()
+    private val waitingWriters = linkedSetOf<WriteRequest>()
+    private val writesChanged = MutableStateFlow(0L)
+
+    private suspend fun reserveWrite(
+        request: WriteRequest,
+        inherited: WriteRequest? = null,
+        command: Boolean = false,
+        wait: Boolean = true,
+        resolve: (suspend () -> Collection<WriteTarget>)? = null,
+    ): WriteLease? {
+        val slot = coroutineContext[WorkCoordinator.Slot]
+        try {
+            while (true) {
+                coroutineContext.ensureActive()
+                val targets = resolve?.invoke().orEmpty()
+                val version = synchronized(writers) {
+                    request.targets = targets
+                    if (wait) waitingWriters.add(request)
+                    // A Codemode child extends its already-held workspace permit with the actual path.
+                    // It cannot wait behind a later request which itself needs that outer permit.
+                    if (writers.none { it !== inherited && request.conflicts(it) } &&
+                        waitingWriters.takeWhile { it !== request }.none {
+                            request.conflicts(it) && inherited?.conflicts(it) != true
+                        }
+                    ) {
+                        waitingWriters.remove(request)
+                        writers.add(request)
+                        return WriteLease(command) {
+                            synchronized(writers) { writers.remove(request) }
+                            writesChanged.update { it + 1 }
+                        }
+                    }
+                    if (!wait) return null
+                    writesChanged.value
+                }
+                if (slot == null) writesChanged.first { it != version }
+                else slot.awaitDecision("write") { writesChanged.first { it != version } }
             }
+        } finally {
+            if (synchronized(writers) { waitingWriters.remove(request) }) writesChanged.update { it + 1 }
+        }
+    }
+
+    internal suspend fun reserveNativeWrite(
+        workspaceId: String,
+        command: Boolean,
+        resolve: suspend () -> Collection<WriteTarget>,
+    ): WriteLease = checkNotNull(reserveWrite(WriteRequest(workspaceId, emptyList()), command = command, resolve = resolve))
+
+    /** Codemode barrier → write admission → operation. A dispatcher never holds its children's permit. */
+    suspend fun <T> withWorkspaceWriteAdmission(workspaceId: String, block: suspend () -> T): T =
+        withWorkspaceWriteAdmission(workspaceId, null, block)
+
+    internal suspend fun <T> withWorkspaceWriteAdmission(
+        workspaceId: String,
+        resolve: (suspend () -> Collection<WriteTarget>)?,
+        block: suspend () -> T,
+    ): T {
+        val held = coroutineContext[WorkspaceWritePermitElement]?.held.orEmpty()
+        val parent = held[workspaceId]
+        if (parent != null && (resolve == null || parent.targets.isNotEmpty())) return block()
+        val request = WriteRequest(workspaceId, emptyList())
+        val lease = checkNotNull(reserveWrite(request, inherited = parent, resolve = resolve))
+        return lease.use {
+            withContext(WorkspaceWritePermitElement(held + (workspaceId to request))) { block() }
         }
     }
 
     /** 非阻塞尝试取得工作区写许可；若 AI 脚本正在写入则返回 null 供 UI 友好提示“请稍候”。 */
     suspend fun <T> tryWithWorkspaceWriteAdmission(workspaceId: String, block: suspend () -> T): T? {
-        val held = coroutineContext[WorkspaceWritePermitElement]
-        if (held != null && workspaceId in held.workspaceIds) {
-            return block()
-        }
-        val gate = gate(workspaceId)
-        if (!gate.writeMutex.tryLock()) return null
-        return try {
-            val nextSet = (held?.workspaceIds.orEmpty()) + workspaceId
-            withContext(WorkspaceWritePermitElement(nextSet)) {
-                block()
-            }
-        } finally {
-            gate.writeMutex.unlock()
+        val held = coroutineContext[WorkspaceWritePermitElement]?.held.orEmpty()
+        if (workspaceId in held) return block()
+        val request = WriteRequest(workspaceId, emptyList())
+        val lease = reserveWrite(request, wait = false) ?: return null
+        return lease.use {
+            withContext(WorkspaceWritePermitElement(held + (workspaceId to request))) { block() }
         }
     }
 
@@ -1253,6 +1330,9 @@ class WorkspaceRuntimeGate(
     }
 
     private fun emitEvent(gate: PerWorkspace, event: WorkspaceConfigChangeEvent) {
+        if (event.committed && event.affectedStableIds?.isEmpty() != true) {
+            ToolResults.revokeWorkspace(event.workspaceId, event.affectedStableIds)
+        }
         gate.eventsFlow.value = event
         _changes.tryEmit(event)
     }
@@ -1260,7 +1340,6 @@ class WorkspaceRuntimeGate(
     private class PerWorkspace(val workspaceId: String) {
         val admissionMutex = Mutex()
         val changeMutex = Mutex()
-        val writeMutex = Mutex()
         /** 单调信号：seal 时读 token，unseal 时 +1 唤醒等待者。 */
         val openSignal = MutableStateFlow(0)
         val epochsFlow = MutableStateFlow(WorkspaceEpochs())
@@ -1384,7 +1463,7 @@ class WorkspaceRuntimeGate(
         companion object Key : CoroutineContext.Key<WorkspacePublishElement>
     }
 
-    private class WorkspaceWritePermitElement(val workspaceIds: Set<String>) :
+    private class WorkspaceWritePermitElement(val held: Map<String, WriteRequest>) :
         AbstractCoroutineContextElement(WorkspaceWritePermitElement) {
         companion object Key : CoroutineContext.Key<WorkspaceWritePermitElement>
     }

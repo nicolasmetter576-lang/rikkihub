@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.supervisorScope
@@ -57,6 +58,7 @@ import me.rerere.ai.core.ToolConcurrency
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Modality
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.antigravity.schemaOf
 import me.rerere.ai.ui.ContextCheckpointKind
 import me.rerere.ai.ui.ContextCheckpointMetadata
@@ -73,6 +75,7 @@ import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.CompressionRunResult
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.GenerationLoop
+import me.rerere.rikkihub.data.ai.validateCompressionInput
 import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.prompts.buildChunkFinalPrompt
 import me.rerere.rikkihub.data.ai.prompts.buildChunkStagePrompt
@@ -133,11 +136,14 @@ import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.data.repository.toSnapshot
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
+import me.rerere.rikkihub.data.cli.AgyDispatch
 import me.rerere.rikkihub.data.cli.AgySpecialistCalls
 import me.rerere.rikkihub.data.cli.AcpOpenResult
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.cliRequestModel
 import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.str
+import me.rerere.rikkihub.data.cli.withAgyFacts
 import me.rerere.rikkihub.data.cli.BridgeTool
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliHistory
@@ -392,7 +398,7 @@ class CompanionEngine(
                 return StewardBackend.Unavailable("${collaborationStatus.modelConflict} $reason", "conflict")
             }
         }
-        return StewardBackend.Api(model)
+        return StewardBackend.Api(if (route.apiProvider is ProviderSetting.AntigravityCli) model.cliRequestModel() else model)
     }
 
     internal suspend fun preview(route: CompanionRoute): CompanionPreview = withContext(Dispatchers.Default) {
@@ -1720,8 +1726,11 @@ class CompanionEngine(
         val assistant = route.assistant
         val replySeq = prompt.replySeq
         var reply = UIMessage(id = prompt.replyId, role = MessageRole.ASSISTANT, parts = emptyList())
-        suspend fun saveTerminalReply(status: String) =
+        val dispatch = if (route.apiProvider is ProviderSetting.AntigravityCli) AgyDispatch() else null
+        suspend fun saveTerminalReply(status: String) {
+            if (dispatch?.attempted == true) reply = reply.withAgyFacts(dispatch.cliInput, dispatch.cliNotices)
             tools.save(replyRow(key, replySeq, turnSeq, status, tools.publicReply(reply), now), reply)
+        }
         suspend fun saveRunningReply() {
             dao.updateRunningMessage(key, replySeq, JsonInstant.encodeToString(UIMessage.serializer(), tools.publicReply(reply)))
         }
@@ -1776,6 +1785,7 @@ class CompanionEngine(
                 settings = appSettings,
                 model = apiModel,
                 messages = history,
+                agyDispatch = dispatch,
                 assistant = stewardAssistant,
                 memories = emptyList(),
                 tools = stewardTools,
@@ -1886,20 +1896,7 @@ class CompanionEngine(
             checkNotNull(agyHost).lease(target) { lease ->
                 supervisorScope {
                     val turn = this
-                    val segment = currentCoroutineContext()[WorkRun]
-                    var links = emptyMap<String, AgySpecialistCalls>()
                     val finished = MutableStateFlow(0 to 0)
-                    fun update(transform: (UIMessage) -> UIMessage) {
-                        val snapshot = synchronized(lock) {
-                            val next = links.values.fold(transform(replies[current])) { message, link -> link.apply(message) }
-                            replies[current] = next
-                            segment?.progress(next)
-                            val runs = next.parts.count { it is UIMessagePart.Tool && it.runId() != null }
-                            finished.value = current to (AcpParts.checkpointProgress(next) + runs)
-                            prompts[current].replySeq to tools.publicReply(next)
-                        }
-                        _liveReplies.update { it + (key to snapshot) }
-                    }
                     val work = currentCoroutineContext()[WorkRun]
                     val available = tools.available()
                     val instructions = tools.route.agyWorkspaceInstructions(system, available)
@@ -1950,12 +1947,22 @@ class CompanionEngine(
                         if (problem != null) throw IncompleteAgyReply(problem)
                         tools.requireCurrent()
                         prompts.forEachIndexed { index, prompt ->
-                            synchronized(lock) {
-                                current = index
-                                links = listOf(BuiltinToolIds.BOARD_DISPATCH, BuiltinToolIds.DISPATCH_SPECIALIST)
-                                    .map { AcpLocalBridge.NATIVE_PREFIX + it }
-                                    .filter { it in exposed }
-                                    .associateWith { AgySpecialistCalls(session.serverName, it, prompt.replyId.toString()) }
+                            synchronized(lock) { current = index }
+                            val links = listOf(BuiltinToolIds.BOARD_DISPATCH, BuiltinToolIds.DISPATCH_SPECIALIST)
+                                .map { AcpLocalBridge.NATIVE_PREFIX + it }
+                                .filter { it in exposed }
+                                .associateWith { AgySpecialistCalls(session.serverName, it, prompt.replyId.toString()) }
+                            fun update(transform: (UIMessage) -> UIMessage) {
+                                val snapshot = synchronized(lock) {
+                                    if (current != index) return
+                                    val next = links.values.fold(transform(replies[index])) { message, link -> link.apply(message) }
+                                    replies[index] = next
+                                    work?.progress(next)
+                                    val runs = next.parts.count { it is UIMessagePart.Tool && it.runId() != null }
+                                    finished.value = index to (AcpParts.checkpointProgress(next) + runs)
+                                    prompt.replySeq to tools.publicReply(next)
+                                }
+                                _liveReplies.update { it + (key to snapshot) }
                             }
                             session.bind(
                                 exposed,
@@ -2027,22 +2034,32 @@ class CompanionEngine(
                             }
                             val finalText = StringBuilder()
                             tools.requireCurrent()
-                            val result = session.prompt(
-                                blocks, directCommand = command, limitError = collaborationStatus.agyLimit,
-                                onCancel = { synchronized(lock) { cancelledCalls = AcpParts.openToolIds(replies[index]) } },
-                            ) { event ->
-                                links.values.forEach { it.onCard(event) }
-                                update { message ->
-                                    val next = AcpParts.fold(message, event)
-                                    // Tool updates replace an earlier card in place. Only text after the last
-                                    // call or result can answer a synchronous request.
-                                    when (event.str("sessionUpdate")) {
-                                        "tool_call", "tool_call_update" -> if (next.parts !== message.parts) finalText.clear()
-                                        "agent_message_chunk" -> event.obj("content")?.takeIf { it.str("type") == "text" }
-                                            ?.str("text")?.let(finalText::append)
+                            val priorInput = session.channel.cliInput
+                            val priorNotices = session.channel.cliNotices
+                            val result = try {
+                                session.prompt(
+                                    blocks, directCommand = command, limitError = collaborationStatus.agyLimit,
+                                    onCancel = { synchronized(lock) { cancelledCalls = AcpParts.openToolIds(replies[index]) } },
+                                ) { event ->
+                                    links.values.forEach { it.onCard(event) }
+                                    update { message ->
+                                        if (!turn.isActive || cancelledCalls != null) return@update AcpParts.foldStopped(message, event)
+                                        val next = AcpParts.fold(message, event)
+                                        // A late tool result can replace an earlier card in place.
+                                        when (event.str("sessionUpdate")) {
+                                            "tool_call", "tool_call_update" -> if (next.parts !== message.parts) finalText.clear()
+                                            "agent_message_chunk" -> event.obj("content")?.takeIf { it.str("type") == "text" }
+                                                ?.str("text")?.let(finalText::append)
+                                        }
+                                        next
                                     }
-                                    next
                                 }
+                            } catch (failure: Throwable) {
+                                // Preparation may fail before the reused channel has entered this prompt.
+                                val input = session.channel.cliInput.takeUnless { it === priorInput }.orEmpty()
+                                val notices = session.channel.cliNotices.takeUnless { it === priorNotices }.orEmpty()
+                                synchronized(lock) { replies[index] = replies[index].withAgyFacts(input, notices) }
+                                throw failure
                             }
                             val runtime = session.channel.runtime.value
                             val currentModel = runtime.effectiveModelId ?: target.cli.modelId ?: target.cli.configValues["model"]
@@ -2052,13 +2069,16 @@ class CompanionEngine(
                                 lastProtection = null,
                             ))
                             val historyStatus = when {
+                                result.cliInput.any { it.call == "initial" && it.partial } -> "input_partial"
                                 session.channel.compacted -> "compressed"
                                 !fresh || earlier.isEmpty() -> null
                                 !historyEnabled -> "disabled"
                                 carried?.truncated == true || delivery?.historyOmitted == true -> "partial"
                                 else -> "restored"
                             }
-                            if (historyStatus != null) update { it.copy(cliHistoryStatus = historyStatus) }
+                            if (historyStatus != null || result.cliInput.isNotEmpty() || result.cliNotices.isNotEmpty()) update {
+                                it.copy(cliHistoryStatus = historyStatus).withAgyFacts(result.cliInput, result.cliNotices)
+                            }
                             ContextJournal.usage(conversationId, "companion", session.channel.lastPromptUsed,
                                 runtime.contextTokens, currentModel, threshold = session.channel.agent.compactThreshold(runtime.contextTokens))
                             result.tokenUsage()?.let { usage ->
@@ -2074,6 +2094,7 @@ class CompanionEngine(
                             }
                             if (result.stopReason == "cancelled") throw CancellationException(STOPPED_CALL)
                             work?.checkAgy(result)
+                            if (result.cliNotices.any { it.kind == "budget_error" }) throw IncompleteAgyReply(collaborationStatus.agyIncomplete)
                             if (result.parked) {
                                 tools.requireCurrent()
                                 update { AcpParts.finishTools(it, "[${result.stopReason}]") }
@@ -2400,7 +2421,9 @@ class CompanionEngine(
             }
         }
 
-        fun available(): List<Tool> = if (!route.usesAgy && route.apiModel?.let(::isToolCapableChatModel) == false) emptyList() else buildList {
+        fun available(): List<Tool> = if (!route.usesAgy && route.apiProvider !is ProviderSetting.AntigravityCli &&
+            route.apiModel?.let(::isToolCapableChatModel) == false
+        ) emptyList() else buildList {
             if ((route.config.mainAware || route.legacyBoard) && (!route.usesAgy || !direct)) add(messageMain)
             if (!route.legacyBoard && (!route.usesAgy || canReview)) add(publishReport)
             if (route.mode == CollaborationMode.TRINE && route.board != null && route.maintenanceAllowed &&
@@ -3701,6 +3724,7 @@ class CompanionEngine(
                     latest = chunk.messages.lastOrNull()
                 }
             }
+            validateCompressionInput(latest?.cliInput)
             return latest?.toText()?.trim()?.takeIf { it.isNotBlank() }
                 ?: error(collaborationStatus.summaryEmpty)
         }
