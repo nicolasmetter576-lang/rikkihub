@@ -5,6 +5,7 @@ import android.util.Log
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.data.sync.s3.AwsSignatureV4
 import me.rerere.rikkihub.data.sync.s3.S3Client
 import me.rerere.rikkihub.data.sync.s3.S3Config
 import me.rerere.rikkihub.data.sync.s3.S3Exception
@@ -14,6 +15,18 @@ import java.io.File
 import java.time.Instant
 
 private const val TAG = "S3Sync"
+
+/** 只看读写哪个远端，不含备份项目。两份相等才算同一个位置。 */
+internal fun S3Config.remote(): S3Config = copy(items = emptyList())
+
+internal val S3Config.isConfigured: Boolean
+    get() = endpoint.isNotBlank() && bucket.isNotBlank()
+
+/** 按实际请求拼：端点可以不写协议，也可能已经带了桶名。 */
+internal val S3Config.backupLocation: String
+    get() = remoteLocation(
+        (if (isHttps) "https://" else "http://") + AwsSignatureV4.requestHost(this) + if (pathStyle) "/$bucket" else ""
+    )
 
 class S3Sync(
     private val backupManager: BackupManager,
@@ -131,10 +144,11 @@ class S3Sync(
                 obj.key.startsWith(KEY_PREFIX) &&
                     BackupPartials.isBackupArchiveName(obj.key.substringAfterLast("/"))
             }
+            .distinctBy { it.key }
             .map { obj ->
                 S3BackupItem(
                     key = obj.key,
-                    displayName = obj.key.substringAfterLast("/"),
+                    displayName = obj.key.removePrefix(KEY_PREFIX),
                     size = obj.size,
                     lastModified = obj.lastModified ?: Instant.EPOCH,
                 )

@@ -17,19 +17,21 @@ import androidx.annotation.StringRes
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -47,6 +49,8 @@ import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
@@ -123,12 +127,18 @@ import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
 import me.rerere.ai.provider.ModelAbility
 import org.koin.compose.koinInject
+import java.text.BreakIterator
 import kotlin.uuid.Uuid
 import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
 import me.rerere.hugeicons.stroke.TextFont
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.intl.LocaleList
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.Hyphens
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 
 @Composable
@@ -209,7 +219,7 @@ internal fun FilesPicker(
                     modifier = Modifier.finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light)
                         .amoledOutline(MaterialTheme.shapes.medium),
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    BoxWithConstraints {
                         val actions = buildList {
                             add(AttachmentAction(HugeIcons.Package01, R.string.chat_page_compress_context,
                                 onOpenCompressDialog, testTag = "menu_compress_context"))
@@ -224,14 +234,31 @@ internal fun FilesPicker(
                                     onClearContext, enabled = canClearContext, testTag = "menu_clear_context"))
                             }
                         }
-                        actions.forEach { action ->
-                            AttachmentTile(action, Modifier.weight(1f), onClick = {
-                                showActions = false
-                                action.onClick()
-                            })
-                        }
-                        IconButton(onClick = { showActions = false }, modifier = Modifier.size(36.dp)) {
-                            Icon(HugeIcons.Cancel01, stringResource(R.string.cancel), Modifier.size(18.dp))
+                        val density = LocalDensity.current
+                        val textWidthPx = ((constraints.maxWidth - with(density) { 36.dp.roundToPx() }) / actions.size -
+                            with(density) { AttachmentTilePadding.roundToPx() } * 2).coerceAtLeast(0)
+                        val labels = rememberTileLabels(actions, textWidthPx)
+                        Row(
+                            modifier = Modifier.height(IntrinsicSize.Min),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            actions.forEachIndexed { index, action ->
+                                AttachmentTile(
+                                    action = action,
+                                    label = labels[index],
+                                    labelLines = labels.maxOf { it.lines },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight(),
+                                    onClick = {
+                                        showActions = false
+                                        action.onClick()
+                                    },
+                                )
+                            }
+                            IconButton(onClick = { showActions = false }, modifier = Modifier.size(36.dp)) {
+                                Icon(HugeIcons.Cancel01, stringResource(R.string.cancel), Modifier.size(18.dp))
+                            }
                         }
                     }
                 }
@@ -300,7 +327,7 @@ internal fun FilesPicker(
                 onDismiss()
                 navController.navigate(if (task == null) Screen.Work("projects", target = "join", extra = chatId)
                     else Screen.Work("projects", target = "task", id = task.id))
-            }, testTag = "chat_more_join_task", taskName = task?.name,
+            }, testTag = "chat_more_join_task", taskName = task?.name, wrapsEarly = true,
         )
         AttachmentGrid(
             actions = buildList {
@@ -339,7 +366,8 @@ internal fun FilesPicker(
                     }
                     boardAction?.let { add(it) }
                     onSendDraftToWeb?.let {
-                        add(AttachmentAction(HugeIcons.ComputerArrowUp, R.string.draft_handoff_send, it, testTag = "chat_more_draft_to_web"))
+                        add(AttachmentAction(HugeIcons.ComputerArrowUp, R.string.draft_handoff_send, it,
+                            testTag = "chat_more_draft_to_web", wrapsEarly = true))
                     }
                     if (!isCliSession) {
                         add(AttachmentAction(
@@ -378,7 +406,8 @@ internal fun FilesPicker(
                     // 作者注释与变量：会话级的酒馆设置
                     add(AttachmentAction(HugeIcons.PencilEdit01, R.string.tavern_sheet_title, { showTavernSheet = true }))
                 }
-                add(AttachmentAction(HugeIcons.TextFont, R.string.reading_appearance, onOpenReading, testTag = "chat_more_reading"))
+                add(AttachmentAction(HugeIcons.TextFont, R.string.reading_appearance, onOpenReading,
+                    testTag = "chat_more_reading", wrapsEarly = true))
                 if (!isStewardView) add(projectAction)
                 if (assistant.tavernMode && !isStewardView) {
                     add(AttachmentAction(HugeIcons.Codesandbox, R.string.tavern_scripts, { showScripts = true }))
@@ -725,7 +754,7 @@ internal fun AssistantSwitchSheet(
     }
 }
 
-private class AttachmentAction(
+internal class AttachmentAction(
     val icon: ImageVector,
     @StringRes val label: Int,
     val onClick: () -> Unit,
@@ -737,55 +766,123 @@ private class AttachmentAction(
     val testTag: String? = null,
     val taskName: String? = null,
     @StringRes val actionLabel: Int? = null,
+    // 名称较长，宁可分两行也不缩小字号
+    val wrapsEarly: Boolean = false,
 )
 
 private const val ATTACHMENT_GRID_COLUMNS = 5
+private val AttachmentTilePadding = 4.dp
+
+private class TileLabel(val text: String, val style: TextStyle, val lines: Int)
+
+/** 先缩小字号争取排成一行，仍放不下才用两行，尽量不把单词从中间拆开。 */
+@Composable
+private fun rememberTileLabels(actions: List<AttachmentAction>, maxTextWidthPx: Int): List<TileLabel> {
+    val measurer = rememberTextMeasurer(cacheSize = 0)
+    val density = LocalDensity.current
+    val locale = LocalConfiguration.current.locales[0]
+    val base = MaterialTheme.typography.labelMedium.copy(
+        letterSpacing = 0.04.em,
+        textAlign = TextAlign.Center,
+        lineBreak = LineBreak.Heading,
+        localeList = LocaleList(locale.toLanguageTag()),
+    )
+    val texts = actions.map { action ->
+        when {
+            action.actionLabel != null -> stringResource(action.label) + "\u00A0›"
+            action.taskName != null -> stringResource(action.label, action.taskName)
+            else -> stringResource(action.label)
+        }
+    }
+    val wrapsEarly = actions.map { it.wrapsEarly }
+    return remember(measurer, density, locale, base, texts, wrapsEarly, maxTextWidthPx) {
+        val width = maxTextWidthPx.coerceAtLeast(0)
+        val floor = with(density) { 9.dp.toSp() }.value
+        val sizes = generateSequence(12f) { it - .25f }.takeWhile { it >= minOf(floor, 9.5f) }.toList()
+        val breaks = BreakIterator.getLineInstance(locale)
+        fun TextStyle.atSize(size: Float) = copy(fontSize = size.sp, lineHeight = (size * 1.25f).sp)
+        texts.mapIndexed { index, text ->
+            breaks.setText(text)
+            fun fits(size: Float, lines: Int, style: TextStyle = base): Int? {
+                val layout = measurer.measure(text, style.atSize(size), constraints = Constraints(maxWidth = width))
+                val clean = style.hyphens == Hyphens.Auto ||
+                    (0 until layout.lineCount - 1).all { breaks.isBoundary(layout.getLineEnd(it)) }
+                return layout.lineCount.takeIf { it <= lines && clean }
+            }
+            val oneLineFloor = if (wrapsEarly[index]) 12f else 9.5f
+            val single = sizes.firstOrNull { it >= oneLineFloor && fits(it, 1) != null }
+            if (single != null) {
+                TileLabel(text, base.atSize(single), lines = 1)
+            } else {
+                val whole = sizes.firstNotNullOfOrNull { size -> fits(size, 2)?.let { size to it } }
+                if (whole != null) {
+                    TileLabel(text, base.atSize(whole.first), lines = whole.second)
+                } else {
+                    val hyphenated = base.copy(hyphens = Hyphens.Auto)
+                    val fitted = sizes.firstNotNullOfOrNull { size -> fits(size, 2, hyphenated)?.let { size to it } }
+                    TileLabel(text, hyphenated.atSize(fitted?.first ?: sizes.last()), lines = fitted?.second ?: 2)
+                }
+            }
+        }
+    }
+}
 
 /** 「+」面板顶部的快捷宫格：每行五个等宽，和主设置页一样整张分组卡片加细线分隔。 */
 @Composable
-private fun AttachmentGrid(
+internal fun AttachmentGrid(
     actions: List<AttachmentAction>,
     modifier: Modifier = Modifier,
 ) {
     val shape = MaterialTheme.shapes.medium
     val face = LocalFinishes.current
     val dividerColor = cardGroupDividerColor()
-    Column(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .finish(face.group, shape, rim = face.rim, light = face.light)
             .amoledOutline(shape),
     ) {
+        val density = LocalDensity.current
+        val dividerPx = with(density) { CardGroupDividerThickness.roundToPx() }
+        val paddingPx = with(density) { AttachmentTilePadding.roundToPx() }
+        val textWidthPx = ((constraints.maxWidth - dividerPx * (ATTACHMENT_GRID_COLUMNS - 1)) / ATTACHMENT_GRID_COLUMNS -
+            paddingPx * 2).coerceAtLeast(0)
+        val labels = rememberTileLabels(actions, textWidthPx).chunked(ATTACHMENT_GRID_COLUMNS)
         val rows = actions.chunked(ATTACHMENT_GRID_COLUMNS)
-        rows.forEachIndexed { rowIndex, row ->
-            if (rowIndex > 0) CardGroupDivider()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Min),
-            ) {
-                for (col in 0 until ATTACHMENT_GRID_COLUMNS) {
-                    if (col > 0) {
-                        if (col < row.size) {
-                            VerticalDivider(
-                                modifier = Modifier.padding(vertical = 8.dp),
-                                thickness = CardGroupDividerThickness,
-                                color = dividerColor,
+        Column {
+            rows.forEachIndexed { rowIndex, row ->
+                if (rowIndex > 0) CardGroupDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                ) {
+                    for (col in 0 until ATTACHMENT_GRID_COLUMNS) {
+                        if (col > 0) {
+                            if (col < row.size) {
+                                VerticalDivider(
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    thickness = CardGroupDividerThickness,
+                                    color = dividerColor,
+                                )
+                            } else {
+                                Spacer(Modifier.width(CardGroupDividerThickness))
+                            }
+                        }
+                        val action = row.getOrNull(col)
+                        if (action != null) {
+                            AttachmentTile(
+                                action = action,
+                                label = labels[rowIndex][col],
+                                // 同一行共用行数，图标才能对齐
+                                labelLines = labels[rowIndex].maxOf { it.lines },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             )
                         } else {
-                            Spacer(Modifier.width(CardGroupDividerThickness))
+                            Spacer(Modifier.weight(1f))
                         }
-                    }
-                    val action = row.getOrNull(col)
-                    if (action != null) {
-                        AttachmentTile(
-                            action = action,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    } else {
-                        Spacer(Modifier.weight(1f))
                     }
                 }
             }
@@ -796,6 +893,8 @@ private fun AttachmentGrid(
 @Composable
 private fun AttachmentTile(
     action: AttachmentAction,
+    label: TileLabel,
+    labelLines: Int,
     modifier: Modifier = Modifier,
     onClick: () -> Unit = action.onClick,
 ) {
@@ -845,8 +944,8 @@ private fun AttachmentTile(
                 role = if (action.checked != null) Role.Switch else Role.Button,
             )
             .then(if (action.checked != null) Modifier.semantics { selected = checked } else Modifier)
-            .padding(horizontal = 4.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = AttachmentTilePadding, vertical = 10.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -856,21 +955,12 @@ private fun AttachmentTile(
                 Glyphs.Work else Glyphs.moreByLabel[action.label]
             if (glyph != null) GlyphIcon(glyph, null, tint = contentColor, size = 24.dp)
             else Icon(action.icon, null, Modifier.size(24.dp), contentColor)
-            val wrap = action.label == R.string.reading_appearance || action.label == R.string.hub_join ||
-                action.label == R.string.draft_handoff_send || action.taskName != null
             Text(
-                text = when {
-                    action.actionLabel != null -> stringResource(action.label) + " ›"
-                    action.taskName != null -> stringResource(action.label, action.taskName)
-                    else -> stringResource(action.label)
-                },
+                text = label.text,
                 color = contentColor,
-                style = MaterialTheme.typography.labelMedium.copy(lineHeight = 15.sp),
-                // 五个并排时较长的译文放不下，自动缩小字号
-                autoSize = TextAutoSize.StepBased(minFontSize = 9.5.sp, maxFontSize = 12.sp),
-                maxLines = if (wrap) 2 else 1,
-                softWrap = wrap,
-                textAlign = TextAlign.Center,
+                style = label.style,
+                minLines = labelLines,
+                maxLines = labelLines,
                 overflow = TextOverflow.Ellipsis,
             )
         }

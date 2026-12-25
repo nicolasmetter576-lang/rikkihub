@@ -11,6 +11,7 @@ import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import io.ktor.utils.io.readAvailable
@@ -211,6 +212,9 @@ class S3Client(
                 Log.e(TAG, "deleteObject failed: ${response.status} - $errorBody")
                 throw S3Exception("Failed to delete object: ${response.status}", errorBody, response.status.value)
             }
+            if (response.status == HttpStatusCode.Accepted || response.status == HttpStatusCode.MultiStatus) {
+                throw S3Exception("Deletion not confirmed: ${response.status}", "", response.status.value)
+            }
 
             Log.d(TAG, "deleteObject success: $key")
             Unit
@@ -323,8 +327,9 @@ class S3Client(
                 throw S3Exception("Failed to list objects: ${response.status}", errorBody, response.status.value)
             }
 
-            val xmlBody = response.bodyAsText()
-            parseListObjectsResponse(xmlBody)
+            // 登录页、空正文也可能回 2xx，不能当成空桶
+            parseListObjectsResponse(response.bodyAsText())
+                ?: throw S3Exception("Not an object listing: ${response.status}", "", response.status.value)
         }
     }
 
@@ -366,7 +371,8 @@ class S3Client(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun parseListObjectsResponse(xml: String): S3ListResult {
+    /** 一个对象都没有、也没读到完整的 ListBucketResult 时返回 null。 */
+    private fun parseListObjectsResponse(xml: String): S3ListResult? {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xml))
 
@@ -386,6 +392,7 @@ class S3Client(
         var inContents = false
         var inCommonPrefixes = false
         var currentTag: String? = null
+        var complete = false
 
         while (parser.eventType != XmlPullParser.END_DOCUMENT) {
             when (parser.eventType) {
@@ -460,6 +467,8 @@ class S3Client(
                             currentPrefix?.let { commonPrefixes.add(it) }
                             inCommonPrefixes = false
                         }
+
+                        "ListBucketResult" -> complete = true
                     }
                     currentTag = null
                 }
@@ -467,6 +476,7 @@ class S3Client(
             parser.next()
         }
 
+        if (!complete && objects.isEmpty()) return null
         return S3ListResult(
             objects = objects,
             commonPrefixes = commonPrefixes,

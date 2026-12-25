@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.data.datastore.SettingsWriteFailure
 import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.graphics.Bitmap
@@ -55,7 +56,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
-import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -131,9 +131,12 @@ internal fun IconPicker(vm: SettingVM, dismiss: () -> Unit) {
         val commit = vm.updateIcon(icon.id, image)
         scope.launch {
             try {
-                if (commit.await()) pending = null
-            } catch (_: IOException) {
-                failure = R.string.settings_write_unavailable
+                commit.await()
+                pending = null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                failure = (SettingsWriteFailure.of(e) ?: SettingsWriteFailure.UNAVAILABLE).message
             } finally {
                 saving = false
             }

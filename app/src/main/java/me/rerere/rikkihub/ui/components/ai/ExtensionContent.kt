@@ -21,12 +21,9 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.model.Assistant
-import me.rerere.rikkihub.ui.components.ui.toast.ToastType
-import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.extensions.skills.skillDescription
 import me.rerere.rikkihub.ui.pages.extensions.skills.skillTitle
 import org.koin.compose.koinInject
-import java.io.IOException
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -228,8 +225,6 @@ fun SkillsContent(
 ) {
     val store = koinInject<SettingsStore>()
     val scope = koinInject<AppScope>()
-    val toaster = LocalToaster.current
-    val saveFailed = stringResource(R.string.settings_write_unavailable)
     val assistantId = assistant.id
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -254,8 +249,6 @@ fun SkillsContent(
                                     )
                                 })
                             }
-                        } catch (_: IOException) {
-                            toaster.show(saveFailed, type = ToastType.Error)
                         } finally {
                             if (version == request) pending = null
                         }

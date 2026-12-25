@@ -132,7 +132,7 @@
   <string name="tavern_recover_insert">입력란에 복원</string>
   <string name="tavern_recover_merge">현재 초안에 삽입</string>
   <string name="tavern_recover_withdrawn">보내지 않은 초안</string>
-  <string name="draft_handoff_send">초안을 웹으로 보내기</string>
+  <string name="draft_handoff_send">웹으로 초안 보내기</string>
   <string name="draft_handoff_sent">보냈습니다. 웹에서 이 대화를 열면 이어서 쓸 수 있습니다</string>
   <string name="draft_handoff_web_off">웹 서버가 꺼져 있습니다. 설정에서 먼저 켜세요</string>
   <string name="draft_handoff_failed">보내지 못했습니다. 초안은 여기에 그대로 있습니다</string>
@@ -300,9 +300,19 @@
   <string name="backup_page_delete">삭제</string>
   <string name="backup_page_delete_failed">삭제 실패: %s</string>
   <string name="backup_page_delete_success">삭제 성공</string>
+  <string name="backup_page_remote_delete_title">이 원격 백업을 삭제할까요?</string>
+  <string name="backup_page_remote_location">위치: %1$s</string>
+  <string name="backup_page_remote_missing">이 백업은 원격에 더 이상 없습니다</string>
+  <string name="backup_page_remote_delete_unconfirmed">삭제 여부를 확인하지 못했습니다. 다시 불러온 목록을 확인하세요.</string>
+  <string name="backup_page_remote_empty">아직 백업이 없습니다</string>
+  <string name="backup_page_remote_back">돌아가서 백업</string>
+  <string name="backup_page_remote_retry">다시 시도</string>
+  <string name="backup_page_remote_not_configured">먼저 연결 정보를 입력하세요</string>
   <string name="backup_page_export_desc">앱 데이터를 파일로 내보내기</string>
   <string name="backup_page_exporting">내보내는 중...</string>
   <string name="backup_page_files">파일</string>
+  <string name="backup_page_files_unread">불러오지 않음</string>
+  <string name="backup_page_files_failed">불러오기 실패</string>
   <string name="backup_page_attachments">첨부 파일 및 리소스</string>
   <string name="backup_page_workspaces_excluded">작업 공간 %1$d개 제외. 별도로 내보내거나 LAN으로 동기화하세요.</string>
   <string name="backup_page_import_chatbox_desc">ChatBox 공급자 구성과 전체 채팅 기록 가져오기</string>
@@ -1714,7 +1724,7 @@
   <string name="search_detail_system_prompt">시스템 프롬프트</string>
   <string name="search_detail_unknown_error">알 수 없는 오류</string>
   <string name="search_detail_username">사용자 이름</string>
-  <string name="search_page_hint">키워드를 입력하고 검색을 눌러 메시지를 찾으세요</string>
+  <string name="search_page_hint">키워드를 입력하면 메시지 본문을 검색합니다</string>
   <string name="search_page_no_results">결과 없음</string>
   <string name="search_page_no_results_scope">색인된 내용만 검색합니다. 오래된 긴 메시지는 색인 재구축으로 보완할 수 있으며, 현재 대화는 메시지 개요에서도 찾을 수 있습니다.</string>
   <string name="search_page_load_more">%1$d개 표시됨 · 더 불러오기</string>
@@ -2876,6 +2886,7 @@
   <string name="translator_page_input_replaced">원문을 교체했습니다</string>
   <string name="translator_page_input_cleared">원문을 지웠습니다</string>
   <string name="translator_page_translate">번역</string>
+  <string name="translator_page_switch_model">번역 모델 전환, 현재 %1$s</string>
   <string name="tts">TTS</string>
   <string name="unpin_chat">채팅 고정 해제</string>
   <string name="upload_file">파일 업로드</string>
@@ -4936,6 +4947,7 @@
   <string name="media_creation_page_file_missing">파일이 더 이상 존재하지 않습니다</string>
   <string name="media_creation_page_files_unreadable">%1$d개 파일을 읽을 수 없습니다</string>
   <string name="media_creation_page_frames_with_references">첫 프레임과 마지막 프레임은 레퍼런스 에셋과 함께 사용할 수 없습니다. 둘 중 하나를 제거하세요.</string>
+  <string name="media_creation_page_assets_paused">이번 생성에 사용하지 않는 자료: %1$d개</string>
   <string name="media_creation_page_gallery_image">갤러리 이미지</string>
   <string name="media_creation_page_gallery_video">갤러리 동영상</string>
   <string name="media_creation_page_gallery_write_failed">갤러리에 저장할 수 없습니다</string>
@@ -5563,6 +5575,8 @@
   <string name="chat_message_usage_reported_total">보고된 총 토큰</string>
 <string name="stats_refresh">새로고침</string>
 <string name="stats_load_failed">통계를 불러오지 못했습니다. 다시 시도하세요.</string>
+<string name="stats_update_failed">업데이트하지 못했습니다. %1$s 기준 데이터를 표시합니다.</string>
+<string name="stats_quota_update_failed">%1$s 할당량을 업데이트하지 못했습니다. 표시된 값이 최신이 아닐 수 있습니다.</string>
 <string name="stats_scope_note">사용량이 기록된 호출만 셉니다. 이전 기록은 응답 단위로 복원됩니다. 비용은 현재 가격 기준 USD입니다. 할당량 추정에는 선택 기간과 관계없이 유효한 모든 관측값을 사용합니다.</string>
 <string name="stats_delete_usage">통계 삭제</string>
 <string name="stats_delete_model_confirm">“%1$s”의 사용 기록을 모두 삭제할까요? 모든 기간이 대상이며 되돌릴 수 없습니다. 모델 자체는 남습니다.</string>
@@ -5619,6 +5633,9 @@
   <string name="memory_migrate_conflicts_header">전역 기억 저장소에 다른 내용으로 이미 있는 파일:\n%1$s</string>
   <string name="memory_migrate_show_all">충돌 %1$d개 모두 보기</string>
   <string name="memory_migrate_show_less">충돌 목록 접기</string>
+  <string name="memory_migrate_changed_notice">미리보기 이후 파일이 변경되었습니다. 이번에는 아무것도 저장하지 않았습니다. 아래 변경 사항을 확인한 뒤 \'옮기기\'를 다시 누르세요.</string>
+  <string name="memory_migrate_changed_conflicts">새로 생겼거나 내용이 바뀐 같은 이름의 파일:\n%1$s</string>
+  <string name="memory_migrate_changed_deleted">전역 기억에서 삭제되었습니다. 계속하면 다시 추가됩니다:\n%1$s</string>
   <string name="memory_migrate_strategy_merge">충돌 파일 병합(권장)</string>
   <string name="memory_migrate_strategy_merge_desc">양쪽 내용과 별칭을 유지하고 완전히 같은 줄은 중복 제거합니다</string>
   <string name="memory_migrate_strategy_skip">충돌 파일 건너뛰기</string>

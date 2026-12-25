@@ -179,7 +179,7 @@ internal object AwsSignatureV4 {
         }
     }
 
-    private fun requestHost(config: S3Config): String {
+    internal fun requestHost(config: S3Config): String {
         val host = config.host
         return if (config.pathStyle || host.startsWith("${config.bucket}.")) {
             host

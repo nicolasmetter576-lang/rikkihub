@@ -16,6 +16,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.repository.MemoryConflictStrategy
+import me.rerere.rikkihub.data.repository.MemoryMigrationOutcome
+import me.rerere.rikkihub.data.repository.MemoryMigrationResult
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import kotlin.time.Duration
 import kotlin.time.TimeSource
@@ -688,4 +691,23 @@ class MemoryConsolidationScheduler(
     companion object {
         internal const val BACKGROUND_DEBOUNCE_MS = 5_000L
     }
+}
+
+/** 把助手的独立记忆复制到全局。只有真正执行了才同步整理进度，停下核对时不同步 */
+suspend fun migrateMemoryToGlobal(
+    repository: MemoryRepository,
+    scheduler: MemoryConsolidationScheduler?,
+    assistantId: Uuid,
+    strategy: MemoryConflictStrategy,
+    syncMarks: Boolean,
+    seen: Map<String, String>?,
+): MemoryMigrationOutcome {
+    val outcome = repository.migrateFiles(
+        fromMemoryId = assistantId.toString(),
+        toMemoryId = MemoryRepository.GLOBAL_MEMORY_ID,
+        strategy = strategy,
+        seen = seen,
+    )
+    if (syncMarks && outcome is MemoryMigrationResult) scheduler?.syncMarksToGlobal(assistantId)
+    return outcome
 }

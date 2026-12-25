@@ -347,7 +347,7 @@ private fun TranslationCard(replies: ReplySelection, card: ReplyCard.Translation
         }
     }
     ModelListSheet(state = picker, currentCliEffort = settings.translateCliEffort, onSelectWithEffort = { model, effort ->
-        scope.launch { store.update { it.copy(translateModeId = model.id, translateCliEffort = effort) } }
+        scope.launch { store.tryUpdate { it.copy(translateModeId = model.id, translateCliEffort = effort) } }
     })
 }
 
@@ -440,7 +440,7 @@ private fun NotePresetsSheet(presets: List<QuickMessage>, onDismiss: () -> Unit)
     fun save(next: List<QuickMessage>) {
         order = next
         beforeDelete = null
-        scope.launch { store.update { it.copy(notePresets = next) } }
+        scope.launch { if (!store.tryUpdate { it.copy(notePresets = next) }) order = presets }
     }
     var title by remember(editing) { mutableStateOf(editing?.title.orEmpty()) }
     var content by remember(editing) { mutableStateOf(editing?.content.orEmpty()) }

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions
 
+import me.rerere.rikkihub.data.datastore.SettingsWriteFailure
 import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,7 +13,6 @@ import me.rerere.rikkihub.data.datastore.replaceQuickMessage
 import me.rerere.rikkihub.data.datastore.withQuickMessageEnabled
 import me.rerere.rikkihub.data.model.QuickMessage
 import me.rerere.rikkihub.data.mutation.MutationConflictException
-import me.rerere.rikkihub.data.mutation.MutationFencedException
 import kotlin.uuid.Uuid
 
 class QuickMessagesVM(private val store: SettingsStore) : ViewModel() {
@@ -66,11 +66,7 @@ class QuickMessagesVM(private val store: SettingsStore) : ViewModel() {
         throw cancelled
     } catch (_: MutationConflictException) {
         R.string.quick_conflict
-    } catch (_: MutationFencedException) {
-        R.string.settings_write_busy
-    } catch (_: IllegalArgumentException) {
-        R.string.settings_write_rejected
-    } catch (_: Exception) {
-        R.string.settings_write_unavailable
+    } catch (e: Exception) {
+        (SettingsWriteFailure.of(e) ?: SettingsWriteFailure.UNAVAILABLE).message
     }
 }

@@ -79,7 +79,7 @@ internal class WorkspaceSelection private constructor(
                 } catch (e: Exception) {
                     change.committed.completeExceptionally(e)
                     if (!change.superseded) store.writeFailures.tryEmit(
-                        if (e is MutationConflictException) SettingsWriteFailure.CONFLICT else SettingsWriteFailure.UNAVAILABLE
+                        SettingsWriteFailure.of(e) ?: SettingsWriteFailure.UNAVAILABLE
                     )
                 } finally {
                     if (pending[id] === change) pending.remove(id)

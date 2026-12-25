@@ -20,6 +20,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
@@ -321,7 +323,9 @@ internal fun BackupDialog(
     var links by remember { mutableStateOf(true) }
     var project by remember { mutableStateOf(projectId) }
     var cloud by remember { mutableStateOf<VaultCloud?>(null) }
-    var names by remember { mutableStateOf<List<String>?>(null) }
+    // 文件名连同读取它的来源，切换来源后晚到的旧列表不能混进来
+    var found by remember { mutableStateOf<Pair<VaultCloud, List<String>>?>(null) }
+    var listing by remember { mutableStateOf<Job?>(null) }
     var failed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
@@ -378,7 +382,7 @@ internal fun BackupDialog(
         VaultCheck(stringResource(R.string.vault_links), links) { links = it }
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             listOf(null, VaultCloud.WEBDAV, VaultCloud.S3).forEach { c ->
-                TextButton(onClick = { cloud = c; names = null; failed = false }) {
+                TextButton(onClick = { listing?.cancel(); cloud = c; found = null; failed = false }) {
                     Text(when (c) { null -> stringResource(R.string.vault_device); VaultCloud.WEBDAV -> "WebDAV"; VaultCloud.S3 -> "S3" },
                         color = if (c == cloud) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -398,18 +402,25 @@ internal fun BackupDialog(
                 val target = cloud
                 exported = false
                 receipt = null
-                if (target == null) restore.launch(arrayOf("application/zip")) else scope.launch {
-                    try {
-                        names = vault.cloud(target, null, false, null, null, history, links)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) { failed = true }
+                if (target == null) restore.launch(arrayOf("application/zip")) else {
+                    listing?.cancel()
+                    failed = false
+                    listing = scope.launch {
+                        try {
+                            found = target to vault.cloud(target, null, false, null, null, history, links)
+                        } catch (_: Exception) {
+                            ensureActive() // 被取消的旧请求可能抛 IOException
+                            failed = true
+                        }
+                    }
                 }
             }) { Text(stringResource(R.string.vault_restore)) }
         }
         if (failed) Text(stringResource(R.string.vault_error))
-        names?.forEach { name ->
-            TextButton(onClick = { run { vault.cloud(checkNotNull(cloud), name, false, null, null, history, links) { receipt = it } } }) { Text(name) }
+        found?.let { (source, names) ->
+            names.forEach { name ->
+                TextButton(onClick = { run { vault.cloud(source, name, false, null, null, history, links) { receipt = it } } }) { Text(name) }
+            }
         }
     }
 }

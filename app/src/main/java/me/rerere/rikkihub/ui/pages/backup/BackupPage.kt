@@ -24,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +63,7 @@ import me.rerere.rikkihub.ui.pages.backup.tabs.LocalSnapshotsTab
 import me.rerere.rikkihub.ui.pages.backup.tabs.ReminderTab
 import me.rerere.rikkihub.ui.pages.backup.tabs.S3Tab
 import me.rerere.rikkihub.ui.pages.backup.tabs.WebDavTab
+import me.rerere.rikkihub.ui.pages.backup.tabs.showRemoteDeletion
 import me.rerere.rikkihub.ui.theme.AppIcon
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import org.koin.androidx.compose.koinViewModel
@@ -74,6 +76,10 @@ fun BackupPage(vm: BackupVM = koinViewModel()) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val restoreFlow by vm.restoreFlow.collectAsStateWithLifecycle()
+
+    LaunchedEffect(vm) {
+        vm.remoteDeletions.collect { toaster.showRemoteDeletion(context, it) }
+    }
 
     Scaffold(
         topBar = {

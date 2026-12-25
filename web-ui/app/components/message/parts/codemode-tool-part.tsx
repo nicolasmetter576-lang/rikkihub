@@ -15,6 +15,7 @@ import {
   type CodemodeRunLogCallEntry,
   type CodemodeRunLogDocument,
 } from "~/lib/codemode-log";
+import { copyTextToClipboard } from "~/lib/clipboard";
 import { resolveFileUrl } from "~/lib/files";
 import type { ToolPart as UIToolPart } from "~/types";
 
@@ -449,10 +450,10 @@ export function CodemodeDrawerBody({
 
   const handleCopyCode = async () => {
     try {
-      await navigator.clipboard.writeText(code);
+      await copyTextToClipboard(code);
       toast.success(t("tool_part.codemode_copied"));
     } catch {
-      // ignore clipboard denial
+      toast.error(t("chat_message.copy_failed"));
     }
   };
 

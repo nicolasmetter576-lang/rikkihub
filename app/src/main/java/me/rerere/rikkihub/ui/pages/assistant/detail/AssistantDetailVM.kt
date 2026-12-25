@@ -18,6 +18,7 @@ import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.ai.MemoryConsolidationStatus
+import me.rerere.rikkihub.data.ai.migrateMemoryToGlobal
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.mergeObjectEdits
@@ -31,8 +32,8 @@ import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.Tag
 import me.rerere.rikkihub.data.repository.MemoryConflictStrategy
+import me.rerere.rikkihub.data.repository.MemoryMigrationOutcome
 import me.rerere.rikkihub.data.repository.MemoryMigrationPreview
-import me.rerere.rikkihub.data.repository.MemoryMigrationResult
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -142,11 +143,12 @@ class AssistantDetailVM(
 
     fun updateTags(tagIds: List<Uuid>, tags: List<Tag>) {
         appScope.launch {
-            settingsStore.tryUpdate { settings ->
+            val saved = settingsStore.tryUpdate { settings ->
                 settings.copy(
                     assistantTags = tags
                 )
             }
+            if (!saved) return@launch
             update(
                 assistant.value.copy(
                     tags = tagIds.toList()
@@ -290,17 +292,9 @@ class AssistantDetailVM(
     suspend fun migrateToGlobal(
         strategy: MemoryConflictStrategy,
         syncMarks: Boolean,
-    ): MemoryMigrationResult {
-        val result = memoryRepository.migrateFiles(
-            fromMemoryId = assistantId.toString(),
-            toMemoryId = MemoryRepository.GLOBAL_MEMORY_ID,
-            strategy = strategy,
-        )
-        if (syncMarks) {
-            memoryConsolidationScheduler.syncMarksToGlobal(assistantId)
-        }
-        return result
-    }
+        seen: Map<String, String>,
+    ): MemoryMigrationOutcome =
+        migrateMemoryToGlobal(memoryRepository, memoryConsolidationScheduler, assistantId, strategy, syncMarks, seen)
 
     fun deleteMemory(memory: MemoryFile) {
         val memoryId = memoryId

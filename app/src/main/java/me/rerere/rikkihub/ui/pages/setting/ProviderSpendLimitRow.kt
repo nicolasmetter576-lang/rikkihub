@@ -53,7 +53,7 @@ internal fun ProviderSpendLimitRow(provider: ProviderSetting) {
 
     fun save(update: ProviderSpendLimit?) {
         scope.launch {
-            settingsStore.update { latest ->
+            settingsStore.tryUpdate { latest ->
                 latest.copy(
                     providerSpendLimits = if (update == null) latest.providerSpendLimits - provider.id
                     else latest.providerSpendLimits + (provider.id to update)

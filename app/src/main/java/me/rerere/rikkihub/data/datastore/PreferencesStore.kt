@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.datastore
 
+import me.rerere.rikkihub.R
+import androidx.annotation.StringRes
 import me.rerere.rikkihub.ui.theme.Appearance
 import me.rerere.rikkihub.ui.theme.fromStorage
 import me.rerere.rikkihub.data.ai.ProviderSpendLimit
@@ -1263,16 +1265,10 @@ class SettingsStore private constructor(
     } catch (e: CancellationException) {
         // CancellationException is an IllegalStateException: not a write failure, propagate it
         throw e
-    } catch (e: MutationConflictException) {
-        writeFailures.tryEmit(SettingsWriteFailure.CONFLICT); false
-    } catch (e: MutationFencedException) {
-        writeFailures.tryEmit(SettingsWriteFailure.BUSY); false
-    } catch (e: IllegalArgumentException) {
-        Log.w(TAG, "Settings write rejected", e)
-        writeFailures.tryEmit(SettingsWriteFailure.REJECTED); false
-    } catch (e: IllegalStateException) {
-        Log.w(TAG, "Settings write unavailable", e)
-        writeFailures.tryEmit(SettingsWriteFailure.UNAVAILABLE); false
+    } catch (e: Exception) {
+        val failure = SettingsWriteFailure.of(e) ?: throw e
+        Log.w(TAG, "Settings write failed: $failure", e)
+        writeFailures.tryEmit(failure); false
     }
 
     /** Functional edits run against the latest durable state, including before Flow startup. */
@@ -1689,6 +1685,10 @@ class SettingsStore private constructor(
         }
     }
 
+    suspend fun tryUpdateAssistant(assistantId: Uuid): Boolean = reportFailures {
+        updateAssistant(assistantId)
+    }
+
     suspend fun updateAssistantModel(assistantId: Uuid, modelId: Uuid, cliEffort: String?) {
         update { it.withAssistantModel(assistantId, modelId, cliEffort) }
     }
@@ -1809,7 +1809,25 @@ class SettingsStore private constructor(
     }
 }
 
-enum class SettingsWriteFailure { CONFLICT, BUSY, REJECTED, UNAVAILABLE }
+enum class SettingsWriteFailure(@StringRes val message: Int) {
+    CONFLICT(R.string.settings_write_conflict),
+    BUSY(R.string.settings_write_busy),
+    REJECTED(R.string.settings_write_rejected),
+    STORAGE(R.string.settings_write_storage_failed),
+    UNAVAILABLE(R.string.settings_write_unavailable);
+
+    companion object {
+        /** 认不出的异常返回 null。取消异常也是 IllegalStateException，调用方要先放行。 */
+        fun of(error: Exception): SettingsWriteFailure? = when (error) {
+            is MutationConflictException -> CONFLICT
+            is MutationFencedException -> BUSY
+            is IllegalArgumentException -> REJECTED
+            is IOException -> STORAGE
+            is IllegalStateException -> UNAVAILABLE
+            else -> null
+        }
+    }
+}
 
 @Serializable
 data class Settings(

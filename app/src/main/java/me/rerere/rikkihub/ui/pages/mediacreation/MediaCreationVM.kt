@@ -58,8 +58,12 @@ import me.rerere.rikkihub.data.model.MediaCreationParams
 import me.rerere.rikkihub.data.model.MediaCreationRecord
 import me.rerere.rikkihub.data.model.MediaCreationSession
 import me.rerere.rikkihub.data.model.MediaCreationStatus
+import me.rerere.rikkihub.data.model.afterSubmit
 import me.rerere.rikkihub.data.model.canSubmit
+import me.rerere.rikkihub.data.model.slot
 import me.rerere.rikkihub.data.model.supportedBy
+import me.rerere.rikkihub.data.model.withAssets
+import me.rerere.rikkihub.data.model.withModel
 import me.rerere.rikkihub.data.model.withRequired
 import me.rerere.rikkihub.data.repository.MediaCreationRepository
 import me.rerere.rikkihub.service.MediaCreationService
@@ -218,13 +222,23 @@ class MediaCreationVM(
         if (assets.size != draft.assets.size) service.updateActiveDraftPaths(sessionId, vmDraftToken, keepPaths)
         // 草稿目录里不再被引用的文件是之前移除或上次异常退出的残留素材
         service.pruneUnusedDraftFiles(sessionId, keepPaths)
-        val modelId = draft.modelId?.takeIf { providers.findSelection(it) != null }
-            ?: providers.firstNotNullOfOrNull { provider ->
-                provider.models.firstOrNull { provider.capabilities(it.kind) != null }
-            }?.id
+        val selected = if (providers.findSelection(draft.modelId) != null) draft else {
+            // 选中的模型已经删掉，它的参数不能套到顶替的模型上
+            val fallback = providers.firstNotNullOfOrNull { provider ->
+                provider.models.firstNotNullOfOrNull { providers.findSelection(it.id) }
+            }
+            if (fallback == null) draft.copy(modelId = null)
+            else draft.withModel(
+                fallback.model.id, fallback.capabilities, previousCapabilities = null, sameShape = false,
+            )
+        }
         val editingNodeId = draft.editingNodeId?.takeIf { repository.hasNode(it) }
         savedDraft = draft
-        val loaded = draft.copy(modelId = modelId, assets = assets, editingNodeId = editingNodeId)
+        val loaded = selected.copy(
+            paramsByModel = selected.paramsByModel.filterKeys { providers.findSelection(it) != null },
+            assets = assets,
+            editingNodeId = editingNodeId,
+        )
         if (!loaded.isEmpty) repository.trackDraft(vmDraftToken, sessionId)
         promptState.setTextAndPlaceCursorAtEnd(loaded.prompt)
         draftState.value = loaded
@@ -253,19 +267,23 @@ class MediaCreationVM(
     /** 不再修改原来那一项：输入区的内容保留，生成时另起一项。 */
     fun stopEditing() = updateDraft { it.copy(editingNodeId = null) }
 
-    /**
-     * 切换模型。换了厂商或类型时参数的取值不再通用，恢复成默认；素材调整成新模型能接受的形态。
-     */
-    fun selectModel(provider: MediaGenerationProviderSetting, model: MediaGenerationModel) = updateDraft { draft ->
-        val capabilities = provider.capabilities(model.kind, model.modelId) ?: return@updateDraft draft
-        val previous = currentSelection(draft)
-        val sameShape = previous != null &&
-            previous.provider::class == provider::class &&
-            previous.model.kind == model.kind
-        draft.copy(
+    /** 切换模型。素材全部留在草稿里，参数跟着模型走，见 [withModel]。 */
+    fun selectModel(provider: MediaGenerationProviderSetting, model: MediaGenerationModel) =
+        updateDraft { it.switchTo(provider, model) }
+
+    private fun MediaCreationDraft.switchTo(
+        provider: MediaGenerationProviderSetting,
+        model: MediaGenerationModel,
+    ): MediaCreationDraft {
+        val capabilities = provider.capabilities(model.kind, model.modelId) ?: return this
+        val previous = currentSelection(this)
+        return withModel(
             modelId = model.id,
-            params = if (sameShape) draft.params.supportedBy(capabilities) else MediaCreationParams(),
-            assets = draft.assets.supportedBy(capabilities),
+            capabilities = capabilities,
+            previousCapabilities = previous?.capabilities,
+            sameShape = previous != null &&
+                previous.provider::class == provider::class &&
+                previous.model.kind == model.kind,
         )
     }
 
@@ -340,9 +358,7 @@ class MediaCreationVM(
             )
             updateDraft { draft ->
                 val assets = if (role.isEditLayer) {
-                    if (draft.assets.firstOrNull { it.role == ImageRole.REFERENCE } != source ||
-                        currentSelection(draft)?.capabilities?.supportsImage26 != true
-                    ) return@updateDraft draft
+                    if (draft.references().firstOrNull()?.path != source?.path) return@updateDraft draft
                     draft.assets.filterNot { it.role.isEditLayer } + asset
                 } else if (source != null && source in draft.assets) {
                     draft.assets.map { if (it == source) asset else it }
@@ -357,21 +373,30 @@ class MediaCreationVM(
         }
     }
 
-    fun removeAsset(asset: MediaCreationAsset) = updateDraft { it.copy(assets = it.assets - asset) }
+    /** 本次会发出去的参考图，编辑图层依附其中第一张。首帧、尾帧在图像模型里也按参考图算。 */
+    private fun MediaCreationDraft.references(): List<MediaCreationAsset> =
+        currentSelection(this)?.capabilities?.let { assets.supportedBy(it) }.orEmpty()
+            .filter { it.type == MediaCreationAssetType.IMAGE && it.role == ImageRole.REFERENCE }
+
+    fun removeAsset(asset: MediaCreationAsset) = updateDraft { it.withAssets(it.assets - asset) }
 
     fun toggleMaskIsolation(mask: MediaCreationAsset) = updateDraft { draft ->
         draft.copy(assets = draft.assets.map { if (it == mask) it.copy(isolateMask = !it.isolateMask) else it })
     }
 
     fun setAssetRole(asset: MediaCreationAsset, role: ImageRole) = updateDraft { draft ->
-        // 挪到末尾：同一个角色只留最后放进去的那张
-        val source = draft.assets.firstOrNull { it.role == ImageRole.REFERENCE && it != asset }
+        val source = draft.references().firstOrNull { it.path != asset.path }
         val updated = asset.copy(
             role = role,
             sourcePath = source?.path?.takeIf { role.isEditLayer },
             isolateMask = role == ImageRole.MASK && asset.isolateMask,
         )
-        draft.withAssets(draft.assets - asset + updated)
+        // 原位替换：挪动顺序会换掉编辑图层依附的首图。同一个位置上原来的那份让出来
+        draft.withAssets(
+            draft.assets
+                .filter { it == asset || updated.slot == null || it.slot != updated.slot }
+                .map { if (it == asset) updated else it }
+        )
     }
 
     /**
@@ -450,22 +475,7 @@ class MediaCreationVM(
         }
     }
 
-    private fun addAsset(asset: MediaCreationAsset) {
-        updateDraft { it.withAssets(it.assets + asset) }
-        if (draftState.value?.assets?.none { it.path == asset.path } == true) {
-            cleanupRemovedDraftFiles(setOf(asset.path))
-        }
-    }
-
-    private fun MediaCreationDraft.withAssets(assets: List<MediaCreationAsset>): MediaCreationDraft {
-        val capabilities = currentSelection(this)?.capabilities
-        val supported = if (capabilities != null) assets.distinct().supportedBy(capabilities) else assets.distinct()
-        // 蒙版和标注不占 16 张参考图的名额，不能因追加图层挤掉首图。
-        val layer = supported.lastOrNull { it.role.isEditLayer }
-        if (layer == null) return copy(assets = supported.takeLast(MAX_ASSETS))
-        val references = supported.filterNot { it.role.isEditLayer }
-        return copy(assets = references.take(MAX_ASSETS) + layer)
-    }
+    private fun addAsset(asset: MediaCreationAsset) = updateDraft { it.withAssets(it.assets + asset) }
 
     private fun updateDraft(transform: (MediaCreationDraft) -> MediaCreationDraft) {
         val before = draftState.value ?: return
@@ -518,7 +528,7 @@ class MediaCreationVM(
 
     // ---- 生成 ----
 
-    /** 提交输入区的内容。提交成功后清空提示词和素材，模型和参数保留。 */
+    /** 提交输入区里当前模型用得上的内容。提交成功后清空提示词和发出去的素材，没参与的素材、模型和参数保留。 */
     fun generate() {
         if (preparingImages || generateJob?.isActive == true) return
         syncPrompt()
@@ -539,7 +549,7 @@ class MediaCreationVM(
                 model = selection.model,
                 prompt = submitted.prompt,
                 params = submitted.params,
-                assets = submitted.assets,
+                assets = submitted.assets.supportedBy(selection.capabilities),
                 inputRecordId = submitted.inputRecordId,
             ),
             selection.capabilities,
@@ -549,7 +559,8 @@ class MediaCreationVM(
             val untouched = promptState.text.toString() == submitted.prompt &&
                 draftState.value?.assets == submitted.assets
             if (untouched) {
-                clearDraft()
+                promptState.clearText()
+                updateDraft { it.afterSubmit(selection.capabilities) }
             } else {
                 // 提交期间又动过输入区：新的内容留着，但不再算作对原来那一项的修改
                 updateDraft {
@@ -629,13 +640,13 @@ class MediaCreationVM(
     fun editFrom(record: MediaCreationRecord) {
         updateDraft { draft ->
             val providers = settingsStore.settingsFlow.value.mediaGenerationProviders
-            val model = providers.find { it.id == record.providerId }
-                ?.models?.find { it.modelId == record.modelId && it.kind == record.kind }
-            // 模型还在就切回去；已经被删掉的话保留当前模型和参数，只带回提示词和素材
-            draft.copy(
-                modelId = model?.id ?: draft.modelId,
+            val provider = providers.find { it.id == record.providerId }
+            val model = provider?.models?.find { it.modelId == record.modelId && it.kind == record.kind }
+            // 模型还在且当前支持就切回去；否则保留当前模型和参数，只带回提示词和素材
+            val selected = if (provider == null || model == null || provider.capabilities(model.kind, model.modelId) == null) draft
+            else draft.switchTo(provider, model).copy(params = record.params)
+            selected.copy(
                 prompt = record.prompt,
-                params = if (model != null) record.params else draft.params,
                 editingNodeId = record.nodeId,
                 inputRecordId = record.id,
             ).withAssets(record.inputs.map { asset ->
@@ -673,11 +684,12 @@ class MediaCreationVM(
         val recordDirs = records.map { repository.relativePath(repository.recordDir(sessionId, it)) + File.separator }
         updateDraft { draft ->
             val removedSource = draft.inputRecordId in records
-            draft.copy(
-                assets = draft.assets.filterNot { asset ->
+            draft.withAssets(
+                draft.assets.filterNot { asset ->
                     recordDirs.any { asset.path.startsWith(it) } ||
                         removedSource && service.isSessionInputPath(sessionId, asset.path)
-                },
+                }
+            ).copy(
                 editingNodeId = draft.editingNodeId.takeUnless { it in nodes },
                 inputRecordId = draft.inputRecordId.takeUnless { removedSource },
             )
@@ -733,7 +745,6 @@ class MediaCreationVM(
     }
 
     companion object {
-        private const val MAX_ASSETS = 16
         private const val RECENT_RECORD_LIMIT = 60
         private val DRAFT_SAVE_DELAY = 500.milliseconds
     }

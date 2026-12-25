@@ -184,7 +184,7 @@ class WebDavClient(
         }
     }
 
-    suspend fun delete(path: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun delete(path: String): Result<HttpStatusCode> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
             Log.d(TAG, "DELETE: $url")
@@ -201,7 +201,7 @@ class WebDavClient(
             }
 
             Log.d(TAG, "delete success: $path")
-            Unit
+            response.status
         }
     }
 
@@ -314,8 +314,9 @@ class WebDavClient(
                 throw WebDavException("Failed to propfind: ${response.status}", response.status.value, errorBody)
             }
 
-            val xmlBody = response.bodyAsText()
-            parsePropfindResponse(xmlBody, url)
+            // 登录页、空正文也可能回 2xx，不能当成空目录
+            parsePropfindResponse(response.bodyAsText())
+                ?: throw WebDavException("Not a directory listing: ${response.status}", response.status.value, "")
         }
     }
 
@@ -329,8 +330,9 @@ class WebDavClient(
             Log.d(TAG, "Ensuring collection exists: $targetUrl")
 
             // Try propfind first to check if it exists
-            val propfindResult = propfind(path, depth = 0)
-            if (propfindResult.isSuccess) {
+            val failure = propfind(path, depth = 0).exceptionOrNull()
+            // 有的服务对目录本身回 2xx 却不给内容，也不许重复建目录，一律当作目录已在
+            if (failure == null || failure is WebDavException && failure.statusCode in 200..299) {
                 Log.d(TAG, "Collection already exists: $targetUrl")
                 return@runCatching
             }
@@ -340,19 +342,11 @@ class WebDavClient(
         }
     }
 
-    suspend fun list(path: String = ""): Result<List<WebDavResourceInfo>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val result = propfind(path, depth = 1).getOrThrow()
-            // Filter out the parent directory itself (first entry)
-            if (result.isNotEmpty()) {
-                result.drop(1)
-            } else {
-                emptyList()
-            }
-        }
-    }
+    /** 结果可能包含目录自己，位置不固定（RFC 4918 9.1），由调用方按名字挑。 */
+    suspend fun list(path: String = ""): Result<List<WebDavResourceInfo>> = propfind(path, depth = 1)
 
-    private fun parsePropfindResponse(xml: String, baseUrl: String): List<WebDavResourceInfo> {
+    /** 一项都没有、也没读到完整的 multistatus 时返回 null。 */
+    private fun parsePropfindResponse(xml: String): List<WebDavResourceInfo>? {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xml))
 
@@ -365,6 +359,7 @@ class WebDavClient(
         var currentIsCollection = false
         var currentTag: String? = null
         var inResponse = false
+        var complete = false
 
         while (parser.eventType != XmlPullParser.END_DOCUMENT) {
             when (parser.eventType) {
@@ -401,6 +396,7 @@ class WebDavClient(
 
                 XmlPullParser.END_TAG -> {
                     val tagName = parser.name.substringAfter(":")
+                    if (tagName == "multistatus") complete = true
                     if (tagName == "response" && currentHref != null) {
                         val displayName = currentDisplayName
                             ?: currentHref!!.trimEnd('/').substringAfterLast("/")
@@ -423,7 +419,7 @@ class WebDavClient(
             parser.next()
         }
 
-        return resources
+        return resources.takeIf { complete || it.isNotEmpty() }
     }
 
     private fun parseLastModified(dateString: String?): Instant? {

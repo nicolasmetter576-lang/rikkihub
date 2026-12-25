@@ -5,7 +5,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import me.rerere.ai.provider.ProviderSetting
-import java.io.IOException
 import kotlin.uuid.Uuid
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import androidx.lifecycle.viewModelScope
@@ -29,9 +28,9 @@ import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
 import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.SettingsWriteFailure
 import me.rerere.rikkihub.data.datastore.applyDisplaySettingsPatch
 import me.rerere.rikkihub.data.mutation.MutationConflictException
-import me.rerere.rikkihub.data.mutation.MutationFencedException
 
 internal data class ProviderDraft<T>(val base: T, val edited: T)
 
@@ -96,16 +95,8 @@ class SettingVM(
                 R.string.settings_item_changed
             } catch (_: SettingItemEdit.Full) {
                 R.string.settings_items_full
-            } catch (_: MutationConflictException) {
-                R.string.settings_write_conflict
-            } catch (_: MutationFencedException) {
-                R.string.settings_write_busy
-            } catch (_: IllegalArgumentException) {
-                R.string.settings_write_rejected
-            } catch (_: IOException) {
-                R.string.settings_write_storage_failed
-            } catch (_: Exception) {
-                R.string.settings_write_unavailable
+            } catch (e: Exception) {
+                (SettingsWriteFailure.of(e) ?: SettingsWriteFailure.UNAVAILABLE).message
             } finally {
                 edit.saving = false
             }
@@ -113,8 +104,9 @@ class SettingVM(
         }
     }
 
-    internal fun updateIcon(id: String, encoded: String?): Deferred<Boolean> = appScope.async {
-        settingsStore.tryUpdate { latest ->
+    /** 失败由图标面板就地显示，不走全局提示 */
+    internal fun updateIcon(id: String, encoded: String?): Deferred<Unit> = appScope.async {
+        settingsStore.update { latest ->
             val current = latest.appearance.replacements
             val next = if (encoded == null) current - id else current + (id to encoded)
             latest.copy(appearance = latest.appearance.copy(replacements = next))
@@ -143,40 +135,40 @@ class SettingVM(
     /** 推敲 settings change from the latest stored value, never an old whole-Settings snapshot. */
     fun updateTuiqiao(transform: (TuiqiaoConfig) -> TuiqiaoConfig) {
         appScope.launch {
-            settingsStore.update { latest -> latest.copy(tuiqiao = transform(latest.tuiqiao)) }
+            settingsStore.tryUpdate { latest -> latest.copy(tuiqiao = transform(latest.tuiqiao)) }
         }
     }
 
     /** 再造 settings change from the latest stored value. */
     fun updateZaizao(transform: (ZaizaoConfig) -> ZaizaoConfig) {
         appScope.launch {
-            settingsStore.update { latest -> latest.copy(zaizao = transform(latest.zaizao)) }
+            settingsStore.tryUpdate { latest -> latest.copy(zaizao = transform(latest.zaizao)) }
         }
     }
 
 
     fun updateQubagu(transform: (QubaguConfig) -> QubaguConfig) {
         appScope.launch {
-            settingsStore.update { latest -> latest.copy(qubagu = transform(latest.qubagu)) }
+            settingsStore.tryUpdate { latest -> latest.copy(qubagu = transform(latest.qubagu)) }
         }
     }
 
     fun updatePromptPolish(transform: (PromptPolishConfig) -> PromptPolishConfig) {
         appScope.launch {
-            settingsStore.update { latest -> latest.copy(promptPolish = transform(latest.promptPolish)) }
+            settingsStore.tryUpdate { latest -> latest.copy(promptPolish = transform(latest.promptPolish)) }
         }
     }
 
     /** 做梦设置同样在最新值上改 */
     fun updateCompression(transform: (CompressionConfig) -> CompressionConfig) {
         appScope.launch {
-            settingsStore.update { latest -> latest.copy(compression = transform(latest.compression)) }
+            settingsStore.tryUpdate { latest -> latest.copy(compression = transform(latest.compression)) }
         }
     }
 
     fun updateMemoryDream(transform: (MemoryDreamConfig) -> MemoryDreamConfig) {
         appScope.launch {
-            settingsStore.update { latest -> latest.copy(memoryDream = transform(latest.memoryDream)) }
+            settingsStore.tryUpdate { latest -> latest.copy(memoryDream = transform(latest.memoryDream)) }
         }
     }
 

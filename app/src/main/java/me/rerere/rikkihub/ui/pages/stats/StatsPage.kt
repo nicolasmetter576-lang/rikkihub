@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.platform.LocalDensity
@@ -49,6 +50,7 @@ import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +65,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,7 +78,9 @@ import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Rocket01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.data.ai.QuotaEstimate
 import me.rerere.rikkihub.data.ai.UsageAmount
 import me.rerere.rikkihub.data.ai.UsageModelStat
@@ -104,7 +109,15 @@ import me.rerere.rikkihub.ui.theme.AppSpacing
 @Composable
 fun StatsPage(vm: StatsVM = koinViewModel()) {
     val stats by vm.stats.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
     var pendingDeletion by remember { mutableStateOf<StatsDeletion?>(null) }
+
+    LaunchedEffect(vm) {
+        vm.deleteErrors.collect { message ->
+            toaster.show(context.getString(message), type = ToastType.Error)
+        }
+    }
 
 
     pendingDeletion?.let { deletion ->
@@ -137,70 +150,126 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
         },
         containerColor = LocalFinishes.current.linen,
     ) { padding ->
-        val report = stats.report
-        if (stats.failed) {
-            Column(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Text(stringResource(R.string.stats_load_failed))
-                TextButton(onClick = vm::refresh) { Text(stringResource(R.string.stats_refresh)) }
+        StatsContent(
+            stats = stats,
+            padding = padding,
+            onRangeChange = vm::setRange,
+            onRetry = vm::refresh,
+            onDelete = { pendingDeletion = it },
+        )
+    }
+}
+
+@Composable
+internal fun StatsContent(
+    stats: AppStats,
+    padding: PaddingValues,
+    onRangeChange: (UsageRange) -> Unit,
+    onRetry: () -> Unit,
+    onDelete: (StatsDeletion) -> Unit,
+) {
+    val report = stats.currentReport
+    val overview = stats.overview
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val columns = if (maxWidth >= 840.dp && LocalDensity.current.fontScale <= 1.5f) 2 else 1
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columns),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = padding + PaddingValues(horizontal = AppSpacing.sm, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item(key = "range", span = { GridItemSpan(maxLineSpan) }) {
+                RangeSelector(range = stats.range, onChange = onRangeChange)
             }
-        } else if (report == null || report.range != stats.range) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator()
+            if (report != null) {
+                if (stats.reportFailed) {
+                    item(key = "report_stale", span = { GridItemSpan(maxLineSpan) }) { StaleNote(stats.reportLoadedAt) }
+                }
+                reportItems(report, stats.failedQuotas, onDelete)
+            } else {
+                item(key = "report_missing", span = { GridItemSpan(maxLineSpan) }) {
+                    if (stats.reportFailed) {
+                        StatsSection { LoadFailure(onRetry) }
+                    } else {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                }
             }
-        } else {
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                val columns = if (maxWidth >= 840.dp && LocalDensity.current.fontScale <= 1.5f) 2 else 1
-                val paired = report.providers.isNotEmpty() && report.models.isNotEmpty()
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(columns),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = padding + PaddingValues(horizontal = AppSpacing.sm, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    item(key = "range", span = { GridItemSpan(maxLineSpan) }) {
-                        RangeSelector(range = stats.range, onChange = vm::setRange)
-                    }
-                    item(key = "summary") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SummaryCard(report = report)
-                            Text(
-                                stringResource(R.string.stats_scope_note),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    item(key = "trend") { TrendCard(report = report) }
-                    if (report.providers.isNotEmpty()) {
-                        item(key = "providers", span = { GridItemSpan(if (paired) 1 else maxLineSpan) }) {
-                            ProvidersCard(report = report, onDelete = { pendingDeletion = it })
-                        }
-                    }
-                    if (report.models.isNotEmpty()) {
-                        item(key = "models", span = { GridItemSpan(if (paired) 1 else maxLineSpan) }) {
-                            ModelsCard(report = report, onDelete = { pendingDeletion = it })
-                        }
-                    }
-                    if (report.sources.isNotEmpty()) {
-                        item(key = "sources", span = { GridItemSpan(maxLineSpan) }) { SourcesCard(report = report) }
-                    }
-                    item(key = "heatmap", span = { GridItemSpan(maxLineSpan) }) {
-                        HeatmapCard(requestsPerDay = stats.requestsPerDay)
-                    }
-                    item(key = "overview", span = { GridItemSpan(maxLineSpan) }) { OverviewGrid(stats = stats) }
+            if (overview != null) {
+                item(key = "heatmap", span = { GridItemSpan(maxLineSpan) }) {
+                    HeatmapCard(overview = overview, failed = stats.overviewFailed)
+                }
+                item(key = "overview", span = { GridItemSpan(maxLineSpan) }) { OverviewGrid(overview) }
+            } else if (stats.overviewFailed) {
+                item(key = "overview_missing", span = { GridItemSpan(maxLineSpan) }) {
+                    StatsSection(title = stringResource(R.string.stats_page_heatmap_title)) { LoadFailure(onRetry) }
                 }
             }
         }
+    }
+}
+
+private fun LazyGridScope.reportItems(
+    report: UsageStatsReport,
+    failedQuotas: Set<UsageProviderKind>,
+    onDelete: (StatsDeletion) -> Unit,
+) {
+    val showProviders = report.providers.isNotEmpty() || failedQuotas.isNotEmpty()
+    val paired = showProviders && report.models.isNotEmpty()
+    item(key = "summary") {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SummaryCard(report = report)
+            Text(
+                stringResource(R.string.stats_scope_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    item(key = "trend") { TrendCard(report = report) }
+    if (showProviders) {
+        item(key = "providers", span = { GridItemSpan(if (paired) 1 else maxLineSpan) }) {
+            ProvidersCard(report = report, failedQuotas = failedQuotas, onDelete = onDelete)
+        }
+    }
+    if (report.models.isNotEmpty()) {
+        item(key = "models", span = { GridItemSpan(if (paired) 1 else maxLineSpan) }) {
+            ModelsCard(report = report, onDelete = onDelete)
+        }
+    }
+    if (report.sources.isNotEmpty()) {
+        item(key = "sources", span = { GridItemSpan(maxLineSpan) }) { SourcesCard(report = report) }
+    }
+}
+
+// ---- 失败提示 ----
+
+@Composable
+private fun FailureText(text: String) = Text(
+    text,
+    style = MaterialTheme.typography.bodySmall,
+    color = MaterialTheme.colorScheme.error,
+)
+
+/** 内容还在，只是没能更新 */
+@Composable
+private fun StaleNote(loadedAt: Long) =
+    FailureText(stringResource(R.string.stats_update_failed, formatDateTime(loadedAt)))
+
+/** 一次都没读到，不能用零代替 */
+@Composable
+private fun LoadFailure(onRetry: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            stringResource(R.string.stats_load_failed),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onRetry) { Text(stringResource(R.string.stats_refresh)) }
     }
 }
 
@@ -436,9 +505,17 @@ private fun DeleteUsageDialog(deletion: StatsDeletion, onConfirm: () -> Unit, on
 // ---- 提供商（含订阅额度） ----
 
 @Composable
-private fun ProvidersCard(report: UsageStatsReport, onDelete: (StatsDeletion) -> Unit) {
+private fun ProvidersCard(
+    report: UsageStatsReport,
+    failedQuotas: Set<UsageProviderKind>,
+    onDelete: (StatsDeletion) -> Unit,
+) {
     StatsSection(title = stringResource(R.string.stats_providers_title)) {
-        val max = report.providers.maxOf { it.amount.totalTokens }.coerceAtLeast(1)
+        if (failedQuotas.isNotEmpty()) {
+            val names = failedQuotas.joinToString { if (it == UsageProviderKind.DEVIN) "Devin" else "Antigravity" }
+            FailureText(stringResource(R.string.stats_quota_update_failed, names))
+        }
+        val max = report.providers.maxOfOrNull { it.amount.totalTokens }?.coerceAtLeast(1) ?: 1
         report.providers.forEachIndexed { index, provider ->
             if (index > 0) HorizontalDivider()
             val name = providerName(provider)
@@ -739,9 +816,10 @@ private fun StatsSection(title: String? = null, content: @Composable () -> Unit)
 // ---- 热力图与总览 ----
 
 @Composable
-private fun HeatmapCard(requestsPerDay: Map<LocalDate, Int>) {
+private fun HeatmapCard(overview: StatsOverview, failed: Boolean) {
     StatsSection(title = stringResource(R.string.stats_page_heatmap_title)) {
-        ChatHeatmap(requestsPerDay = requestsPerDay)
+        if (failed) StaleNote(overview.loadedAt)
+        ChatHeatmap(requestsPerDay = overview.requestsPerDay)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
@@ -897,25 +975,25 @@ private fun HeatmapCell(alpha: Float, sizeDp: Int) {
 }
 
 @Composable
-private fun OverviewGrid(stats: AppStats) {
+private fun OverviewGrid(overview: StatsOverview) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         StatCard(
             modifier = Modifier.weight(1f),
             icon = HugeIcons.ChartColumn,
             label = stringResource(R.string.stats_page_total_conversations),
-            value = formatCount(stats.totalConversations.toLong()),
+            value = formatCount(overview.conversations.toLong()),
         )
         StatCard(
             modifier = Modifier.weight(1f),
             icon = HugeIcons.Message01,
             label = stringResource(R.string.stats_page_total_messages),
-            value = formatCount(stats.totalMessages.toLong()),
+            value = formatCount(overview.messages.toLong()),
         )
         StatCard(
             modifier = Modifier.weight(1f),
             icon = HugeIcons.Rocket01,
             label = stringResource(R.string.stats_page_launch_count),
-            value = formatCount(stats.launchCount.toLong()),
+            value = formatCount(overview.launchCount.toLong()),
         )
     }
 }

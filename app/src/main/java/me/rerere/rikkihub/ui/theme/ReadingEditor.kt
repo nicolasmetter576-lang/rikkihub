@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.theme
 
+import me.rerere.rikkihub.data.datastore.SettingsWriteFailure
 import android.content.Context
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -234,13 +235,21 @@ internal class ReadingEditor(
     private suspend fun persist(next: ReadingSettings): Boolean {
         val base = saved
         val committed = files.commit {
-            store.tryUpdate { latest ->
-                if (latest.readEpoch != epoch) stale()
-                val merged = latest.appearance.reading.mergeChanges(base, next)
-                latest.copy(appearance = latest.appearance.copy(reading = merged))
+            try {
+                store.update { latest ->
+                    if (latest.readEpoch != epoch) stale()
+                    val merged = latest.appearance.reading.mergeChanges(base, next)
+                    latest.copy(appearance = latest.appearance.copy(reading = merged))
+                }
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                feedback = SettingsWriteFailure.of(e)?.message ?: throw e
+                false
             }
         }
-        if (committed) saved = next else feedback = R.string.settings_write_conflict
+        if (committed) saved = next
         return committed
     }
 

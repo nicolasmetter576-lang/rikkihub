@@ -48,6 +48,7 @@ import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.repository.MemoryMigrationPreview
+import me.rerere.rikkihub.data.repository.MemoryMigrationResult
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.CardGroup
@@ -259,13 +260,18 @@ fun AssistantMemoryPage(id: String) {
                 migrationPreview = null
             },
             onConfirm = { strategy, syncMarks ->
+                val reviewed = migrationPreview
+                // 按钮要等重组才禁用，同一帧内可能点到两次
+                if (migrating || reviewed == null) return@MemoryMigrationDialog
                 migrating = true
                 scope.launch {
-                    val outcome = runCatching { vm.migrateToGlobal(strategy, syncMarks) }
+                    val outcome = runCatching { vm.migrateToGlobal(strategy, syncMarks, reviewed.seen) }
                     migrating = false
-                    showMigrateDialog = false
-                    migrationPreview = null
+                    val refreshed = outcome.getOrNull() as? MemoryMigrationPreview
+                    migrationPreview = refreshed
+                    if (refreshed == null) showMigrateDialog = false
                     outcome.onSuccess { result ->
+                        if (result !is MemoryMigrationResult) return@onSuccess
                         val msg = buildString {
                             append(
                                 context.getString(

@@ -2,7 +2,7 @@ package me.rerere.rikkihub.ui.pages.search
 
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Cancel01
 import androidx.compose.foundation.layout.Row
 import me.rerere.hugeicons.stroke.Sorting01
@@ -134,14 +134,21 @@ private fun SearchActions(vm: SearchVM) {
         current = vm.sortOrder,
         onSortChange = { vm.onSortChange(it) },
     )
-    IconButton(
-        onClick = { showRebuildDialog = true },
-        enabled = !rebuild.running,
-    ) {
-        Icon(
-            HugeIcons.Refresh01,
-            contentDescription = stringResource(R.string.search_page_rebuild_button)
-        )
+    Box {
+        var expanded by remember { mutableStateOf(false) }
+        IconButton(onClick = { expanded = true }) {
+            Icon(HugeIcons.MoreVertical, contentDescription = stringResource(R.string.more_options))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.search_page_rebuild_button)) },
+                enabled = !rebuild.running,
+                onClick = {
+                    expanded = false
+                    showRebuildDialog = true
+                },
+            )
+        }
     }
 }
 
@@ -278,8 +285,10 @@ internal fun MessageSearchContent(
                     ) {
                         Text(
                             text = stringResource(R.string.search_page_hint),
+                            modifier = Modifier.padding(horizontal = 24.dp),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }

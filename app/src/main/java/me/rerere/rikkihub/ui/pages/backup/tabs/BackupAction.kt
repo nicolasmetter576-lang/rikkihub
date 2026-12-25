@@ -23,6 +23,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Upload02
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.sync.BackupEncryptionConfig
+import me.rerere.rikkihub.data.sync.remoteReason
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.LoadingRing
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
@@ -86,7 +87,7 @@ internal fun <T : Any> rememberBackupAction(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                toaster.show(failure.message ?: context.getString(R.string.backup_page_unknown_error), type = ToastType.Error)
+                toaster.show(failure.remoteReason(), type = ToastType.Error)
             } finally {
                 busy = false
             }

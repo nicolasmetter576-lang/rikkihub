@@ -4,7 +4,7 @@ description: >-
   RikkiHub 使用指南，介绍应用功能、设置入口、操作步骤与常见问题。
   用户询问如何使用 RikkiHub、在哪里设置或某个开关的用途时使用。
   How to use and configure the RikkiHub app itself: where a setting is, what a feature does, troubleshooting.
-rikkihub-version: "2.155"
+rikkihub-version: "2.156"
 ---
 
 # RikkiHub 使用指南

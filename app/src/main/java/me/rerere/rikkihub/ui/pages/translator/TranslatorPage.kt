@@ -50,6 +50,8 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import me.rerere.rikkihub.ui.components.ui.AppBarAction
 import me.rerere.rikkihub.ui.theme.amoledOutline
@@ -290,14 +292,29 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                                     Text(stringResource(R.string.translator_page_paste))
                                 }
                             } else {
-                                if (model != null && settings.providers.cliFor(model.id) != null) {
-                                    TextButton(onClick = picker::open, modifier = Modifier.widthIn(max = 176.dp)) {
-                                        Text(model.selectionLabel(settings.providers, settings.translateCliEffort),
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (model == null) IconButton(onClick = picker::open) {
+                                    TitleGlyph(Glyphs.Translate, stringResource(R.string.model_list_select_model))
+                                } else {
+                                    val name = model.selectionLabel(settings.providers, settings.translateCliEffort)
+                                    val description = stringResource(R.string.translator_page_switch_model, name)
+                                    TextButton(
+                                        onClick = picker::open,
+                                        modifier = Modifier.widthIn(max = 176.dp).semantics { contentDescription = description },
+                                        contentPadding = PaddingValues(horizontal = 8.dp),
+                                    ) {
+                                        AutoAIIcon(
+                                            model.modelId,
+                                            Modifier.padding(end = 6.dp).size(22.dp).clearAndSetSemantics {},
+                                            color = Color.Transparent,
+                                        )
+                                        Text(
+                                            text = name,
+                                            modifier = Modifier.clearAndSetSemantics {},
+                                            maxLines = 1,
+                                            overflow = if (settings.providers.cliFor(model.id) != null) TextOverflow.MiddleEllipsis
+                                                else TextOverflow.Ellipsis,
+                                        )
                                     }
-                                } else IconButton(onClick = picker::open) {
-                                    if (model == null) TitleGlyph(Glyphs.Translate, stringResource(R.string.model_list_select_model))
-                                    else AutoAIIcon(model.modelId, Modifier.size(28.dp), color = Color.Transparent)
                                 }
                             }
                         },
@@ -335,7 +352,7 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             if (model == null) GlyphIcon(Glyphs.Translate, null)
-                            else AutoAIIcon(model.modelId, Modifier.size(24.dp), color = Color.Transparent)
+                            else AutoAIIcon(model.modelId, Modifier.size(24.dp).clearAndSetSemantics {}, color = Color.Transparent)
                             Text(
                                 text = model?.selectionLabel(settings.providers, settings.translateCliEffort)
                                     ?: stringResource(R.string.model_list_select_model),
@@ -366,7 +383,7 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                         ) {
                             Text(stringResource(when {
                                 translating -> R.string.translator_page_cancel
-                                model == null && !wide -> R.string.model_list_select_model
+                                model == null -> R.string.model_list_select_model
                                 else -> R.string.translator_page_translate
                             }))
                         }

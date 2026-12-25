@@ -68,7 +68,7 @@ export function ToolResultPanel({
 }: ToolResultProps) {
   const { t } = useTranslation("message");
   const command = kind === "command";
-  const [page, setPage] = React.useState<ResultPage>();
+  const [page, setPage] = React.useState<ResultPage & { needle?: string }>();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string>();
   const [previous, setPrevious] = React.useState<number[]>([]);
@@ -81,6 +81,7 @@ export function ToolResultPanel({
   const [streams, setStreams] = React.useState<string[]>([]);
   const [stream, setStream] = React.useState<string>();
   const retry = React.useRef<ResultQuery>({ action: "inspect" });
+  const shown = React.useRef(retry.current);
 
   const load = React.useCallback(async (
     query: ResultQuery,
@@ -91,8 +92,9 @@ export function ToolResultPanel({
     request.current = controller;
     setBusy(true);
     setError(undefined);
+    // Only a reload after the page was cleared repeats the last request.
+    const reloading = query === retry.current;
     try {
-      const previousRequest = retry.current;
       const fetchPage = (params: ResultQuery) => {
         retry.current = params;
         return api.post<ResultPage>(`conversations/${conversationId}/tool-result`, {
@@ -109,10 +111,13 @@ export function ToolResultPanel({
         if (controller.signal.aborted) return;
       }
       if (result.reason === "not_found") {
-        retry.current = previousRequest;
+        retry.current = shown.current;
         setMatchQuery("");
         setError(t("tool_result.not_found"));
-        return;
+        if (!reloading) return;
+        query = shown.current;
+        result = await fetchPage(query);
+        if (controller.signal.aborted) return;
       }
       if (insert) {
         if (result.text && result.text === insert.page.text && result.start === insert.page.start) {
@@ -124,9 +129,11 @@ export function ToolResultPanel({
         setError(t("tool_result.changed"));
         return;
       }
+      if (query.action === "find") setPrevious([]);
+      shown.current = retry.current;
       setMatchQuery(query.needle ?? "");
       setSelection("");
-      setPage(result);
+      setPage({ ...result, needle: query.needle });
     } catch (cause) {
       if (controller.signal.aborted) return;
       setPage(undefined);
@@ -166,13 +173,13 @@ export function ToolResultPanel({
       }
     };
     document.addEventListener("selectionchange", readSelection);
-    if (page.match != null && page.start != null && matchQuery) {
+    if (page.match != null && page.start != null && page.needle) {
       const prefix = new TextEncoder().encode(page.text).subarray(0, page.match - page.start);
       const start = new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix).length;
       const range = document.createRange();
-      if (page.text.startsWith(matchQuery, start)) {
+      if (page.text.startsWith(page.needle, start)) {
         range.setStart(text, start);
-        range.setEnd(text, start + matchQuery.length);
+        range.setEnd(text, start + page.needle.length);
         const current = window.getSelection();
         current?.removeAllRanges();
         current?.addRange(range);
@@ -181,7 +188,7 @@ export function ToolResultPanel({
       }
     }
     return () => document.removeEventListener("selectionchange", readSelection);
-  }, [page, matchQuery]);
+  }, [page]);
 
   const coverage = page?.coverage;
   const nextMatch = !!query && query === matchQuery && page?.match != null;
@@ -231,7 +238,6 @@ export function ToolResultPanel({
         <form className="flex min-w-0 gap-1" onSubmit={event => {
           event.preventDefault();
           if (!query || busy) return;
-          setPrevious([]);
           void load({ action: "find", stream, offset: nextMatch ? page.match! + new TextEncoder().encode(query).length : 0, needle: query });
         }}>
           <Input className="min-w-0 flex-1" aria-label={t("tool_result.find")} placeholder={t("tool_result.find")}

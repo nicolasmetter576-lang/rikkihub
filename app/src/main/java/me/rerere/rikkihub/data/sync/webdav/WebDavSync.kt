@@ -3,6 +3,8 @@ package me.rerere.rikkihub.data.sync.webdav
 import android.content.Context
 import android.util.Log
 import io.ktor.client.HttpClient
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.decodeURLPart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.datastore.WebDavConfig
@@ -11,11 +13,28 @@ import me.rerere.rikkihub.data.sync.BackupEncryption
 import me.rerere.rikkihub.data.sync.BackupManager
 import me.rerere.rikkihub.data.sync.BackupPartials
 import me.rerere.rikkihub.data.sync.RestoreMetadata
+import me.rerere.rikkihub.data.sync.remoteLocation
 import me.rerere.rikkihub.utils.fileSizeToString
 import java.io.File
 import java.time.Instant
 
 private const val TAG = "WebDavSync"
+
+/** 只看读写哪个远端，不含备份项目。两份相等才算同一个位置。 */
+internal fun WebDavConfig.remote(): WebDavConfig = copy(items = emptyList())
+
+internal val WebDavConfig.isConfigured: Boolean
+    get() = url.isNotBlank()
+
+internal val WebDavConfig.backupLocation: String
+    get() = remoteLocation("${url.trimEnd('/')}/${path.trim('/')}")
+
+/** 地址最后一段像备份或残片就用它，否则沿用显示名（地址里没有文件名的网关）。 */
+internal fun WebDavResourceInfo.backupName(): String {
+    val raw = href.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/')
+    val name = runCatching { raw.decodeURLPart() }.getOrDefault(raw)
+    return if (BackupPartials.isBackupArchiveName(name) || BackupPartials.isOwnedPartialName(name)) name else displayName
+}
 
 class WebDavSync(
     private val backupManager: BackupManager,
@@ -113,13 +132,13 @@ class WebDavSync(
         // Ensure the backup directory exists
         client.ensureCollectionExists().getOrThrow()
 
-        val resources = client.list().getOrThrow()
+        val files = client.list().getOrThrow().filterNot { it.isCollection }
 
         // 顺手清理超过 6 小时的孤儿 .partial 及本机登记残片（不影响列表返回）
         val scope = scopeFor(config)
-        val remotePartials = resources
-            .filter { !it.isCollection && BackupPartials.isOwnedPartialName(it.displayName) }
-            .associate { it.displayName to it.lastModified }
+        val remotePartials = files
+            .filter { BackupPartials.isOwnedPartialName(it.backupName()) }
+            .associate { it.backupName() to it.lastModified }
         runCatching {
             partials.sweep(
                 scope = scope,
@@ -128,12 +147,13 @@ class WebDavSync(
             )
         }
 
-        resources
-            .filter { !it.isCollection && BackupPartials.isBackupArchiveName(it.displayName) }
+        files
+            .filter { BackupPartials.isBackupArchiveName(it.backupName()) }
+            .distinctBy { it.href }
             .map { resource ->
                 WebDavBackupItem(
                     href = resource.href,
-                    displayName = resource.displayName,
+                    displayName = resource.backupName(),
                     size = resource.contentLength,
                     lastModified = resource.lastModified ?: Instant.EPOCH,
                 )
@@ -171,7 +191,10 @@ class WebDavSync(
 
     suspend fun deleteBackupFile(config: WebDavConfig, item: WebDavBackupItem) = withContext(Dispatchers.IO) {
         val client = getClient(config)
-        client.delete(item.displayName).getOrThrow()
+        val status = client.delete(item.displayName).getOrThrow()
+        if (status == HttpStatusCode.Accepted || status == HttpStatusCode.MultiStatus) {
+            throw WebDavException("Deletion not confirmed: $status", status.value, "")
+        }
         Log.i(TAG, "deleteBackupFile: Deleted ${item.displayName}")
     }
 

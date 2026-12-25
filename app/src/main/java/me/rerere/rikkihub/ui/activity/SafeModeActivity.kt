@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -50,9 +52,11 @@ import me.rerere.rikkihub.R
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.SettingsWriteFailure
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.ui.hooks.writeStringPreference
 import me.rerere.rikkihub.ui.theme.RikkihubTheme
@@ -60,6 +64,8 @@ import me.rerere.rikkihub.RouteActivity
 import me.rerere.rikkihub.utils.CrashHandler
 import org.koin.android.ext.android.inject
 import kotlin.uuid.Uuid
+
+private const val TAG = "SafeModeActivity"
 
 class SafeModeActivity : ComponentActivity() {
     private val settingsStore by inject<SettingsStore>()
@@ -74,7 +80,6 @@ class SafeModeActivity : ComponentActivity() {
             RikkihubTheme {
                 val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
                 var showAssistantPicker by remember { mutableStateOf(false) }
-                val scope = rememberCoroutineScope()
                 val context = LocalContext.current
 
                 Scaffold(
@@ -170,9 +175,18 @@ class SafeModeActivity : ComponentActivity() {
                     AssistantPickerSheet(
                         settings = settings,
                         onAssistantSelected = { assistantId ->
-                            scope.launch { settingsStore.updateAssistant(assistantId) }
-                            context.writeStringPreference("lastConversationId", null)
-                            showAssistantPicker = false
+                            try {
+                                settingsStore.updateAssistant(assistantId)
+                                context.writeStringPreference("lastConversationId", null)
+                                true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Failed to update assistant in safe mode", e)
+                                val msg = (SettingsWriteFailure.of(e) ?: SettingsWriteFailure.UNAVAILABLE).message
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                false
+                            }
                         },
                         onDismiss = { showAssistantPicker = false }
                     )
@@ -186,11 +200,12 @@ class SafeModeActivity : ComponentActivity() {
 @Composable
 private fun AssistantPickerSheet(
     settings: Settings,
-    onAssistantSelected: (Uuid) -> Unit,
+    onAssistantSelected: suspend (Uuid) -> Boolean,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
     var selectedTagIds by remember { mutableStateOf(emptySet<Uuid>()) }
     val filteredAssistants = remember(settings.assistants, selectedTagIds) {
         if (selectedTagIds.isEmpty()) settings.assistants
@@ -243,9 +258,18 @@ private fun AssistantPickerSheet(
                     val checked = assistant.id == settings.assistantId
                     Card(
                         onClick = {
-                            scope.launch {
-                                sheetState.hide()
-                                onAssistantSelected(assistant.id)
+                            if (!saving) {
+                                scope.launch {
+                                    saving = true
+                                    try {
+                                        if (onAssistantSelected(assistant.id)) {
+                                            sheetState.hide()
+                                            onDismiss()
+                                        }
+                                    } finally {
+                                        saving = false
+                                    }
+                                }
                             }
                         },
                         modifier = Modifier.animateItem(),

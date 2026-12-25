@@ -132,7 +132,7 @@
   <string name="tavern_recover_insert">Вернуть в поле ввода</string>
   <string name="tavern_recover_merge">Вставить в текущий черновик</string>
   <string name="tavern_recover_withdrawn">Неотправленные черновики</string>
-  <string name="draft_handoff_send">Отправить черновик в веб-версию</string>
+  <string name="draft_handoff_send">Черновик в веб</string>
   <string name="draft_handoff_sent">Отправлено. Откройте этот чат в браузере, чтобы продолжить</string>
   <string name="draft_handoff_web_off">Веб-сервер выключен. Сначала включите его в настройках</string>
   <string name="draft_handoff_failed">Не отправлено. Черновик остался здесь</string>
@@ -300,9 +300,19 @@
   <string name="backup_page_delete">Удалить</string>
   <string name="backup_page_delete_failed">Не удалось удалить: %s</string>
   <string name="backup_page_delete_success">Удаление выполнено успешно</string>
+  <string name="backup_page_remote_delete_title">Удалить эту удалённую резервную копию?</string>
+  <string name="backup_page_remote_location">Расположение: %1$s</string>
+  <string name="backup_page_remote_missing">Этой резервной копии больше нет на сервере</string>
+  <string name="backup_page_remote_delete_unconfirmed">Не удалось подтвердить удаление. Проверьте обновлённый список.</string>
+  <string name="backup_page_remote_empty">Здесь пока нет резервных копий</string>
+  <string name="backup_page_remote_back">Вернуться к созданию копии</string>
+  <string name="backup_page_remote_retry">Повторить</string>
+  <string name="backup_page_remote_not_configured">Сначала укажите данные подключения</string>
   <string name="backup_page_export_desc">Экспортировать данные приложения в файл</string>
   <string name="backup_page_exporting">Экспорт…</string>
   <string name="backup_page_files">Файлы</string>
+  <string name="backup_page_files_unread">не загружено</string>
+  <string name="backup_page_files_failed">ошибка загрузки</string>
   <string name="backup_page_attachments">Вложения и ресурсы</string>
   <string name="backup_page_workspaces_excluded">Рабочих пространств вне копии: %1$d. Экспортируйте их отдельно или синхронизируйте по локальной сети.</string>
   <string name="backup_page_import_chatbox_desc">Импортировать конфигурации провайдера ChatBox и полную историю чатов</string>
@@ -1714,7 +1724,7 @@
   <string name="search_detail_system_prompt">Системный запрос</string>
   <string name="search_detail_unknown_error">Неизвестная ошибка</string>
   <string name="search_detail_username">Имя пользователя</string>
-  <string name="search_page_hint">Введите ключевые слова и нажмите «Поиск», чтобы найти сообщения</string>
+  <string name="search_page_hint">Введите ключевые слова, чтобы искать в тексте сообщений</string>
   <string name="search_page_no_results">Нет результатов</string>
   <string name="search_page_no_results_scope">Поиск выполняется только по проиндексированному содержимому. Пересоздайте индекс, чтобы добавить старые длинные сообщения, или используйте Обзор сообщений для текущего диалога.</string>
   <string name="search_page_load_more">Показано %1$d · Загрузить ещё</string>
@@ -2848,7 +2858,7 @@
   <string name="tag_input_dialog_placeholder">Введите имя тега...</string>
   <string name="tag_input_dialog_tag_exists">Тег с таким именем уже существует</string>
   <string name="tag_input_dialog_title">Добавить тег</string>
-  <string name="take_picture">Сделать фото</string>
+  <string name="take_picture">Камера</string>
   <string name="test_tts">Проверка TTS</string>
   <string name="text_area_fullscreen_edit">Полноэкранное редактирование</string>
   <string name="text_area_import_from_file">Импорт из файла</string>
@@ -2876,6 +2886,7 @@
   <string name="translator_page_input_replaced">Исходный текст заменён</string>
   <string name="translator_page_input_cleared">Исходный текст очищен</string>
   <string name="translator_page_translate">Перевести</string>
+  <string name="translator_page_switch_model">Сменить модель перевода, сейчас %1$s</string>
   <string name="tts">TTS</string>
   <string name="unpin_chat">Открепить чат</string>
   <string name="upload_file">Загрузить файл</string>
@@ -4936,6 +4947,7 @@
   <string name="media_creation_page_file_missing">Файл больше не существует</string>
   <string name="media_creation_page_files_unreadable">Не удалось прочитать файлов: %1$d</string>
   <string name="media_creation_page_frames_with_references">Первый и последний кадры нельзя использовать вместе с референсными ресурсами. Удалите одно из двух.</string>
+  <string name="media_creation_page_assets_paused">Не участвует в этой генерации: %1$d</string>
   <string name="media_creation_page_gallery_image">Изображение из галереи</string>
   <string name="media_creation_page_gallery_video">Видео из галереи</string>
   <string name="media_creation_page_gallery_write_failed">Не удалось записать в галерею</string>
@@ -5563,6 +5575,8 @@
   <string name="chat_message_usage_reported_total">Всего сообщённых токенов</string>
 <string name="stats_refresh">Обновить</string>
 <string name="stats_load_failed">Не удалось загрузить статистику. Повторите попытку.</string>
+<string name="stats_update_failed">Не удалось обновить. Показаны данные на %1$s.</string>
+<string name="stats_quota_update_failed">Не удалось обновить квоту: %1$s. Показанные значения могли устареть.</string>
 <string name="stats_scope_note">Считаются только вызовы с записанным расходом. Старая история восстановлена по ответам. Стоимость указана в долларах США по текущим ценам. Оценка квоты использует все допустимые наблюдения независимо от выбранного периода.</string>
 <string name="stats_delete_usage">Удалить статистику</string>
 <string name="stats_delete_model_confirm">Удалить все записи об использовании «%1$s»? Затрагивает любой период, отменить нельзя. Сама модель останется.</string>
@@ -5619,6 +5633,9 @@
   <string name="memory_migrate_conflicts_header">Конфликтующие файлы в глобальной памяти:\n%1$s</string>
   <string name="memory_migrate_show_all">Показать все конфликты (%1$d)</string>
   <string name="memory_migrate_show_less">Свернуть список конфликтов</string>
+  <string name="memory_migrate_changed_notice">После предпросмотра файлы изменились. В этот раз ничего не записано. Проверьте изменения ниже и снова нажмите «Перенести».</string>
+  <string name="memory_migrate_changed_conflicts">Новые или изменённые конфликтующие файлы:\n%1$s</string>
+  <string name="memory_migrate_changed_deleted">Удалены из глобальной памяти. При продолжении будут добавлены снова:\n%1$s</string>
   <string name="memory_migrate_strategy_merge">Объединить конфликтующие файлы (рекомендуется)</string>
   <string name="memory_migrate_strategy_merge_desc">Сохранить содержимое и псевдонимы обеих сторон без точных дубликатов</string>
   <string name="memory_migrate_strategy_skip">Пропустить конфликтующие файлы</string>

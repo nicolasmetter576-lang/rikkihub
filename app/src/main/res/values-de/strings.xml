@@ -204,7 +204,7 @@
   <string name="tavern_recover_insert">In Eingabefeld übernehmen</string>
   <string name="tavern_recover_merge">In aktuellen Entwurf einfügen</string>
   <string name="tavern_recover_withdrawn">Nicht gesendete Entwürfe</string>
-  <string name="draft_handoff_send">Entwurf ans Web senden</string>
+  <string name="draft_handoff_send">Entwurf ans Web</string>
   <string name="draft_handoff_sent">Gesendet. Öffne diesen Chat im Web, um weiterzuschreiben</string>
   <string name="draft_handoff_web_off">Der Webserver ist aus. Schalte ihn zuerst in den Einstellungen ein</string>
   <string name="draft_handoff_failed">Nicht gesendet. Dein Entwurf ist noch hier</string>
@@ -383,9 +383,19 @@
   <string name="backup_page_delete">Löschen</string>
   <string name="backup_page_delete_failed">Löschen fehlgeschlagen: %s</string>
   <string name="backup_page_delete_success">Erfolgreich gelöscht</string>
+  <string name="backup_page_remote_delete_title">Dieses Remote-Backup löschen?</string>
+  <string name="backup_page_remote_location">Speicherort: %1$s</string>
+  <string name="backup_page_remote_missing">Dieses Backup ist auf dem Server nicht mehr vorhanden</string>
+  <string name="backup_page_remote_delete_unconfirmed">Ob gelöscht wurde, ließ sich nicht bestätigen. Bitte die neu geladene Liste prüfen.</string>
+  <string name="backup_page_remote_empty">Hier gibt es noch keine Backups</string>
+  <string name="backup_page_remote_back">Zurück zum Sichern</string>
+  <string name="backup_page_remote_retry">Erneut versuchen</string>
+  <string name="backup_page_remote_not_configured">Bitte zuerst die Verbindungsdaten eingeben</string>
   <string name="backup_page_export_desc">App-Daten in eine Datei exportieren</string>
   <string name="backup_page_exporting">Exportieren...</string>
   <string name="backup_page_files">Dateien</string>
+  <string name="backup_page_files_unread">nicht geladen</string>
+  <string name="backup_page_files_failed">Laden fehlgeschlagen</string>
   <string name="backup_page_attachments">Anhänge &amp; Ressourcen</string>
   <string name="backup_page_workspaces_excluded">%1$d Arbeitsbereiche nicht enthalten. Separat exportieren oder über LAN synchronisieren.</string>
   <string name="backup_page_import_chatbox_desc">ChatBox-Anbieterkonfigurationen und vollständigen Chatverlauf importieren</string>
@@ -2253,6 +2263,7 @@
   <string name="media_creation_page_file_missing">Die Datei existiert nicht mehr</string>
   <string name="media_creation_page_files_unreadable">%1$d Dateien konnten nicht gelesen werden</string>
   <string name="media_creation_page_frames_with_references">Das erste und das letzte Frame können nicht zusammen mit Referenzassets verwendet werden. Entferne eines von beiden.</string>
+  <string name="media_creation_page_assets_paused">Nicht in dieser Generierung verwendet: %1$d</string>
   <string name="media_creation_page_gallery_image">Bild aus der Galerie</string>
   <string name="media_creation_page_gallery_video">Video aus der Galerie</string>
   <string name="media_creation_page_gallery_write_failed">Schreiben in die Galerie nicht möglich</string>
@@ -2967,7 +2978,7 @@
   <string name="search_detail_system_prompt">Systemprompt</string>
   <string name="search_detail_unknown_error">Unbekannter Fehler</string>
   <string name="search_detail_username">Benutzername</string>
-  <string name="search_page_hint">Gib Stichwörter ein und tippe auf Suchen, um Nachrichten zu finden</string>
+  <string name="search_page_hint">Gib Stichwörter ein, um Nachrichteninhalte zu durchsuchen</string>
   <string name="search_page_no_results">Keine Ergebnisse</string>
   <string name="search_page_no_results_scope">Durchsucht nur indexierte Inhalte. Baue den Index neu auf, um ältere lange Nachrichten zu ergänzen, oder nutze die Nachrichtenübersicht für die aktuelle Unterhaltung.</string>
   <string name="search_page_load_more">%1$d angezeigt · Mehr laden</string>
@@ -4567,7 +4578,7 @@
   <string name="tag_input_dialog_placeholder">Tag-Namen eingeben...</string>
   <string name="tag_input_dialog_tag_exists">Ein Tag mit diesem Namen existiert bereits</string>
   <string name="tag_input_dialog_title">Tag hinzufügen</string>
-  <string name="take_picture">Foto aufnehmen</string>
+  <string name="take_picture">Kamera</string>
   <string name="test_tts">TTS testen</string>
   <string name="text_area_fullscreen_edit">Vollbildbearbeitung</string>
   <string name="text_area_import_from_file">Aus Datei importieren</string>
@@ -4659,6 +4670,7 @@
   <string name="translator_page_input_replaced">Ausgangstext ersetzt</string>
   <string name="translator_page_input_cleared">Ausgangstext geleert</string>
   <string name="translator_page_translate">Übersetzen</string>
+  <string name="translator_page_switch_model">Übersetzungsmodell wechseln, aktuell %1$s</string>
   <string name="tts">TTS</string>
   <string name="tuiqiao_config_files_add">Hinzufügen</string>
   <string name="tuiqiao_config_files_hint">Unterstützte Dateiendungen (md/markdown als Markdown, sonst Klartext).</string>
@@ -5562,6 +5574,8 @@
   <string name="chat_message_usage_reported_total">Gemeldete Token insgesamt</string>
 <string name="stats_refresh">Aktualisieren</string>
 <string name="stats_load_failed">Statistik konnte nicht geladen werden. Bitte erneut versuchen.</string>
+<string name="stats_update_failed">Aktualisierung fehlgeschlagen. Angezeigt werden Daten vom %1$s.</string>
+<string name="stats_quota_update_failed">Das Kontingent von %1$s konnte nicht aktualisiert werden. Angezeigte Werte sind möglicherweise veraltet.</string>
 <string name="stats_scope_note">Gezählt werden nur Aufrufe mit erfasster Nutzung. Alte Daten werden pro Antwort ergänzt. Kosten in USD zu aktuellen Preisen. Die Kontingentschätzung nutzt alle gültigen Beobachtungen unabhängig vom Zeitraum.</string>
 <string name="stats_delete_usage">Statistik löschen</string>
 <string name="stats_delete_model_confirm">Alle Nutzungsdaten von „%1$s“ löschen? Das betrifft jeden Zeitraum und lässt sich nicht rückgängig machen. Das Modell selbst bleibt erhalten.</string>
@@ -5618,6 +5632,9 @@
   <string name="memory_migrate_conflicts_header">Dateien mit abweichendem Inhalt in der globalen Erinnerung:\n%1$s</string>
   <string name="memory_migrate_show_all">Alle %1$d Konflikte anzeigen</string>
   <string name="memory_migrate_show_less">Konflikte einklappen</string>
+  <string name="memory_migrate_changed_notice">Seit der Vorschau haben sich Dateien geändert. Diesmal wurde nichts geschrieben. Bitte die Änderungen unten prüfen und erneut auf „Übernehmen“ tippen.</string>
+  <string name="memory_migrate_changed_conflicts">Neue oder geänderte Konfliktdateien:\n%1$s</string>
+  <string name="memory_migrate_changed_deleted">Aus der globalen Erinnerung gelöscht. Beim Fortfahren werden sie wieder hinzugefügt:\n%1$s</string>
   <string name="memory_migrate_strategy_merge">Konfliktdateien zusammenführen (empfohlen)</string>
   <string name="memory_migrate_strategy_merge_desc">Inhalte und Aliase beider Seiten behalten und identische Zeilen überspringen</string>
   <string name="memory_migrate_strategy_skip">Konfliktdateien überspringen</string>

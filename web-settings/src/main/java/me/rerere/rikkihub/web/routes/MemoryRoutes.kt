@@ -4,6 +4,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -14,6 +15,7 @@ import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.data.ai.MAX_BACKFILL_CONVERSATIONS
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.ai.MemoryConsolidationStatus
+import me.rerere.rikkihub.data.ai.migrateMemoryToGlobal
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.model.Assistant
@@ -21,6 +23,7 @@ import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.model.groupByDirectory
 import me.rerere.rikkihub.data.repository.MemoryConflictStrategy
 import me.rerere.rikkihub.data.repository.MemoryMigrationConflict
+import me.rerere.rikkihub.data.repository.MemoryMigrationOutcome
 import me.rerere.rikkihub.data.repository.MemoryMigrationPreview
 import me.rerere.rikkihub.data.repository.MemoryMigrationResult
 import me.rerere.rikkihub.data.repository.MemoryRepository
@@ -35,6 +38,7 @@ internal const val MEMORY_SCOPE_ASSISTANT = "assistant"
 internal const val MEMORY_SCOPE_GLOBAL = "global"
 internal const val MEMORY_VERSION_CONFLICT = "MEMORY_VERSION_CONFLICT"
 internal const val MEMORY_DREAM_RUNNING = "MEMORY_DREAM_RUNNING"
+internal const val MEMORY_MIGRATION_CHANGED = "MEMORY_MIGRATION_CHANGED"
 private const val DAY_MS = 24L * 60 * 60 * 1000
 
 @Serializable
@@ -122,12 +126,25 @@ data class MemoryMigrationPreviewDto(
     val newPaths: List<String>,
     val identicalPaths: List<String>,
     val conflicts: List<MemoryMigrationConflictDto>,
+    /** 确认时原样带回，见 [MemoryMigrationRequest.seen] */
+    val seen: Map<String, String> = emptyMap(),
+    val changedPaths: List<String> = emptyList(),
 )
 
 @Serializable
 data class MemoryMigrationRequest(
     val strategy: String = "merge",
     val syncMarks: Boolean = true,
+    /** 预览里的 seen。有变化时返回 409 和新预览；旧网页不带这个字段，照旧直接执行。空表和不带含义不同 */
+    val seen: Map<String, String>? = null,
+)
+
+@Serializable
+data class MemoryMigrationChangedResponse(
+    val error: String,
+    val code: Int,
+    val errorCode: String,
+    val preview: MemoryMigrationPreviewDto,
 )
 
 @Serializable
@@ -266,8 +283,7 @@ fun Route.memoryRoutes(
         post("/migrate-to-global") {
             val assistant = memoryAssistantOf(call.parameters["id"], settingsStore.settingsFlow.value.assistants)
             val body = runCatching { call.receive<MemoryMigrationRequest>() }.getOrDefault(MemoryMigrationRequest())
-            val result = executeMigrationToGlobal(assistant, body, memoryRepo, scheduler)
-            call.respond(HttpStatusCode.OK, result.toDto())
+            call.respondMigration(executeMigrationToGlobal(assistant, body, memoryRepo, scheduler))
         }
     }
 
@@ -391,8 +407,7 @@ fun Route.memoryRoutes(
         post("/import/{assistantId}") {
             val assistant = memoryAssistantOf(call.parameters["assistantId"], settingsStore.settingsFlow.value.assistants)
             val body = runCatching { call.receive<MemoryMigrationRequest>() }.getOrDefault(MemoryMigrationRequest())
-            val result = executeMigrationToGlobal(assistant, body, memoryRepo, scheduler)
-            call.respond(HttpStatusCode.OK, result.toDto())
+            call.respondMigration(executeMigrationToGlobal(assistant, body, memoryRepo, scheduler))
         }
     }
 }
@@ -402,7 +417,7 @@ internal suspend fun executeMigrationToGlobal(
     request: MemoryMigrationRequest,
     memoryRepo: MemoryRepository,
     scheduler: MemoryConsolidationScheduler?,
-): MemoryMigrationResult {
+): MemoryMigrationOutcome {
     if (scheduler?.isRunning(MemoryRepository.GLOBAL_MEMORY_ID) == true) {
         throw CodedApiException(
             HttpStatusCode.Conflict,
@@ -410,16 +425,27 @@ internal suspend fun executeMigrationToGlobal(
             "Global memory is currently dreaming; wait for it to finish or stop it before migrating",
         )
     }
-    val strategy = parseConflictStrategy(request.strategy)
-    val result = memoryRepo.migrateFiles(
-        fromMemoryId = assistant.id.toString(),
-        toMemoryId = MemoryRepository.GLOBAL_MEMORY_ID,
-        strategy = strategy,
+    return migrateMemoryToGlobal(
+        repository = memoryRepo,
+        scheduler = scheduler,
+        assistantId = assistant.id,
+        strategy = parseConflictStrategy(request.strategy),
+        syncMarks = request.syncMarks,
+        seen = request.seen,
     )
-    if (request.syncMarks) {
-        scheduler?.syncMarksToGlobal(assistant.id)
-    }
-    return result
+}
+
+private suspend fun RoutingCall.respondMigration(outcome: MemoryMigrationOutcome) = when (outcome) {
+    is MemoryMigrationResult -> respond(HttpStatusCode.OK, outcome.toDto())
+    is MemoryMigrationPreview -> respond(
+        HttpStatusCode.Conflict,
+        MemoryMigrationChangedResponse(
+            error = "Memory changed since the preview; nothing was written. Review the new preview and confirm again",
+            code = HttpStatusCode.Conflict.value,
+            errorCode = MEMORY_MIGRATION_CHANGED,
+            preview = outcome.toDto(),
+        ),
+    )
 }
 
 internal fun parseConflictStrategy(raw: String?): MemoryConflictStrategy = when (raw?.trim()?.lowercase()) {
@@ -492,6 +518,8 @@ private fun MemoryMigrationPreview.toDto() = MemoryMigrationPreviewDto(
     newPaths = newPaths,
     identicalPaths = identicalPaths,
     conflicts = conflicts.map { it.toDto() },
+    seen = seen,
+    changedPaths = changedPaths,
 )
 
 private fun MemoryMigrationConflict.toDto() = MemoryMigrationConflictDto(

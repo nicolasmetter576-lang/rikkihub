@@ -7,7 +7,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
@@ -88,6 +93,25 @@ class QuotaTracker(
     private val pendingRefresh = mutableMapOf<String, Job>()
     private val refreshLock = Any()
     private val usageVersions = mutableMapOf<String, Long>()
+
+    /** 每个账号最近一次已结束的查询是什么时候发起的 */
+    private val finishedQueries = MutableStateFlow(emptyMap<String, Long>())
+
+    /**
+     * 最近一次查询没带回新读数的提供商。按读数时间判断，所以 Devin 只拿到身份、没拿到额度也算；
+     * 之后从账号页等其他途径刷新成功，会自动从这里消失。
+     */
+    val failedRefreshes: Flow<Set<UsageProviderKind>> =
+        combine(finishedQueries, devin.accounts, antigravity.accounts) { queries, devinAccounts, antigravityAccounts ->
+            buildSet {
+                if (devinAccounts.any { it.enabled && it.quotaUpdatedAt < (queries["devin:${it.id}"] ?: 0L) }) {
+                    add(UsageProviderKind.DEVIN)
+                }
+                if (antigravityAccounts.any { it.enabled && it.quotaUpdatedAt < (queries[it.id] ?: 0L) }) {
+                    add(UsageProviderKind.ANTIGRAVITY)
+                }
+            }
+        }.distinctUntilChanged()
 
     /** 当前有效账号的真实读数；不把凭据文件里的旧读数伪装成刚刚采样。 */
     fun currentSnapshots(): List<QuotaSnapshotEntity> = buildList {
@@ -202,6 +226,7 @@ class QuotaTracker(
         if (!isRefreshable(accountKey)) return false
         val sampledAt = currentSnapshots().filter { it.accountKey == accountKey }.maxOfOrNull { it.createdAt } ?: 0L
         if (!refreshGate.tryAcquire(accountKey, sampledAt)) return false
+        val startedAt = clock()
         runCatching {
             when {
                 accountKey.startsWith("devin:") -> devin.refreshAccount(accountKey.removePrefix("devin:"))
@@ -211,6 +236,7 @@ class QuotaTracker(
             if (it is CancellationException) throw it
             Log.w(TAG, "Quota refresh failed", it)
         }
+        finishedQueries.update { it + (accountKey to startedAt) }
         return true
     }
 

@@ -300,9 +300,19 @@
   <string name="backup_page_delete">削除</string>
   <string name="backup_page_delete_failed">削除失敗: %s</string>
   <string name="backup_page_delete_success">削除成功</string>
+  <string name="backup_page_remote_delete_title">このリモートバックアップを削除しますか？</string>
+  <string name="backup_page_remote_location">場所：%1$s</string>
+  <string name="backup_page_remote_missing">このバックアップはリモートにもうありません</string>
+  <string name="backup_page_remote_delete_unconfirmed">削除できたか確認できませんでした。再読み込みした一覧で確認してください。</string>
+  <string name="backup_page_remote_empty">ここにはまだバックアップがありません</string>
+  <string name="backup_page_remote_back">戻ってバックアップ</string>
+  <string name="backup_page_remote_retry">再試行</string>
+  <string name="backup_page_remote_not_configured">先に接続情報を入力してください</string>
   <string name="backup_page_export_desc">アプリデータをファイルにエクスポート</string>
   <string name="backup_page_exporting">エクスポート中...</string>
   <string name="backup_page_files">ファイル</string>
+  <string name="backup_page_files_unread">未読み込み</string>
+  <string name="backup_page_files_failed">読み込み失敗</string>
   <string name="backup_page_attachments">添付とリソース</string>
   <string name="backup_page_workspaces_excluded">対象外のワークスペース %1$d 件。個別に書き出すか LAN で同期してください。</string>
   <string name="backup_page_import_chatbox_desc">ChatBoxプロバイダー設定と完全なチャット履歴をインポート</string>
@@ -1714,7 +1724,7 @@
   <string name="search_detail_system_prompt">システムプロンプト</string>
   <string name="search_detail_unknown_error">不明なエラー</string>
   <string name="search_detail_username">ユーザー名</string>
-  <string name="search_page_hint">キーワードを入力して検索ボタンを押すとメッセージを検索できます</string>
+  <string name="search_page_hint">キーワードを入力すると、メッセージの本文を検索します</string>
   <string name="search_page_no_results">検索結果なし</string>
   <string name="search_page_no_results_scope">インデックス済みの内容のみ検索します。古い長文はインデックス再構築で補完でき、現在の会話はメッセージ一覧でも探せます。</string>
   <string name="search_page_load_more">%1$d 件を表示中 · さらに読み込む</string>
@@ -2848,7 +2858,7 @@
   <string name="tag_input_dialog_placeholder">タグ名を入力...</string>
   <string name="tag_input_dialog_tag_exists">同じ名前のタグが既に存在します</string>
   <string name="tag_input_dialog_title">タグを追加</string>
-  <string name="take_picture">写真を撮る</string>
+  <string name="take_picture">撮影</string>
   <string name="test_tts">音声テスト</string>
   <string name="text_area_fullscreen_edit">全画面編集</string>
   <string name="text_area_import_from_file">ファイルからインポート</string>
@@ -2876,6 +2886,7 @@
   <string name="translator_page_input_replaced">原文を置き換えました</string>
   <string name="translator_page_input_cleared">原文をクリアしました</string>
   <string name="translator_page_translate">翻訳</string>
+  <string name="translator_page_switch_model">翻訳モデルを切り替え、現在は %1$s</string>
   <string name="tts">音声</string>
   <string name="unpin_chat">チャットのピン留めを解除</string>
   <string name="upload_file">ファイルをアップロード</string>
@@ -4936,6 +4947,7 @@
   <string name="media_creation_page_file_missing">ファイルはもう存在しません</string>
   <string name="media_creation_page_files_unreadable">%1$d 件のファイルを読み込めませんでした</string>
   <string name="media_creation_page_frames_with_references">最初と最後のフレームは参照アセットと併用できません。どちらか一方を削除してください。</string>
+  <string name="media_creation_page_assets_paused">今回の生成に使わない素材：%1$d 件</string>
   <string name="media_creation_page_gallery_image">ギャラリーから画像</string>
   <string name="media_creation_page_gallery_video">ギャラリーから動画</string>
   <string name="media_creation_page_gallery_write_failed">ギャラリーに書き込めません</string>
@@ -5563,6 +5575,8 @@
   <string name="chat_message_usage_reported_total">報告済み合計トークン</string>
 <string name="stats_refresh">更新</string>
 <string name="stats_load_failed">統計を読み込めませんでした。再試行してください。</string>
+<string name="stats_update_failed">更新できませんでした。%1$s 時点のデータを表示しています。</string>
+<string name="stats_quota_update_failed">%1$s の割り当てを更新できませんでした。表示中の値は最新でない可能性があります。</string>
 <string name="stats_scope_note">使用量が記録された呼び出しのみを数えます。旧履歴は応答単位で復元します。費用は現在の価格による米ドル表示です。割り当ての推定は選択期間に関係なく有効な全観測を使います。</string>
 <string name="stats_delete_usage">統計を削除</string>
 <string name="stats_delete_model_confirm">「%1$s」の使用記録をすべて削除しますか？全期間が対象で、元に戻せません。モデル自体は残ります。</string>
@@ -5619,6 +5633,9 @@
   <string name="memory_migrate_conflicts_header">グローバル記憶庫に異なる内容で存在するファイル：\n%1$s</string>
   <string name="memory_migrate_show_all">競合をすべて表示（%1$d 件）</string>
   <string name="memory_migrate_show_less">競合一覧を折りたたむ</string>
+  <string name="memory_migrate_changed_notice">プレビュー後にファイルが変更されました。今回はまだ何も書き込んでいません。下の変更を確認してから、もう一度「移行を開始」を押してください。</string>
+  <string name="memory_migrate_changed_conflicts">新たに見つかった、または内容が変わった同名ファイル：\n%1$s</string>
+  <string name="memory_migrate_changed_deleted">グローバル記憶から削除済みです。続けると再び追加されます：\n%1$s</string>
   <string name="memory_migrate_strategy_merge">同名ファイルを統合（推奨）</string>
   <string name="memory_migrate_strategy_merge_desc">双方の内容と別名を保持し、完全一致の行を重複除去します</string>
   <string name="memory_migrate_strategy_skip">同名ファイルをスキップ</string>

@@ -86,6 +86,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -123,6 +124,7 @@ import me.rerere.mediagen.provider.capabilities
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.model.MediaCreationAsset
+import me.rerere.rikkihub.data.model.adaptTo
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -188,12 +190,15 @@ internal fun MediaCreationComposer(
 
     val capabilities = selection?.capabilities
     val hasContent = vm.promptState.text.isNotEmpty() || draft.assets.isNotEmpty()
-    val layer = draft.assets.firstOrNull { it.role.isEditLayer }
-    val source = draft.assets.firstOrNull { it.role == ImageRole.REFERENCE }
+    // 与 draft.assets 逐项对应；当前模型用不上的为 null，留在输入区但不发送
+    val adapted = capabilities?.let { draft.assets.adaptTo(it) }.orEmpty()
+    val active = adapted.filterNotNull()
+    val layer = active.firstOrNull { it.role.isEditLayer }
+    val source = active.firstOrNull { it.role == ImageRole.REFERENCE }
     val layerError = when {
         layer == null -> null
         source == null || layer.sourcePath != source.path -> R.string.media_image26_rebind
-        layer.isolateMask && (draft.assets.size != 2 || (draft.params.count ?: 1) != 1 ||
+        layer.isolateMask && (active.size != 2 || (draft.params.count ?: 1) != 1 ||
             draft.params.image26?.format !in listOf(null, "png", "webp")) -> R.string.media_image26_local_requirements
         else -> null
     }
@@ -247,6 +252,7 @@ internal fun MediaCreationComposer(
                 if (capabilities != null) {
                     AssetRow(
                         assets = draft.assets,
+                        adapted = adapted,
                         capabilities = capabilities,
                         resolve = vm::resolve,
                         onPick = { pickingRole = it },
@@ -260,6 +266,15 @@ internal fun MediaCreationComposer(
                 }
             }
             if (capabilities != null && capabilities.acceptsAssets) {
+                val paused = draft.assets.size - active.size
+                if (paused > 0) {
+                    Text(
+                        text = stringResource(R.string.media_creation_page_assets_paused, paused),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp),
+                    )
+                }
                 if (layerError != null || layer?.isolateMask == true) {
                     Text(
                         text = stringResource(layerError ?: R.string.media_image26_local_hint),
@@ -268,7 +283,7 @@ internal fun MediaCreationComposer(
                         modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp),
                     )
                 }
-                if (draft.assets.mixesFramesWithReferences(capabilities)) {
+                if (active.mixesFramesWithReferences(capabilities)) {
                     Text(
                         text = stringResource(R.string.media_creation_page_frames_with_references),
                         style = MaterialTheme.typography.labelSmall,
@@ -276,7 +291,7 @@ internal fun MediaCreationComposer(
                         modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp),
                     )
                 }
-                if (capabilities.requiresRemoteInputs && draft.assets.isNotEmpty() && !uploadConfigured) {
+                if (capabilities.requiresRemoteInputs && active.isNotEmpty() && !uploadConfigured) {
                     Text(
                         text = stringResource(R.string.media_creation_page_upload_not_configured_hint),
                         style = MaterialTheme.typography.labelSmall,
@@ -383,7 +398,7 @@ internal fun MediaCreationComposer(
         ParamsSheet(
             selection = selection,
             params = draft.params,
-            hasMask = draft.assets.any { it.role == ImageRole.MASK },
+            hasMask = active.any { it.role == ImageRole.MASK },
             onParamsChange = vm::updateParams,
             onDismiss = { showParams = false },
         )
@@ -561,10 +576,14 @@ private fun GenerateButton(enabled: Boolean, onClick: () -> Unit) {
 
 /**
  * 视频模型按用途分槽位。图像模型从输入框左侧添加素材，首张原图可以单独绘制编辑图层。
+ *
+ * [adapted] 与 [assets] 逐项对应，是每份素材本次发送的形态：槽位、标签和菜单按它显示，为 null 的变淡且没有菜单。
+ * 改动草稿的回调一律传 [assets] 里的原素材。
  */
 @Composable
 private fun AssetRow(
     assets: List<MediaCreationAsset>,
+    adapted: List<MediaCreationAsset?>,
     capabilities: MediaGenerationCapabilities,
     resolve: (String) -> File,
     onPick: (ImageRole) -> Unit,
@@ -577,8 +596,9 @@ private fun AssetRow(
 ) {
     val frameRoles = capabilities.frameRoles
     val showLabels = frameRoles.isNotEmpty()
-    val source = assets.firstOrNull { it.role == ImageRole.REFERENCE }
-    val layer = assets.firstOrNull { it.role.isEditLayer }
+    val active = adapted.filterNotNull()
+    val source = active.firstOrNull { it.role == ImageRole.REFERENCE }
+    val layer = active.firstOrNull { it.role.isEditLayer }
     var inspect by remember(source, layer) { mutableStateOf(false) }
     if (inspect && source != null && layer != null) {
         val overlay by produceState<Result<android.graphics.Bitmap>?>(null, source, layer) {
@@ -607,16 +627,18 @@ private fun AssetRow(
     val layerRoles = capabilities.imageRoles.filter { it.isEditLayer && !(gif && it == ImageRole.MASK) }
 
     @Composable
-    fun Tile(asset: MediaCreationAsset) {
+    fun Tile(original: MediaCreationAsset, sent: MediaCreationAsset?) {
+        val asset = sent ?: original
         val isVideo = asset.type == MediaCreationAssetType.VIDEO
         val file = resolve(asset.path)
         val canAssignLayer = asset != source && (layer == null || layer == asset) && file.extension.equals("png", true)
         AssetTile(
             file = file,
             isVideo = isVideo,
+            paused = sent == null,
             label = when {
                 isVideo -> stringResource(R.string.video)
-                asset.isolateMask -> stringResource(R.string.media_image26_local_badge)
+                sent?.isolateMask == true -> stringResource(R.string.media_image26_local_badge)
                 showLabels || asset.role.isEditLayer -> asset.role.label
                 else -> null
             },
@@ -626,7 +648,7 @@ private fun AssetRow(
                         text = { Text(stringResource(R.string.media_image26_use_first)) },
                         onClick = {
                             close()
-                            onSetRole(asset, asset.role)
+                            onSetRole(original, asset.role)
                         },
                     )
                 } else if (asset.role == ImageRole.MASK && source != null) {
@@ -636,7 +658,7 @@ private fun AssetRow(
                         },
                         onClick = {
                             close()
-                            onToggleIsolation(asset)
+                            onToggleIsolation(original)
                         },
                     )
                     DropdownMenuItem(
@@ -648,17 +670,18 @@ private fun AssetRow(
                     )
                 }
             },
-            roleOptions = if (isVideo) emptyList() else capabilities.imageRoles.filter { role ->
+            roleOptions = if (isVideo || sent == null) emptyList() else capabilities.imageRoles.filter { role ->
                 role != asset.role && (!role.isEditLayer || (canAssignLayer && role in layerRoles))
             },
-            onSetRole = { onSetRole(asset, it) },
+            onSetRole = { onSetRole(original, it) },
             drawRoles = when {
-                isVideo || asset.role.isEditLayer -> emptyList()
+                isVideo || sent == null || asset.role.isEditLayer -> emptyList()
                 asset == source && layer == null -> layerRoles + asset.role
                 else -> listOf(asset.role)
             },
-            onDraw = { onDraw(asset, it) },
-            onRemove = { onRemove(asset) },
+            // 在图上画不改变它原来的角色，首帧画完仍是首帧
+            onDraw = { onDraw(original, if (it.isEditLayer) it else original.role) },
+            onRemove = { onRemove(original) },
         )
     }
 
@@ -666,13 +689,14 @@ private fun AssetRow(
         modifier = modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        val tiles = assets.zip(adapted)
         frameRoles.forEach { role ->
-            val asset = assets.lastOrNull { it.type == MediaCreationAssetType.IMAGE && it.role == role }
-            if (asset != null) Tile(asset) else EmptyAssetTile(label = role.label, onClick = { onPick(role) })
+            val tile = tiles.firstOrNull { (_, asset) -> asset?.role == role }
+            if (tile != null) Tile(tile.first, tile.second)
+            else EmptyAssetTile(label = role.label, onClick = { onPick(role) })
         }
-        assets
-            .filter { it.type == MediaCreationAssetType.VIDEO || it.role !in frameRoles }
-            .forEach { Tile(it) }
+        tiles.filter { (_, asset) -> asset == null || asset.role !in frameRoles }
+            .forEach { (original, sent) -> Tile(original, sent) }
         if (showLabels && (ImageRole.REFERENCE in capabilities.imageRoles || capabilities.videoInput)) {
             EmptyAssetTile(label = ImageRole.REFERENCE.label, onClick = { onPick(ImageRole.REFERENCE) })
         }
@@ -686,6 +710,7 @@ private val AssetTileShape = RoundedCornerShape(12.dp)
 private fun AssetTile(
     file: File,
     isVideo: Boolean,
+    paused: Boolean,
     label: String?,
     layerActions: @Composable (() -> Unit) -> Unit,
     roleOptions: List<ImageRole>,
@@ -695,6 +720,7 @@ private fun AssetTile(
     onRemove: () -> Unit,
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    val contentAlpha = if (paused) 0.38f else 1f
     Box(modifier = Modifier.size(AssetTileSize)) {
         MediaThumbnail(
             file = file,
@@ -702,6 +728,7 @@ private fun AssetTile(
             playIconSize = 10.dp,
             modifier = Modifier
                 .fillMaxSize()
+                .alpha(contentAlpha)
                 .clip(AssetTileShape)
                 .clickable(enabled = roleOptions.isNotEmpty() || drawRoles.isNotEmpty()) { showMenu = true },
         )
@@ -714,6 +741,7 @@ private fun AssetTile(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .alpha(contentAlpha)
                     .clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp))
                     .background(Color.Black.copy(alpha = 0.5f))
                     .padding(vertical = 1.dp),

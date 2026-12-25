@@ -219,10 +219,239 @@ class MemoryRepositoryTest {
         val preview = repository.previewMigration(assistant, "other")
         assertTrue(preview.conflicts.single().mergeExceedsLimit)
 
-        val result = repository.migrateFiles(assistant, "other", MemoryConflictStrategy.MERGE)
+        val result = repository.migrateFiles(assistant, "other", MemoryConflictStrategy.MERGE) as MemoryMigrationResult
         assertEquals(listOf("/topics/big.md"), result.failedOversized)
         assertEquals(0, result.merged)
         assertEquals(bigTarget, repository.getFile("other", "/topics/big.md")?.content)
+    }
+
+    private val global = "other"
+
+    private suspend fun edit(store: String, path: String, content: String) {
+        assertTrue(repository.writeFile(store, path, content) is MemoryWriteResult.Success)
+    }
+
+    private suspend fun contents(store: String) = repository.getFiles(store).associate { it.path to it.content }
+
+    private suspend fun migrate(strategy: MemoryConflictStrategy, reviewed: MemoryMigrationPreview) =
+        repository.migrateFiles(assistant, global, strategy, reviewed.seen)
+
+    /** 迁移应当停下、两边逐字不变，返回新的预览 */
+    private suspend fun assertHeldBack(
+        strategy: MemoryConflictStrategy,
+        reviewed: MemoryMigrationPreview,
+        changedPaths: List<String>,
+    ): MemoryMigrationPreview {
+        val before = contents(assistant) to contents(global)
+        val outcome = migrate(strategy, reviewed)
+        assertTrue("$strategy should be held back but was $outcome", outcome is MemoryMigrationPreview)
+        assertEquals(before, contents(assistant) to contents(global))
+        assertEquals(changedPaths, (outcome as MemoryMigrationPreview).changedPaths)
+        return outcome
+    }
+
+    private suspend fun createConflicts(count: Int): List<String> = (1..count).map { "/topics/conflict-$it.md" }.onEach {
+        create(it, "- [stated] Private $it\n")
+        edit(global, it, "- [stated] Global $it\n")
+    }
+
+    @Test
+    fun `overwriting keeps a global file that changed after the preview`() = runBlocking<Unit> {
+        listOf(6, 7).forEach { count ->
+            repository.deleteFilesOfAssistant(assistant)
+            repository.deleteFilesOfAssistant(global)
+            val paths = createConflicts(count)
+            val preview = repository.previewMigration(assistant, global)
+            assertEquals(paths, preview.conflicts.map { it.path })
+            assertTrue(preview.changedPaths.isEmpty())
+
+            edit(global, paths.last(), "- [stated] Written after the preview\n")
+
+            val refreshed = assertHeldBack(MemoryConflictStrategy.OVERWRITE, preview, listOf(paths.last()))
+            assertEquals(paths, refreshed.conflicts.map { it.path })
+        }
+    }
+
+    @Test
+    fun `overwriting is held back when a listed source file changed`() = runBlocking<Unit> {
+        val path = createConflicts(1).single()
+        val preview = repository.previewMigration(assistant, global)
+
+        edit(assistant, path, "- [stated] Trimmed\n")
+
+        assertHeldBack(MemoryConflictStrategy.OVERWRITE, preview, listOf(path))
+    }
+
+    @Test
+    fun `overwriting is held back when a new path appeared in global memory`() = runBlocking<Unit> {
+        create("/a.md", "- [stated] Private\n")
+        val preview = repository.previewMigration(assistant, global)
+        assertEquals(emptyMap<String, String>(), preview.seen)
+
+        edit(global, "/a.md", "- [stated] Global\n")
+
+        val refreshed = assertHeldBack(MemoryConflictStrategy.OVERWRITE, preview, listOf("/a.md"))
+        assertEquals(listOf("/a.md"), refreshed.conflicts.map { it.path })
+    }
+
+    @Test
+    fun `overwriting is held back when files that were identical diverged`() = runBlocking<Unit> {
+        listOf(global, assistant).forEach { changedStore ->
+            edit(assistant, "/a.md", "- [stated] Same\n")
+            edit(global, "/a.md", "- [stated] Same\n")
+            val preview = repository.previewMigration(assistant, global)
+            assertEquals(listOf("/a.md"), preview.identicalPaths)
+
+            edit(changedStore, "/a.md", "- [stated] Edited\n")
+
+            assertHeldBack(MemoryConflictStrategy.OVERWRITE, preview, listOf("/a.md"))
+        }
+    }
+
+    @Test
+    fun `merging is held back when it would add something the user has not reviewed`() = runBlocking<Unit> {
+        val paths = createConflicts(2)
+        val preview = repository.previewMigration(assistant, global)
+
+        edit(global, paths.first(), "- [stated] Edited\n")
+
+        assertHeldBack(MemoryConflictStrategy.MERGE, preview, listOf(paths.first()))
+    }
+
+    @Test
+    fun `merging goes ahead when the changed file has nothing left to add`() = runBlocking {
+        create("/a.md", "- [stated] One\n")
+        edit(global, "/a.md", "- [stated] Two\n")
+        val preview = repository.previewMigration(assistant, global)
+
+        val superset = "- [stated] One\n- [stated] Two\n- [stated] Three\n"
+        edit(global, "/a.md", superset)
+
+        assertEquals(MemoryMigrationResult(0, 0, 0, skipped = 1), migrate(MemoryConflictStrategy.MERGE, preview))
+        assertEquals(superset, repository.getFile(global, "/a.md")?.content)
+    }
+
+    @Test
+    fun `a merge that became too large is reported in the new preview`() = runBlocking<Unit> {
+        create("/a.md", "- [stated] ${"s".repeat(30 * 1024)}\n")
+        edit(global, "/a.md", "- [stated] Short\n")
+        val preview = repository.previewMigration(assistant, global)
+        assertEquals(false, preview.conflicts.single().mergeExceedsLimit)
+
+        edit(global, "/a.md", "- [stated] ${"t".repeat(30 * 1024)}\n")
+
+        val refreshed = assertHeldBack(MemoryConflictStrategy.MERGE, preview, listOf("/a.md"))
+        assertTrue(refreshed.conflicts.single().mergeExceedsLimit)
+    }
+
+    @Test
+    fun `skipping ignores changed conflicts`() = runBlocking {
+        val path = createConflicts(1).single()
+        val preview = repository.previewMigration(assistant, global)
+
+        edit(global, path, "- [stated] Edited\n")
+
+        assertEquals(MemoryMigrationResult(0, 0, 0, skipped = 1), migrate(MemoryConflictStrategy.SKIP, preview))
+        assertEquals("- [stated] Edited\n", repository.getFile(global, path)?.content)
+    }
+
+    @Test
+    fun `a global file deleted after the preview only comes back after another review`() = runBlocking {
+        MemoryConflictStrategy.entries.forEach { strategy ->
+            edit(assistant, "/a.md", "- [stated] Private\n")
+            edit(global, "/a.md", "- [stated] Global\n")
+            val preview = repository.previewMigration(assistant, global)
+
+            repository.deleteFile(global, "/a.md")
+
+            val refreshed = assertHeldBack(strategy, preview, listOf("/a.md"))
+            assertEquals(listOf("/a.md"), refreshed.newPaths)
+            assertEquals(MemoryMigrationResult(copied = 1, 0, 0, 0), migrate(strategy, refreshed))
+        }
+    }
+
+    @Test
+    fun `confirming the new preview goes ahead and later prompts only list later changes`() = runBlocking {
+        val paths = createConflicts(3)
+        val first = repository.previewMigration(assistant, global)
+
+        edit(global, paths[0], "- [stated] First edit\n")
+        val second = assertHeldBack(MemoryConflictStrategy.OVERWRITE, first, listOf(paths[0]))
+        edit(global, paths[1], "- [stated] Second edit\n")
+        val third = assertHeldBack(MemoryConflictStrategy.OVERWRITE, second, listOf(paths[1]))
+
+        assertEquals(MemoryMigrationResult(0, 0, overwritten = 3, 0), migrate(MemoryConflictStrategy.OVERWRITE, third))
+        assertEquals(contents(assistant), contents(global))
+    }
+
+    @Test
+    fun `repeating a merge whose reply was lost does not append the text twice`() = runBlocking<Unit> {
+        create("/a.md", "Private paragraph.\n")
+        edit(global, "/a.md", "Global paragraph.\n")
+        val preview = repository.previewMigration(assistant, global)
+        assertEquals(MemoryMigrationResult(0, merged = 1, 0, 0), migrate(MemoryConflictStrategy.MERGE, preview))
+
+        assertHeldBack(MemoryConflictStrategy.MERGE, preview, listOf("/a.md"))
+
+        val merged = repository.getFile(global, "/a.md")!!.content
+        assertEquals(1, Regex("Private paragraph").findAll(merged).count())
+    }
+
+    @Test
+    fun `repeating an overwrite whose reply was lost skips everything`() = runBlocking {
+        createConflicts(2)
+        val preview = repository.previewMigration(assistant, global)
+        assertEquals(MemoryMigrationResult(0, 0, overwritten = 2, 0), migrate(MemoryConflictStrategy.OVERWRITE, preview))
+
+        assertEquals(MemoryMigrationResult(0, 0, 0, skipped = 2), migrate(MemoryConflictStrategy.OVERWRITE, preview))
+    }
+
+    @Test
+    fun `an emptied source is held back instead of reported as done`() = runBlocking {
+        createConflicts(1)
+        val preview = repository.previewMigration(assistant, global)
+
+        repository.deleteFilesOfAssistant(assistant)
+
+        assertEquals(0, assertHeldBack(MemoryConflictStrategy.OVERWRITE, preview, emptyList()).sourceCount)
+    }
+
+    @Test
+    fun `changes that overwrite nothing do not ask again`() = runBlocking {
+        create("/new.md", "- [stated] Draft\n")
+        create("/converging.md", "- [stated] Private\n")
+        edit(global, "/converging.md", "- [stated] Global\n")
+        create("/restored.md", "- [stated] Private\n")
+        edit(global, "/restored.md", "- [stated] Global\n")
+        create("/removed.md", "- [stated] Private\n")
+        val preview = repository.previewMigration(assistant, global)
+
+        create("/added.md", "- [stated] Added to the source\n")
+        edit(assistant, "/new.md", "- [stated] Final\n")
+        edit(global, "/converging.md", "- [stated] Private\n")
+        edit(global, "/restored.md", "- [stated] Edited\n")
+        edit(global, "/restored.md", "- [stated] Global\n")
+        repository.deleteFile(assistant, "/removed.md")
+
+        assertEquals(
+            MemoryMigrationResult(copied = 2, merged = 0, overwritten = 1, skipped = 1),
+            migrate(MemoryConflictStrategy.OVERWRITE, preview),
+        )
+        assertEquals("- [stated] Final\n", repository.getFile(global, "/new.md")?.content)
+        assertNull(repository.getFile(global, "/removed.md"))
+    }
+
+    @Test
+    fun `a request without versions keeps overwriting everything`() = runBlocking {
+        val paths = createConflicts(7)
+        repository.previewMigration(assistant, global)
+        edit(global, paths.last(), "- [stated] Edited\n")
+
+        assertEquals(
+            MemoryMigrationResult(0, 0, overwritten = 7, 0),
+            repository.migrateFiles(assistant, global, MemoryConflictStrategy.OVERWRITE),
+        )
+        assertEquals(contents(assistant), contents(global))
     }
 
     @Test(expected = IllegalArgumentException::class)

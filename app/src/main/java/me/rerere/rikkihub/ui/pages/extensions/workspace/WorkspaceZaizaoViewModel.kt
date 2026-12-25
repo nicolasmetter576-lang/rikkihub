@@ -100,7 +100,7 @@ internal class WorkspaceZaizaoViewModel(
     }
 
     fun forgetRecent(requirement: String) {
-        viewModelScope.launch { settingsStore.update { it.copy(zaizao = it.zaizao.forget(requirement)) } }
+        viewModelScope.launch { settingsStore.tryUpdate { it.copy(zaizao = it.zaizao.forget(requirement)) } }
     }
 
     /** Hides the sheet; the session stays in the cache (also after replacing, so undo + select again finds it). */

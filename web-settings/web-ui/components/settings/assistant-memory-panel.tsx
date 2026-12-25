@@ -94,6 +94,10 @@ export interface MemoryMigrationPreview {
   newPaths: string[];
   identicalPaths: string[];
   conflicts: MemoryMigrationConflict[];
+  /** Versions behind this preview, sent back unchanged on confirm. Missing from older apps. */
+  seen?: Record<string, string>;
+  /** Same-named files that appeared, changed or were deleted since the previous preview. */
+  changedPaths?: string[];
 }
 
 export interface MemoryMigrationResult {
@@ -105,6 +109,21 @@ export interface MemoryMigrationResult {
 }
 
 type ConflictStrategy = "merge" | "skip" | "overwrite";
+
+/** An empty `seen` must still be sent: leaving it out tells the server not to check for changes. */
+export function migrationRequest(preview: MemoryMigrationPreview, strategy: ConflictStrategy, syncMarks: boolean) {
+  return { strategy, syncMarks, seen: preview.seen };
+}
+
+/** The new preview when the server wrote nothing because memory changed since the last one. */
+export function changedMigrationPreview(error: unknown): MemoryMigrationPreview | null {
+  if (!(error instanceof ApiError) || error.code !== 409 || error.errorCode !== "MEMORY_MIGRATION_CHANGED")
+    return null;
+  const preview = error.details?.preview as Partial<MemoryMigrationPreview> | undefined;
+  return Array.isArray(preview?.newPaths) && Array.isArray(preview.identicalPaths) && Array.isArray(preview.conflicts)
+    ? (preview as MemoryMigrationPreview)
+    : null;
+}
 
 /** Client mirror of MemoryFile.normalizePath: absolute, ends in .md, no empty/hidden segments. Null when invalid. */
 export function normalizeMemoryPath(raw: string): string | null {
@@ -211,6 +230,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
   const [backfillCounting, setBackfillCounting] = React.useState(false);
 
   const requestIdRef = React.useRef(0);
+  const migratingRef = React.useRef(false);
   const maxBytes = data?.maxBytes ?? MEMORY_FILE_MAX_BYTES;
 
   const load = React.useCallback(() => {
@@ -464,13 +484,15 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
   };
 
   const runMigration = async () => {
-    if (!migrateSource) return;
+    if (busy || migratingRef.current) return;
+    if (!migrateSource || !migratePreview) return;
+    migratingRef.current = true;
     setBusy(true);
     try {
-      const result = await api.post<MemoryMigrationResult>(migrateSource.executeUrl, {
-        strategy: migrateStrategy,
-        syncMarks: migrateSyncMarks,
-      });
+      const result = await api.post<MemoryMigrationResult>(
+        migrateSource.executeUrl,
+        migrationRequest(migratePreview, migrateStrategy, migrateSyncMarks),
+      );
       const summary = t("assistants.memory.migrate_result", {
         copied: result.copied,
         merged: result.merged,
@@ -486,8 +508,15 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
       setMigratePreview(null);
       load();
     } catch (error) {
-      reportSettingsError(error, t("assistants.memory.migrate_failed"));
+      const refreshed = changedMigrationPreview(error);
+      if (refreshed) {
+        setMigratePreview(refreshed);
+        load();
+      } else {
+        reportSettingsError(error, t("assistants.memory.migrate_failed"));
+      }
     } finally {
+      migratingRef.current = false;
       setBusy(false);
     }
   };
@@ -825,6 +854,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
               <p className="text-muted-foreground">{t("assistants.memory.migrate_empty_source")}</p>
             ) : (
               <>
+                <MigrationChangedNotice preview={migratePreview} />
                 <p>
                   {t("assistants.memory.migrate_summary", {
                     total: migratePreview.sourceCount,
@@ -954,6 +984,32 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
         </DialogContent>
       </Dialog>
     </section>
+  );
+}
+
+/** Shown only after a confirm was held back: lists what changed since the preview the user had reviewed. */
+export function MigrationChangedNotice({ preview }: { preview: MemoryMigrationPreview }) {
+  const { t } = useTranslation("settings");
+  const ref = React.useRef<HTMLDivElement>(null);
+  // Follow the preview, not the paths: the same file can change twice in a row.
+  React.useEffect(() => ref.current?.scrollIntoView({ block: "nearest" }), [preview]);
+
+  const changed = preview.changedPaths ?? [];
+  if (changed.length === 0) return null;
+  const deleted = changed.filter((path) => preview.newPaths.includes(path));
+  const conflicts = changed.filter((path) => !preview.newPaths.includes(path));
+  return (
+    <div ref={ref} role="alert" className="space-y-2 rounded-md border border-destructive/40 p-3 text-xs">
+      <p className="font-medium text-destructive">{t("assistants.memory.migrate_changed_notice")}</p>
+      {([["conflicts", conflicts], ["deleted", deleted]] as const).map(([kind, paths]) =>
+        paths.length > 0 ? (
+          <div key={kind} className="space-y-1">
+            <p>{t(`assistants.memory.migrate_changed_${kind}`)}</p>
+            <p className="whitespace-pre-wrap break-all font-mono text-muted-foreground">{paths.join("\n")}</p>
+          </div>
+        ) : null,
+      )}
+    </div>
   );
 }
 

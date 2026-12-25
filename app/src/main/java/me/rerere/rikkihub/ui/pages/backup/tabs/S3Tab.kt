@@ -2,35 +2,22 @@ package me.rerere.rikkihub.ui.pages.backup.tabs
 
 import me.rerere.rikkihub.ui.pages.backup.BackupItemChoices
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import me.rerere.rikkihub.ui.components.ui.Button
-import me.rerere.rikkihub.ui.components.ui.LoadingRing
 import androidx.compose.material3.HorizontalDivider
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
-import androidx.compose.material3.SheetValue
-import androidx.compose.material3.Surface
 import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,8 +32,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.composables.icons.lucide.Lock
-import com.composables.icons.lucide.Lucide
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.View
@@ -54,19 +40,16 @@ import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.sync.S3BackupItem
 import me.rerere.rikkihub.data.sync.s3.S3Config
+import me.rerere.rikkihub.data.sync.backupLocation
+import me.rerere.rikkihub.data.sync.isConfigured
+import me.rerere.rikkihub.data.sync.remote
+import me.rerere.rikkihub.data.sync.remoteReason
 import me.rerere.rikkihub.ui.components.ui.CardGroup
-import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.backup.BackupVM
 import me.rerere.rikkihub.ui.pages.backup.WorkspaceBackupNotice
-import me.rerere.rikkihub.ui.pages.backup.components.BackupFileName
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.utils.UiState
-import me.rerere.rikkihub.utils.fileSizeToString
-import me.rerere.rikkihub.utils.onError
-import me.rerere.rikkihub.utils.onLoading
-import me.rerere.rikkihub.utils.onSuccess
 import me.rerere.rikkihub.utils.toLocalDateTime
 import java.time.Instant
 
@@ -81,7 +64,10 @@ fun S3Tab(
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val deletingRemote by vm.deletingRemote.collectAsStateWithLifecycle()
     var showBackupFiles by remember { mutableStateOf(false) }
+    // 位置一变，已经打开的确认框就关掉
+    var deleteTarget by remember(s3Config.remote()) { mutableStateOf<Pair<S3Config, S3BackupItem>?>(null) }
 
     // 在最新的配置上只改这一项（快速输入时不会被旧快照覆盖）
     fun updateS3Config(transform: (S3Config) -> S3Config) {
@@ -95,12 +81,6 @@ fun S3Tab(
             R.string.backup_page_reminder_last_time,
             Instant.ofEpochMilli(settings.backupReminderConfig.lastBackupTime).toLocalDateTime()
         )
-    }
-    val backupFileSummary = when (val state = backupItemsState) {
-        is UiState.Success -> "${stringResource(R.string.backup_page_files)}: ${state.data.size}"
-        UiState.Loading -> "${stringResource(R.string.backup_page_files)}: ..."
-        UiState.Idle -> "${stringResource(R.string.backup_page_files)}: -"
-        is UiState.Error -> "${stringResource(R.string.backup_page_files)}: -"
     }
     val encryptionSummary = stringResource(
         if (deviceState.encryption.enabled) R.string.backup_enc_status_on
@@ -122,7 +102,7 @@ fun S3Tab(
             BackupStatusCard(
                 title = stringResource(R.string.backup_page_s3_backup),
                 lastBackupText = lastBackupText,
-                fileSummaryText = backupFileSummary,
+                fileSummaryText = remoteFilesSummary(backupItemsState),
                 encryptionSummaryText = encryptionSummary,
             )
 
@@ -243,12 +223,13 @@ fun S3Tab(
                                 context.getString(R.string.backup_page_connection_success),
                                 type = ToastType.Success
                             )
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            e.printStackTrace()
                             toaster.show(
                                 context.getString(
                                     R.string.backup_page_connection_failed,
-                                    e.message ?: ""
+                                    e.remoteReason()
                                 ),
                                 type = ToastType.Error
                             )
@@ -271,103 +252,60 @@ fun S3Tab(
 
             RemoteBackupButton(vm, { vm.settings.value.s3Config }) { config, password ->
                 vm.backupToS3(config, password)
-                vm.loadS3BackupFileItems()
+                vm.reloadS3Backups(config)
             }
         }
     }
 
     if (showBackupFiles) {
-        ModalBottomSheet(
-            onDismissRequest = {
-                showBackupFiles = false
-            },
-            sheetState = rememberBottomSheetState(
-                initialValue = SheetValue.Hidden,
-                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-            ),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.8f)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    stringResource(R.string.backup_page_s3_backup_files),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                backupItemsState.onSuccess {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(it, key = { item -> item.key }) { item ->
-                            S3BackupItemCard(
-                                item = item,
-                                onDelete = {
-                                    scope.launch {
-                                        runCatching {
-                                            vm.deleteS3BackupFile(item)
-                                            toaster.show(
-                                                context.getString(R.string.backup_page_delete_success),
-                                                type = ToastType.Success
-                                            )
-                                            vm.loadS3BackupFileItems()
-                                        }.onFailure { err ->
-                                            err.printStackTrace()
-                                            toaster.show(
-                                                context.getString(
-                                                    R.string.backup_page_delete_failed,
-                                                    err.message ?: ""
-                                                ),
-                                                type = ToastType.Error
-                                            )
-                                        }
-                                    }
-                                },
-                                onRestore = { restoreItem ->
-                                    showBackupFiles = false
-                                    scope.launch {
-                                        runCatching {
-                                            vm.startS3Restore(restoreItem)
-                                        }.onFailure { err ->
-                                            err.printStackTrace()
-                                            toaster.show(
-                                                context.getString(
-                                                    R.string.backup_page_restore_failed,
-                                                    err.message ?: ""
-                                                ),
-                                                type = ToastType.Error
-                                            )
-                                        }
-                                    }
-                                },
-                            )
+        RemoteBackupSheet(
+            title = stringResource(R.string.backup_page_s3_backup_files),
+            configured = s3Config.isConfigured,
+            location = { it.backupLocation },
+            state = backupItemsState,
+            itemKey = { it.key },
+            onLoad = vm::loadS3BackupFileItems,
+            onDismiss = { showBackupFiles = false },
+        ) { source, item ->
+            RemoteBackupCard(
+                name = item.displayName,
+                encrypted = item.isEncrypted,
+                lastModified = item.lastModified,
+                size = item.size,
+                deleting = (source.remote() to item.key) in deletingRemote,
+                onDelete = { deleteTarget = source to item },
+                onRestore = {
+                    if (showBackupFiles) {
+                        showBackupFiles = false
+                        scope.launch {
+                            try {
+                                vm.startS3Restore(source, item)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                toaster.showRemoteRestoreFailure(context, e)
+                            }
                         }
                     }
-                }.onError {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = stringResource(R.string.backup_page_loading_failed, it.message ?: ""),
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }.onLoading {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LoadingRing()
-                    }
-                }
-            }
+                },
+            )
         }
+    }
+
+    deleteTarget?.let { (source, item) ->
+        DeleteRemoteBackupDialog(
+            name = item.displayName,
+            lastModified = item.lastModified,
+            size = item.size,
+            location = source.backupLocation,
+            onDismiss = { deleteTarget = null },
+            onConfirm = {
+                if (deleteTarget != null) {
+                    deleteTarget = null
+                    vm.deleteS3BackupFile(source, item)
+                }
+            },
+        )
     }
 }
 
@@ -405,89 +343,6 @@ private fun BackupStatusCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-            },
-        )
-    }
-}
-
-@Composable
-private fun S3BackupItemCard(
-    item: S3BackupItem,
-    onDelete: (S3BackupItem) -> Unit = {},
-    onRestore: (S3BackupItem) -> Unit = {},
-) {
-    CardGroup {
-        item(
-            headlineContent = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (item.isEncrypted) {
-                        Icon(
-                            Lucide.Lock,
-                            contentDescription = stringResource(R.string.backup_enc_remote_encrypted_tag),
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    BackupFileName(
-                        name = item.displayName,
-                        modifier = Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    if (item.isEncrypted) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            shape = MaterialTheme.shapes.small,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.backup_enc_remote_encrypted_tag),
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
-            },
-            supportingContent = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = item.lastModified.toLocalDateTime(),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Text(
-                            text = item.size.fileSizeToString(),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(
-                            onClick = { onDelete(item) },
-                        ) {
-                            Text(stringResource(R.string.backup_page_delete))
-                        }
-                        Button(
-                            onClick = { onRestore(item) },
-                            shape = MaterialTheme.shapes.medium,
-                        ) {
-                            Text(stringResource(R.string.backup_page_restore_now))
-                        }
-                    }
                 }
             },
         )

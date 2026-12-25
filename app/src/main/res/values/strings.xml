@@ -132,7 +132,7 @@
   <string name="tavern_recover_insert">Restore to input</string>
   <string name="tavern_recover_merge">Insert into draft</string>
   <string name="tavern_recover_withdrawn">Unsent drafts</string>
-  <string name="draft_handoff_send">Send draft to web</string>
+  <string name="draft_handoff_send">Draft to web</string>
   <string name="draft_handoff_sent">Sent. Open this chat on the web to continue writing.</string>
   <string name="draft_handoff_web_off">The web server is off. Turn it on in settings first.</string>
   <string name="draft_handoff_failed">Not sent. Your draft is still here.</string>
@@ -300,9 +300,19 @@
   <string name="backup_page_delete">Delete</string>
   <string name="backup_page_delete_failed">Delete failed: %s</string>
   <string name="backup_page_delete_success">Delete successful</string>
+  <string name="backup_page_remote_delete_title">Delete this remote backup?</string>
+  <string name="backup_page_remote_location">Location: %1$s</string>
+  <string name="backup_page_remote_missing">This backup is no longer on the server</string>
+  <string name="backup_page_remote_delete_unconfirmed">Couldn\'t confirm the deletion. Check the reloaded list.</string>
+  <string name="backup_page_remote_empty">No backups here yet</string>
+  <string name="backup_page_remote_back">Go back to back up</string>
+  <string name="backup_page_remote_retry">Retry</string>
+  <string name="backup_page_remote_not_configured">Enter the connection details first</string>
   <string name="backup_page_export_desc">Export app data to a file</string>
   <string name="backup_page_exporting">Exporting...</string>
   <string name="backup_page_files">Files</string>
+  <string name="backup_page_files_unread">not loaded</string>
+  <string name="backup_page_files_failed">failed to load</string>
   <string name="backup_page_attachments">Attachments &amp; assets</string>
   <string name="backup_page_workspaces_excluded">Workspaces excluded (%1$d). Export separately or sync over LAN.</string>
   <string name="backup_page_import_chatbox_desc">Import ChatBox provider configurations and full chat history</string>
@@ -1721,7 +1731,7 @@
   <string name="search_detail_system_prompt">System Prompt</string>
   <string name="search_detail_unknown_error">Unknown error</string>
   <string name="search_detail_username">Username</string>
-  <string name="search_page_hint">Enter keywords and press Search to find messages</string>
+  <string name="search_page_hint">Enter keywords to search message content</string>
   <string name="search_page_no_results">No results</string>
   <string name="search_page_no_results_scope">Searches indexed content only. Rebuild the index to include older long messages, or use Message overview for the current conversation.</string>
   <string name="search_page_load_more">Showing %1$d · Load more</string>
@@ -3115,7 +3125,7 @@
   <string name="tag_input_dialog_placeholder">Enter tag name...</string>
   <string name="tag_input_dialog_tag_exists">Tag with this name already exists</string>
   <string name="tag_input_dialog_title">Add Tag</string>
-  <string name="take_picture">Take Picture</string>
+  <string name="take_picture">Camera</string>
   <string name="test_tts">Test TTS</string>
   <string name="text_area_fullscreen_edit">Fullscreen edit</string>
   <string name="text_area_import_from_file">Import from file</string>
@@ -3143,6 +3153,7 @@
   <string name="translator_page_input_replaced">Source text replaced</string>
   <string name="translator_page_input_cleared">Source text cleared</string>
   <string name="translator_page_translate">Translate</string>
+  <string name="translator_page_switch_model">Switch translation model, current: %1$s</string>
   <string name="tts">TTS</string>
   <string name="unpin_chat">Unpin the Chat</string>
   <string name="upload_file">Upload File</string>
@@ -4941,6 +4952,7 @@
   <string name="media_creation_page_file_missing">The file no longer exists</string>
   <string name="media_creation_page_files_unreadable">%1$d files couldn\'t be read</string>
   <string name="media_creation_page_frames_with_references">First and last frames can\'t be used together with reference assets. Remove one of the two.</string>
+  <string name="media_creation_page_assets_paused">Not used in this generation: %1$d</string>
   <string name="media_creation_page_gallery_image">Image from gallery</string>
   <string name="media_creation_page_gallery_video">Video from gallery</string>
   <string name="media_creation_page_gallery_write_failed">Unable to write to the gallery</string>
@@ -5568,6 +5580,8 @@
   <string name="chat_message_usage_reported_total">Reported total tokens</string>
 <string name="stats_refresh">Refresh</string>
 <string name="stats_load_failed">Could not load statistics. Please retry.</string>
+<string name="stats_update_failed">Update failed. Showing data from %1$s.</string>
+<string name="stats_quota_update_failed">Couldn’t update the quota for %1$s. Any reading shown may be out of date.</string>
 <string name="stats_scope_note">Counts include calls with recorded usage only; older history is backfilled per reply. Costs are in USD at current prices. Quota estimates use all valid observations regardless of the selected range.</string>
 <string name="stats_delete_usage">Delete statistics</string>
 <string name="stats_delete_model_confirm">Delete all usage records of “%1$s”? This covers every time range and cannot be undone. The model itself is kept.</string>
@@ -5624,6 +5638,9 @@
   <string name="memory_migrate_conflicts_header">Conflicting paths in Global memory:\n%1$s</string>
   <string name="memory_migrate_show_all">View all %1$d conflicts</string>
   <string name="memory_migrate_show_less">Collapse conflicts</string>
+  <string name="memory_migrate_changed_notice">Some files changed after the preview. Nothing was written this time. Review the changes below, then tap Migrate again.</string>
+  <string name="memory_migrate_changed_conflicts">New or changed conflicting files:\n%1$s</string>
+  <string name="memory_migrate_changed_deleted">Deleted from Global memory. Continuing will add them again:\n%1$s</string>
   <string name="memory_migrate_strategy_merge">Merge conflicting files (recommended)</string>
   <string name="memory_migrate_strategy_merge_desc">Keep content and aliases from both sides and skip exact duplicate lines</string>
   <string name="memory_migrate_strategy_skip">Skip conflicting files</string>

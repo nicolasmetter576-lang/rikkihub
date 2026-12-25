@@ -35,12 +35,15 @@ import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.context.Navigator
 import me.rerere.rikkihub.ui.theme.RikkihubTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AntigravityCliModelListInstrumentedTest {
+    private var effort by mutableStateOf<String?>(null)
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
 
@@ -105,6 +108,7 @@ class AntigravityCliModelListInstrumentedTest {
         checkPicker: () -> Unit,
     ) {
         val settings = Settings(providers = providers)
+        effort = initialEffort
         ActivityScenario.launch<RouteActivity>(Intent(context, RouteActivity::class.java)).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
@@ -115,7 +119,6 @@ class AntigravityCliModelListInstrumentedTest {
                             LocalNavController provides remember { Navigator(mutableListOf()) },
                         ) {
                             Box(Modifier.statusBarsPadding().padding(24.dp)) {
-                                var effort by remember { mutableStateOf<String?>(initialEffort) }
                                 ModelSelector(currentModel.id, settings.providers, ModelType.CHAT,
                                     currentCliEffort = effort, onSelectWithEffort = { _, selected -> effort = selected })
                             }
@@ -152,18 +155,34 @@ class AntigravityCliModelListInstrumentedTest {
     @Test fun oneTapRepairsTheSlotAndAnotherLevelIsVisibleAfterDismiss() {
         val info = CliModelInfo(listOf(CliEffortOption("high", "Level H"), CliEffortOption("low", "Level L")), "low")
         val cli = AntigravityCli(hostId = "fixture").withCatalog(mapOf("fixture" to ("Neon" to info)))
-        val resetLabel = context.getString(R.string.agy_reset)
+        val defaultLabel = context.getString(R.string.setting_display_page_chat_font_family_default)
+        fun awaitClosed() = waitFor("sheet dismiss") { findNode { it.text?.toString() == "Level H" } == null }
         withSelector(listOf(cli), cli.models.single(), "retired") {
-            tap("Neon · " + context.getString(R.string.agy_effort_removed))
-            tap(resetLabel)
-            waitFor("sheet dismiss after reset") { findNode { it.text?.toString() == resetLabel } == null }
+            // The cached list is only a reference: a level missing from it neither blocks the model nor gets cleared.
+            tap("Neon")
+            node("Level H")
+            for (warning in listOf(R.string.agy_effort_removed, R.string.agy_reset)) {
+                val text = context.getString(warning)
+                assertNull(text, findNode { it.text?.toString() == text })
+            }
+            tap("Neon", allowMergedPrefix = true)
+            awaitClosed()
+            assertEquals("retired", effort)
+
+            tap("Neon")
+            tap(defaultLabel)
+            awaitClosed()
+            assertNull(effort)
+
             tap("Neon")
             tap("Level H")
-            waitFor("sheet dismiss after Level H") { findNode { it.text?.toString() == "Level H" } == null }
+            awaitClosed()
+            assertEquals("high", effort)
             tap("Neon · Level H")
             node("Level H")
             tap("Neon", allowMergedPrefix = true)
-            waitFor("sheet dismiss after model tap") { findNode { it.text?.toString() == "Level H" } == null }
+            awaitClosed()
+            assertEquals("high", effort)
             node("Neon · Level H")
         }
     }

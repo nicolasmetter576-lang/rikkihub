@@ -12,6 +12,8 @@ import me.rerere.rikkihub.ui.hooks.assistantSwitchTarget
 import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import android.app.Application
 import android.content.Context
+import android.database.sqlite.SQLiteFullException
+import android.util.Log
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,6 +61,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.withAssistantModel
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.SettingsWriteFailure
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.datastore.findModelById
@@ -117,6 +120,7 @@ import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.withCliDefault
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliInput
+import java.io.IOException
 import java.util.Locale
 import kotlin.uuid.Uuid
 
@@ -1832,9 +1836,33 @@ class ChatVM internal constructor(
 
     fun moveConversationToAssistant(conversation: Conversation, targetAssistantId: Uuid) {
         viewModelScope.launch {
-            chatService.moveConversationToAssistant(conversation.id, targetAssistantId)
+            try {
+                chatService.moveConversationToAssistant(conversation.id, targetAssistantId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to move conversation ${conversation.id} to assistant $targetAssistantId", e)
+                val storageFailure = generateSequence<Throwable>(e) { it.cause }.any { cause ->
+                    cause is IOException ||
+                        cause is SQLiteFullException ||
+                        cause.javaClass.simpleName == "SQLiteFullException" ||
+                        (cause is Exception && SettingsWriteFailure.of(cause) == SettingsWriteFailure.STORAGE)
+                }
+                val failure = if (storageFailure) {
+                    IllegalStateException(context.getString(R.string.settings_write_storage_failed), e)
+                } else {
+                    e
+                }
+                chatService.addError(
+                    failure,
+                    _conversationId,
+                    title = context.getString(R.string.error_title_operation),
+                    affectsReply = false,
+                )
+                return@launch
+            }
             if (conversation.id == _conversationId) {
-                settingsStore.updateAssistant(targetAssistantId)
+                settingsStore.tryUpdateAssistant(targetAssistantId)
             }
         }
     }

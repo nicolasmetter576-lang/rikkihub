@@ -24,6 +24,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.repository.MemoryConflictStrategy
@@ -45,14 +48,21 @@ internal fun MemoryMigrationDialog(
     onDismiss: () -> Unit,
     onConfirm: (strategy: MemoryConflictStrategy, syncMarks: Boolean) -> Unit,
 ) {
-    var strategy by remember(preview) { mutableStateOf(MemoryConflictStrategy.MERGE) }
-    var syncMarks by remember(preview) { mutableStateOf(showSyncMarksOption) }
-    var showAllConflicts by remember(preview) { mutableStateOf(false) }
+    // 预览刷新后保留已选的做法，弹窗关闭时一并清掉
+    var strategy by remember { mutableStateOf(MemoryConflictStrategy.MERGE) }
+    var syncMarks by remember { mutableStateOf(showSyncMarksOption) }
+    var showAllConflicts by remember { mutableStateOf(false) }
 
-    LaunchedEffect(strategy, preview) {
+    val scrollState = rememberScrollState()
+
+    LaunchedEffect(strategy) {
         if (preview != null && strategy == MemoryConflictStrategy.SKIP && preview.newPaths.isEmpty()) {
             syncMarks = false
         }
+    }
+
+    LaunchedEffect(preview) {
+        scrollState.scrollTo(0)
     }
 
     val oversizedOnMerge = remember(preview) {
@@ -74,7 +84,7 @@ internal fun MemoryMigrationDialog(
         title = { Text(stringResource(R.string.memory_migrate_dialog_title)) },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
+                modifier = Modifier.verticalScroll(scrollState),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
@@ -110,6 +120,10 @@ internal fun MemoryMigrationDialog(
                     }
 
                     else -> {
+                        if (preview.changedPaths.isNotEmpty()) {
+                            MigrationChangedNotice(preview)
+                        }
+
                         Text(
                             text = stringResource(
                                 R.string.memory_migrate_preview_summary,
@@ -228,6 +242,32 @@ internal fun MemoryMigrationDialog(
             }
         },
     )
+}
+
+@Composable
+private fun MigrationChangedNotice(preview: MemoryMigrationPreview) {
+    val (deleted, conflicts) = preview.changedPaths.partition { it in preview.newPaths }
+    Column(
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.memory_migrate_changed_notice),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error,
+        )
+        listOf(
+            R.string.memory_migrate_changed_conflicts to conflicts,
+            R.string.memory_migrate_changed_deleted to deleted,
+        ).forEach { (label, paths) ->
+            if (paths.isNotEmpty()) {
+                Text(
+                    text = stringResource(label, paths.joinToString("\n") { "• $it" }),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+    }
 }
 
 @Composable

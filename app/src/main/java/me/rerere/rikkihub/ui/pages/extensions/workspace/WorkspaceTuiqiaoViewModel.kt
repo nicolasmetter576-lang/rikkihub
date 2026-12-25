@@ -141,7 +141,7 @@ internal class WorkspaceTuiqiaoViewModel(
     }
 
     fun updateConfig(transform: (TuiqiaoConfig) -> TuiqiaoConfig) {
-        viewModelScope.launch { settingsStore.update { it.copy(tuiqiao = transform(it.tuiqiao)) } }
+        viewModelScope.launch { settingsStore.tryUpdate { it.copy(tuiqiao = transform(it.tuiqiao)) } }
     }
 
     /** The shown text was replaced: its result no longer applies anywhere. */

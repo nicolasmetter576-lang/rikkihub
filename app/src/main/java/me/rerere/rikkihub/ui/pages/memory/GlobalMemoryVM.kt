@@ -9,12 +9,13 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkihub.data.ai.MemoryConsolidationStatus
+import me.rerere.rikkihub.data.ai.migrateMemoryToGlobal
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.repository.MemoryConflictStrategy
+import me.rerere.rikkihub.data.repository.MemoryMigrationOutcome
 import me.rerere.rikkihub.data.repository.MemoryMigrationPreview
-import me.rerere.rikkihub.data.repository.MemoryMigrationResult
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import kotlin.uuid.Uuid
 
@@ -70,15 +71,7 @@ class GlobalMemoryVM(
         assistantId: Uuid,
         strategy: MemoryConflictStrategy,
         syncMarks: Boolean,
-    ): MemoryMigrationResult {
-        val result = memoryRepository.migrateFiles(
-            fromMemoryId = assistantId.toString(),
-            toMemoryId = MemoryRepository.GLOBAL_MEMORY_ID,
-            strategy = strategy,
-        )
-        if (syncMarks) {
-            memoryConsolidationScheduler.syncMarksToGlobal(assistantId)
-        }
-        return result
-    }
+        seen: Map<String, String>,
+    ): MemoryMigrationOutcome =
+        migrateMemoryToGlobal(memoryRepository, memoryConsolidationScheduler, assistantId, strategy, syncMarks, seen)
 }

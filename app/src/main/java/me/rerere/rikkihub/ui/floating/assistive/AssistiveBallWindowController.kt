@@ -2898,8 +2898,8 @@ internal class AssistiveBallWindowController(
             },
             onSwitchToVisionMode = {
                 scope.launch {
-                    settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.VISION_MODEL) }
-                    startScreenshotTranslate()
+                    if (settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.VISION_MODEL) }) startScreenshotTranslate()
+                    else Toast.makeText(app, R.string.floating_translate_settings_save_failed, Toast.LENGTH_SHORT).show()
                 }
             },
             onPickVision = {
@@ -2912,8 +2912,8 @@ internal class AssistiveBallWindowController(
                 if (settings.providers.cliFor(settings.translateVisionModelId ?: settings.translateModeId) != null) {
                     startScreenshotTranslate(ScreenshotOcrMode.OFFLINE_PADDLE)
                 } else scope.launch {
-                    settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.OFFLINE_PADDLE) }
-                    startScreenshotTranslate()
+                    if (settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.OFFLINE_PADDLE) }) startScreenshotTranslate()
+                    else Toast.makeText(app, R.string.floating_translate_settings_save_failed, Toast.LENGTH_SHORT).show()
                 }
             },
             inputGate = if (overlay.passesOutsideTouches()) FloatingInputGate(

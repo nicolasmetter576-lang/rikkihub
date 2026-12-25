@@ -8,11 +8,20 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectIndexed
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNot
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.BuildConfig
@@ -37,17 +46,23 @@ import me.rerere.rikkihub.data.sync.LocalSnapshotConfig
 import me.rerere.rikkihub.data.sync.LocalSnapshotEntry
 import me.rerere.rikkihub.data.sync.LocalSnapshotOrigin
 import me.rerere.rikkihub.data.sync.LocalSnapshotService
+import me.rerere.rikkihub.data.sync.RemoteBackups
 import me.rerere.rikkihub.data.sync.RestoreMetadata
 import me.rerere.rikkihub.data.sync.RestoreReceipt
 import me.rerere.rikkihub.data.sync.RestoreSource
 import me.rerere.rikkihub.data.sync.S3BackupItem
 import me.rerere.rikkihub.data.sync.S3Sync
+import me.rerere.rikkihub.data.sync.isConfigured
+import me.rerere.rikkihub.data.sync.remote
+import me.rerere.rikkihub.data.sync.remoteStatus
 import me.rerere.rikkihub.data.sync.s3.S3Config
 import me.rerere.rikkihub.data.sync.UnsupportedBackupEncryptionVersionException
 import me.rerere.rikkihub.data.sync.importer.ChatboxImporter
 import me.rerere.rikkihub.data.sync.importer.CherryStudioProviderImporter
 import me.rerere.rikkihub.data.sync.webdav.WebDavBackupItem
 import me.rerere.rikkihub.data.sync.webdav.WebDavSync
+import me.rerere.rikkihub.data.sync.webdav.isConfigured
+import me.rerere.rikkihub.data.sync.webdav.remote
 import me.rerere.rikkihub.utils.UiState
 import java.io.File
 
@@ -107,8 +122,19 @@ class BackupVM(
     val deviceState: StateFlow<BackupDeviceState> = deviceStateStore.state
     val latestReceipt: StateFlow<RestoreReceipt?> = deviceStateStore.latestReceipt
 
-    val webDavBackupItems = MutableStateFlow<UiState<List<WebDavBackupItem>>>(UiState.Idle)
-    val s3BackupItems = MutableStateFlow<UiState<List<S3BackupItem>>>(UiState.Idle)
+    val webDavBackupItems = MutableStateFlow<UiState<RemoteBackups<WebDavConfig, WebDavBackupItem>>>(UiState.Idle)
+    val s3BackupItems = MutableStateFlow<UiState<RemoteBackups<S3Config, S3BackupItem>>>(UiState.Idle)
+    private var webDavLoad: Job? = null
+    private var s3Load: Job? = null
+
+    /** 正在删除的远端备份，按「位置 + 地址」记：两处的同名文件互不影响。 */
+    private val _deletingRemote = MutableStateFlow<Set<Pair<Any, String>>>(emptySet())
+    val deletingRemote: StateFlow<Set<Pair<Any, String>>> = _deletingRemote.asStateFlow()
+
+    /** 删除结果由备份页统一提示，切到别的标签页也看得到。 */
+    private val _remoteDeletions = Channel<Result<Unit>>(Channel.BUFFERED)
+    val remoteDeletions = _remoteDeletions.receiveAsFlow()
+
     val localBackupItems = MutableStateFlow(WebDavConfig.BackupItem.entries.toList())
 
     // File picker results can outlive the activity. Keep the selection and password in memory only.
@@ -134,8 +160,30 @@ class BackupVM(
     val restoreFlow: StateFlow<RestoreFlowState> = _restoreFlow.asStateFlow()
 
     init {
-        loadBackupFileItems()
-        loadS3BackupFileItems()
+        // 进页面读一次，以后位置一变就让旧列表作废。变化时不自动重读：
+        // 每敲一个字都会发请求，还会按输了一半的路径建目录
+        viewModelScope.launch {
+            settings.filterNot { it.init }.map { it.webDavConfig.remote() }.distinctUntilChanged()
+                .collectIndexed { index, _ ->
+                    if (index == 0) {
+                        loadBackupFileItems()
+                    } else {
+                        webDavLoad?.cancel()
+                        webDavBackupItems.value = UiState.Idle
+                    }
+                }
+        }
+        viewModelScope.launch {
+            settings.filterNot { it.init }.map { it.s3Config.remote() }.distinctUntilChanged()
+                .collectIndexed { index, _ ->
+                    if (index == 0) {
+                        loadS3BackupFileItems()
+                    } else {
+                        s3Load?.cancel()
+                        s3BackupItems.value = UiState.Idle
+                    }
+                }
+        }
         refreshSnapshots()
         viewModelScope.launch { deviceStateStore.reloadReceipt() }
     }
@@ -288,16 +336,18 @@ class BackupVM(
         inspectOrPromptPassword(session)
     }
 
-    suspend fun startWebDavRestore(item: WebDavBackupItem) {
+    /** 从列表所在的位置下载，还原范围取点击那一刻的勾选。 */
+    suspend fun startWebDavRestore(source: WebDavConfig, item: WebDavBackupItem) {
         ensureNoPendingRestore()
+        val cfg = source.copy(items = settings.value.webDavConfig.items)
         _restoreFlow.value = RestoreFlowState.Busy(RestoreStage.DOWNLOADING)
         val downloaded = try {
-            webDavSync.downloadBackupFile(settings.value.webDavConfig, item)
+            webDavSync.downloadBackupFile(cfg, item)
         } catch (e: Throwable) {
             _restoreFlow.value = RestoreFlowState.Idle
+            if (e.remoteStatus == 404) reloadWebDavBackups(source)
             throw e
         }
-        val cfg = settings.value.webDavConfig
         val session = RestoreSession(
             source = RestoreSource.WEBDAV,
             displayName = item.displayName,
@@ -309,21 +359,22 @@ class BackupVM(
         inspectOrPromptPassword(session)
     }
 
-    suspend fun startS3Restore(item: S3BackupItem) {
+    suspend fun startS3Restore(source: S3Config, item: S3BackupItem) {
         ensureNoPendingRestore()
+        val cfg = source.copy(items = settings.value.s3Config.items)
         _restoreFlow.value = RestoreFlowState.Busy(RestoreStage.DOWNLOADING)
         val downloaded = try {
-            s3Sync.downloadBackupFile(settings.value.s3Config, item)
+            s3Sync.downloadBackupFile(cfg, item)
         } catch (e: Throwable) {
             _restoreFlow.value = RestoreFlowState.Idle
+            if (e.remoteStatus == 404) reloadS3Backups(source)
             throw e
         }
-        val cfg = settings.value.s3Config
         val session = RestoreSession(
             source = RestoreSource.S3,
             displayName = item.displayName,
-            includeDatabase = me.rerere.rikkihub.data.sync.s3.S3Config.BackupItem.DATABASE in cfg.items,
-            includeFiles = me.rerere.rikkihub.data.sync.s3.S3Config.BackupItem.FILES in cfg.items,
+            includeDatabase = S3Config.BackupItem.DATABASE in cfg.items,
+            includeFiles = S3Config.BackupItem.FILES in cfg.items,
             archiveFile = downloaded,
             ownsArchiveFile = true,
         )
@@ -689,7 +740,7 @@ class BackupVM(
             }
 
             Log.i(TAG, "restoreFromCherryStudio: import ${importProviders.size} providers")
-            settingsStore.tryUpdate { latest -> latest.copy(providers = importProviders + latest.providers) }
+            settingsStore.update { latest -> latest.copy(providers = importProviders + latest.providers) }
             importProviders.size
         } finally {
             tempFile.delete()
@@ -699,20 +750,26 @@ class BackupVM(
     // ---------- WebDAV & S3 ----------
 
     fun loadBackupFileItems() {
-        viewModelScope.launch {
-            runCatching {
-                webDavBackupItems.emit(UiState.Loading)
-                webDavBackupItems.emit(
-                    value = UiState.Success(
-                        data = webDavSync.listBackupFiles(
-                            config = settings.value.webDavConfig
-                        ).sortedByDescending { it.lastModified }
-                    )
-                )
-            }.onFailure {
-                webDavBackupItems.emit(UiState.Error(it))
+        webDavLoad?.cancel()
+        val config = settings.value.webDavConfig
+        if (!config.isConfigured) {
+            webDavBackupItems.value = UiState.Idle
+            return
+        }
+        webDavBackupItems.value = UiState.Loading
+        webDavLoad = viewModelScope.launch {
+            webDavBackupItems.value = try {
+                UiState.Success(RemoteBackups(config, webDavSync.listBackupFiles(config)))
+            } catch (e: Exception) {
+                ensureActive() // 被取消的旧请求可能抛 IOException，不能写进新状态
+                UiState.Error(e)
             }
         }
+    }
+
+    /** 操作完成后刷新。期间换过位置就不读，新地址可能才输了一半，等用户自己打开列表。 */
+    fun reloadWebDavBackups(source: WebDavConfig) {
+        if (settings.value.webDavConfig.remote() == source.remote()) loadBackupFileItems()
     }
 
     suspend fun testWebDav() {
@@ -724,25 +781,31 @@ class BackupVM(
         recordBackupTime()
     }
 
-    suspend fun deleteWebDavBackupFile(item: WebDavBackupItem) {
-        webDavSync.deleteBackupFile(settings.value.webDavConfig, item)
-    }
+    fun deleteWebDavBackupFile(source: WebDavConfig, item: WebDavBackupItem) =
+        deleteRemote(source.remote() to item.href, reload = { reloadWebDavBackups(source) }) {
+            webDavSync.deleteBackupFile(source, item)
+        }
 
     fun loadS3BackupFileItems() {
-        viewModelScope.launch {
-            runCatching {
-                s3BackupItems.emit(UiState.Loading)
-                s3BackupItems.emit(
-                    value = UiState.Success(
-                        data = s3Sync.listBackupFiles(
-                            config = settings.value.s3Config
-                        )
-                    )
-                )
-            }.onFailure {
-                s3BackupItems.emit(UiState.Error(it))
+        s3Load?.cancel()
+        val config = settings.value.s3Config
+        if (!config.isConfigured) {
+            s3BackupItems.value = UiState.Idle
+            return
+        }
+        s3BackupItems.value = UiState.Loading
+        s3Load = viewModelScope.launch {
+            s3BackupItems.value = try {
+                UiState.Success(RemoteBackups(config, s3Sync.listBackupFiles(config)))
+            } catch (e: Exception) {
+                ensureActive()
+                UiState.Error(e)
             }
         }
+    }
+
+    fun reloadS3Backups(source: S3Config) {
+        if (settings.value.s3Config.remote() == source.remote()) loadS3BackupFileItems()
     }
 
     suspend fun testS3() {
@@ -754,8 +817,28 @@ class BackupVM(
         recordBackupTime()
     }
 
-    suspend fun deleteS3BackupFile(item: S3BackupItem) {
-        s3Sync.deleteS3BackupFile(settings.value.s3Config, item)
+    fun deleteS3BackupFile(source: S3Config, item: S3BackupItem) =
+        deleteRemote(source.remote() to item.key, reload = { reloadS3Backups(source) }) {
+            s3Sync.deleteS3BackupFile(source, item)
+        }
+
+    /** 请求不跟着标签页取消。离开备份页会取消，远端可能已经删掉，重新进来会重读列表。 */
+    private fun deleteRemote(target: Pair<Any, String>, reload: () -> Unit, delete: suspend () -> Unit) {
+        if (target in _deletingRemote.value) return
+        _deletingRemote.update { it + target }
+        viewModelScope.launch {
+            val result = try {
+                delete()
+                Result.success(Unit)
+            } catch (e: Exception) {
+                ensureActive()
+                Result.failure(e)
+            } finally {
+                _deletingRemote.update { it - target }
+            }
+            _remoteDeletions.send(result)
+            reload()
+        }
     }
 
     private suspend fun recordBackupTime() {

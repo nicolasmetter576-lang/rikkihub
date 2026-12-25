@@ -437,6 +437,10 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
             VaultDialog(modal, ::close, confirm = {
                 run {
                     val item = vault.create(parent, name.trim(), if (folder) null else content, project, task)
+                    // show() 会让本页带着对话框一起离开并存下状态，不清空的话返回后再新建会恢复这一份
+                    name = ""
+                    content = ""
+                    folder = false
                     show(item.id)
                 }
             }) {

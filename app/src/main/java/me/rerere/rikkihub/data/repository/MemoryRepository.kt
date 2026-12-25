@@ -28,12 +28,19 @@ data class MemoryMigrationConflict(
     val mergeChanges: Boolean,
 )
 
+/** 一次迁移的结局：执行完是 [MemoryMigrationResult]；预览后有变化、什么都没写时是新的 [MemoryMigrationPreview] */
+sealed interface MemoryMigrationOutcome
+
 data class MemoryMigrationPreview(
     val sourceCount: Int,
     val newPaths: List<String>,
     val identicalPaths: List<String>,
     val conflicts: List<MemoryMigrationConflict>,
-) {
+    /** 目标库里已有的同名文件，值是两边当时的版本；确认时原样带回，用来核对有没有变 */
+    val seen: Map<String, String> = emptyMap(),
+    /** 与上一次预览相比，新出现、有变化或已从目标库删除的同名文件 */
+    val changedPaths: List<String> = emptyList(),
+) : MemoryMigrationOutcome {
     val hasActionableChanges: Boolean get() = newPaths.isNotEmpty() || conflicts.isNotEmpty()
 }
 
@@ -43,7 +50,7 @@ data class MemoryMigrationResult(
     val overwritten: Int,
     val skipped: Int,
     val failedOversized: List<String> = emptyList(),
-)
+) : MemoryMigrationOutcome
 
 sealed interface MemoryWriteResult {
     /** [file] 为 null 表示文件已被删除 */
@@ -144,17 +151,21 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
     /** 预检从 [fromMemoryId] 复制/合并到 [toMemoryId] 的变更与冲突，不改动任何数据 */
     suspend fun previewMigration(fromMemoryId: String, toMemoryId: String): MemoryMigrationPreview {
         require(fromMemoryId != toMemoryId) { "Source and target memory stores must differ" }
-        val sourceFiles = getFiles(fromMemoryId)
-        if (sourceFiles.isEmpty()) {
-            return MemoryMigrationPreview(0, emptyList(), emptyList(), emptyList())
-        }
-        val targetByPath = getFiles(toMemoryId).associateBy { it.path }
+        return previewOf(getFiles(fromMemoryId), getFiles(toMemoryId).associateBy { it.path })
+    }
+
+    private fun previewOf(
+        sourceFiles: List<MemoryFile>,
+        targetByPath: Map<String, MemoryFile>,
+    ): MemoryMigrationPreview {
         val newPaths = mutableListOf<String>()
         val identicalPaths = mutableListOf<String>()
         val conflicts = mutableListOf<MemoryMigrationConflict>()
+        val seen = mutableMapOf<String, String>()
 
         sourceFiles.forEach { source ->
             val target = targetByPath[source.path]
+            if (target != null) seen[source.path] = seenVersions(source, target)
             when {
                 target == null -> newPaths += source.path
                 target.version == source.version -> identicalPaths += source.path
@@ -178,26 +189,54 @@ class MemoryRepository(private val memoryDAO: MemoryDAO) {
             newPaths = newPaths,
             identicalPaths = identicalPaths,
             conflicts = conflicts,
+            seen = seen,
         )
     }
+
+    private fun seenVersions(source: MemoryFile, target: MemoryFile) = "${source.version}:${target.version}"
 
     /**
      * 安全迁移 [fromMemoryId] 中的记忆文件到 [toMemoryId]：
      * - 持有 [writeLock]，避免与后台做梦或主对话写入竞态；
      * - 永不修改或删除源库文件；
-     * - 同名冲突严格按 [strategy] 处理，合并超 48KB 的文件拒绝写入并回报 [MemoryMigrationResult.failedOversized]。
+     * - 同名冲突严格按 [strategy] 处理，合并超 48KB 的文件拒绝写入并回报 [MemoryMigrationResult.failedOversized]；
+     * - [seen] 是用户确认时看到的 [MemoryMigrationPreview.seen]。会被改动的内容与当时不同，就一个字都不写，
+     *   返回新的预览；传 null 不核对（旧网页的请求）。
      */
     suspend fun migrateFiles(
         fromMemoryId: String,
         toMemoryId: String,
         strategy: MemoryConflictStrategy,
-    ): MemoryMigrationResult = writeLock.withLock {
+        seen: Map<String, String>? = null,
+    ): MemoryMigrationOutcome = writeLock.withLock {
         require(fromMemoryId != toMemoryId) { "Source and target memory stores must differ" }
         val sourceFiles = getFiles(fromMemoryId)
+        val targetByPath = getFiles(toMemoryId).associateBy { it.path }
+        if (seen != null) {
+            val changed = sourceFiles.filter { source ->
+                val target = targetByPath[source.path]
+                when {
+                    target == null -> source.path in seen
+                    target.version == source.version -> false
+                    else -> seen[source.path] != seenVersions(source, target)
+                }
+            }
+            val needsReview = sourceFiles.isEmpty() || changed.any { source ->
+                val target = targetByPath[source.path]
+                // 目标被删掉的文件三种策略都会重新加入
+                target == null || when (strategy) {
+                    MemoryConflictStrategy.SKIP -> false
+                    MemoryConflictStrategy.OVERWRITE -> true
+                    MemoryConflictStrategy.MERGE -> mergeMemoryFiles(target, source).changed
+                }
+            }
+            if (needsReview) {
+                return previewOf(sourceFiles, targetByPath).copy(changedPaths = changed.map { it.path })
+            }
+        }
         if (sourceFiles.isEmpty()) {
             return MemoryMigrationResult(copied = 0, merged = 0, overwritten = 0, skipped = 0)
         }
-        val targetByPath = getFiles(toMemoryId).associateBy { it.path }
         val now = System.currentTimeMillis()
         val toUpsert = mutableListOf<MemoryFileEntity>()
         var copied = 0

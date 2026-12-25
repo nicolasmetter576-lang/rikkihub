@@ -19,6 +19,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
+import me.rerere.mediagen.model.ImageRole
 import me.rerere.mediagen.model.MediaGenerationModel
 import me.rerere.mediagen.model.MediaKind
 import me.rerere.mediagen.provider.MediaGenerationManager
@@ -47,6 +48,7 @@ import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDeviceMountDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
+import me.rerere.rikkihub.data.db.entity.MediaCreationRecordEntity
 import me.rerere.rikkihub.data.model.MediaCreationAsset
 import me.rerere.rikkihub.data.model.MediaCreationAssetType
 import me.rerere.rikkihub.data.model.MediaCreationParams
@@ -288,6 +290,42 @@ class Batch4Group5Test {
         }
     }
 
+    // ---- 换媒体模型留素材：当前模型用不上的素材不写进记录，也就不会上传或发送 ----
+
+    @Test
+    fun submitRecordsOnlyWhatAPlainImageModelAccepts() = runBlocking {
+        val root = Files.createTempDirectory("media-creation-switch-").toFile()
+        val appScope = AppScope()
+        try {
+            val inserted = CompletableDeferred<MediaCreationRecordEntity>()
+            val service = createService(root, appScope, onGetNode = {}, onInsertRecord = {
+                inserted.complete(it)
+                throw IllegalStateException("stop-before-foreground-job")
+            })
+            val sessionId = Uuid.random()
+            fun draft(name: String) = createDraftFile(root, sessionId, name, name).relativeTo(root).path
+            val submission = sampleSubmission(sessionId, draft("reference.png")).let { base ->
+                base.copy(
+                    assets = listOf(
+                        MediaCreationAsset(draft("clip.mp4"), MediaCreationAssetType.VIDEO),
+                        MediaCreationAsset(draft("first.png"), role = ImageRole.FIRST_FRAME),
+                    ) + base.assets,
+                )
+            }
+
+            runCatching { service.submit(submission) }
+            val record = withTimeout(5_000) { inserted.await() }
+
+            val inputs = JsonInstant.decodeFromString<List<MediaCreationAsset>>(record.inputs)
+            assertEquals(listOf("in_0.png", "in_1.png"), inputs.map { it.path.substringAfterLast('/') })
+            assertEquals(List(2) { ImageRole.REFERENCE }, inputs.map { it.role })
+            assertEquals(List(2) { MediaCreationAssetType.IMAGE }, inputs.map { it.type })
+        } finally {
+            appScope.cancel()
+            root.deleteRecursively()
+        }
+    }
+
     private fun createDraftFile(root: File, sessionId: Uuid, name: String, text: String): File {
         val dir = File(root, "media_creation/$sessionId/draft").apply { mkdirs() }
         return File(dir, name).apply { writeText(text) }
@@ -314,6 +352,7 @@ class Batch4Group5Test {
         appScope: AppScope,
         onGetNode: suspend () -> Unit,
         onDeleteSession: () -> Unit = {},
+        onInsertRecord: (MediaCreationRecordEntity) -> Unit = {},
     ): MediaCreationService {
         val app = object : Application() {
             override fun getFilesDir(): File = root
@@ -328,6 +367,7 @@ class Batch4Group5Test {
                     onGetNode()
                     null
                 }
+                "insertRecord" -> onInsertRecord(args!!.first() as MediaCreationRecordEntity)
                 "getRecordsOfSession" -> emptyList<Any>()
                 "deleteSession" -> {
                     onDeleteSession()

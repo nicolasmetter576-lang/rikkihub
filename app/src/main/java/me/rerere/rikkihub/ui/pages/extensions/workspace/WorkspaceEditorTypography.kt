@@ -542,7 +542,7 @@ internal fun rememberAppEditorTypographyWriter(): (EditorTypography) -> Unit {
     return remember(settingsStore, appScope) {
         { next ->
             appScope.launch {
-                settingsStore.update { settings ->
+                settingsStore.tryUpdate { settings ->
                     settings.copy(displaySetting = settings.displaySetting.copy(workspaceEditorTypography = next))
                 }
             }
@@ -730,7 +730,7 @@ private fun WorkspaceEditorToolbarSettingRows() {
             )
             WorkspaceEditorToolbarPositionSelector(display.workspaceEditorToolbarAtBottom) { atBottom ->
                 appScope.launch {
-                    settingsStore.update { it.copy(displaySetting = it.displaySetting.copy(workspaceEditorToolbarAtBottom = atBottom)) }
+                    settingsStore.tryUpdate { it.copy(displaySetting = it.displaySetting.copy(workspaceEditorToolbarAtBottom = atBottom)) }
                 }
             }
         }
@@ -746,7 +746,7 @@ private fun WorkspaceEditorToolbarSettingRows() {
             )
             WorkspaceEditorToolbarSizeSelector(WorkspaceEditorToolbarSize.of(display.workspaceEditorToolbarSize)) { size ->
                 appScope.launch {
-                    settingsStore.update { it.copy(displaySetting = it.displaySetting.copy(workspaceEditorToolbarSize = size.id)) }
+                    settingsStore.tryUpdate { it.copy(displaySetting = it.displaySetting.copy(workspaceEditorToolbarSize = size.id)) }
                 }
             }
         }
@@ -781,7 +781,7 @@ internal fun WorkspaceReaderModeRow() {
         )
         WorkspaceReaderModeSelector(verticalScroll) { next ->
             appScope.launch {
-                settingsStore.update { it.copy(displaySetting = it.displaySetting.copy(workspaceReaderVerticalScroll = next)) }
+                settingsStore.tryUpdate { it.copy(displaySetting = it.displaySetting.copy(workspaceReaderVerticalScroll = next)) }
             }
         }
     }
@@ -829,7 +829,7 @@ private fun DisplaySwitchRow(
         }
         Switch(checked = checked, onCheckedChange = { value ->
             appScope.launch {
-                settingsStore.update { it.copy(displaySetting = update(it.displaySetting, value)) }
+                settingsStore.tryUpdate { it.copy(displaySetting = update(it.displaySetting, value)) }
             }
         }, modifier = Modifier.padding(start = 12.dp))
     }

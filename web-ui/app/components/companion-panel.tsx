@@ -535,7 +535,7 @@ function Contact({ contact, path }: {
   </div>;
 }
 
-function OriginalText({ path, excerpt }: { path: string; excerpt: string }) {
+export function OriginalText({ path, excerpt }: { path: string; excerpt: string }) {
   const { t } = useTranslation("page");
   const [full, setFull] = React.useState<string>();
   const [loading, setLoading] = React.useState(false);
@@ -548,7 +548,10 @@ function OriginalText({ path, excerpt }: { path: string; excerpt: string }) {
       catch { toast.error(t("companion.readFailed")); }
       finally { setLoading(false); }
     }}>{t(full ? "companion.closePicker" : "companion.full")}</Button>
-    {full && <Button size="sm" variant="ghost" onClick={() => void copyTextToClipboard(full)}>{t("companion.copyOriginal")}</Button>}
+    {full && <Button size="sm" variant="ghost" onClick={() => void copyTextToClipboard(full)
+      .then(() => toast.success(t("companion.copied")), () => toast.error(t("companion.copyFailed")))}>
+      {t("companion.copyOriginal")}
+    </Button>}
   </div>;
 }
 

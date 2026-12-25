@@ -452,6 +452,12 @@ internal class AutoScreenTranslateController(
         bridge.openRegionSelector(initialRegion)
     }
 
+    private suspend fun saveOcrMode(mode: ScreenshotOcrMode): Boolean {
+        val saved = settingsStore.tryUpdate { it.copy(screenshotOcrMode = mode) }
+        if (!saved) Toast.makeText(app, R.string.floating_translate_settings_save_failed, Toast.LENGTH_SHORT).show()
+        return saved
+    }
+
     private suspend fun ensureModeAndPrivacyReady(bridge: AutoTranslateHostBridge): Boolean {
         for (attempt in 0 until 6) {
             val settings = settingsStore.settingsFlow.first { !it.init }
@@ -464,7 +470,7 @@ internal class AutoScreenTranslateController(
                             privilegeLocal.update { it.copy(screenshotVisionPrivacyAccepted = true) }
                         }
                         AutoTranslatePrivacyChoice.SWITCH_OFFLINE -> {
-                            settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.OFFLINE_PADDLE) }
+                            if (!saveOcrMode(ScreenshotOcrMode.OFFLINE_PADDLE)) return false
                             continue
                         }
                     }
@@ -480,7 +486,7 @@ internal class AutoScreenTranslateController(
                             return false
                         }
                         AutoTranslateGuidanceChoice.SECONDARY -> {
-                            settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.OFFLINE_PADDLE) }
+                            if (!saveOcrMode(ScreenshotOcrMode.OFFLINE_PADDLE)) return false
                             continue
                         }
                         AutoTranslateGuidanceChoice.CANCEL -> return false
@@ -496,7 +502,7 @@ internal class AutoScreenTranslateController(
                         }
                         AutoTranslateGuidanceChoice.SECONDARY -> {
                             // Switching to Vision loops back so Vision privacy consent is ALWAYS enforced!
-                            settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.VISION_MODEL) }
+                            if (!saveOcrMode(ScreenshotOcrMode.VISION_MODEL)) return false
                             continue
                         }
                         AutoTranslateGuidanceChoice.CANCEL -> return false

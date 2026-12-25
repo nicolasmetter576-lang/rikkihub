@@ -34,6 +34,8 @@ data class MediaCreationSession(
 /**
  * 输入区的内容。[modelId] 是 MediaGenerationModel.id，模型被删除后草稿里的选择自然失效。
  *
+ * [assets] 是用户放进来的全部素材，不随模型增减；当前模型实际用得上哪些由 [adaptTo] 算出来。
+ *
  * [editingNodeId] 非空表示输入区的内容是从时间线上那一项填回来修改的，生成的结果会成为它的新版本。
  */
 @Serializable
@@ -42,13 +44,15 @@ data class MediaCreationDraft(
     val prompt: String = "",
     val assets: List<MediaCreationAsset> = emptyList(),
     val params: MediaCreationParams = MediaCreationParams(),
+    /** 换到别的模型时，离开的那个模型当时的参数。全部是默认值的不存，当前模型的只在 [params] 里。 */
+    val paramsByModel: Map<Uuid, MediaCreationParams> = emptyMap(),
     val editingNodeId: Uuid? = null,
     /** 同一素材可供多个版本使用，删除时仍按填回草稿的那条记录处理。 */
     val inputRecordId: Uuid? = null,
 ) {
     val isEmpty: Boolean
         get() = prompt.isEmpty() && assets.isEmpty() && editingNodeId == null &&
-            inputRecordId == null && params == MediaCreationParams()
+            inputRecordId == null && params == MediaCreationParams() && paramsByModel.isEmpty()
 }
 
 @Serializable
@@ -67,6 +71,8 @@ data class MediaCreationAsset(
     val role: ImageRole = ImageRole.REFERENCE,
     val sourcePath: String? = null,
     val isolateMask: Boolean = false,
+    /** 这张原图已经随上一次生成发出去了，只为还没发出去的编辑图层留着。 */
+    val keptForLayer: Boolean = false,
 )
 
 /**
@@ -267,28 +273,115 @@ fun MediaCreationParams.withRequired(
     )
 }
 
-/**
- * 把素材调整成 [capabilities] 能接受的形态。首尾帧可以退回参考图，独立的编辑图层不能当作参考图。
- * 首帧和尾帧各自只保留最后放进去的一张。
- */
-fun List<MediaCreationAsset>.supportedBy(capabilities: MediaGenerationCapabilities): List<MediaCreationAsset> {
-    val coerced = mapNotNull { asset ->
-        when (asset.type) {
-            MediaCreationAssetType.IMAGE -> when {
-                capabilities.imageRoles.isEmpty() -> null
-                asset.role in capabilities.imageRoles -> asset
-                asset.role.isEditLayer -> null
-                else -> asset.copy(role = ImageRole.REFERENCE)
-            }
+/** 只能放一份的位置：首帧、尾帧和编辑图层，蒙版和标注共用一个。参考图和视频没有这个限制，为 null。 */
+internal val MediaCreationAsset.slot: ImageRole?
+    get() = when {
+        type == MediaCreationAssetType.VIDEO || role == ImageRole.REFERENCE -> null
+        role.isEditLayer -> ImageRole.MASK
+        else -> role
+    }
 
-            MediaCreationAssetType.VIDEO -> asset.takeIf { capabilities.videoInput }
+/**
+ * 每份素材在 [capabilities] 下以什么形态发送，与原列表逐项对应，null 表示这一次不参与。
+ *
+ * 首尾帧可以退回参考图，独立的编辑图层不能当作参考图。同一个位置只用最后放进去的一份；参考图和视频按顺序取前
+ * [MAX_REFERENCES] 份，退回参考图的首尾帧也算在内。为编辑图层留着的原图跟着图层一起停用，不会重复发送。
+ */
+fun List<MediaCreationAsset>.adaptTo(capabilities: MediaGenerationCapabilities): List<MediaCreationAsset?> {
+    val pausedSources = mapNotNullTo(HashSet()) { layer ->
+        layer.sourcePath.takeIf { layer.role.isEditLayer && layer.role !in capabilities.imageRoles }
+    }
+    val converted = map { asset ->
+        when {
+            asset.keptForLayer && asset.path in pausedSources -> null
+            asset.type == MediaCreationAssetType.VIDEO -> asset.takeIf { capabilities.videoInput }
+            capabilities.imageRoles.isEmpty() -> null
+            asset.role in capabilities.imageRoles -> asset
+            asset.role.isEditLayer -> null
+            else -> asset.copy(role = ImageRole.REFERENCE)
+        }?.copy(keptForLayer = false)
+    }
+    var references = 0
+    return converted.mapIndexed { index, asset ->
+        val slot = asset?.slot
+        when {
+            asset == null -> null
+            slot != null -> asset.takeIf { converted.indexOfLast { it?.slot == slot } == index }
+            else -> asset.takeIf { references++ < MAX_REFERENCES }
         }
     }
-    return coerced.filterIndexed { index, asset ->
-        asset.type != MediaCreationAssetType.IMAGE ||
-            asset.role == ImageRole.REFERENCE ||
-            coerced.indexOfLast { it.type == asset.type && it.role == asset.role } == index
+}
+
+/** 在 [capabilities] 下实际会发送的素材。 */
+fun List<MediaCreationAsset>.supportedBy(capabilities: MediaGenerationCapabilities): List<MediaCreationAsset> =
+    adaptTo(capabilities).filterNotNull()
+
+/** 换成 [assets]，首帧、尾帧、编辑图层各留最后放进去的一份，并清理不再被编辑图层引用的暂留标记。不看模型，用不上的也留着。 */
+fun MediaCreationDraft.withAssets(assets: List<MediaCreationAsset>): MediaCreationDraft {
+    // 用户又主动放进来的图照常发送，不再算作只为图层留着的原图
+    val added = assets.filterNot { it.keptForLayer }.mapTo(HashSet()) { it.path }
+    val kept = assets.distinct().filterNot { it.keptForLayer && it.path in added }
+    val slotted = kept.filterIndexed { index, asset ->
+        asset.slot == null || kept.indexOfLast { it.slot == asset.slot } == index
     }
+    val layerSources = slotted.mapNotNullTo(HashSet()) { layer ->
+        layer.sourcePath.takeIf { layer.role.isEditLayer }
+    }
+    return copy(
+        assets = slotted.map { asset ->
+            if (asset.keptForLayer && asset.path !in layerSources) asset.copy(keptForLayer = false) else asset
+        }
+    )
+}
+
+/**
+ * 换成 [modelId] 指向的模型，素材不动。[previousCapabilities] 是原来那个模型的能力，模型已经不在时为 null。
+ *
+ * [sameShape] 表示厂商和类型都没变，参数的取值通用，直接带过去；否则恢复这个模型上次的参数，没有就用默认。
+ */
+fun MediaCreationDraft.withModel(
+    modelId: Uuid,
+    capabilities: MediaGenerationCapabilities,
+    previousCapabilities: MediaGenerationCapabilities?,
+    sameShape: Boolean,
+): MediaCreationDraft {
+    val left = this.modelId
+    val saved = when {
+        left == null -> paramsByModel
+        params == MediaCreationParams() -> paramsByModel - left
+        else -> paramsByModel + (left to params)
+    }
+    val remembered = saved[modelId]
+    // 从不支持 2.6 的模型换回来，专用参数才是换模型时丢的；两个 2.6 模型之间为空说明用户自己清掉了
+    val lostImage26 = previousCapabilities?.supportsImage26 != true && params.image26 == null
+    val next = when {
+        !sameShape -> remembered ?: MediaCreationParams()
+        lostImage26 -> params.copy(image26 = remembered?.image26)
+        else -> params
+    }
+    return copy(modelId = modelId, params = next.supportedBy(capabilities), paramsByModel = saved - modelId)
+}
+
+/**
+ * 在 [capabilities] 下提交成功之后的草稿：发出去的清掉，没参与的留下。
+ * 编辑图层没发出去时，它的原图也留下，但不再单独发送。
+ */
+fun MediaCreationDraft.afterSubmit(capabilities: MediaGenerationCapabilities): MediaCreationDraft {
+    val adapted = assets.adaptTo(capabilities)
+    val layerSources = assets.filterIndexed { index, asset -> adapted[index] == null && asset.role.isEditLayer }
+        .mapNotNullTo(HashSet()) { it.sourcePath }
+    return copy(
+        prompt = "",
+        editingNodeId = null,
+        inputRecordId = null,
+        assets = assets.mapIndexedNotNull { index, asset ->
+            when {
+                adapted[index] == null -> asset
+                asset.path in layerSources -> asset.copy(keptForLayer = true)
+                else -> null
+            }
+        }.distinct(),
+    )
 }
 
 /**
@@ -301,11 +394,13 @@ fun List<MediaCreationAsset>.mixesFramesWithReferences(capabilities: MediaGenera
 }
 
 /**
- * 草稿在 [capabilities] 下是否可以提交。
+ * 草稿在 [capabilities] 下是否可以提交，只看实际会发送的素材。
  */
-fun MediaCreationDraft.canSubmit(capabilities: MediaGenerationCapabilities): Boolean =
-    (prompt.isNotBlank() || (!capabilities.requiresPrompt && assets.isNotEmpty())) &&
-        !assets.mixesFramesWithReferences(capabilities)
+fun MediaCreationDraft.canSubmit(capabilities: MediaGenerationCapabilities): Boolean {
+    val active = assets.supportedBy(capabilities)
+    return (prompt.isNotBlank() || (!capabilities.requiresPrompt && active.isNotEmpty())) &&
+        !active.mixesFramesWithReferences(capabilities)
+}
 
 /**
  * 组装下发给适配器的请求。[inputUrls] 与 [assets] 一一对应，是适配器可以直接使用的地址
@@ -347,3 +442,4 @@ fun deriveMediaCreationTitle(prompt: String): String =
     prompt.lineSequence().map(String::trim).firstOrNull(String::isNotEmpty).orEmpty().take(TITLE_MAX_LENGTH)
 
 private const val TITLE_MAX_LENGTH = 24
+private const val MAX_REFERENCES = 16

@@ -300,9 +300,19 @@
   <string name="backup_page_delete">删除</string>
   <string name="backup_page_delete_failed">删除失败: %s</string>
   <string name="backup_page_delete_success">删除成功</string>
+  <string name="backup_page_remote_delete_title">删除这份远端备份？</string>
+  <string name="backup_page_remote_location">位置：%1$s</string>
+  <string name="backup_page_remote_missing">远端已经没有这份备份</string>
+  <string name="backup_page_remote_delete_unconfirmed">没能确认是否已删除，请以重新读取的列表为准。</string>
+  <string name="backup_page_remote_empty">这里还没有备份</string>
+  <string name="backup_page_remote_back">返回去备份</string>
+  <string name="backup_page_remote_retry">重试</string>
+  <string name="backup_page_remote_not_configured">请先填写远端的连接信息</string>
   <string name="backup_page_export_desc">导出APP数据为文件</string>
   <string name="backup_page_exporting">正在导出...</string>
   <string name="backup_page_files">文件</string>
+  <string name="backup_page_files_unread">未读取</string>
+  <string name="backup_page_files_failed">读取失败</string>
   <string name="backup_page_attachments">附件与资源</string>
   <string name="backup_page_workspaces_excluded">不含 %1$d 个工作区，需单独导出或局域网同步</string>
   <string name="backup_page_import_chatbox_desc">导入 ChatBox 提供商配置和完整聊天记录</string>
@@ -1716,7 +1726,7 @@
   <string name="search_detail_system_prompt">系统提示词</string>
   <string name="search_detail_unknown_error">未知错误</string>
   <string name="search_detail_username">用户名</string>
-  <string name="search_page_hint">输入关键词并点击搜索以查找消息</string>
+  <string name="search_page_hint">输入关键词，搜索消息正文</string>
   <string name="search_page_no_results">无结果</string>
   <string name="search_page_no_results_scope">仅搜索已索引的内容。旧长文可重建索引补全，当前对话也可用消息概览查找。</string>
   <string name="search_page_load_more">已显示 %1$d 条 · 加载更多</string>
@@ -2920,6 +2930,7 @@
   <string name="translator_page_input_replaced">已替换原文</string>
   <string name="translator_page_input_cleared">已清空原文</string>
   <string name="translator_page_translate">翻译</string>
+  <string name="translator_page_switch_model">切换翻译模型，当前为 %1$s</string>
   <string name="tts">朗读</string>
   <string name="unpin_chat">取消置顶对话</string>
   <string name="upload_file">上传文件</string>
@@ -4938,6 +4949,7 @@
   <string name="media_creation_page_file_missing">文件已不存在</string>
   <string name="media_creation_page_files_unreadable">有 %1$d 个文件无法读取</string>
   <string name="media_creation_page_frames_with_references">首帧、尾帧不能和参考素材一起使用，请移除其中一种</string>
+  <string name="media_creation_page_assets_paused">有 %1$d 项暂不参与本次生成</string>
   <string name="media_creation_page_gallery_image">相册图片</string>
   <string name="media_creation_page_gallery_video">相册视频</string>
   <string name="media_creation_page_gallery_write_failed">无法写入相册</string>
@@ -5565,6 +5577,8 @@
   <string name="chat_message_usage_reported_total">已报告总 token</string>
 <string name="stats_refresh">刷新</string>
 <string name="stats_load_failed">统计加载失败，请重试。</string>
+<string name="stats_update_failed">更新失败，显示的是 %1$s 的数据。</string>
+<string name="stats_quota_update_failed">%1$s 的额度更新失败，已有读数可能不是最新。</string>
 <string name="stats_scope_note">请求数仅计有用量记录的调用；旧历史按助手回复回填。费用按当前价格以美元计算。额度使用全部有效观测，不受范围限制。</string>
 <string name="stats_delete_usage">删除统计</string>
 <string name="stats_delete_model_confirm">删除「%1$s」的全部用量记录？不限时间范围，删除后无法恢复。模型本身不会被删除。</string>
@@ -5621,6 +5635,9 @@
   <string name="memory_migrate_conflicts_header">全局记忆库中已存在以下不同内容的文件：\n%1$s</string>
   <string name="memory_migrate_show_all">查看全部 %1$d 项冲突</string>
   <string name="memory_migrate_show_less">收起冲突列表</string>
+  <string name="memory_migrate_changed_notice">预览后有文件变了，这次还没有写入。核对下面的变化后，可再点一次「开始复制」。</string>
+  <string name="memory_migrate_changed_conflicts">新出现或内容有变化的同名文件：\n%1$s</string>
+  <string name="memory_migrate_changed_deleted">已从全局记忆删除，继续会重新加入：\n%1$s</string>
   <string name="memory_migrate_strategy_merge">合并同名文件（推荐）</string>
   <string name="memory_migrate_strategy_merge_desc">保留双方内容与别名，自动去重完全相同的条目</string>
   <string name="memory_migrate_strategy_skip">跳过同名文件</string>

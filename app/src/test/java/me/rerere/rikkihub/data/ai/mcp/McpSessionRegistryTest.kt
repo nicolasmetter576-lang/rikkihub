@@ -214,6 +214,23 @@ class McpSessionRegistryTest {
         }
     }
 
+    /**
+     * Runs the scheduler until [server] reaches [expected], without moving virtual time. The first connection
+     * stores the tool list through [SettingsStore], whose own collector takes the same write lock on
+     * Dispatchers.Default. When that thread holds the lock, a single runCurrent() returns while the
+     * connection is still waiting for it, so the state has to be awaited in real time.
+     */
+    private fun TestScope.awaitStatus(statusStore: McpStatusStore, server: McpServerConfig, expected: McpStatus) {
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (true) {
+            runCurrent()
+            val current = statusStore.status.value[server.id]
+            if (current == expected) return
+            if (System.nanoTime() > deadline) assertEquals(server.commonOptions.name, expected, current)
+            Thread.sleep(1)
+        }
+    }
+
     @Test
     fun `unchanged tools skip datastore write while preserving user tool overrides`() = runTest {
         var currentRemoteTool = sampleTool(description = "Search docs", readOnly = true)
@@ -361,9 +378,8 @@ class McpSessionRegistryTest {
             val configured = settingsStore.settingsFlow.first { it.mcpServers.size == 2 }.mcpServers
 
             registry.reconcile(configured)
-            runCurrent()
-            assertEquals(McpStatus.Connected, statusStore.status.value[s1.id])
-            assertEquals(McpStatus.Connected, statusStore.status.value[s2.id])
+            awaitStatus(statusStore, s1, McpStatus.Connected)
+            awaitStatus(statusStore, s2, McpStatus.Connected)
             assertEquals(2, transports.size)
 
             registry.onAppForegroundChanged(false)
@@ -421,8 +437,7 @@ class McpSessionRegistryTest {
             settingsStore.update { it.copy(mcpServers = listOf(server)) }
             val configured = settingsStore.settingsFlow.first { it.mcpServers.size == 1 }.mcpServers
             registry.reconcile(configured)
-            runCurrent()
-            assertEquals(McpStatus.Connected, statusStore.status.value[server.id])
+            awaitStatus(statusStore, server, McpStatus.Connected)
 
             // Active external work keeps session alive past 60s in background
             registry.onAppForegroundChanged(false)
@@ -556,8 +571,7 @@ class McpSessionRegistryTest {
             )
             settingsStore.update { it.copy(mcpServers = listOf(s1)) }
             registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 1 }.mcpServers)
-            runCurrent()
-            assertEquals(McpStatus.Connected, statusStore.status.value[s1.id])
+            awaitStatus(statusStore, s1, McpStatus.Connected)
 
             calls = 0
             registry.onAppForegroundChanged(false)
@@ -573,8 +587,7 @@ class McpSessionRegistryTest {
             )
             settingsStore.update { it.copy(mcpServers = listOf(s1, s2)) }
             registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 2 }.mcpServers)
-            runCurrent()
-            assertEquals(McpStatus.Connected, statusStore.status.value[s2.id])
+            awaitStatus(statusStore, s2, McpStatus.Connected)
         }
     }
 
@@ -599,7 +612,7 @@ class McpSessionRegistryTest {
             )
             settingsStore.update { it.copy(mcpServers = listOf(s1)) }
             registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 1 }.mcpServers)
-            runCurrent()
+            awaitStatus(statusStore, s1, McpStatus.Connected)
 
             calls = 0
             registry.onAppForegroundChanged(false)
@@ -667,8 +680,7 @@ class McpSessionRegistryTest {
             )
             settingsStore.update { it.copy(mcpServers = listOf(server)) }
             registry.reconcile(settingsStore.settingsFlow.first { it.mcpServers.size == 1 }.mcpServers)
-            runCurrent()
-            assertEquals(McpStatus.Connected, statusStore.status.value[server.id])
+            awaitStatus(statusStore, server, McpStatus.Connected)
 
             registry.onAppForegroundChanged(false)
             advanceTimeBy(60_000L)
@@ -718,14 +730,14 @@ class McpSessionRegistryTest {
                     CallToolResult(content = listOf(TextContent("private result")))
                 },
             )
-        }) { settings, _, registry, _, _ ->
+        }) { settings, _, registry, _, statusStore ->
             val server = McpServerConfig.StreamableHTTPServer(
                 commonOptions = McpCommonOptions(name = "shared"),
                 url = "https://worker.example.com/mcp",
             )
             settings.update { it.copy(mcpServers = listOf(server)) }
             registry.reconcile(settings.settingsFlow.value.mcpServers)
-            runCurrent()
+            awaitStatus(statusStore, server, McpStatus.Connected)
             val registered = settings.settingsFlow.value.mcpServers.single()
             val request = CompletableDeferred<Result<CallToolResult>>()
             launch { request.complete(runCatching { registry.callTool(server.id, "search", buildJsonObject {}) }) }

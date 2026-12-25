@@ -16,11 +16,16 @@ import {
   AssistantMemoryPanel,
   GlobalMemoryPanel,
   MEMORY_FILE_MAX_BYTES,
+  MigrationChangedNotice,
+  type MemoryMigrationPreview,
+  changedMigrationPreview,
   dreamSummary,
   memoryContentError,
   memoryDirectoryOf,
+  migrationRequest,
   normalizeMemoryPath,
 } from "../app/overlay/components/settings/assistant-memory-panel";
+import { ApiError } from "../app/services/api";
 import en from "../app/overlay/locales/en-US/settings.json";
 import zh from "../app/overlay/locales/zh-CN/settings.json";
 
@@ -96,4 +101,64 @@ test("global memory panel renders global scope header", () => {
   const html = renderToStaticMarkup(createElement(GlobalMemoryPanel));
   assert.match(html, /Global Memory/);
   assert.match(html, /Global/);
+});
+
+function migrationPreview(overrides: Partial<MemoryMigrationPreview> = {}): MemoryMigrationPreview {
+  return { sourceCount: 1, newPaths: [], identicalPaths: [], conflicts: [], ...overrides };
+}
+
+function conflict(path: string) {
+  return { path, title: path, sourceBytes: 1, targetBytes: 1, mergedBytes: 2, mergeExceedsLimit: false };
+}
+
+test("confirming a migration sends back the versions the user reviewed", () => {
+  const body = (seen?: Record<string, string>) =>
+    JSON.stringify(migrationRequest(migrationPreview({ seen }), "overwrite", false));
+  assert.equal(body({ "/a.md": "s1:t1" }), '{"strategy":"overwrite","syncMarks":false,"seen":{"/a.md":"s1:t1"}}');
+});
+
+test("an empty version list is still sent, so files that appeared since are noticed", () => {
+  assert.equal(
+    JSON.stringify(migrationRequest(migrationPreview({ seen: {} }), "merge", true)),
+    '{"strategy":"merge","syncMarks":true,"seen":{}}',
+  );
+});
+
+test("an app without version checks gets the request it already knows", () => {
+  assert.equal(
+    JSON.stringify(migrationRequest(migrationPreview(), "skip", true)),
+    '{"strategy":"skip","syncMarks":true}',
+  );
+});
+
+test("only a held-back migration yields a new preview", () => {
+  const preview = migrationPreview({ conflicts: [conflict("/a.md")], seen: { "/a.md": "s:t" }, changedPaths: ["/a.md"] });
+  assert.deepEqual(changedMigrationPreview(new ApiError("changed", 409, "MEMORY_MIGRATION_CHANGED", { preview })), preview);
+  assert.equal(changedMigrationPreview(new ApiError("dreaming", 409, "MEMORY_DREAM_RUNNING", { preview })), null);
+  assert.equal(changedMigrationPreview(new ApiError("changed", 409, "MEMORY_MIGRATION_CHANGED")), null);
+  assert.equal(changedMigrationPreview(new ApiError("changed", 409, "MEMORY_MIGRATION_CHANGED", { preview: { newPaths: [] } })), null);
+  assert.equal(changedMigrationPreview(new Error("offline")), null);
+});
+
+test("the change notice lists every path, deleted ones apart", () => {
+  const conflicts = [1, 2, 3, 4, 5, 6, 7].map((n) => `/topics/conflict-${n}.md`);
+  const html = renderToStaticMarkup(createElement(MigrationChangedNotice, {
+    preview: migrationPreview({
+      newPaths: ["/deleted.md", "/brand-new.md"],
+      conflicts: conflicts.map(conflict),
+      changedPaths: [...conflicts, "/deleted.md"],
+    }),
+  }));
+  assert.match(html, /role="alert"/);
+  const [changed, deleted] = html.split("Deleted from Global memory.");
+  for (const path of conflicts) assert.ok(changed.includes(path), path);
+  assert.ok(!changed.includes("/deleted.md"));
+  assert.ok(deleted.includes("/deleted.md"));
+  assert.ok(!html.includes("/brand-new.md"));
+});
+
+test("a first preview has no change notice", () => {
+  const preview = migrationPreview({ conflicts: [conflict("/a.md")] });
+  assert.equal(renderToStaticMarkup(createElement(MigrationChangedNotice, { preview })), "");
+  assert.equal(renderToStaticMarkup(createElement(MigrationChangedNotice, { preview: { ...preview, changedPaths: [] } })), "");
 });

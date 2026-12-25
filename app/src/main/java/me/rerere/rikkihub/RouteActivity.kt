@@ -591,13 +591,7 @@ class RouteActivity : ComponentActivity() {
         }
         LaunchedEffect(settingsStore) {
             settingsStore.writeFailures.collect { failure ->
-                val message = when (failure) {
-                    me.rerere.rikkihub.data.datastore.SettingsWriteFailure.CONFLICT -> R.string.settings_write_conflict
-                    me.rerere.rikkihub.data.datastore.SettingsWriteFailure.BUSY -> R.string.settings_write_busy
-                    me.rerere.rikkihub.data.datastore.SettingsWriteFailure.REJECTED -> R.string.settings_write_rejected
-                    me.rerere.rikkihub.data.datastore.SettingsWriteFailure.UNAVAILABLE -> R.string.settings_write_unavailable
-                }
-                toastState.show(message = context.getString(message), type = me.rerere.rikkihub.ui.components.ui.toast.ToastType.Error)
+                toastState.show(message = context.getString(failure.message), type = me.rerere.rikkihub.ui.components.ui.toast.ToastType.Error)
             }
         }
         LaunchedEffect(tts) {

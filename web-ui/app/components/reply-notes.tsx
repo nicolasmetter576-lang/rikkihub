@@ -303,7 +303,10 @@ export function ReplyNotesLayer({ draftKey, canAnnotate, messages, onQuote }: {
             {canAnnotate && pick.annotatable && <MenuButton primary onClick={() => annotate(pick)}>{t("notes.annotate")}</MenuButton>}
             {canTranslate && <MenuButton onClick={() => { clear(); setCard({ kind: "translate", target: pick }); }}>{t("notes.translate")}</MenuButton>}
             <MenuButton onClick={() => { onQuote(pick.quote); clear(); }}>{t("notes.quote")}</MenuButton>
-            <MenuButton onClick={() => { void copyTextToClipboard(pick.quote).then(() => toast.success(t("notes.copied"))); clear(); }}>{t("notes.copy")}</MenuButton>
+            <MenuButton onClick={() => void copyTextToClipboard(pick.quote).then(
+              () => { toast.success(t("notes.copied")); clear(); },
+              () => toast.error(t("chat_message.copy_failed")),
+            )}>{t("notes.copy")}</MenuButton>
           </div>
         </Anchored>
       )}
@@ -501,6 +504,8 @@ function Translation({ target, onClose, onAnnotate }: { target: Target; onClose:
   const [running, setRunning] = React.useState(true);
   const [error, setError] = React.useState<string>();
   const [copied, setCopied] = React.useState(false);
+  const copyTimer = React.useRef(0);
+  React.useEffect(() => () => window.clearTimeout(copyTimer.current), []);
   const names = React.useMemo(() => new Intl.DisplayNames(i18n.language, { type: "language" }), [i18n.language]);
   React.useEffect(() => {
     const controller = new AbortController();
@@ -537,7 +542,18 @@ function Translation({ target, onClose, onAnnotate }: { target: Target; onClose:
           {[...new Set([language, ...COMMON_LANGUAGE_TAGS])].map(tag => <option key={tag} value={tag} className="bg-popover">{names.of(tag)}</option>)}
         </select>
         <Button type="button" variant="ghost" size="icon-sm" aria-label={t("notes.copy_translation")} title={t("notes.copy_translation")} disabled={running || !text}
-          onClick={() => void copyTextToClipboard(text).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500); })}>
+          onClick={() => void copyTextToClipboard(text).then(
+            () => {
+              window.clearTimeout(copyTimer.current);
+              setCopied(true);
+              copyTimer.current = window.setTimeout(() => setCopied(false), 1500);
+            },
+            () => {
+              window.clearTimeout(copyTimer.current);
+              setCopied(false);
+              toast.error(t("chat_message.copy_failed"));
+            },
+          )}>
           {copied ? <Check /> : <Copy />}
         </Button>
         {onAnnotate && <Button type="button" variant="ghost" size="icon-sm" aria-label={t("notes.annotate")} title={t("notes.annotate")} onClick={onAnnotate}><MessageSquareQuote /></Button>}
