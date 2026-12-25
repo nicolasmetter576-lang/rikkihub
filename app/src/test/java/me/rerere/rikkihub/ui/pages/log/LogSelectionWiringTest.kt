@@ -34,7 +34,8 @@ class LogSelectionWiringTest {
         // 按 key 在最新的提供商列表上重放（搜索词决定可见子集）
         assertTrue(page.contains("val query = currentSearchQuery"))
         assertTrue(page.contains("reorderProvidersByKey(latest.providers, query, from.key, to.key)"))
-        assertTrue(Regex("longPressDraggableHandle\\(\\s*enabled = searchQuery.isBlank\\(\\)").containsMatchIn(page))
+        assertTrue(page.contains("val canMove = searchQuery.isBlank() && filteredProviders.size > 1"))
+        assertTrue(Regex("longPressDraggableHandle\\(\\s*enabled = canMove").containsMatchIn(page))
         assertTrue(!page.contains("removeAt(from.index)"))
     }
 }

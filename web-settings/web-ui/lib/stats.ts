@@ -249,23 +249,6 @@ export function quotaLeft(quota: QuotaEstimate, measure: QuotaMeasure | null): n
   return measure.remaining ?? null;
 }
 
-export const SOURCE_KEYS = [
-  "CHAT",
-  "COMPRESSION",
-  "TITLE",
-  "SUGGESTION",
-  "TRANSLATION",
-  "MEMORY",
-  "OCR",
-  "POLISH",
-  "TUIQIAO",
-  "ZAIZAO",
-  "BOOK",
-  "SUBAGENT",
-  "KEEPALIVE",
-  "QUBAGU",
-] as const;
-
 function localKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }

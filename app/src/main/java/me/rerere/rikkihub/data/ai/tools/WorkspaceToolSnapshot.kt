@@ -26,6 +26,7 @@ import me.rerere.rikkihub.data.workspace.WorkspaceEpochs
 import me.rerere.rikkihub.data.workspace.WorkspacePolicyCancellationException
 import me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
+import me.rerere.rikkihub.data.workspace.deviceCpuArch
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
@@ -809,13 +810,12 @@ internal fun createWorkspaceToolSnapshot(
     }
     // Overrides intentionally replace the static description. Finalize the mandatory directory
     // from the very same captured catalogue used by parameters/dispatch, once and only once.
-    val defaultDescriptionOverride: ((String) -> String?)? = if (freehand) {
-        { candidates.firstOrNull()?.description }
-    } else remoteContext?.let { ctx ->
+    val defaultDescriptionOverride: ((String) -> String?)? = remoteContext?.let { ctx ->
         { id ->
             me.rerere.rikkihub.data.workspace.remoteWorkspaceToolDescription(
                 stableId = id,
                 context = ctx,
+                texts = texts,
             )
         }
     }
@@ -856,7 +856,7 @@ internal fun createWorkspaceToolSnapshot(
         policyEpoch = policyEpoch,
         viewFingerprint = viewFingerprint,
         filesScope = filesScope,
-        rootfsEnvironment = rootfsEnvironmentPromptLines(workspaceRepository?.rootfsEnvironment(workspace)),
+        rootfsEnvironment = rootfsEnvironmentPromptLines(workspaceRepository?.rootfsEnvironment(workspace), deviceCpuArch, texts),
         remoteEnabled = workspace.remoteEnabled,
         remotePath = remotePath,
         shellReady = workspace.shellReady,

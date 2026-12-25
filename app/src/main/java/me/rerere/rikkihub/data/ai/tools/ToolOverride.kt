@@ -29,53 +29,22 @@ fun interpolateToolText(text: String, placeholders: Map<String, String>): String
     return result
 }
 
-fun extraMountPromptLines(
-    exposedTargets: Set<String>,
-    remoteEnabled: Boolean = false,
-    hasLocalFileReader: Boolean = true,
-): String = buildString {
-    append(me.rerere.rikkihub.data.workspace.deviceDirectoryPromptLines(exposedTargets))
-    if ("/skills" in exposedTargets) {
-        appendLine("- The skills directory is mounted at `/skills`. Each skill is a subdirectory `/skills/<skill-name>/` containing a `SKILL.md` (with `name` and `description` frontmatter) plus any supporting files. Read a skill's `SKILL.md` before using it, and follow its instructions.")
-    } else {
-        appendLine("- This workspace does not mount `/skills`. Use `use_skill` for installed skills.")
-    }
-    append(me.rerere.rikkihub.data.workspace.builtinSkillsMountGuidance(exposedTargets))
-    if ("/upload" in exposedTargets) {
-        appendLine("- Files the user uploaded are mounted at `/upload`. Treat `/upload` as READ-ONLY: read uploaded files from `/upload/<file-name>`, but never modify, overwrite, or delete anything there. If you need to change an uploaded file, copy it into `/workspace` first and edit the copy.")
-    } else {
-        appendLine("- This workspace does not mount `/upload`. Chat attachments are provided in the conversation text, not as files under `/upload`.")
-    }
-    if ("/tool_outputs" in exposedTargets) {
-        if (remoteEnabled) {
-            if (hasLocalFileReader) {
-                appendLine("- Truncated tool output may be saved on the phone at `/tool_outputs`. Remote shell commands cannot access `/tool_outputs`; use a file-reading tool to read those files if a tool result says the full output was saved there.")
-            } else {
-                appendLine("- `/tool_outputs` is mounted on the phone for saved tool outputs, but no local file-reading tool is enabled to read them (remote shell commands cannot access `/tool_outputs`).")
-            }
-        } else {
-            appendLine("- Truncated tool output may be saved at `/tool_outputs`. Use the shell to read those files if a tool result says the full output was saved there.")
-        }
-    }
-}
-
 fun builtinToolPlaceholders(
     cwd: String? = null,
     skillsXml: String = "",
     workspaceName: String = "",
     extraMounts: String = "",
     shellReady: Boolean = true,
+    texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): Map<String, String> {
     val zone = ZoneId.systemDefault()
     val offset = OffsetDateTime.now().offset
     val cwdValue = me.rerere.workspace.ssh.SshRemotePaths.stripVirtualWorkspacePrefix(cwd)
-    val cwdClause = if (cwdValue.isNotBlank()) " Defaults to '$cwdValue'." else ""
+    val cwdClause = if (cwdValue.isNotBlank()) texts.text("prompt.workspace_cwd_clause", "cwd" to cwdValue) else ""
     val cwdLine = if (cwd.isNullOrBlank()) {
         ""
-    } else if (shellReady) {
-        "- Current working directory: `$cwd`. Use this as the default context for file operations and shell commands.\n"
     } else {
-        "- Current working directory: `$cwd`. Use this as the default context for file operations.\n"
+        texts.text(if (shellReady) "prompt.workspace_cwd_line" else "prompt.workspace_cwd_line_files", "cwd" to cwd) + "\n"
     }
     return mapOf(
         "today" to LocalDate.now().toLocalString(true),

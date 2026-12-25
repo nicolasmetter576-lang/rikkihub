@@ -1,11 +1,16 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.Settings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Element
 import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 
 class SettingSearchTest {
     private val pageFiles = mapOf<Screen, String>(
@@ -72,7 +77,7 @@ class SettingSearchTest {
                 return@forEachIndexed
             }
             val source = File(pageDir, "$file.kt").readText()
-            val name = me.rerere.rikkihub.R.string::class.java.fields.first { it.getInt(null) == item.title }.name
+            val name = stringResourceNames.getValue(item.title)
             // 去八股页的开关经本地 switchItem(title, …) 传 searchKey = title
             val tagged = "searchKey = R.string.$name" in source || "switchItem(R.string.$name," in source ||
                 ("formItem(searchKey = title)" in source &&
@@ -106,11 +111,96 @@ class SettingSearchTest {
         )
     }
 
+    private val stringResourceNames: Map<Int, String> by lazy {
+        R.string::class.java.fields
+            .filter { it.type == Int::class.javaPrimitiveType }
+            .associate { it.getInt(null) to it.name }
+    }
+
+    private fun loadStrings(resDir: String): Map<String, String> {
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(File(repoRoot(), "app/src/main/res/$resDir/strings.xml"))
+        val nodes = doc.getElementsByTagName("string")
+        return (0 until nodes.length).associate { i ->
+            val element = nodes.item(i) as Element
+            element.getAttribute("name") to unescapeXmlString(element.textContent)
+        }
+    }
+
+    private fun unescapeXmlString(text: String): String = text.trim()
+        .let { if (it.length > 1 && it.startsWith('"') && it.endsWith('"')) it.drop(1).dropLast(1) else it }
+        .replace("\\'", "'")
+        .replace("\\\"", "\"")
+        .replace("\\n", " ")
+        .replace("\\@", "@")
+        .replace("\\?", "?")
+
+    private fun stringLookup(resDir: String): (Int) -> String {
+        val english = loadStrings("values")
+        val local = if (resDir == "values") english else loadStrings(resDir)
+        return { id ->
+            val name = stringResourceNames.getValue(id)
+            local[name] ?: english.getValue(name)
+        }
+    }
+
     @Test
     fun `every word must match somewhere, case-insensitive, blank finds nothing`() {
         val candidates = listOf(c("Send on Enter", "General"), c("Auto scroll", "General"), c("Proxy", "Network"))
         assertEquals(listOf("Send on Enter"), matchSettingSearch(candidates, "general  ENTER").map { it.title })
         assertEquals(emptyList<String>(), matchSettingSearch(candidates, "   ").map { it.title })
         assertEquals(emptyList<String>(), matchSettingSearch(candidates, "proxy general").map { it.title })
+    }
+
+    @Test
+    fun `production search candidates match codex and codex oauth in English and Chinese while keeping agy api key and catalog entries`() {
+        val cliScreen = Screen.SettingProviderDetail(ProviderSetting.AntigravityCli.ID.toString())
+        for (resDir in listOf("values", "values-zh")) {
+            val lookup = stringLookup(resDir)
+            val candidates = settingSearchCandidates(lookup)
+            val providersTitle = lookup(R.string.setting_page_providers)
+
+            for (query in listOf("Codex", "codex", "Codex OAuth", "oauth codex")) {
+                val results = matchSettingSearch(candidates, query)
+                assertTrue("$resDir/$query should hit Codex provider entry", results.isNotEmpty())
+                val first = results.first()
+                assertEquals("$resDir/$query screen", Screen.SettingProvider, first.screen)
+                assertEquals("$resDir/$query searchKey", R.string.codex_provider, first.searchKey)
+                assertEquals("$resDir/$query path", providersTitle, first.path)
+            }
+
+            val agyResults = matchSettingSearch(candidates, "AGY")
+            assertTrue(
+                "$resDir/AGY should hit Antigravity CLI detail",
+                agyResults.any { it.screen == cliScreen && it.searchKey == null },
+            )
+            assertEquals("$resDir/AGY first screen", cliScreen, agyResults.first().screen)
+
+            val apiKeyResults = matchSettingSearch(candidates, "API Key")
+            assertTrue(
+                "$resDir/API Key should hit SettingProvider without searchKey",
+                apiKeyResults.any { it.screen == Screen.SettingProvider && it.searchKey == null },
+            )
+            assertEquals("$resDir/API Key first screen", Screen.SettingProvider, apiKeyResults.first().screen)
+            assertNull("$resDir/API Key first searchKey", apiKeyResults.first().searchKey)
+
+            val catalogQueries = if (resDir == "values-zh") listOf("参考模型目录", "pricing") else listOf("pricing")
+            for (query in catalogQueries) {
+                val catalogResults = matchSettingSearch(candidates, query)
+                assertTrue(
+                    "$resDir/$query should hit reference model catalog",
+                    catalogResults.any {
+                        it.screen == Screen.SettingModels &&
+                            it.searchKey == R.string.setting_provider_page_catalog
+                    },
+                )
+                assertEquals("$resDir/$query first screen", Screen.SettingModels, catalogResults.first().screen)
+                assertEquals(
+                    "$resDir/$query first searchKey",
+                    R.string.setting_provider_page_catalog,
+                    catalogResults.first().searchKey,
+                )
+            }
+        }
     }
 }

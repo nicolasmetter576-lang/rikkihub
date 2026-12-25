@@ -50,7 +50,6 @@ import me.rerere.rikkihub.utils.JsonInstant
 import android.content.Context
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceShellStatus
-import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceFileOperationException
 import me.rerere.workspace.WorkspaceTransferMode
@@ -148,9 +147,6 @@ class WorkspaceDetailVM(
             }
         }
     }
-
-    private val _terminalState = MutableStateFlow(WorkspaceTerminalState())
-    val terminalState = _terminalState.asStateFlow()
 
     private val runtimeKeyFlow = repository.getByIdFlow(id)
         .map { ws ->
@@ -1311,6 +1307,18 @@ class WorkspaceDetailVM(
         }
     }
 
+    fun setFreehandContextUsage(enabled: Boolean) {
+        viewModelScope.launch {
+            try {
+                repository.setFreehandContextUsage(enabled)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _settingsError.value = error.message.orEmpty()
+            }
+        }
+    }
+
     /**
      * 逐工具启用开关 (独立於 tool_approvals): 事务内读最新 JSON 增量 merge,
      * [toolId] 必须是 [WorkspaceToolEnablement.configurableIds] 之一。
@@ -1448,52 +1456,6 @@ class WorkspaceDetailVM(
             }
         }
     }
-
-    fun executeTerminalCommand(command: String) {
-        val trimmed = command.trim()
-        if (trimmed.isBlank()) return
-        // 原子地完成「检查 running」与「置 running=true」, 避免两次快速提交并发启动两条命令
-        val previous = _terminalState.getAndUpdate { state ->
-            if (state.running) {
-                state
-            } else {
-                state.copy(
-                    running = true,
-                    input = "",
-                    history = state.history + WorkspaceTerminalEntry.Command(trimmed),
-                )
-            }
-        }
-        if (previous.running) return
-        viewModelScope.launch {
-            runCatching {
-                repository.executeCommand(id, trimmed)
-            }.onSuccess { result ->
-                _terminalState.update {
-                    it.copy(
-                        running = false,
-                        history = it.history + WorkspaceTerminalEntry.Result(result),
-                    )
-                }
-            }.onFailure { error ->
-                _terminalState.update {
-                    it.copy(
-                        running = false,
-                        history = it.history + WorkspaceTerminalEntry.Error(error.message ?: context.getString(R.string.workspace_terminal_command_failed)),
-                    )
-                }
-            }
-        }
-    }
-
-    fun updateTerminalInput(input: String) {
-        _terminalState.update { it.copy(input = input) }
-    }
-
-    fun clearTerminal() {
-        _terminalState.update { it.copy(history = emptyList()) }
-    }
-
 }
 
 data class WorkspaceDetailState(
@@ -1542,18 +1504,6 @@ internal fun WorkspaceEntity.toolSettingPatch(tool: String, enabled: Boolean): M
     } else {
         mapOf(tool to enabled)
     }
-
-data class WorkspaceTerminalState(
-    val input: String = "",
-    val running: Boolean = false,
-    val history: List<WorkspaceTerminalEntry> = emptyList(),
-)
-
-sealed interface WorkspaceTerminalEntry {
-    data class Command(val command: String) : WorkspaceTerminalEntry
-    data class Result(val result: WorkspaceCommandResult) : WorkspaceTerminalEntry
-    data class Error(val message: String) : WorkspaceTerminalEntry
-}
 
 internal data class WorkspaceBrowserTopology(
     val remoteEnabled: Boolean,

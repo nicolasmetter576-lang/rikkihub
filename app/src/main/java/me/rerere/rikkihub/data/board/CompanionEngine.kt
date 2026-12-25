@@ -3432,7 +3432,7 @@ class CompanionEngine(
                 val wireName = activeTools.singleOrNull {
                     it.workspaceIdentity?.mode == me.rerere.ai.ui.WorkspaceToolMode.FREEHAND
                 }?.name
-                freehand.prompt(wireName, activeTools)
+                freehand.prompt(wireName, activeTools, settings.promptTexts(route.assistant))
             } else null
             Triple(activeTools, native, fp)
         }
@@ -3589,7 +3589,7 @@ class CompanionEngine(
                 val wireName = activeTools.singleOrNull {
                     it.workspaceIdentity?.mode == me.rerere.ai.ui.WorkspaceToolMode.FREEHAND
                 }?.name
-                freehand.prompt(wireName, activeTools)
+                freehand.prompt(wireName, activeTools, texts)
             } else null
             activeTools to fp
         }

@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import me.rerere.ai.provider.ProviderSetting
+import java.io.IOException
 import kotlin.uuid.Uuid
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import androidx.lifecycle.viewModelScope
@@ -73,7 +74,12 @@ class SettingVM(
         settingsStore.tryUpdate(transform)
     }
 
-    internal fun commitItem(edit: SettingItemEdit<*>, onSaved: () -> Unit, change: (Settings) -> Settings) {
+    internal fun commitItem(
+        edit: SettingItemEdit<*>,
+        onSaved: () -> Unit,
+        onError: (Int) -> Unit = {},
+        change: (Settings) -> Settings,
+    ) {
         if (edit.saving) return
         edit.saving = true
         appScope.launch {
@@ -96,12 +102,14 @@ class SettingVM(
                 R.string.settings_write_busy
             } catch (_: IllegalArgumentException) {
                 R.string.settings_write_rejected
+            } catch (_: IOException) {
+                R.string.settings_write_storage_failed
             } catch (_: Exception) {
                 R.string.settings_write_unavailable
             } finally {
                 edit.saving = false
             }
-            if (edit.error == null) onSaved()
+            edit.error?.let(onError) ?: onSaved()
         }
     }
 

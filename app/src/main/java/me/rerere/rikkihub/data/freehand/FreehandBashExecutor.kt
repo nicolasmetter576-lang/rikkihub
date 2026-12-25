@@ -14,6 +14,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.WorkspaceToolMode
 import me.rerere.ai.ui.limitContext
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.board.StewardRecord
@@ -27,10 +28,13 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.deviceCpuArch
+import me.rerere.rikkihub.data.workspace.isSafePromptPath
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.resolveSafeLocalFile
 import me.rerere.rikkihub.data.workspace.workspacePath
 import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.service.knownContextWindow
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceFilesScope
 import me.rerere.workspace.WorkspaceMountSelection
@@ -124,6 +128,9 @@ internal class FreehandBashExecutor private constructor(
     val stamp: String,
     private val limit: Int,
     private val nativeContext: Boolean,
+    private val distro: String,
+    /** 是否把上下文用量告诉模型。 */
+    val contextUsage: Boolean,
     private val isCurrent: () -> Boolean,
 ) : AbstractCoroutineContextElement(Key) {
     val store = FreehandTranscriptStore(root, workspace.id, conversationId, host, stamp)
@@ -135,27 +142,52 @@ internal class FreehandBashExecutor private constructor(
     private val remote = remoteTarget?.getOrNull()
     private val pending = File(root, "freehand-remote/$host")
     private val directory = remote?.directory ?: "/.freehand"
+    /** SSH 目录每条消息都换名字，直接写进系统提示会让提示词缓存失效。SSH 命令启动时会设置这个变量。 */
+    private val promptDirectory = if (remote == null) directory else "\$FREEHAND_DIR"
     private val vision = Modality.IMAGE in model.inputModalities
     private var source: List<UIMessage>? = null
     private var outbound: List<UIMessage>? = null
     private var staged: FreehandTranscript? = null
     private var completed = 0
     private var interrupted = false
+    private var timedOut = false
+    private var touched = false
     private var created = false
 
-    fun prompt(name: String?, tools: List<Tool> = emptyList()): String {
-        if (name != null) return FreehandPrompts.render(
-            "$directory/transcript.json", name, tools.map { it.name }.filterNot { it == name },
-        )
+    fun prompt(name: String?, tools: List<Tool>, texts: PromptTexts): String {
+        if (name != null) return listOfNotNull(
+            FreehandPrompts.render(
+                "$promptDirectory/transcript.json", name, tools.map { it.name }.filterNot { it == name }, texts,
+            ),
+            environmentLine(texts),
+        ).joinToString("\n\n")
         val reason = when {
-            !workspace.isFreehandCommandEnabled() -> "工作区已关闭命令执行。"
-            !workspace.shellReady -> "工作区没有可用的命令环境。"
-            workspace.remoteEnabled && mounts.filesScope != null -> "SSH 命令无法限定在当前子目录，本轮未提供命令。"
-            workspace.remoteEnabled && remote == null -> "SSH 工作区当前无法执行命令。"
-            ModelAbility.TOOL !in model.abilities -> "本轮模型不支持工具调用。"
-            else -> "当前会话未提供命令。"
+            !workspace.isFreehandCommandEnabled() -> "off"
+            !workspace.shellReady -> "shell"
+            workspace.remoteEnabled && mounts.filesScope != null -> "scope"
+            workspace.remoteEnabled && remote == null -> "ssh"
+            ModelAbility.TOOL !in model.abilities -> "model"
+            else -> "other"
         }
-        return reason + if (tools.isEmpty()) "可以直接处理收到的资料。" else "可以直接处理收到的资料，按本轮可用工具协作。"
+        return texts.text(
+            if (tools.isEmpty()) "prompt.freehand_no_command_answer" else "prompt.freehand_no_command_answer_tools",
+            "reason" to texts.text("prompt.freehand_no_command_$reason"),
+        )
+    }
+
+    private fun environmentLine(texts: PromptTexts): String? {
+        if (remote != null) {
+            return remote.working.takeIf(::isSafePromptPath)
+                ?.let { texts.text("prompt.freehand_environment_remote", "cwd" to it) }
+        }
+        return deviceCpuArch?.let {
+            texts.text(
+                "prompt.freehand_environment_local",
+                "distro" to distro,
+                "arch" to it,
+                "cwd" to (cwd?.let(WorkspaceFilesScope::guestPath) ?: "/workspace"),
+            )
+        }
     }
 
     private suspend fun verifyAuthorization() {
@@ -287,6 +319,9 @@ internal class FreehandBashExecutor private constructor(
         outbound = messages.filterNot { it.isSynthetic && it.parts.none { part -> part.isFreehandDelivery } }
     }
 
+    fun annotate(messages: List<UIMessage>, texts: PromptTexts, usage: Boolean = contextUsage) =
+        messages.withFreehandNotes(source.orEmpty(), texts, usage, model.knownContextWindow())
+
     suspend fun beginBatch(messages: List<UIMessage>, name: String) {
         if (source == null) {
             val last = messages.last()
@@ -297,6 +332,8 @@ internal class FreehandBashExecutor private constructor(
         }
         completed = 0
         interrupted = false
+        timedOut = false
+        touched = false
         staged = null
     }
 
@@ -354,32 +391,41 @@ internal class FreehandBashExecutor private constructor(
         source.use { it.copyTo(output) }
     }
 
-    suspend fun finishBatch(expected: Int): String? = withContext(Dispatchers.IO) {
+    /** 采用这一批命令对 transcript.json 的修改。模型改过而没有采用时返回原因，没有改过时返回 null。 */
+    suspend fun finishBatch(expected: Int): FreehandEditDrop? = withContext(Dispatchers.IO) {
         val before = staged ?: return@withContext null
-        if (completed != expected || !isCurrent()) {
-            staged = null
-            return@withContext null
-        }
-        try {
-            verifyAuthorization()
-            val edit = if (remote == null) {
-                before.parse({ openFreehandFile(store.exchange, "transcript.json") }, vision, ::readImage)
-            } else {
-                val temp = File.createTempFile("transcript-", ".tmp", root)
-                try {
-                    temp.outputStream().buffered().use { remote.download("$directory/transcript.json", it) }
-                    before.parse(temp::inputStream, vision, ::readImage)
-                } finally {
-                    temp.delete()
-                }
+        val drop = when {
+            completed != expected -> if (timedOut) FreehandEditDrop.TIMEOUT else FreehandEditDrop.INCOMPLETE
+            !isCurrent() -> FreehandEditDrop.CHANGED
+            else -> try {
+                verifyAuthorization()
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                FreehandEditDrop.CHANGED
             }
+        }
+        val temp = if (remote == null) null else File.createTempFile("transcript-", ".tmp", root)
+        var readable = temp == null
+        try {
+            if (remote != null && temp != null) {
+                temp.outputStream().buffered().use { remote.download("$directory/transcript.json", it) }
+                readable = true
+            }
+            val open = { temp?.inputStream() ?: openFreehandFile(store.exchange, "transcript.json") }
+            if (drop != null) return@withContext drop.takeUnless { before.isUnchanged(open) }
+            val edit = before.parse(open, vision, ::readImage)
             if (edit != null) store.propose(checkNotNull(source), edit)
             null
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            "transcript.json 无法读取或结构无效，已保留上次工作稿和本批执行结果。"
+        } catch (e: Exception) {
+            // 文件被删掉或换成别的东西也是修改。连不上 SSH 时无法核对，只在命令提到过它时说明。
+            if (readable || e is IllegalArgumentException) drop ?: FreehandEditDrop.INVALID
+            else FreehandEditDrop.UNREADABLE.takeIf { touched }
         } finally {
+            temp?.delete()
             staged = null
         }
     }
@@ -432,6 +478,7 @@ internal class FreehandBashExecutor private constructor(
             } catch (e: Exception) {
                 throw ToolProgressException(e)
             }
+            touched = touched || "transcript.json" in parsed.command || "FREEHAND_DIR" in parsed.command
             check(checkpointed) { "执行检查点未保存，命令未启动。" }
             currentCoroutineContext().ensureActive()
             check(isCurrent()) { "执行授权已变化，命令未启动。" }
@@ -451,7 +498,10 @@ internal class FreehandBashExecutor private constructor(
                         exit == null || exit < 0 -> "outcome_unknown"
                         else -> "exited"
                     }
-                    if (status == "exited") completed++ else interrupted = true
+                    if (status == "exited") completed++ else {
+                        interrupted = true
+                        timedOut = exit == null
+                    }
                     listOf(UIMessagePart.Text(buildJsonObject {
                         put("execution_id", execution)
                         put("status", status)
@@ -506,6 +556,7 @@ internal class FreehandBashExecutor private constructor(
             FreehandBashExecutor(root.canonicalFile, upload.canonicalFile, repo, workspace, owner, model, cwd, mounts,
                 if (!workspace.remoteEnabled) repo.localFilesDir(workspace.id) else null, endpoint, host, stamp,
                 if (workerId == null) assistant.contextMessageLimit else 0, nativeContext,
+                repo.rootfsEnvironment(workspace)?.distro ?: "Linux", repo.freehandContextUsage,
                 { isCurrent() && ContextJournal.policy(conversation.id, role) == policy })
         }
     }

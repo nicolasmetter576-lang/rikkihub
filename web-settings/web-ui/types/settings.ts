@@ -434,6 +434,8 @@ export interface ToolExecutionConfig {
   parallel: boolean;
   maxParallel: number;
   parallelOverrides?: Record<string, boolean>;
+  /** Freehand 工作区里是否把上下文用量告诉模型 */
+  freehandContextUsage?: boolean;
 }
 
 /** `GET /api/tool-execution` 的内置工具条目。 */
@@ -464,6 +466,7 @@ export interface ToolExecutionState {
   parallel: boolean;
   maxParallel: number;
   maxParallelLimit: number;
+  freehandContextUsage: boolean;
   builtinTools: BuiltinToolExecution[];
   mcpTools: McpToolExecution[];
 }
@@ -473,6 +476,7 @@ export interface ToolExecutionPatch {
   parallel?: boolean;
   maxParallel?: number;
   builtinOverrides?: Record<string, boolean | null>;
+  freehandContextUsage?: boolean;
   mcpTools?: { serverId: string; tool: string; parallel: boolean | null }[];
 }
 

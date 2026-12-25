@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.util.ConcatenatedJsonObjects
 import me.rerere.ai.util.json
 import java.security.MessageDigest
 import kotlin.uuid.Uuid
@@ -186,7 +187,7 @@ private fun scanTopLevelJsonObjects(input: String): List<IntRange>? {
             }
             c == '{' -> {
                 if (ranges.size >= MAX_IMPORTED_SA_COUNT) break
-                val end = findJsonObjectEnd(input, i) ?: return null
+                val end = ConcatenatedJsonObjects.findContainerEnd(input, i) ?: return null
                 ranges += i..end
                 commaSinceLast = false
                 i = end + 1
@@ -196,33 +197,6 @@ private fun scanTopLevelJsonObjects(input: String): List<IntRange>? {
     }
     if (commaSinceLast) return null
     return ranges
-}
-
-private fun findJsonObjectEnd(input: String, start: Int): Int? {
-    var depth = 0
-    var inString = false
-    var escaped = false
-    for (i in start until input.length) {
-        val c = input[i]
-        if (inString) {
-            when {
-                escaped -> escaped = false
-                c == '\\' -> escaped = true
-                c == '"' -> inString = false
-            }
-            continue
-        }
-        when (c) {
-            '"' -> inString = true
-            '{', '[' -> depth++
-            '}', ']' -> {
-                depth--
-                if (depth == 0) return i
-                if (depth < 0) return null
-            }
-        }
-    }
-    return null
 }
 
 @Serializable

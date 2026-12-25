@@ -634,9 +634,9 @@ Paul GHALEB <paul.ghaleb@st.com>
  * 02110-1301 USA.
  */
 
-The Antigravity revision executables include changes by RikkiHub contributors (2026-12-18).
+All four files were rebuilt with changes by RikkiHub contributors (2026-12-18, 2026-12-25),
+including two later upstream fixes. The Antigravity revision executables include further changes.
 Source, modifications and relink instructions: workspace/proot-revision/ in the source release.
-The original PRoot executable and loader are unchanged.
 
 ### json-c 0.17 • libproot_agy_exec.so
 https://github.com/json-c/json-c/tree/json-c-0.17-20230812

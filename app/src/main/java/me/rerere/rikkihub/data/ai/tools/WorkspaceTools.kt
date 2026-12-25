@@ -226,19 +226,19 @@ internal fun buildWorkspaceTools(
         val identity = identityOf(BuiltinToolIds.BASH)
         val bash = Tool(
             name = BuiltinToolIds.BASH,
-            description = "执行 Bash 命令，返回标准输出、错误输出、退出状态和耗时。长输出只显示首尾。完整结果可回读时会附上文件路径。",
+            description = defaultDesc(BuiltinToolIds.BASH),
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {
                         put("command", buildJsonObject {
                             put("type", "string")
-                            put("description", "要执行的命令或脚本正文。")
+                            put("description", "Command or script to run")
                         })
                         put("timeout_s", buildJsonObject {
                             put("type", "integer")
                             put("minimum", 1)
                             put("maximum", 86_400)
-                            put("description", "本次命令的最长运行秒数，省略时为 120 秒。")
+                            put("description", "Command timeout in seconds. Defaults to 120.")
                         })
                     },
                     required = listOf("command"),

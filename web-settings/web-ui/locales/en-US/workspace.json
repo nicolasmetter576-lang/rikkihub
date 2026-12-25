@@ -107,6 +107,8 @@
     "needs_linux": "Commands are unavailable. Check the Linux settings above.",
     "command": "Allow the model to run commands",
     "ask": "Ask before running commands",
+    "context_usage": "Tell the model its context usage",
+    "context_usage_hint": "The model sees the current context size and its context window after commands and with new messages. Shared by all Freehand workspaces.",
     "shared": "The stricter command settings apply. Changes here also update command permissions in Standard mode.",
     "paused": "Freehand uses commands for workspace access. Collaboration follows your conversation settings. Script orchestration, the initial file list and shared mounts resume when you switch back.",
     "create_mismatch": "The workspace was created without Freehand. Update the phone app, then switch modes in workspace settings.",

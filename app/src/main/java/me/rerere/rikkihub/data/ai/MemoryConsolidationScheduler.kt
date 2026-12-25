@@ -649,10 +649,6 @@ class MemoryConsolidationScheduler(
         return true
     }
 
-    private fun cancelTimer(memoryId: String) {
-        synchronized(lock) { timers.remove(memoryId) }?.cancel()
-    }
-
     private fun markPending(item: PendingMemoryConversation) {
         synchronized(lock) {
             failed -= item.memoryId

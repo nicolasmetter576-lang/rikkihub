@@ -3,7 +3,6 @@ package me.rerere.rikkihub.ui.components.ai
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,8 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.draw.clip
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CircularProgressIndicator
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -59,115 +56,8 @@ import me.rerere.rikkihub.data.ai.mcp.McpStatus
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.ui.Tag
 import me.rerere.rikkihub.ui.components.ui.TagType
-import me.rerere.rikkihub.ui.components.ui.ToggleSurface
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
-
-@Composable
-fun McpPickerButton(
-    assistant: Assistant,
-    servers: List<McpServerConfig>,
-    mcpManager: McpManager,
-    modifier: Modifier = Modifier,
-    onUpdateAssistant: (Assistant) -> Unit
-) {
-    var showMcpPicker by remember { mutableStateOf(false) }
-    val status by mcpManager.syncingStatus.collectAsStateWithLifecycle()
-    val loading = status.values.any { it == McpStatus.Connecting }
-    val enabledServers = servers.fastFilter {
-        it.commonOptions.enable && assistant.mcpServers.contains(it.id)
-    }
-    ToggleSurface(
-        modifier = modifier,
-        checked = assistant.mcpServers.isNotEmpty(),
-        onClick = {
-            showMcpPicker = true
-        }
-    ) {
-        Row(
-            modifier = Modifier
-                .padding(vertical = 8.dp, horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box(
-                modifier = Modifier.size(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                if (loading) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp)
-                    )
-                } else {
-                    BadgedBox(
-                        badge = {
-                            if (enabledServers.isNotEmpty()) {
-                                Badge(
-                                    containerColor = MaterialTheme.colorScheme.tertiaryContainer
-                                ) {
-                                    Text(text = enabledServers.size.toString())
-                                }
-                            }
-                        }
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.McpServer,
-                            contentDescription = stringResource(R.string.mcp_picker_title),
-                        )
-                    }
-
-                }
-            }
-        }
-    }
-    if (showMcpPicker) {
-        ModalBottomSheet(
-            onDismissRequest = { showMcpPicker = false },
-            sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
-        ) {
-            Column(
-                modifier = Modifier.Companion
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.7f)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = stringResource(id = R.string.mcp_picker_title),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontSize = 16.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                )
-                AnimatedVisibility(loading) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(vertical = 2.dp)
-                    ) {
-                        LoadingTrack()
-                        Text(
-                            text = stringResource(id = R.string.mcp_picker_syncing),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-                McpPicker(
-                    assistant = assistant,
-                    servers = servers,
-                    onUpdateAssistant = {
-                        onUpdateAssistant(it)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                )
-            }
-        }
-    }
-}
 
 @Composable
 fun McpPickerListItem(

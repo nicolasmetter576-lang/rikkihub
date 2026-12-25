@@ -55,6 +55,16 @@ function webLicenses() {
   );
 }
 
+// React Router's server pass leaves a second copy of the root stylesheet that no page references.
+function isDuplicateServerCss(dir: string, name: string) {
+  if (!name.startsWith("server-build-") || !name.endsWith(".css")) return false;
+  const css = readFileSync(join(dir, name));
+  return readdirSync(dir).some(
+    (other) =>
+      other.startsWith("root-") && other.endsWith(".css") && readFileSync(join(dir, other)).equals(css),
+  );
+}
+
 function copyDirectory(src: string, dest: string) {
   // 确保目标目录存在
   mkdirSync(dest, { recursive: true });
@@ -64,7 +74,7 @@ function copyDirectory(src: string, dest: string) {
   for (const entry of entries) {
     const srcPath = join(src, entry.name);
     const destPath = join(dest, entry.name);
-    if (srcPath === LICENSES) continue;
+    if (srcPath === LICENSES || isDuplicateServerCss(src, entry.name)) continue;
 
     if (entry.isDirectory()) {
       copyDirectory(srcPath, destPath);

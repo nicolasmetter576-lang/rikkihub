@@ -132,6 +132,63 @@
   "title": "subagent · 系统提示"
  },
  {
+  "key": "freehand.context.usage",
+  "group": "02-工作区工具",
+  "title": "Freehand · 上下文用量（开关打开时发送）",
+  "vars": [
+   "tokens",
+   "window"
+  ],
+  "required_vars": [
+   "tokens",
+   "window"
+  ]
+ },
+ {
+  "key": "freehand.context.tokens",
+  "group": "02-工作区工具",
+  "title": "Freehand · 上下文用量（不知道窗口上限时）",
+  "vars": [
+   "tokens"
+  ],
+  "required_vars": [
+   "tokens"
+  ]
+ },
+ {
+  "key": "freehand.edit.timeout",
+  "group": "02-工作区工具",
+  "title": "Freehand · transcript.json 的修改没有生效（有命令超时）"
+ },
+ {
+  "key": "freehand.edit.incomplete",
+  "group": "02-工作区工具",
+  "title": "Freehand · transcript.json 的修改没有生效（有命令没有正常完成）"
+ },
+ {
+  "key": "freehand.edit.changed",
+  "group": "02-工作区工具",
+  "title": "Freehand · transcript.json 的修改没有生效（工作区或上下文设置中途变化）"
+ },
+ {
+  "key": "freehand.edit.invalid",
+  "group": "02-工作区工具",
+  "title": "Freehand · transcript.json 的修改没有生效（文件无法解析）"
+ },
+ {
+  "key": "freehand.edit.rejected",
+  "group": "02-工作区工具",
+  "title": "Freehand · transcript.json 的修改没有生效（模型接口拒收）",
+  "vars": [
+   "detail"
+  ]
+ },
+ {
+  "key": "freehand.edit.unreadable",
+  "group": "02-工作区工具",
+  "title": "Freehand · 没能从 SSH 电脑读回 transcript.json"
+ },
+ {
   "key": "tool.codemode.description",
   "group": "02-工作区工具",
   "title": "codemode · 说明"
@@ -157,6 +214,622 @@
    "cwd_line",
    "extra_mounts",
    "available_tools"
+  ]
+ },
+ {
+  "key": "prompt.workspace_reminder_remote",
+  "group": "02-工作区工具",
+  "title": "工作区提示（电脑直连 SSH）",
+  "vars": [
+   "workspace_name",
+   "cwd_line",
+   "extra_mounts",
+   "available_tools",
+   "rootfs_environment"
+  ]
+ },
+ {
+  "key": "prompt.workspace_env_distro",
+  "group": "02-工作区工具",
+  "title": "环境 · 发行版",
+  "vars": [
+   "distro"
+  ]
+ },
+ {
+  "key": "prompt.workspace_env_arch",
+  "group": "02-工作区工具",
+  "title": "环境 · CPU 架构",
+  "vars": [
+   "arch",
+   "package_arch"
+  ]
+ },
+ {
+  "key": "prompt.workspace_env_bash",
+  "group": "02-工作区工具",
+  "title": "环境 · 有 bash"
+ },
+ {
+  "key": "prompt.workspace_env_sh",
+  "group": "02-工作区工具",
+  "title": "环境 · 没有 bash",
+  "vars": [
+   "shell"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_directory",
+  "group": "02-工作区工具",
+  "title": "SSH · 远程目录",
+  "vars": [
+   "path"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_posix",
+  "group": "02-工作区工具",
+  "title": "SSH · POSIX 路径"
+ },
+ {
+  "key": "prompt.workspace_remote_windows",
+  "group": "02-工作区工具",
+  "title": "SSH · Windows 路径"
+ },
+ {
+  "key": "prompt.workspace_remote_unknown",
+  "group": "02-工作区工具",
+  "title": "SSH · 未知系统"
+ },
+ {
+  "key": "prompt.workspace_remote_read_file",
+  "group": "02-工作区工具",
+  "title": "SSH · workspace_read_file 说明",
+  "vars": [
+   "real_path_note"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_write_file",
+  "group": "02-工作区工具",
+  "title": "SSH · workspace_write_file 说明",
+  "vars": [
+   "real_path_note"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_edit_file",
+  "group": "02-工作区工具",
+  "title": "SSH · workspace_edit_file 说明",
+  "vars": [
+   "real_path_note"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_shell",
+  "group": "02-工作区工具",
+  "title": "SSH · workspace_shell 说明",
+  "vars": [
+   "cwd_clause",
+   "shell_note"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_real_path_note",
+  "group": "02-工作区工具",
+  "title": "SSH · 可用真实路径（附加句）"
+ },
+ {
+  "key": "prompt.workspace_remote_bash",
+  "group": "02-工作区工具",
+  "title": "SSH · bash 说明（Freehand 工作区）"
+ },
+ {
+  "key": "prompt.workspace_remote_shell_posix_note",
+  "group": "02-工作区工具",
+  "title": "SSH · 后台进程（附加句）"
+ },
+ {
+  "key": "prompt.workspace_remote_shell_windows_note",
+  "group": "02-工作区工具",
+  "title": "SSH · Windows shell（附加句）"
+ },
+ {
+  "key": "prompt.workspace_remote_shell_unknown_note",
+  "group": "02-工作区工具",
+  "title": "SSH · 未知 shell（附加句）"
+ },
+ {
+  "key": "prompt.workspace_tools_header",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 标题"
+ },
+ {
+  "key": "prompt.workspace_tools_none",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 没有可用工具"
+ },
+ {
+  "key": "prompt.workspace_line_list_files",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 列目录",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_line_search",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 搜索",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_line_read_file",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 读取",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_line_write_file",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 写入",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_line_edit_file",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 编辑",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_line_shell",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 命令",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_line_subagent",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 子代理",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_line_codemode",
+  "group": "02-工作区工具",
+  "title": "工具清单 · 脚本编排",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_list_files",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 列目录",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_search",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 搜索",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_read_file",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 读取",
+  "vars": [
+   "name",
+   "real_path_note"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_write_file",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 写入",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_edit_file",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 编辑",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_shell",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 命令",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_subagent",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 子代理",
+  "vars": [
+   "name"
+  ],
+  "required_vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_remote_line_real_path_note",
+  "group": "02-工作区工具",
+  "title": "SSH 工具清单 · 可用真实路径（附加语）"
+ },
+ {
+  "key": "prompt.workspace_prefer_both",
+  "group": "02-工作区工具",
+  "title": "工具偏好 · 命令和编辑",
+  "vars": [
+   "shell",
+   "editor",
+   "tasks"
+  ]
+ },
+ {
+  "key": "prompt.workspace_prefer_shell",
+  "group": "02-工作区工具",
+  "title": "工具偏好 · 只有命令",
+  "vars": [
+   "shell",
+   "tasks"
+  ]
+ },
+ {
+  "key": "prompt.workspace_prefer_editor",
+  "group": "02-工作区工具",
+  "title": "工具偏好 · 只有编辑",
+  "vars": [
+   "editor"
+  ]
+ },
+ {
+  "key": "prompt.workspace_prefer_tasks_unix",
+  "group": "02-工作区工具",
+  "title": "工具偏好 · 标准 Unix 工具"
+ },
+ {
+  "key": "prompt.workspace_prefer_tasks_remote",
+  "group": "02-工作区工具",
+  "title": "工具偏好 · 远程命令"
+ },
+ {
+  "key": "prompt.workspace_cwd_clause",
+  "group": "02-工作区工具",
+  "title": "命令工具 · 默认目录（附加句）",
+  "vars": [
+   "cwd"
+  ]
+ },
+ {
+  "key": "prompt.workspace_cwd_line",
+  "group": "02-工作区工具",
+  "title": "当前目录",
+  "vars": [
+   "cwd"
+  ]
+ },
+ {
+  "key": "prompt.workspace_cwd_line_files",
+  "group": "02-工作区工具",
+  "title": "当前目录 · 没有命令",
+  "vars": [
+   "cwd"
+  ]
+ },
+ {
+  "key": "prompt.workspace_scope",
+  "group": "02-工作区工具",
+  "title": "限定在子目录",
+  "vars": [
+   "path"
+  ],
+  "required_vars": [
+   "path"
+  ]
+ },
+ {
+  "key": "prompt.workspace_scope_remote",
+  "group": "02-工作区工具",
+  "title": "限定在子目录（SSH）",
+  "vars": [
+   "path"
+  ],
+  "required_vars": [
+   "path"
+  ]
+ },
+ {
+  "key": "prompt.workspace_mount_device",
+  "group": "02-工作区工具",
+  "title": "挂载 · 手机目录",
+  "vars": [
+   "paths"
+  ],
+  "required_vars": [
+   "paths"
+  ]
+ },
+ {
+  "key": "prompt.workspace_mount_skills",
+  "group": "02-工作区工具",
+  "title": "挂载 · 技能目录"
+ },
+ {
+  "key": "prompt.workspace_mount_skills_unreadable",
+  "group": "02-工作区工具",
+  "title": "挂载 · 技能目录，不能读文件"
+ },
+ {
+  "key": "prompt.workspace_mount_skills_unreadable_tool",
+  "group": "02-工作区工具",
+  "title": "挂载 · 技能目录，改用技能工具",
+  "vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_mount_skills_tool",
+  "group": "02-工作区工具",
+  "title": "没挂载技能目录，改用技能工具",
+  "vars": [
+   "name"
+  ]
+ },
+ {
+  "key": "prompt.workspace_mount_builtin_skills",
+  "group": "02-工作区工具",
+  "title": "挂载 · 内置技能",
+  "vars": [
+   "policy"
+  ]
+ },
+ {
+  "key": "prompt.workspace_mount_builtin_skills_shell_policy",
+  "group": "02-工作区工具",
+  "title": "内置技能 · 只读约定（有命令）"
+ },
+ {
+  "key": "prompt.workspace_mount_builtin_skills_policy",
+  "group": "02-工作区工具",
+  "title": "内置技能 · 只读约定（没有命令）"
+ },
+ {
+  "key": "prompt.workspace_mount_upload",
+  "group": "02-工作区工具",
+  "title": "挂载 · 上传文件"
+ },
+ {
+  "key": "prompt.workspace_mount_upload_unreadable",
+  "group": "02-工作区工具",
+  "title": "挂载 · 上传文件，不能读文件"
+ },
+ {
+  "key": "prompt.workspace_mount_upload_none",
+  "group": "02-工作区工具",
+  "title": "没挂载上传文件"
+ },
+ {
+  "key": "prompt.workspace_mount_outputs",
+  "group": "02-工作区工具",
+  "title": "挂载 · 截断的工具输出",
+  "vars": [
+   "guidance"
+  ]
+ },
+ {
+  "key": "prompt.workspace_mount_outputs_remote",
+  "group": "02-工作区工具",
+  "title": "挂载 · 截断的工具输出（SSH）",
+  "vars": [
+   "guidance",
+   "logs"
+  ]
+ },
+ {
+  "key": "prompt.workspace_mount_outputs_logs",
+  "group": "02-工作区工具",
+  "title": "工具输出 · 子代理日志（附加语）"
+ },
+ {
+  "key": "prompt.workspace_mount_outputs_by_shell",
+  "group": "02-工作区工具",
+  "title": "工具输出 · 用命令回读"
+ },
+ {
+  "key": "prompt.workspace_mount_outputs_by_reader",
+  "group": "02-工作区工具",
+  "title": "工具输出 · 用读取工具回读"
+ },
+ {
+  "key": "prompt.workspace_mount_outputs_by_result",
+  "group": "02-工作区工具",
+  "title": "工具输出 · 按结果说明回读"
+ },
+ {
+  "key": "prompt.workspace_mount_outputs_unreadable",
+  "group": "02-工作区工具",
+  "title": "工具输出 · 无法回读"
+ },
+ {
+  "key": "prompt.workspace_mount_outputs_remote_unreadable",
+  "group": "02-工作区工具",
+  "title": "工具输出 · 无法回读（SSH）"
+ },
+ {
+  "key": "prompt.freehand_runtime",
+  "group": "02-工作区工具",
+  "title": "Freehand · 运行说明",
+  "vars": [
+   "commands",
+   "transcript_path"
+  ],
+  "required_vars": [
+   "commands",
+   "transcript_path"
+  ]
+ },
+ {
+  "key": "prompt.freehand_command",
+  "group": "02-工作区工具",
+  "title": "Freehand · 可用工具",
+  "vars": [
+   "command"
+  ],
+  "required_vars": [
+   "command"
+  ]
+ },
+ {
+  "key": "prompt.freehand_command_collaboration",
+  "group": "02-工作区工具",
+  "title": "Freehand · 可用工具（协作时）",
+  "vars": [
+   "command",
+   "tools"
+  ],
+  "required_vars": [
+   "command",
+   "tools"
+  ]
+ },
+ {
+  "key": "prompt.freehand_tool_separator",
+  "group": "02-工作区工具",
+  "title": "Freehand · 工具名分隔符"
+ },
+ {
+  "key": "prompt.freehand_environment_local",
+  "group": "02-工作区工具",
+  "title": "Freehand · 运行环境（手机）",
+  "vars": [
+   "distro",
+   "arch",
+   "cwd"
+  ]
+ },
+ {
+  "key": "prompt.freehand_environment_remote",
+  "group": "02-工作区工具",
+  "title": "Freehand · 运行环境（SSH）",
+  "vars": [
+   "cwd"
+  ]
+ },
+ {
+  "key": "prompt.freehand_no_command_off",
+  "group": "02-工作区工具",
+  "title": "Freehand · 命令已关闭"
+ },
+ {
+  "key": "prompt.freehand_no_command_shell",
+  "group": "02-工作区工具",
+  "title": "Freehand · 没有命令环境"
+ },
+ {
+  "key": "prompt.freehand_no_command_scope",
+  "group": "02-工作区工具",
+  "title": "Freehand · SSH 限定子目录"
+ },
+ {
+  "key": "prompt.freehand_no_command_ssh",
+  "group": "02-工作区工具",
+  "title": "Freehand · SSH 无法执行"
+ },
+ {
+  "key": "prompt.freehand_no_command_model",
+  "group": "02-工作区工具",
+  "title": "Freehand · 模型不支持工具"
+ },
+ {
+  "key": "prompt.freehand_no_command_other",
+  "group": "02-工作区工具",
+  "title": "Freehand · 未提供命令"
+ },
+ {
+  "key": "prompt.freehand_no_command_answer",
+  "group": "02-工作区工具",
+  "title": "Freehand · 没有命令时怎样处理",
+  "vars": [
+   "reason"
+  ],
+  "required_vars": [
+   "reason"
+  ]
+ },
+ {
+  "key": "prompt.freehand_no_command_answer_tools",
+  "group": "02-工作区工具",
+  "title": "Freehand · 没有命令但有协作工具",
+  "vars": [
+   "reason"
+  ],
+  "required_vars": [
+   "reason"
   ]
  },
  {

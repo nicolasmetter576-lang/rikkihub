@@ -99,8 +99,9 @@ fun Process.readResult(timeoutMillis: Long, stdin: ByteArray? = null): Workspace
 
 /**
  * Kills the process for sure. On Android `destroyForcibly()` is plain `destroy()`, a single SIGTERM,
- * which PRoot ignores; there the pid (no public accessor before API 36) gets a SIGKILL, and PRoot's
- * `--kill-on-exit` takes its tracees down with it.
+ * which PRoot ignores; there the pid (no public accessor before API 36) gets a SIGKILL. PRoot cannot
+ * run its `--kill-on-exit` cleanup then: the kernel kills its tracees (PTRACE_O_EXITKILL, added by
+ * `workspace/proot-revision/exit-kill.patch`).
  */
 internal fun Process.killForcibly() {
     destroyForcibly()

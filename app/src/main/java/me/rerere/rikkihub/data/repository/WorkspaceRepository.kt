@@ -1995,6 +1995,13 @@ class WorkspaceRepository(
     private val unknownRemoteCommands = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val unconfirmedAgyCommands = java.util.concurrent.ConcurrentHashMap<Uuid, Set<String>>()
 
+    internal val freehandContextUsage get() = settingsStore.settingsFlow.value.toolExecution.freehandContextUsage
+
+    /** 所有 Freehand 工作区共用的一个开关。 */
+    suspend fun setFreehandContextUsage(enabled: Boolean) = settingsStore.update {
+        it.copy(toolExecution = it.toolExecution.copy(freehandContextUsage = enabled))
+    }
+
     internal fun trackFreehandAgyCommands(conversationId: Uuid, targets: Set<String>) {
         if (targets.isEmpty()) unconfirmedAgyCommands.remove(conversationId)
         else unconfirmedAgyCommands[conversationId] = targets

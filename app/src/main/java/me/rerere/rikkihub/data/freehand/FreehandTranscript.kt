@@ -125,6 +125,15 @@ internal class FreehandTranscript(
         if (it is UIMessagePart.Text) it.text else "[媒体]"
     }
 
+    fun isUnchanged(open: () -> InputStream): Boolean {
+        val hash = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(open(), hash).use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (input.read(buffer) >= 0) Unit
+        }
+        return hash.digest().contentEquals(writtenHash)
+    }
+
     fun parse(
         bytes: ByteArray,
         vision: Boolean,

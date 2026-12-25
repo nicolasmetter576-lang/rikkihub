@@ -1189,7 +1189,7 @@ internal class SpecialistRuntime(
                 val freehandPrompt = try {
                     val wireName = surface.exposed[BuiltinToolIds.BASH]
                     val previewTools = listOfNotNull(wireName?.let { Tool(name = it, description = "", execute = { emptyList() }) }) + activeNonWsTools
-                    executor?.prompt(wireName, previewTools)
+                    executor?.prompt(wireName, previewTools, route.settings.promptTexts(route.assistant))
                 } finally {
                     executor?.close()
                 }
@@ -1217,7 +1217,7 @@ internal class SpecialistRuntime(
                                 toolRunner = WorkspaceGateToolRunner(workspaces.runtimeGate),
                                 caller = WorkspaceToolCaller.SUBAGENT_CHILD,
                                 loadWorkspace = { ws },
-                                placeholders = builtinToolPlaceholders(cwd = route.conversation.workspaceCwd, workspaceName = ws.name),
+                                placeholders = builtinToolPlaceholders(cwd = route.conversation.workspaceCwd, workspaceName = ws.name, texts = toolTexts),
                                 snapshotEpochs = epochs,
                                 exposedTargets = workspaces.executionMountTargets(ws, scope.filesScope),
                                 filesScope = scope.filesScope,

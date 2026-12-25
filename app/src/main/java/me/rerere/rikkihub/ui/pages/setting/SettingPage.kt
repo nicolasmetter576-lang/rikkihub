@@ -331,21 +331,24 @@ internal class SettingSearchCandidate(
     val aliases: String = "",
 )
 
-private fun settingSearchCandidates(context: Context): List<SettingSearchCandidate> {
+private fun settingSearchCandidates(context: Context): List<SettingSearchCandidate> =
+    settingSearchCandidates(context::getString)
+
+internal fun settingSearchCandidates(getString: (Int) -> String): List<SettingSearchCandidate> {
     val pages = settingBlocks.flatMap { block ->
         block.entries.map { entry ->
             SettingSearchCandidate(
-                title = context.getString(entry.title),
-                path = context.getString(block.title),
+                title = getString(entry.title),
+                path = getString(block.title),
                 screen = entry.screen,
                 aliases = settingSearchAliases[entry.title].orEmpty(),
             )
         }
     }
-    val pageTitles = settingBlocks.flatMap { it.entries }.associate { it.screen to context.getString(it.title) }
+    val pageTitles = settingBlocks.flatMap { it.entries }.associate { it.screen to getString(it.title) }
     val items = settingSearchItems.map { item ->
         SettingSearchCandidate(
-            title = context.getString(item.title),
+            title = getString(item.title),
             path = pageTitles.getValue(item.screen),
             screen = item.screen,
             searchKey = item.title,
@@ -354,12 +357,19 @@ private fun settingSearchCandidates(context: Context): List<SettingSearchCandida
         )
     }
     val cli = SettingSearchCandidate(
-        title = context.getString(R.string.agy_provider),
+        title = getString(R.string.agy_provider),
         path = pageTitles.getValue(Screen.SettingProvider),
         screen = Screen.SettingProviderDetail(ProviderSetting.AntigravityCli.ID.toString()),
         aliases = settingSearchAliases[R.string.agy_provider].orEmpty(),
     )
-    return pages + cli + items
+    val codex = SettingSearchCandidate(
+        title = getString(R.string.codex_provider),
+        path = pageTitles.getValue(Screen.SettingProvider),
+        screen = Screen.SettingProvider,
+        searchKey = R.string.codex_provider,
+        aliases = settingSearchAliases.getValue(R.string.codex_provider),
+    )
+    return pages + cli + codex + items
 }
 
 /**

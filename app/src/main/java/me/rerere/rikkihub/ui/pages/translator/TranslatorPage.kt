@@ -39,6 +39,7 @@ import me.rerere.hugeicons.stroke.ArrowDataTransferVertical
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Clipboard
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -47,7 +48,12 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.theme.amoledOutline
+import me.rerere.rikkihub.ui.theme.finish
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -69,6 +75,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +90,9 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import kotlinx.coroutines.launch
@@ -111,6 +121,8 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     val model = remember(settings.providers, settings.translateModeId) { settings.translationModel() }
     val picker = rememberModelListState(settings.translateModeId, settings.providers, ModelType.CHAT, Model::supportsTextTranslation)
     val emptyResult by vm.emptyResult.collectAsStateWithLifecycle()
+    val undoBanner by vm.undoBanner.collectAsStateWithLifecycle()
+    val pendingReplacement by vm.pendingReplacement.collectAsStateWithLifecycle()
     val longText = vm.longText
     val owner = remember(inputText, settings.translateModeId, settings.translateCliEffort, settings.translatePrompt,
         settings.translateTargetLanguage, settings.providers) {
@@ -124,7 +136,21 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     val clipboard = LocalClipboard.current
     val toaster = LocalToaster.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                vm.flushDraft()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            vm.flushDraft()
+        }
+    }
 
     // 处理错误
     LaunchedEffect(Unit) {
@@ -138,36 +164,12 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     val sourceList = rememberLazyListState()
     val resultList = rememberLazyListState()
     val previousResult = translatedText.isNotBlank() && vm.isPreviousResult(inputText, settings)
-    var pendingReplacement by remember(vm) { mutableStateOf<(() -> Unit)?>(null) }
-    fun replaceInput(next: String, apply: () -> Unit) {
-        val original = vm.inputText.value
-        if (vm.wouldReplaceDraft(next, history.itemSnapshotList.items)) {
-            pendingReplacement = { if (vm.inputText.value == original) apply() }
-        } else {
-            apply()
-        }
-    }
-    pendingReplacement?.let { replace ->
-        AlertDialog(
-            onDismissRequest = { pendingReplacement = null },
-            title = { Text(stringResource(R.string.translator_page_replace_input_confirm)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingReplacement = null
-                    replace()
-                }) { Text(stringResource(R.string.confirm)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingReplacement = null }) { Text(stringResource(R.string.cancel)) }
-            },
-        )
-    }
     fun paste() {
         val original = vm.inputText.value
         scope.launch {
             val text = clipboard.getClipEntry()?.clipData?.getText() ?: return@launch
-            if (vm.inputText.value == original && pendingReplacement == null) {
-                replaceInput(text) { vm.updateInputText(text) }
+            if (vm.inputText.value == original && vm.pendingReplacement.value == null) {
+                vm.requestPaste(text, history.itemSnapshotList.items)
             }
         }
     }
@@ -176,6 +178,36 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 840.dp && maxHeight >= 440.dp
+
+        pendingReplacement?.let { action ->
+            AlertDialog(
+                onDismissRequest = vm::dismissPendingReplacement,
+                title = {
+                    Text(
+                        stringResource(
+                            if (action.isClear) R.string.translator_page_clear_input_confirm
+                            else R.string.translator_page_replace_input_confirm,
+                        ),
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val applied = vm.confirmPendingReplacement()
+                            if (wide && applied is PendingReplaceAction.History) {
+                                sourceList.requestScrollToItem(0)
+                                resultList.requestScrollToItem(0)
+                            }
+                        },
+                    ) { Text(stringResource(R.string.confirm)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = vm::dismissPendingReplacement) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                },
+            )
+        }
 
         fun LazyListScope.result() {
             if (longText == null && owner != null) item(key = "checkpoint") {
@@ -224,12 +256,7 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                         OutlinedButton(
                             enabled = !translating && longText == null,
                             onClick = {
-                                val result = translatedText
-                                replaceInput(result) {
-                                    if (!vm.translating.value && vm.longText == null && vm.translatedText.value == result) {
-                                        vm.useResultAsInput()
-                                    }
-                                }
+                                vm.requestUseResultAsInput(translatedText, history.itemSnapshotList.items)
                             },
                             shape = MaterialTheme.shapes.medium,
                         ) {
@@ -390,9 +417,10 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                                     Text(stringResource(R.string.translator_page_paste), modifier = Modifier.padding(start = 4.dp))
                                 }
                                 AnimatedVisibility(inputText.isNotEmpty()) {
-                                    IconButton(modifier = Modifier.size(36.dp), onClick = {
-                                        replaceInput("") { vm.updateInputText("") }
-                                    }) {
+                                    IconButton(
+                                        modifier = Modifier.size(36.dp),
+                                        onClick = { vm.requestClearInput(history.itemSnapshotList.items) },
+                                    ) {
                                         Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.translator_page_clear_input))
                                     }
                                 }
@@ -405,6 +433,43 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                            }
+
+                            undoBanner?.let { banner ->
+                                val shape = MaterialTheme.shapes.small
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp)
+                                        .testTag("translator_undo_bar")
+                                        .background(
+                                            if (face.control == null) MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent,
+                                            shape,
+                                        )
+                                        .finish(face.group, shape, rim = face.rim, light = face.light)
+                                        .amoledOutline(shape)
+                                        .semantics { liveRegion = LiveRegionMode.Polite }
+                                        .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (banner.kind == ReplaceUndoKind.CLEARED) R.string.translator_page_input_cleared
+                                            else R.string.translator_page_input_replaced,
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    TextButton(
+                                        onClick = vm::undoReplacement,
+                                        modifier = Modifier.testTag("translator_undo_button"),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    ) {
+                                        Text(stringResource(R.string.history_page_undo))
+                                    }
+                                }
                             }
                         }
                     }
@@ -424,12 +489,10 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                         TranslationHistoryItem(
                             entry = entry,
                             onClick = {
-                                replaceInput(entry.sourceText) {
-                                    vm.restoreHistory(entry)
-                                    if (wide) {
-                                        sourceList.requestScrollToItem(0)
-                                        resultList.requestScrollToItem(0)
-                                    }
+                                val applied = vm.requestRestoreHistory(entry, history.itemSnapshotList.items)
+                                if (wide && applied) {
+                                    sourceList.requestScrollToItem(0)
+                                    resultList.requestScrollToItem(0)
                                 }
                             },
                             onDelete = { vm.deleteHistory(entry) },

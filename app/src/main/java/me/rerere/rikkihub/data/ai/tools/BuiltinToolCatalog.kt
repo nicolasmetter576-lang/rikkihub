@@ -269,8 +269,8 @@ object BuiltinToolCatalog {
             category = BuiltinToolCategory.WORKSPACE,
             defaultName = BuiltinToolIds.WORKSPACE_WRITE_FILE,
             defaultDescription = """
-                Write a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-                Use /workspace for the workspace files area.
+                Write a UTF-8 text file in the assistant's bound workspace.
+                Use an absolute path, for example /workspace/notes.md.
             """.trimIndent().replace("\n", " "),
         ),
         BuiltinToolSpec(
@@ -278,8 +278,8 @@ object BuiltinToolCatalog {
             category = BuiltinToolCategory.WORKSPACE,
             defaultName = BuiltinToolIds.WORKSPACE_EDIT_FILE,
             defaultDescription = """
-                Edit a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-                Use /workspace for the workspace files area.
+                Edit a UTF-8 text file in the assistant's bound workspace.
+                Use an absolute path, for example /workspace/notes.md.
                 Provide old_text and new_text. By default old_text must occur exactly once; set replace_all=true to replace every occurrence.
                 If no exact match is found, whitespace-tolerant line matching is attempted automatically.
             """.trimIndent().replace("\n", " "),
@@ -288,14 +288,14 @@ object BuiltinToolCatalog {
             id = BuiltinToolIds.WORKSPACE_SHELL,
             category = BuiltinToolCategory.WORKSPACE,
             defaultName = BuiltinToolIds.WORKSPACE_SHELL,
-            defaultDescription = "Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at /workspace. Use cwd for a path relative to the workspace files root.{{cwd_clause}} Requires Rootfs to be installed and ready.",
+            defaultDescription = "Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at /workspace. Use cwd for a path relative to the workspace files root.{{cwd_clause}} Each command runs in a new process, and any background processes it starts end when the command finishes. For longer commands, raise timeout, up to 600 seconds.",
             placeholders = listOf("cwd_clause"),
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.BASH,
             category = BuiltinToolCategory.WORKSPACE,
             defaultName = BuiltinToolIds.BASH,
-            defaultDescription = "Run a command in the current Freehand workspace. Check stdout, stderr and the exit status. Long output may be abbreviated. Use the returned file path for the complete output when available.",
+            defaultDescription = "Run a Bash command and return stdout, stderr, the exit status and the elapsed time. Long output shows only the beginning and end. When the full output can be read back, its file path is included. Each command runs in a new process, and any background processes it starts end when the command finishes. For longer commands, raise timeout_s.",
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.SUBAGENT,
@@ -325,8 +325,8 @@ object BuiltinToolCatalog {
             defaultDescription = "System prompt injected when a bound workspace is ready.",
             defaultSystemPrompt = """
                 <workspace>
-                You have access to a persistent Linux workspace named "{{workspace_name}}", running in a sandboxed proot rootfs environment.
-                - The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there persist across turns of this conversation.
+                You have access to a persistent Linux workspace named "{{workspace_name}}", running in a sandboxed proot rootfs environment on an Android device.
+                - The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there are kept long-term.
                 - All paths passed to workspace tools must be absolute and inside the Rootfs (for example `/workspace/notes.md`).
                 {{rootfs_environment}}{{available_tools}}
                 {{extra_mounts}}{{cwd_line}}</workspace>

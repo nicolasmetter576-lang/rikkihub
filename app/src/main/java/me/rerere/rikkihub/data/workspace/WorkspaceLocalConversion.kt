@@ -135,7 +135,7 @@ class WorkspaceTransferAlreadyRunningException : IllegalStateException("A conver
 class WorkspacePreviewExpiredException : IllegalStateException("The sync preview expired, preview again")
 
 /**
- * "Convert to local" and "sync back to PC" for SSH workspaces (`docs/工作区转为本地与局域网同步-2026-12-08/01-转为本地.md`).
+ * "Convert to local" and "sync back to PC" for SSH workspaces (`docs/archive/v2.88-v2.89-转为本地与局域网同步/工作区转为本地与局域网同步-2026-12-08/01-转为本地.md`).
  *
  * Conversion downloads the PC folder into `<root>/convert-staging/` while the workspace keeps working on the PC, then
  * switches inside [WorkspaceRepository.publishRemoteConfigChange]: one last catch-up, the phone's earlier content moves

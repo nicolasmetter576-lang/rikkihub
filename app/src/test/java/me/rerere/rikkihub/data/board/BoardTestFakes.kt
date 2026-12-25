@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.board
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import me.rerere.rikkihub.data.db.dao.BoardBindingRow
 import me.rerere.rikkihub.data.db.dao.BoardDAO
 import me.rerere.rikkihub.data.db.dao.BoardHistoryRow
@@ -18,6 +19,7 @@ import me.rerere.rikkihub.data.db.entity.BoardStewardEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardInboxEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardMailEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardMessageEntity
+import java.util.concurrent.ConcurrentSkipListMap
 
 /** Minimal in-memory [BoardDAO] for repository tests. */
 internal class InMemoryBoardDAO : BoardDAO {
@@ -93,13 +95,16 @@ internal class InMemoryBoardDAO : BoardDAO {
 /** In-memory [BoardStewardDAO]; [failClaim] makes the next claim fail before it changes anything, as a rolled-back transaction. */
 internal class InMemoryBoardStewardDAO : BoardStewardDAO {
     val stewards = linkedMapOf<String, BoardStewardEntity>()
-    val messages = sortedMapOf<Pair<String, Long>, BoardStewardMessageEntity>(compareBy({ it.first }, { it.second }))
+    // The engine recovers interrupted turns in the background while tests insert rows.
+    val messages = ConcurrentSkipListMap<Pair<String, Long>, BoardStewardMessageEntity>(
+        compareBy<Pair<String, Long>>({ it.first }, { it.second }),
+    )
     val inbox = linkedMapOf<String, BoardStewardInboxEntity>()
     val mail = linkedMapOf<String, BoardStewardMailEntity>()
     var failClaim = false
     var failInbox = false
     private val changes = MutableStateFlow(0L)
-    private fun notifyChanged() { changes.value++ }
+    private fun notifyChanged() { changes.update { it + 1 } }
 
     override suspend fun getSteward(conversationId: String) = stewards[conversationId]
     override fun observeSteward(conversationId: String): Flow<BoardStewardEntity?> =
@@ -135,9 +140,10 @@ internal class InMemoryBoardStewardDAO : BoardStewardDAO {
         notifyChanged()
     }
     override suspend fun updateRunningMessage(conversationId: String, seq: Long, message: String): Int {
-        val current = messages[conversationId to seq] ?: return 0
-        if (current.status != CompanionEngine.STATUS_RUNNING) return 0
-        messages[conversationId to seq] = current.copy(message = message)
+        val current = messages.computeIfPresent(conversationId to seq) { _, row ->
+            if (row.status == CompanionEngine.STATUS_RUNNING) row.copy(message = message) else row
+        }
+        if (current?.status != CompanionEngine.STATUS_RUNNING) return 0
         notifyChanged()
         return 1
     }
@@ -145,8 +151,7 @@ internal class InMemoryBoardStewardDAO : BoardStewardDAO {
         var removed = 0
         seqs.forEach { seq ->
             val existing = messages[conversationId to seq]
-            if (existing != null && existing.kind == CompanionEngine.KIND_CHECKPOINT) {
-                messages.remove(conversationId to seq)
+            if (existing?.kind == CompanionEngine.KIND_CHECKPOINT && messages.remove(conversationId to seq, existing)) {
                 removed++
             }
         }

@@ -1391,6 +1391,7 @@ internal class AssistiveBallWindowController(
             initialSource = source,
             scope = scope,
             runner = lazyTranslationRunner,
+            settings = { settingsStore.settingsFlow.value },
             fallbackErrorMessage = app.getString(R.string.error_unknown),
             onHistorySaveFailure = {
                 Toast.makeText(app, R.string.floating_translate_history_save_failed, Toast.LENGTH_SHORT).show()
@@ -1429,6 +1430,7 @@ internal class AssistiveBallWindowController(
             initialSource = "",
             scope = scope,
             runner = lazyTranslationRunner,
+            settings = { settingsStore.settingsFlow.value },
             fallbackErrorMessage = app.getString(R.string.error_unknown),
             onHistorySaveFailure = {
                 Toast.makeText(app, R.string.floating_translate_history_save_failed, Toast.LENGTH_SHORT).show()
@@ -2869,6 +2871,7 @@ internal class AssistiveBallWindowController(
             targetLanguage = targetLanguage,
             modelName = modelName,
             hasModel = model != null,
+            previousResult = showing.session.isPreviousResult(settings),
             onToggleLock = ::toggleLock,
             onPickLanguage = {
                 hideOverlayKeyboard()

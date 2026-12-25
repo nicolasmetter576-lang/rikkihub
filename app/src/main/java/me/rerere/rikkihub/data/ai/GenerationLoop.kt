@@ -93,6 +93,7 @@ import me.rerere.ai.provider.stream.computeRateLimitDelayMs
 import me.rerere.ai.provider.stream.rateLimitedStatus as aiRateLimitedStatus
 import me.rerere.ai.provider.stream.shouldRetryNetwork
 import me.rerere.ai.util.CredentialSwitchObserver
+import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.isContextLengthError
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
 import me.rerere.rikkihub.service.ContextJournal
@@ -174,6 +175,9 @@ import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
 import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
+import me.rerere.rikkihub.data.freehand.FreehandEditDrop
+import me.rerere.rikkihub.data.freehand.withDroppedFreehandEdit
+import me.rerere.rikkihub.data.freehand.withFreehandContextTokens
 import me.rerere.rikkihub.data.ai.transformers.PreAssemblyTransformer
 import me.rerere.rikkihub.data.model.legacyMainPrompt
 import java.io.File
@@ -1138,6 +1142,11 @@ class GenerationLoop(
                     cliChat = cliChat,
                     cliBackground = usageTag?.source == UsageSource.MEMORY,
                     requestObserver = requestObserver,
+                    onFreehandRollback = { updated ->
+                        messages = updated
+                        saveFreehandCheckpoint(updated)
+                        send(GenerationChunk.Messages(updated))
+                    },
                     onPreserveInterruptedAttempt = { updated, attemptSnapshot ->
                         if (continuing != null) return@generateInternal false
                         val sanitizedLast = updated.last().withoutTemporaryImagePreviews()
@@ -1960,15 +1969,7 @@ class GenerationLoop(
             // 合并时以 messages 里最新的 part metadata 为准, 避免执行前的 tool 快照覆盖它。
             // 回写严格按 part 下标定位: 空 id / 重复 id / 同 id 复用已执行 call 时,
             // 新结果只进自己的 part, 不覆盖已执行历史, 也不把两个 call 混为一个。
-            val notice = if (commandParts.isEmpty()) null else freehand?.finishBatch(commandParts.size)
-            if (notice != null) {
-                val commandIndex = commandParts.last().partIndex
-                val index = executedTools.indexOfLast { it.partIndex == commandIndex }
-                val last = executedTools[index]
-                executedTools[index] = last.copy(tool = last.tool.copy(
-                    output = last.tool.output + UIMessagePart.Text(notice),
-                ))
-            }
+            val dropped = if (commandParts.isEmpty()) null else freehand?.finishBatch(commandParts.size)
             val executedByIndex = executedTools.associate { it.partIndex to it.tool }
             val lastMessage = messages.last()
             val updatedParts = lastMessage.parts.mapIndexed { index, part ->
@@ -1978,7 +1979,11 @@ class GenerationLoop(
                     ?: part
             }
             messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
-            if (notice != null) saveFreehandCheckpoint(messages)
+            if (freehand?.contextUsage == true) messages = messages.withFreehandContextTokens()
+            if (dropped != null) {
+                messages = messages.withDroppedFreehandEdit(dropped)
+                saveFreehandCheckpoint(messages)
+            }
             send(GenerationChunk.Messages(messages))
             if (waiting.isNotEmpty()) {
                 endReason = GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL
@@ -2308,6 +2313,7 @@ class GenerationLoop(
         exposeUpload: Boolean = true,
         requestConversationTitle: Boolean = false,
         requestObserver: ProviderRequestObserver? = null,
+        onFreehandRollback: suspend (List<UIMessage>) -> Unit = {},
         onPreserveInterruptedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Boolean = { _, _ -> false },
         onCancelledRetainedAttempt: suspend (List<UIMessage>, ChatToolSnapshot) -> Unit = { _, _ -> },
     ): GenerationStepOutcome {
@@ -2397,6 +2403,15 @@ class GenerationLoop(
             )
         }
 
+        // 接口拒收整理后的历史时退回上一版，并记下原因，重试和之后的请求都会告诉模型。
+        suspend fun rollbackFreehandEdit(error: Throwable): Boolean {
+            if (freehand?.store?.rollback(error) != true) return false
+            val detail = generateSequence(error) { it.cause }.filterIsInstance<HttpException>().first().message
+            messages = messages.withDroppedFreehandEdit(FreehandEditDrop.REJECTED, detail)
+            onFreehandRollback(messages)
+            return true
+        }
+
         // 本次成功 attempt 的观测结果。重试时在 attempt 开始时重置, 失败 attempt 的
         // 统计被丢弃, 保证“一次成功的 provider 请求恰一次 StepFinished”的口径。
         var stepUsage: TokenUsage? = null
@@ -2416,7 +2431,7 @@ class GenerationLoop(
                 // 快照），结束时再与之前的步骤累加。
                 var stepBase = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
                 // The handler only changes the assistant. Reattach this flat history when publishing.
-                val history = if (stepBase != null) messages.dropLast(1) else messages.toList()
+                var history = if (stepBase != null) messages.dropLast(1) else messages.toList()
                 var responseBase = if (stepBase != null) {
                     stepBase.copy(
                         usage = null, generationTimeMs = null, lastUsage = null,
@@ -2612,7 +2627,15 @@ class GenerationLoop(
                         // 整 attempt 标记失败 —— 不重试、不发 StepFinished/GenerationEnd,
                         // 由权威消费侧按 descriptor 回滚该消息到本 attempt 开始前的
                         // baseMessage (flowOn 的在途事件可能已丢, 不能靠 emit 恢复)。
-                        if (agy?.attempted != true && !hasIngested && freehand?.store?.rollback(effectiveError) == true) continue
+                        if (agy?.attempted != true && !hasIngested && rollbackFreehandEdit(effectiveError)) {
+                            if (stepBase != null) {
+                                val noted = messages.last()
+                                stepBase = noted
+                                responseBase = responseBase.copy(parts = noted.parts)
+                            }
+                            history = if (stepBase != null) messages.dropLast(1) else messages.toList()
+                            continue
+                        }
                         val protocolError = generateSequence<Throwable>(effectiveError) { it.cause }
                             .take(8)
                             .filterIsInstance<ToolStreamProtocolException>()
@@ -2720,7 +2743,7 @@ class GenerationLoop(
                 while (true) {
                     result = executeProviderRequestWithRetry(
                         agy = agy,
-                        rollback = { freehand?.store?.rollback(it) == true },
+                        rollback = { rollbackFreehandEdit(it) },
                         provider = provider,
                         processingStatus = processingStatus,
                         network = settings.networkSetting,
@@ -2861,7 +2884,7 @@ class GenerationLoop(
             }
             check(conflict == null) { "Freehand 请求不能覆盖 ${conflict?.key}。" }
         }
-        val ownSection = if (freehand != null) "\n" + freehand.prompt(wireName, snapshot.tools) else
+        val ownSection = if (freehand != null) "\n" + freehand.prompt(wireName, snapshot.tools, snapshot.texts) else
             requestPromptSection(assistant, memories, settings, snapshot, model, history) +
             boardDelivery?.let { "\n${it.text}" }.orEmpty()
         suspend fun List<UIMessage>.runTransformers(which: List<MessageTransformer>) = transforms(
@@ -2901,9 +2924,13 @@ class GenerationLoop(
             origins.detach(tagged)
         }
         val pseudo = snapshot.pseudoIoFor(model)
-        val internalMessages = PseudoIo.toWire(transformed, pseudo)
-        origins?.bind(transformed, internalMessages, pseudo != null)
-        freehand?.recordOutbound(internalMessages)
+        val wireMessages = PseudoIo.toWire(transformed, pseudo)
+        origins?.bind(transformed, wireMessages, pseudo != null)
+        freehand?.recordOutbound(wireMessages)
+        // 内置 Antigravity 自己管理上下文，不报用量。
+        val internalMessages = freehand?.annotate(
+            wireMessages, snapshot.texts, usage = freehand.contextUsage && provider !is ProviderSetting.AntigravityCli,
+        ) ?: wireMessages
         val clearBuiltInTools = freehand != null || cliChat?.pureTextWithoutTools == true
         val params = TextGenerationParams(
             model = if (clearBuiltInTools) model.copy(tools = emptySet()) else model,
@@ -2998,7 +3025,7 @@ class GenerationLoop(
         provider: ProviderSetting,
         processingStatus: MutableStateFlow<String?>,
         network: NetworkSetting,
-        rollback: (Throwable) -> Boolean = { false },
+        rollback: suspend (Throwable) -> Boolean = { false },
         block: suspend (GenerationTrace) -> T,
     ): T {
         val diagnostics = GenerationDiagnostics(provider, network, statusStrings)

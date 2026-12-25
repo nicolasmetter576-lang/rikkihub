@@ -726,6 +726,7 @@ class BackupManager(
                 File(context.noBackupFilesDir, "agy-tool-results"),
                 File(context.noBackupFilesDir, "agy-revisions"),
                 File(context.noBackupFilesDir, me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore.SECRETS_DIR_NAME),
+                File(context.noBackupFilesDir, me.rerere.rikkihub.ui.pages.translator.TranslatorDraftStore.DIR_NAME),
             ),
         )
 

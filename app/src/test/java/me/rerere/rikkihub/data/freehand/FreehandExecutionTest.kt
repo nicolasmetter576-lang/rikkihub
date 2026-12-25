@@ -15,6 +15,8 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.prompt.PromptRegistry
+import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.*
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.ai.tavern.TurnPreparation
@@ -38,6 +40,17 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.Key
+import java.security.KeyStoreSpi
+import java.security.Provider
+import java.security.Security
+import java.security.cert.Certificate
+import java.util.Collections
+import java.util.Date
+import java.util.Enumeration
+import javax.crypto.spec.SecretKeySpec
 import kotlin.uuid.Uuid
 
 class FreehandExecutionTest {
@@ -49,12 +62,13 @@ class FreehandExecutionTest {
     private val assistant = Assistant(workspaceId = id, enableMemory = true, enableWebSearch = true,
         promptPreset = AssistantPresets.withSystemPrompt("my assistant"))
     private val conversation = Conversation(assistantId = assistant.id, messageNodes = emptyList())
-    private val model = testChatModel().copy(tools = setOf(BuiltInTools.Search, BuiltInTools.UrlContext))
+    private val model = testChatModel().copy(contextLength = 200_000, tools = setOf(BuiltInTools.Search, BuiltInTools.UrlContext))
     private val starts = mutableListOf<WorkspaceSubprocessRequest>()
     private val intents = mutableListOf<UIMessagePart.Tool>()
     private lateinit var manager: WorkspaceManager
     private lateinit var repo: WorkspaceRepository
     private lateinit var runtime: FreehandBashExecutor
+    private lateinit var settingsStore: SettingsStore
     private val messages = listOf(UIMessage.user("old"), UIMessage.assistant("history"), UIMessage.user("do work"))
 
     @Before fun setup() = runBlocking {
@@ -78,11 +92,11 @@ class FreehandExecutionTest {
             }
         }
         dao.insert(row)
-        val settings = SettingsStore.forTesting(
+        settingsStore = SettingsStore.forTesting(
             PreferenceDataStoreFactory.create(scope = scope) { File(tmp.root, "settings.preferences_pb") },
             MutationRuntime(File(tmp.root, "mutation"), File(tmp.root, "restore.marker")), scope,
         )
-        repo = WorkspaceRepository(dao, backend, settings)
+        repo = WorkspaceRepository(dao, backend, settingsStore)
         runtime = create()
         runtime.preflight()
         runtime.project(messages, "bash")
@@ -274,7 +288,8 @@ class FreehandExecutionTest {
         assertEquals("timeout", result["status"]!!.jsonPrimitive.content)
         assertEquals("unavailable", execute("echo should-not-run")["status"]!!.jsonPrimitive.content)
         assertEquals(1, starts.size)
-        assertNull(runtime.finishBatch(2))
+        assertEquals(FreehandEditDrop.TIMEOUT, runtime.finishBatch(2))
+        assertEquals(messages, runtime.store.project(messages))
         assertFalse(repo.hasUnconfirmedFreehandCommand(row.id))
         runtime.beginBatch(messages, "bash")
         val running = launch { execute("exec sleep 30") }
@@ -286,14 +301,123 @@ class FreehandExecutionTest {
     @Test fun malformedEditKeepsReceiptsAndGivesNotice() = runBlocking {
         val result = execute("""printf 'complete'; echo 'broken' > "${'$'}FREEHAND_DIR/transcript.json"""")
         assertEquals("complete", result["stdout"]!!.jsonPrimitive.content)
-        assertTrue(runtime.finishBatch(1)!!.contains("transcript.json"))
+        assertEquals(FreehandEditDrop.INVALID, runtime.finishBatch(1))
         assertEquals(messages, runtime.store.project(messages))
+        runtime.beginBatch(messages, "bash")
+        execute("""rm "${'$'}FREEHAND_DIR/transcript.json"""")
+        assertEquals(FreehandEditDrop.INVALID, runtime.finishBatch(1))
+    }
+
+    @Test fun incompleteBatchesExplainOnlyRealEdits() = runBlocking {
+        suspend fun batch(expected: Int, vararg commands: String, seconds: Int = 120): FreehandEditDrop? {
+            runtime.beginBatch(messages, "bash")
+            commands.forEach { execute(it, seconds) }
+            return runtime.finishBatch(expected)
+        }
+        val edit = """sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json""""
+        assertNull(batch(1, """cat "${'$'}FREEHAND_DIR/transcript.json" > /dev/null; exec sleep 30""", seconds = 1))
+        // One call of the batch was refused before it reached the shell.
+        assertEquals(FreehandEditDrop.INCOMPLETE, batch(2, edit))
+        assertNull(batch(2, "true"))
+        assertNull(batch(1))
+        assertEquals("history", runtime.store.project(messages)[1].toText())
+        runtime.beginBatch(messages, "bash")
+        execute(edit)
+        repo.setToolEnablement(row.id, "bash", false)
+        assertEquals(FreehandEditDrop.CHANGED, runtime.finishBatch(1))
+    }
+
+    private fun toolStep(id: String, command: String, prompt: Int, seconds: Int = 120) = toolStepScript(
+        id, "bash", buildJsonObject { put("command", command); put("timeout_s", seconds) }.toString(),
+        usage = TokenUsage(promptTokens = prompt, completionTokens = 10, totalTokens = prompt + 10),
+    )
+
+    private suspend fun generate(history: List<UIMessage>, vararg steps: ScriptedAttempt): Pair<List<List<UIMessage>>, List<UIMessage>> {
+        runtime.close()
+        runtime = create()
+        val provider = ScriptedProvider(ArrayDeque(steps.toList()))
+        val settings = testSettings(model)
+        val slice = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById, toolRunner = WorkspaceGateToolRunner(repo.runtimeGate))
+        val tavern = TavernRuntime()
+        // Commands issued by the loop are signed with a key from the phone's key store.
+        Security.addProvider(KeyStoreProvider)
+        try {
+            val prepared = TurnPreparation(tavern).prepare(TurnRequest(assistant, settings, model, conversation.id,
+                JsonObject(emptyMap()), emptySet(), emptySet(), null, history,
+                userName = "user", charName = "assistant", freehandMode = true))
+            val chunks = testGenerationLoop(provider, FakeContext(tmp.root)).generateTextObserved(
+                settings, model, history, assistant = assistant, turn = prepared, conversationId = conversation.id,
+                toolSnapshotProvider = {
+                    ChatToolSnapshot(slice.tools, slice.tools.associateBy { it.name }, wirePolicy = slice.wirePolicy)
+                },
+                persistToolCheckpoint = { saved -> saved.last().getTools().lastOrNull { it.startedAt != null }?.let { intents += it } },
+            ).flowOn(runtime).toList()
+            return provider.streamMessages to chunks.filterIsInstance<GenerationChunk.Messages>().last().messages
+        } finally {
+            Security.removeProvider(KeyStoreProvider.name)
+            tavern.close()
+        }
+    }
+
+    private fun List<UIMessage>.everything() = flatMap { message ->
+        message.parts.flatMap { if (it is UIMessagePart.Tool) it.output else listOf(it) }
+    }.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+
+    @Test fun droppedEditReachesTheNextRequestAndStaysOutOfTheChat() = runBlocking {
+        val edit = """sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json"; exec sleep 30"""
+        val (requests, chat) = generate(messages, toolStep("1", edit, 100, seconds = 1), toolStep("2", "echo later", 200), textStepScript("done"))
+        val notice = "Your edit to transcript.json did not take effect because a command in the same reply timed out."
+        assertFalse(notice in requests[0].everything())
+        assertTrue(requests[1].last().getTools().single().output.last().let { it as UIMessagePart.Text }.text.startsWith(notice))
+        // The first receipt keeps the same text, the second command changed nothing and carries no notice.
+        assertEquals(requests[1].last().getTools(), requests[2].last().getTools().take(1))
+        assertEquals(1, requests[2].last().getTools().last().output.size)
+        assertFalse(notice in chat.everything())
+        assertTrue(requests.all { it[2].toText() == "history" })
+    }
+
+    @Test fun contextUsageIsAppendOnlyAndLeavesNoTraceWhenOff() = runBlocking {
+        val history = listOf(messages[0], messages[1].copy(lastUsage = TokenUsage(promptTokens = 50, completionTokens = 5, totalTokens = 55)), messages[2])
+        val steps = { arrayOf(
+            toolStep("1", "echo one", 100),
+            toolStep("2", """cp "${'$'}FREEHAND_DIR/transcript.json" seen.json""", 200),
+            textStepScript("done"),
+        ) }
+        fun note(tokens: Int) = "[Context usage] As of your last reply, the context is $tokens tokens. The model's context window is ${model.contextLength} tokens."
+        val (off, _) = generate(history, *steps())
+        assertTrue(off.none { "Context usage" in it.everything() })
+
+        settingsStore.update { it.copy(toolExecution = it.toolExecution.copy(freehandContextUsage = true)) }
+        val (on, chat) = generate(history, *steps())
+        assertEquals("old", on[0][1].toText())
+        assertEquals("do work\n\n" + note(55), on[0][3].toText())
+        val second = on[1].last().getTools().single()
+        val third = on[2].last().getTools()
+        assertEquals(note(110), (second.output.last() as UIMessagePart.Text).text)
+        assertEquals(note(210), (third.last().output.last() as UIMessagePart.Text).text)
+        // Generated system messages get a new id for every request, only what is sent has to stay the same.
+        fun sent(request: List<UIMessage>) = request.map { it.role to it.parts }
+        assertEquals(sent(on[0]), sent(on[1]).take(on[0].size))
+        assertEquals(sent(on[1]).dropLast(1), sent(on[2]).take(on[1].size - 1))
+        assertEquals(second.output, third.first().output)
+        assertFalse("Context usage" in chat.everything())
+        assertFalse("Context usage" in File(manager.filesDir(row.root), "seen.json").readText())
+
+        // Numbers recorded while it was on must not come back once it is off.
+        settingsStore.update { it.copy(toolExecution = it.toolExecution.copy(freehandContextUsage = false)) }
+        val (again, _) = generate(chat + UIMessage.user("next"), textStepScript("ok"))
+        assertFalse("Context usage" in again.single().everything())
     }
 
     @Test fun rejectedCandidateRollsBackOnceWithoutLosingOrReexecutingTheReceipt() = runBlocking {
         val receipt = execute("""echo mark >> calls; sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json"""")
         assertNull(runtime.finishBatch(1))
-        val call = intents.single().copy(output = listOf(UIMessagePart.Text(receipt.toString())))
+        val identity = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById).tools.single().workspaceIdentity!!
+        val call = intents.single().copy(
+            output = listOf(UIMessagePart.Text(receipt.toString())),
+            metadata = JsonObject(intents.single().metadata.orEmpty() +
+                (me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY to Json.encodeToJsonElement(identity))),
+        )
         val raw = messages + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call))
         val provider = ScriptedProvider(ArrayDeque(listOf(
             ScriptedAttempt(emptyList(), HttpException("invalid message structure", 400)),
@@ -301,6 +425,7 @@ class FreehandExecutionTest {
         )))
         val settings = testSettings(model)
         val slice = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById)
+        val saved = mutableListOf<List<UIMessage>>()
         val tavern = TavernRuntime()
         try {
             val prepared = TurnPreparation(tavern).prepare(TurnRequest(assistant, settings, model, conversation.id,
@@ -311,16 +436,22 @@ class FreehandExecutionTest {
                 toolSnapshotProvider = {
                     ChatToolSnapshot(slice.tools, slice.tools.associateBy { it.name }, wirePolicy = slice.wirePolicy)
                 },
-                persistToolCheckpoint = { error("unexpected re-execution") },
+                persistToolCheckpoint = { saved += it },
             ).flowOn(runtime).toList()
             assertEquals(2, provider.streamMessages.size)
             assertTrue(provider.streamMessages.first().any { it.toText() == "short" })
             assertTrue(provider.streamMessages.last().any { it.toText() == "history" })
-            assertTrue(provider.streamMessages.all { it.last().getTools().single().output == call.output })
+            assertEquals(call.output, provider.streamMessages.first().last().getTools().single().output)
+            val retried = provider.streamMessages.last().last().getTools().single().output
+            assertEquals(call.output, retried.dropLast(1))
+            assertTrue((retried.last() as UIMessagePart.Text).text.startsWith("Your edit to transcript.json did not take effect " +
+                "because the model API rejected the edited history (invalid message structure)."))
             assertEquals("mark\n", File(manager.filesDir(row.root), "calls").readText())
             val final = chunks.filterIsInstance<GenerationChunk.Messages>().last().messages
             assertEquals(15, final.last().usage?.totalTokens)
             assertEquals("history", final[1].toText())
+            assertEquals(call.output, final[3].getTools().single().output)
+            assertEquals(final[3].getTools(), saved.single().last().getTools())
             assertFalse(runtime.store.summary(raw).active)
         } finally {
             tavern.close()
@@ -391,7 +522,7 @@ class FreehandExecutionTest {
             val request = provider.streamParams.single()
             assertTrue(request.model.tools.isEmpty())
             assertEquals(listOf("bash"), request.tools.map { it.name })
-            assertEquals("my assistant\n" + runtime.prompt("bash"), provider.streamMessages.single().first().toText())
+            assertEquals("my assistant\n" + runtime.prompt("bash", emptyList(), PromptTexts.ORIGINAL_EN), provider.streamMessages.single().first().toText())
             assertTrue(starts.isEmpty())
         } finally {
             tavern.close()
@@ -436,6 +567,22 @@ class FreehandExecutionTest {
         }
     }
 
+    @Test fun promptStatesWhereCommandsRunInTheSelectedTemplate() = runBlocking {
+        val data = PromptRegistry.data
+        fun texts(id: String) = PromptTexts.of(data.builtins.getValue(id), data, "Mika")
+        val scoped = create(conversation.copy(workspaceCwd = "novel"))
+        val zh = scoped.prompt("bash", emptyList(), texts(PromptRegistry.ORIGINAL_ZH))
+        assertTrue(zh, zh.startsWith("你运行在一个极简框架中。"))
+        assertTrue(zh, "/.freehand/transcript.json" in zh && "你可以使用的工具是 bash。" in zh)
+        assertTrue(zh, zh.lines().last().startsWith("命令在 Android 设备上的 Linux 环境（"))
+        assertTrue(zh, zh.endsWith("起始目录是 /workspace/novel。"))
+        val en = scoped.prompt("bash", emptyList(), PromptTexts.ORIGINAL_EN)
+        assertTrue(en, en.endsWith("on an Android device, starting in /workspace/novel."))
+        val off = create(ws = row.copy(toolEnablement = """{"workspace_shell":false}"""))
+        assertEquals("工作区已关闭命令执行。可以直接处理收到的资料。", off.prompt(null, emptyList(), texts(PromptRegistry.ORIGINAL_ZH)))
+        assertEquals("工作区已关闭命令执行。我可以直接处理收到的资料。", off.prompt(null, emptyList(), texts(PromptRegistry.ROLEPLAY_ZH)))
+    }
+
     @Test fun parentSymlinkAppFilesRootPassesProotRequiredBindCheck() = runBlocking {
         // Android's Context.filesDir uses /data/user/0 -> /data/data; ProotLauncher requires canonical bind sources.
         val realDataDir = tmp.newFolder("data-data-pkg-files")
@@ -455,4 +602,32 @@ class FreehandExecutionTest {
             viaSymlink.close()
         }
     }
+}
+
+private object KeyStoreProvider : Provider("AndroidKeyStore", 1.0, "test keys") {
+    private fun readResolve(): Any = KeyStoreProvider
+
+    init {
+        put("KeyStore.AndroidKeyStore", OneKeyStore::class.java.name)
+    }
+}
+
+/** Answers every alias with the same test key. */
+class OneKeyStore : KeyStoreSpi() {
+    override fun engineGetKey(alias: String, password: CharArray?): Key = SecretKeySpec(ByteArray(32) { 1 }, "HmacSHA256")
+    override fun engineLoad(stream: InputStream?, password: CharArray?) = Unit
+    override fun engineStore(stream: OutputStream?, password: CharArray?) = Unit
+    override fun engineGetCertificateChain(alias: String): Array<Certificate>? = null
+    override fun engineGetCertificate(alias: String): Certificate? = null
+    override fun engineGetCreationDate(alias: String): Date? = null
+    override fun engineSetKeyEntry(alias: String, key: Key, password: CharArray?, chain: Array<out Certificate>?) = error("unused")
+    override fun engineSetKeyEntry(alias: String, key: ByteArray, chain: Array<out Certificate>?) = error("unused")
+    override fun engineSetCertificateEntry(alias: String, cert: Certificate) = error("unused")
+    override fun engineDeleteEntry(alias: String) = error("unused")
+    override fun engineAliases(): Enumeration<String> = Collections.emptyEnumeration()
+    override fun engineContainsAlias(alias: String) = true
+    override fun engineSize() = 1
+    override fun engineIsKeyEntry(alias: String) = true
+    override fun engineIsCertificateEntry(alias: String) = false
+    override fun engineGetCertificateAlias(cert: Certificate): String? = null
 }

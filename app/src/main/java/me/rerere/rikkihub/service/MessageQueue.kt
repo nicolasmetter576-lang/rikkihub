@@ -239,9 +239,6 @@ class MessageQueue {
     fun isHeld(id: Uuid): Boolean = userPaused || state.value.messages.any { it.id == id && it.held }
 
     @Synchronized
-    internal fun hasHeldItems(): Boolean = userPaused || state.value.messages.any { it.held }
-
-    @Synchronized
     internal fun heldIds(): Set<Uuid> = state.value.messages.mapNotNullTo(linkedSetOf()) {
         if (userPaused || it.held) it.id else null
     }

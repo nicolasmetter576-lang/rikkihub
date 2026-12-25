@@ -96,7 +96,7 @@ class RemoteWorkspacePromptAlignmentReproTest {
         val readPaths = mutableListOf<String>()
         val transformer = WorkspaceReminderTransformer(
             loadWorkspace = { ws },
-            rootfsEnvironment = { rootfsEnvironmentPromptLines(RootfsEnvironment(shell = "ssh", distro = null)) },
+            rootfsEnvironment = { RootfsEnvironment(shell = "ssh", distro = null) },
             readInstructions = { _, path, _ ->
                 readPaths += path
                 ""
@@ -200,7 +200,6 @@ class RemoteWorkspacePromptAlignmentReproTest {
         val readCalls = mutableListOf<Pair<String, String?>>()
         val transformer = WorkspaceReminderTransformer(
             loadWorkspace = { ws },
-            rootfsEnvironment = { "" },
             readRemotePath = { "/home/alice/secret-root" },
         ) { _, path, scope ->
             readCalls += path to scope

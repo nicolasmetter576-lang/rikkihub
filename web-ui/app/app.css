@@ -875,7 +875,7 @@
   outline: 1px solid var(--primary);
 }
 [data-design="classic"] :is([data-slot="dialog-content"], [data-slot="popover-content"], [data-slot="dropdown-menu-content"],
-  [data-slot="dropdown-menu-sub-content"], [data-slot="select-content"], [data-slot="context-menu-content"],
+  [data-slot="dropdown-menu-sub-content"], [data-slot="select-content"],
   [data-slot="sheet-content"], [data-slot="drawer-content"]) {
   background: var(--rk-group);
   color: var(--foreground);
@@ -941,7 +941,7 @@
   box-shadow: inset 0 1px 1px var(--rk-light), inset 0 -1px #0004,
     0 1px 1px #0005, 0 0 0 1px var(--rk-occlusion), 0 0 0 2px var(--rk-light);
 }
-[data-design="classic"] :is([data-slot="select-item"], [data-slot^="dropdown-menu-"], [data-slot="context-menu-item"])[data-highlighted]:not([data-variant="destructive"]) {
+[data-design="classic"] :is([data-slot="select-item"], [data-slot^="dropdown-menu-"])[data-highlighted]:not([data-variant="destructive"]) {
   color: var(--foreground);
   background: var(--rk-well);
   box-shadow: var(--rk-inset);

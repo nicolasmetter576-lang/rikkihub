@@ -1,0 +1,119 @@
+Backported from Termux PRoot, GPL-2.0-or-later, by Sylirre, 2026-12-20:
+https://github.com/termux/proot/commit/f19f447efd46517e8ded09f54711900cd854f623
+https://github.com/termux/proot/commit/b9e6d7ded49a460e476937b1f421bf2e6d0ad99c
+
+diff --git a/src/compat.h b/src/compat.h
+index 53300b8..83c6a8b 100644
+--- a/src/compat.h
++++ b/src/compat.h
+@@ -135,6 +135,9 @@
+ #    ifndef PTRACE_O_TRACESECCOMP
+ #        define PTRACE_O_TRACESECCOMP	0x00000080
+ #    endif
++#    ifndef PTRACE_O_EXITKILL
++#        define PTRACE_O_EXITKILL	0x00100000
++#    endif
+ #    ifndef PTRACE_EVENT_FORK
+ #        define PTRACE_EVENT_FORK	1
+ #    endif
+diff --git a/src/tracee/event.c b/src/tracee/event.c
+index 6141e19..a171725 100644
+--- a/src/tracee/event.c
++++ b/src/tracee/event.c
+@@ -155,6 +155,31 @@ int launch_process(Tracee *tracee, char *const argv[])
+ 	return -ENOSYS;
+ }
+ 
++/**
++ * Set the ptrace @options of the tracee @pid, plus PTRACE_O_EXITKILL
++ * when the kernel supports it.  This function returns the result of
++ * ptrace(PTRACE_SETOPTIONS).
++ */
++static long set_ptrace_options(pid_t pid, unsigned long options)
++{
++	long status;
++
++	/* PRoot kills all tracees when it exits or gets a fatal
++	 * signal it can handle, but not when it is killed by SIGKILL
++	 * -- the OOM killer, an Android app that stops its PRoot
++	 * process, ... -- and then the tracees would keep running
++	 * untraced: every syscall of PRoot's seccomp filter fails with
++	 * ENOSYS, or, without seccomp, paths aren't translated at all.
++	 * Let the kernel kill them in this case too.  This option is
++	 * inherited by the auto-attached children.  */
++	status = ptrace(PTRACE_SETOPTIONS, pid, NULL, options | PTRACE_O_EXITKILL);
++	if (status >= 0)
++		return status;
++
++	/* PTRACE_O_EXITKILL requires Linux >= 3.8.  */
++	return ptrace(PTRACE_SETOPTIONS, pid, NULL, options);
++}
++
+ /* Send the KILL signal to all tracees when PRoot has received a fatal
+  * signal.  */
+ static void kill_all_tracees2(int signum, siginfo_t *siginfo UNUSED, void *ucontext UNUSED)
+@@ -307,6 +332,7 @@ static void check_architecture(Tracee *tracee)
+ int event_loop()
+ {
+ 	struct sigaction signal_action;
++	sigset_t handled_signals;
+ 	long status;
+ 	int signum;
+ 
+@@ -324,6 +350,9 @@ int event_loop()
+ 	if (status < 0)
+ 		note(NULL, WARNING, SYSTEM, "sigfillset()");
+ 
++	/* Signals PRoot has its own handler for, see below.  */
++	sigemptyset(&handled_signals);
++
+ 	/* Handle all signals.  */
+ 	for (signum = 0; signum < SIGRTMAX; signum++) {
+ 		switch (signum) {
+@@ -365,6 +394,9 @@ int event_loop()
+ 		status = sigaction(signum, &signal_action, NULL);
+ 		if (status < 0 && errno != EINVAL)
+ 			note(NULL, WARNING, SYSTEM, "sigaction(%d)", signum);
++
++		if (status == 0 && signal_action.sa_sigaction != (void *)SIG_IGN)
++			sigaddset(&handled_signals, signum);
+ 	}
+ 
+ 	/* Shadow pipes must be released even when no tracee is running:
+@@ -382,6 +414,22 @@ int event_loop()
+ 	status = sigaction(SIGALRM, &signal_action, NULL);
+ 	if (status < 0)
+ 		note(NULL, WARNING, SYSTEM, "sigaction(SIGALRM)");
++	sigaddset(&handled_signals, SIGALRM);
++
++	/* The signal mask survives execve(2), and the one PRoot was
++	 * started with may block some of the signals handled above.
++	 * That is the case when an Android app starts PRoot through
++	 * ProcessBuilder: its Java threads block SIGQUIT, SIGUSR1 and
++	 * SIGPIPE, so SIGQUIT wouldn't kill the tracees, it would stay
++	 * pending forever.  A launcher that blocks SIGALRM would also
++	 * silence the shadow pipe timer, leaving the writers it exists
++	 * for blocked.  Unblock these handlers -- a signal that is
++	 * already pending is delivered now -- for PRoot only: the
++	 * first tracee, forked before this point, keeps the mask it
++	 * inherited, like any program started from there.  */
++	status = sigprocmask(SIG_UNBLOCK, &handled_signals, NULL);
++	if (status < 0)
++		note(NULL, WARNING, SYSTEM, "sigprocmask()");
+ 
+ 	while (1) {
+ 		int tracee_status;
+@@ -531,11 +579,11 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+ 			deliver_sigtrap = true;
+ 
+ 			/* Try to enable seccomp mode 2...  */
+-			status = ptrace(PTRACE_SETOPTIONS, tracee->pid, NULL,
++			status = set_ptrace_options(tracee->pid,
+ 					default_ptrace_options | PTRACE_O_TRACESECCOMP);
+ 			if (status < 0) {
+ 				/* ... otherwise use default options only.  */
+-				status = ptrace(PTRACE_SETOPTIONS, tracee->pid, NULL,
++				status = set_ptrace_options(tracee->pid,
+ 						default_ptrace_options);
+ 				if (status < 0) {
+ 					note(tracee, ERROR, SYSTEM, "ptrace(PTRACE_SETOPTIONS)");

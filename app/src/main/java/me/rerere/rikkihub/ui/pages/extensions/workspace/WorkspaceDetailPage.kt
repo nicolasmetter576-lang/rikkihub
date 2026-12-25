@@ -294,6 +294,7 @@ fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
                     onOpenDeviceDirectory = { navController.navigate(Screen.WorkspaceDeviceDirectory(id)) },
                     onOpenLanSync = { navController.navigate(Screen.WorkspaceLanSync(id)) },
                     onToolApprovalChange = vm::setToolApproval,
+                    onFreehandContextUsageChange = vm::setFreehandContextUsage,
                     onToolEnablementChange = vm::setToolEnablement,
                     onToolEnablementReset = vm::resetToolEnablement,
                     onShellCompatibilityModeChange = vm::setShellCompatibilityMode,
@@ -498,6 +499,7 @@ private fun WorkspaceBasicPage(
     onOpenDeviceDirectory: () -> Unit,
     onOpenLanSync: () -> Unit,
     onToolApprovalChange: (String, Boolean) -> Unit,
+    onFreehandContextUsageChange: (Boolean) -> Unit,
     onToolEnablementChange: (String, Boolean) -> Unit,
     onToolEnablementReset: () -> Unit,
     onShellCompatibilityModeChange: (Boolean) -> Unit,
@@ -526,6 +528,7 @@ private fun WorkspaceBasicPage(
     val subagentEnabled = enablement?.toolEnabled(BuiltinToolIds.SUBAGENT) == true
     var advanced by rememberSaveable(workspace?.id) { mutableStateOf(false) }
     val navigator = LocalNavController.current
+    val contextUsage = LocalSettings.current.toolExecution.freehandContextUsage
     val assistants = LocalSettings.current.assistants.filter { workspace != null && it.workspaceId?.toString() == workspace.id }
     val groupModifier = Modifier.padding(horizontal = AppSpacing.xxs)
 
@@ -734,6 +737,11 @@ private fun WorkspaceBasicPage(
                         checked = resolveFreehandBashApproval(workspace.toolApprovalOverrides(), isRemote),
                         onCheckedChange = { onToolApprovalChange(BuiltinToolIds.BASH, it) },
                     ) { Text(stringResource(R.string.freehand_ask)) }
+                    switchItem(
+                        checked = contextUsage,
+                        onCheckedChange = onFreehandContextUsageChange,
+                        supportingContent = { Text(stringResource(R.string.freehand_context_usage_desc)) },
+                    ) { Text(stringResource(R.string.freehand_context_usage)) }
                 }
                 if (workspace != null && !freehand) {
                     val codemodeOptions = listOf(

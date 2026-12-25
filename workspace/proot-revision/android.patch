@@ -1,46 +1,14 @@
 --- a/src/GNUmakefile
 +++ b/src/GNUmakefile
-@@ -19 +19 @@
--LDFLAGS  += -ltalloc -Wl,-z,noexecstack
-+LDFLAGS  += -ljson-c -ltalloc -Wl,-z,noexecstack
 @@ -22 +22 @@
 -  LDFLAGS += -landroid-shmem
-+  LDFLAGS += -landroid-shmem -llog -landroid -lm
-@@ -90,0 +91 @@
-+	extension/agy-revision.o \
-@@ -97 +98 @@
++  LDFLAGS += -landroid-shmem -llog
+@@ -97 +97 @@
 -$(eval $(call define_from_arch.h,,HAS_LOADER_32BIT))
 +
-@@ -217 +218 @@
+@@ -217 +217 @@
 -LOADER_LDFLAGS$1 += -static -nostdlib -Wl$(BUILD_ID_NONE),-Ttext=$(LOADER_ADDRESS$1)$(ROSEGMENT),-z,noexecstack
 +LOADER_LDFLAGS$1 += -static -nostdlib -Wl,-z,max-page-size=16384 -Wl$(BUILD_ID_NONE),-Ttext=$(LOADER_ADDRESS$1)$(ROSEGMENT),-z,noexecstack
---- a/src/cli/proot.c
-+++ b/src/cli/proot.c
-@@ -51,0 +52,9 @@
-+extern int agy_revision_bind(const char *, const char *);
-+extern int agy_revision_route(char *);
-+
-+static int agy_revision_callback(Extension *extension UNUSED, ExtensionEvent event,
-+				 intptr_t path, intptr_t unused UNUSED)
-+{
-+	return event == TRANSLATED_PATH ? agy_revision_route((char *) path) : 0;
-+}
-+
-@@ -69 +78,9 @@
--	new_binding(tracee, host, guest, true);
-+	int match = agy_revision_bind(host, guest);
-+	if (match < 0)
-+		return -1;
-+	Binding *binding = new_binding(tracee, host, guest, true);
-+	if (match > 0) {
-+		if (!binding || get_extension(tracee, agy_revision_callback))
-+			return -1;
-+		return initialize_extension(tracee, agy_revision_callback, NULL);
-+	}
-@@ -382,0 +400,3 @@
-+	if (!get_extension(tracee, agy_revision_callback))
-+		return -1;
-+
 --- a/src/extension/ashmem_memfd/ashmem_memfd.c
 +++ b/src/extension/ashmem_memfd/ashmem_memfd.c
 @@ -0,0 +1 @@

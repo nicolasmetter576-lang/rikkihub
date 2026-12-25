@@ -34,20 +34,3 @@ interface SettingsMutationPort {
     /** 普通写 fence 检查挂点：coordinator 安装的对象 fence 查询（读路径）。 */
     suspend fun fencedRefs(): List<ObjectRef>
 }
-
-/**
- * 期望 mutation 提供的 Room 会话引用面（PENDING-MUTATION-CONTRACT）：
- * 删除级联经 applyConversationCommand/CAS 事务兑现。
- */
-interface ConversationRefPort {
-    /** 从普通会话剥离指定注入引用；同事务更新版本+receipt。 */
-    suspend fun stripRefs(
-        field: RefField,
-        removedId: String,
-        scope: RefScope,
-        operationId: String,
-    ): StoreReceipt
-
-    /** 引用谓词集合的修订（read-set “无其他引用”断言用）。 */
-    suspend fun refScopeToken(field: RefField, scope: RefScope): VersionToken
-}

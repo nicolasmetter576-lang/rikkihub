@@ -256,12 +256,6 @@ fun resolveSubagentModel(
     return model.takeIf { it.type == ModelType.CHAT && (!requiresTools || ModelAbility.TOOL in it.abilities) }
 }
 
-fun toolCapableChatModels(settings: Settings): List<Model> =
-    settings.providers
-        .filter { it.enabled }
-        .flatMap { it.models }
-        .filter(::isToolCapableChatModel)
-
 fun withoutToolApproval(tool: Tool): Tool = tool.copy(needsApproval = { false })
 
 fun buildSubagentUserMessage(args: SubagentArgs): String = buildString {
@@ -313,27 +307,6 @@ fun lastAssistantText(messages: List<UIMessage>): String {
 )
 fun subagentNewAssistantTurns(messages: List<UIMessage>): List<UIMessage> =
     messages.filter { it.role == MessageRole.ASSISTANT }
-
-/**
- * 只统计新生成 assistant turn 的 usage.totalTokens 之和。
- * 没有任何 usage 数据时返回 null (不虚报 0); 个别 turn 缺 usage 时按 0 计。
- *
- * @deprecated merged message 的 usage 只保留末轮值, 会丢掉前面各步的 token。
- * 生产路径已改用事件驱动的 [me.rerere.rikkihub.data.ai.GenerationRunStats.totalTokens]。
- */
-@Deprecated("message.usage only keeps the last merged value; use GenerationRunStats instead")
-fun subagentTotalTokens(messages: List<UIMessage>): Long? {
-    var sawUsage = false
-    var total = 0L
-    subagentNewAssistantTurns(messages).forEach { message ->
-        val usage = message.usage ?: return@forEach
-        sawUsage = true
-        val totalTokens = usage.totalTokens.toLong().takeIf { it > 0 }
-            ?: (usage.promptTokens.toLong() + usage.completionTokens.toLong())
-        total += totalTokens.coerceAtLeast(0)
-    }
-    return if (sawUsage) total else null
-}
 
 /**
  * @deprecated merged assistant message 使步数判断恒漏报 (assistant 条数恒 1)。

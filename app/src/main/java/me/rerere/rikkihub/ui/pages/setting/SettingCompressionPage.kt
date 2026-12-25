@@ -31,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,9 +59,13 @@ import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.CardGroupValue
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
 import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
 private val SUMMARY_TOKEN_PRESETS = listOf(1024, 2048, 4096, 8192, 16384)
@@ -73,6 +78,29 @@ fun SettingCompressionPage(vm: SettingVM = koinViewModel()) {
     val config = settings.compression.normalized()
     var viewing by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<SettingItemEdit<CompressionTemplate>?>(null) }
+    val toaster = LocalToaster.current
+    val context = LocalContext.current
+    fun showDeleted(template: CompressionTemplate, index: Int, wasDefault: Boolean, epoch: Long) {
+        toaster.show(
+            if (wasDefault) context.getString(
+                R.string.setting_compression_template_deleted_default,
+                template.name, context.getString(R.string.compress_template_general),
+            ) else context.getString(R.string.setting_compression_template_deleted, template.name),
+            type = ToastType.Info,
+            duration = 6.seconds,
+            action = ToastAction(context.getString(R.string.history_page_undo)) {
+                vm.commitItem(
+                    SettingItemEdit(template, true, epoch),
+                    onSaved = {},
+                    onError = {
+                        toaster.show(context.getString(it, CompressionConfig.MAX_CUSTOM_TEMPLATES), type = ToastType.Error)
+                    },
+                ) { latest ->
+                    latest.copy(compression = latest.compression.restoreTemplate(template, index, wasDefault))
+                }
+            },
+        )
+    }
     fun newTemplate(prompt: String) {
         editing = SettingItemEdit(CompressionTemplate(Uuid.random().toString(), "", prompt), true, settings.readEpoch)
     }
@@ -395,18 +423,43 @@ fun SettingCompressionPage(vm: SettingVM = koinViewModel()) {
                 }
             },
             onDelete = {
-                vm.commitItem(edit, { editing = null }) { latest ->
+                var index = -1
+                var wasDefault = false
+                vm.commitItem(edit, {
+                    editing = null
+                    showDeleted(template, index, wasDefault, edit.epoch)
+                }) { latest ->
                     val current = latest.compression
-                    if (template !in current.customTemplates) throw SettingItemEdit.Changed()
-                    latest.copy(compression = current.copy(
-                        customTemplates = current.customTemplates - template,
-                        templateId = if (current.templateId == template.id) CompressionTemplates.GENERAL else current.templateId,
-                    ))
+                    index = current.customTemplates.indexOf(template)
+                    wasDefault = current.templateId == template.id
+                    latest.copy(compression = current.removeTemplate(template))
                 }
             },
             onDismiss = { editing = null },
         )
     }
+}
+
+internal fun CompressionConfig.removeTemplate(template: CompressionTemplate): CompressionConfig {
+    if (template !in customTemplates) throw SettingItemEdit.Changed()
+    return copy(
+        customTemplates = customTemplates - template,
+        templateId = if (templateId == template.id) CompressionTemplates.GENERAL else templateId,
+    )
+}
+
+/** 撤销 [removeTemplate]。删除后另选过默认模板的，保留新选择。 */
+internal fun CompressionConfig.restoreTemplate(
+    template: CompressionTemplate,
+    index: Int,
+    wasDefault: Boolean,
+): CompressionConfig {
+    if (customTemplates.any { it.id == template.id }) return this
+    if (customTemplates.size >= CompressionConfig.MAX_CUSTOM_TEMPLATES) throw SettingItemEdit.Full()
+    return copy(
+        customTemplates = customTemplates.toMutableList().apply { add(index.coerceAtMost(size), template) },
+        templateId = if (wasDefault && templateId == CompressionTemplates.GENERAL) template.id else templateId,
+    )
 }
 
 private fun CompressionConfig.saveTemplate(
@@ -478,6 +531,7 @@ private fun CustomTemplateDialog(
     var prompt by remember { mutableStateOf(template.prompt) }
     val nameTooLong = name.trim().length > CompressionConfig.MAX_TEMPLATE_NAME
     val promptTooLong = prompt.trim().length > CompressionConfig.MAX_TEMPLATE_PROMPT
+    val changed = edit.isNew || name.trim() != template.name || prompt.trim() != template.prompt
     val valid = !edit.saving && !nameTooLong && !promptTooLong && name.isNotBlank() && prompt.isNotBlank()
     AlertDialog(
         onDismissRequest = { if (!edit.saving) onDismiss() },
@@ -532,7 +586,12 @@ private fun CustomTemplateDialog(
                         TextButton(
                             onClick = { onSave(template.copy(name = name.trim(), prompt = prompt.trim()), true) },
                             enabled = valid,
-                        ) { Text(stringResource(R.string.setting_compression_template_set_default)) }
+                        ) {
+                            Text(stringResource(
+                                if (changed) R.string.setting_compression_template_save_default
+                                else R.string.setting_compression_template_set_default
+                            ))
+                        }
                     }
                 }
             }

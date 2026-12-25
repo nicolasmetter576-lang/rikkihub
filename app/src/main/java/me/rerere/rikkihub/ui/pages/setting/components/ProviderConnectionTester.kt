@@ -91,7 +91,8 @@ fun ProviderConnectionTester(
                         modelId = model?.id,
                         providers = listOf(internalProvider),
                         type = ModelType.CHAT,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        allowProviderSetup = false,
                     ) {
                         model = it
                     }

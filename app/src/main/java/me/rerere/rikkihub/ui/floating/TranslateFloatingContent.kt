@@ -89,11 +89,13 @@ import me.rerere.rikkihub.data.ai.ScreenshotVisionProtocolException
 import me.rerere.rikkihub.data.ai.ScreenshotVisionTruncatedException
 import me.rerere.rikkihub.data.ai.TranslationRunner
 import me.rerere.rikkihub.data.ai.VisionModelUnsupportedException
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.ui.components.ai.LongTextDeliveryNotice
 import me.rerere.rikkihub.ui.components.ai.translationLanguageName
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
 import me.rerere.rikkihub.utils.writeClipboardText
 import java.util.Locale
+import kotlin.uuid.Uuid
 
 enum class TranslateOrigin {
     SELECTION,
@@ -115,6 +117,7 @@ internal class FloatingTranslateSession(
     initialSource: String,
     private val scope: CoroutineScope,
     private val runner: Lazy<TranslationRunner>,
+    private val settings: () -> Settings,
     private val fallbackErrorMessage: String,
     private val onHistorySaveFailure: (Throwable) -> Unit = {},
     private val onCancelExternal: () -> Unit = {},
@@ -142,6 +145,25 @@ internal class FloatingTranslateSession(
     val isSensitive: Boolean get() = origin == TranslateOrigin.SCREENSHOT
 
     private var currentJob: Job? = null
+
+    private data class ResultOrigin(val source: String, val language: Locale, val modelId: Uuid, val effort: String?)
+    private var resultOrigin by mutableStateOf<ResultOrigin?>(null)
+
+    private fun originOf(source: String, language: Locale? = null): ResultOrigin {
+        val current = settings()
+        return ResultOrigin(
+            source, language ?: Locale.forLanguageTag(current.translateTargetLanguage),
+            current.translateModeId, current.translateCliEffort,
+        )
+    }
+
+    fun isPreviousResult(current: Settings): Boolean {
+        val origin = resultOrigin ?: return false
+        return translatedText.isNotBlank() && (origin.source != sourceField.text ||
+            origin.language != Locale.forLanguageTag(current.translateTargetLanguage) ||
+            origin.modelId != current.translateModeId ||
+            origin.effort != current.translateCliEffort)
+    }
 
     fun updateSourceField(value: TextFieldValue) {
         if (value.text != sourceField.text) editRevision++
@@ -205,6 +227,8 @@ internal class FloatingTranslateSession(
         emptyResult = false
         screenshotGuidance = null
         translatedText = ""
+        val origin = originOf(sourceField.text)
+        resultOrigin = origin
         recognizing = true
         translating = true
 
@@ -216,8 +240,11 @@ internal class FloatingTranslateSession(
                     onStreamUpdate = { progress ->
                         if (currentJob === activeJob) {
                             recognizing = false
-                            if (editRevision == expectedRevision && progress.sourceText.isNotEmpty()) {
-                                sourceField = TextFieldValue(progress.sourceText, TextRange(progress.sourceText.length))
+                            if (progress.sourceText.isNotEmpty()) {
+                                resultOrigin = origin.copy(source = progress.sourceText)
+                                if (editRevision == expectedRevision) {
+                                    sourceField = TextFieldValue(progress.sourceText, TextRange(progress.sourceText.length))
+                                }
                             }
                             if (progress.translatedText.isNotEmpty()) {
                                 translatedText = progress.translatedText
@@ -235,11 +262,14 @@ internal class FloatingTranslateSession(
                                     emptyResult = false
                                 }
                                 is ScreenshotVisionOutcome.Translated -> {
-                                    if (editRevision == expectedRevision && finalOutcome.sourceText.isNotBlank()) {
-                                        sourceField = TextFieldValue(
-                                            finalOutcome.sourceText,
-                                            TextRange(finalOutcome.sourceText.length),
-                                        )
+                                    if (finalOutcome.sourceText.isNotBlank()) {
+                                        resultOrigin = origin.copy(source = finalOutcome.sourceText)
+                                        if (editRevision == expectedRevision) {
+                                            sourceField = TextFieldValue(
+                                                finalOutcome.sourceText,
+                                                TextRange(finalOutcome.sourceText.length),
+                                            )
+                                        }
                                     }
                                     translatedText = finalOutcome.translatedText
                                     if (finalOutcome.incomplete) errorMessage = incompleteMessage
@@ -324,6 +354,8 @@ internal class FloatingTranslateSession(
         screenshotGuidance = null
         recognizing = false
         translatedText = ""
+        // 只译选段时也记整段原文，否则刚译完就会被当成上次的译文
+        resultOrigin = originOf(sourceField.text, targetLanguage)
         translating = true
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -396,6 +428,7 @@ internal fun TranslateFloatingPanel(
     targetLanguage: Locale,
     modelName: String,
     hasModel: Boolean,
+    previousResult: Boolean,
     onToggleLock: () -> Unit,
     onPickLanguage: () -> Unit,
     onPickModel: () -> Unit,
@@ -482,7 +515,7 @@ internal fun TranslateFloatingPanel(
             TranslatePanelHeader(
                 recognizing = session.recognizing,
                 translating = session.translating,
-                hasResult = session.translatedText.isNotBlank(),
+                hasResult = session.translatedText.isNotBlank() && !previousResult,
                 emptyResult = session.emptyResult,
                 errorMessage = session.errorMessage,
                 locked = locked,
@@ -688,165 +721,182 @@ internal fun TranslateFloatingPanel(
                 }
             }
 
-            Box(
+            Column(
                 modifier = Modifier
                     .weight(0.58f)
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
-                    .background(colors.surfaceContainerLowest.copy(alpha = 0.7f))
-                    .verticalScroll(resultScroll)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .background(colors.surfaceContainerLowest.copy(alpha = 0.7f)),
             ) {
-                when {
-                    session.screenshotGuidance != null && !session.isBusy -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = session.errorMessage.orEmpty(),
-                                style = bodyStyle,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("floating_translate_guidance"),
-                            )
-                            androidx.compose.foundation.layout.FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                // 放在滚动区外，长译文滚到底时也看得到
+                if (previousResult) {
+                    Text(
+                        text = stringResource(R.string.translator_page_previous_result),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.primary,
+                        modifier = Modifier
+                            .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 4.dp)
+                            .testTag("floating_translate_previous"),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(resultScroll)
+                        .padding(start = 10.dp, end = 10.dp, top = if (previousResult) 0.dp else 8.dp, bottom = 8.dp),
+                ) {
+                    when {
+                        session.screenshotGuidance != null && !session.isBusy -> {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                when (session.screenshotGuidance) {
-                                    ScreenshotGuidance.OFFLINE_MODEL_MISSING -> {
-                                        if (onOpenTranslateSettings != null) {
-                                            Button(
-                                                onClick = onOpenTranslateSettings,
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                                modifier = Modifier
-                                                    .height(34.dp)
-                                                    .testTag("floating_translate_go_download"),
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.screenshot_translate_go_download),
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                )
+                                Text(
+                                    text = session.errorMessage.orEmpty(),
+                                    style = bodyStyle,
+                                    color = colors.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("floating_translate_guidance"),
+                                )
+                                androidx.compose.foundation.layout.FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    when (session.screenshotGuidance) {
+                                        ScreenshotGuidance.OFFLINE_MODEL_MISSING -> {
+                                            if (onOpenTranslateSettings != null) {
+                                                Button(
+                                                    onClick = onOpenTranslateSettings,
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                    modifier = Modifier
+                                                        .height(34.dp)
+                                                        .testTag("floating_translate_go_download"),
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(R.string.screenshot_translate_go_download),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                }
+                                            }
+                                            if (onSwitchToVisionMode != null) {
+                                                OutlinedButton(
+                                                    onClick = onSwitchToVisionMode,
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                    modifier = Modifier
+                                                        .height(34.dp)
+                                                        .testTag("floating_translate_switch_vision"),
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(R.string.screenshot_translate_switch_vision),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                }
                                             }
                                         }
-                                        if (onSwitchToVisionMode != null) {
-                                            OutlinedButton(
-                                                onClick = onSwitchToVisionMode,
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                                modifier = Modifier
-                                                    .height(34.dp)
-                                                    .testTag("floating_translate_switch_vision"),
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.screenshot_translate_switch_vision),
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                )
+                                        ScreenshotGuidance.VISION_MODEL_UNSUPPORTED -> {
+                                            if (onPickVision != null) {
+                                                CliChoiceChip(stringResource(R.string.agy_vision_change), false, onPickVision)
+                                            } else if (onOpenTranslateSettings != null) {
+                                                Button(
+                                                    onClick = onOpenTranslateSettings,
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                    modifier = Modifier
+                                                        .height(34.dp)
+                                                        .testTag("floating_translate_open_settings"),
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(R.string.screenshot_translate_open_settings),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                }
+                                            }
+                                            if (onSwitchToOfflineMode != null) {
+                                                OutlinedButton(
+                                                    onClick = onSwitchToOfflineMode,
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                    modifier = Modifier
+                                                        .height(34.dp)
+                                                        .testTag("floating_translate_switch_offline"),
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(if (onPickVision == null) R.string.screenshot_translate_switch_offline else R.string.agy_offline_translate),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                }
                                             }
                                         }
+                                        null -> Unit
                                     }
-                                    ScreenshotGuidance.VISION_MODEL_UNSUPPORTED -> {
-                                        if (onPickVision != null) {
-                                            CliChoiceChip(stringResource(R.string.agy_vision_change), false, onPickVision)
-                                        } else if (onOpenTranslateSettings != null) {
-                                            Button(
-                                                onClick = onOpenTranslateSettings,
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                                modifier = Modifier
-                                                    .height(34.dp)
-                                                    .testTag("floating_translate_open_settings"),
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.screenshot_translate_open_settings),
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                )
-                                            }
-                                        }
-                                        if (onSwitchToOfflineMode != null) {
-                                            OutlinedButton(
-                                                onClick = onSwitchToOfflineMode,
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                                modifier = Modifier
-                                                    .height(34.dp)
-                                                    .testTag("floating_translate_switch_offline"),
-                                            ) {
-                                                Text(
-                                                    text = stringResource(if (onPickVision == null) R.string.screenshot_translate_switch_offline else R.string.agy_offline_translate),
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    null -> Unit
                                 }
                             }
                         }
-                    }
-                    session.errorMessage != null && session.translatedText.isEmpty() && !session.isBusy -> {
-                        SelectionContainer {
-                            Text(
-                                text = session.errorMessage.orEmpty(),
-                                style = bodyStyle,
-                                color = colors.error,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("floating_translate_error"),
-                            )
-                        }
-                    }
-                    session.translatedText.isNotEmpty() -> {
-                        val resultBody: @Composable () -> Unit = {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (session.errorMessage != null && !session.isBusy) {
-                                    Text(
-                                        text = session.errorMessage.orEmpty(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.error,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("floating_translate_error"),
-                                    )
-                                }
-                                if (session.inputDelivery != null) {
-                                    LongTextDeliveryNotice(session.inputDelivery)
-                                }
+                        session.errorMessage != null && session.translatedText.isEmpty() && !session.isBusy -> {
+                            SelectionContainer {
                                 Text(
-                                    text = session.translatedText,
+                                    text = session.errorMessage.orEmpty(),
                                     style = bodyStyle,
-                                    color = colors.onSurface,
+                                    color = colors.error,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .testTag("floating_translate_result"),
+                                        .testTag("floating_translate_error"),
                                 )
                             }
                         }
-                        // Skip SelectionContainer while streaming to avoid ConcurrentModificationException.
-                        if (!session.isBusy) SelectionContainer { resultBody() } else resultBody()
-                    }
-                    session.emptyResult && !session.isBusy -> {
-                        Text(
-                            text = stringResource(R.string.floating_translate_empty_result),
-                            style = bodyStyle,
-                            color = colors.onSurfaceVariant,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    else -> {
-                        Text(
-                            text = stringResource(
-                                when {
-                                    session.recognizing -> R.string.screenshot_translate_recognizing
-                                    session.translating -> R.string.translating
-                                    else -> R.string.translator_page_result_placeholder
-                                },
-                            ),
-                            style = bodyStyle,
-                            color = colors.onSurfaceVariant,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        session.translatedText.isNotEmpty() -> {
+                            val resultBody: @Composable () -> Unit = {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (session.errorMessage != null && !session.isBusy) {
+                                        Text(
+                                            text = session.errorMessage.orEmpty(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.error,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("floating_translate_error"),
+                                        )
+                                    }
+                                    if (session.inputDelivery != null) {
+                                        LongTextDeliveryNotice(session.inputDelivery)
+                                    }
+                                    Text(
+                                        text = session.translatedText,
+                                        style = bodyStyle,
+                                        color = colors.onSurface,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("floating_translate_result"),
+                                    )
+                                }
+                            }
+                            // Skip SelectionContainer while streaming to avoid ConcurrentModificationException.
+                            if (!session.isBusy) SelectionContainer { resultBody() } else resultBody()
+                        }
+                        session.emptyResult && !session.isBusy -> {
+                            Text(
+                                text = stringResource(R.string.floating_translate_empty_result),
+                                style = bodyStyle,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = stringResource(
+                                    when {
+                                        session.recognizing -> R.string.screenshot_translate_recognizing
+                                        session.translating -> R.string.translating
+                                        else -> R.string.translator_page_result_placeholder
+                                    },
+                                ),
+                                style = bodyStyle,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
             }

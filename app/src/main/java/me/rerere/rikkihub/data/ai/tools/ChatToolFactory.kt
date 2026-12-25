@@ -68,6 +68,7 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceDeviceConfigException
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
+import me.rerere.rikkihub.data.workspace.workspaceMountPromptLines
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.WorkRun
@@ -195,6 +196,7 @@ class ChatToolFactory(
                     snapshotEpochs = epochs,
                     exposedTargets = emptySet(),
                     filesScope = scope,
+                    texts = texts.withToolNames { id -> BuiltinToolCatalog[id]?.resolvedName(settings.toolOverrides) },
                     disabledTools = if (isToolCapableChatModel(model) && entity.isFreehandCommandEnabled() &&
                         workspaceRepository.freehandCommandAvailable(entity, workspaceCwd, scope)
                     ) disabledTools else disabledTools + BuiltinToolIds.BASH,
@@ -285,6 +287,7 @@ class ChatToolFactory(
                     .filter { it.name in assistant.enabledSkills }
                     .map { it.name to it.description }
             ),
+            texts = toolTexts,
         ) + mapOf(
             "read_tool" to PseudoIoNames.of(overrides).read,
             "write_tool" to PseudoIoNames.of(overrides).write,
@@ -337,13 +340,14 @@ class ChatToolFactory(
                                 cwd = workspaceCwd,
                                 skillsXml = nonWorkspacePlaceholders["skills"].orEmpty(),
                                 workspaceName = entity.name,
-                                extraMounts = extraMountPromptLines(
+                                extraMounts = workspaceMountPromptLines(
                                     exposedTargets = targets,
+                                    canReadFiles = !entity.remoteEnabled || WorkspaceToolEnablement.tryParse(entity.toolEnablement)
+                                        ?.toolEnabled(BuiltinToolIds.WORKSPACE_READ_FILE) == true,
                                     remoteEnabled = entity.remoteEnabled,
-                                    hasLocalFileReader = WorkspaceToolEnablement.tryParse(entity.toolEnablement)?.let { parsed ->
-                                        parsed.toolEnabled(BuiltinToolIds.WORKSPACE_READ_FILE)
-                                    } ?: false,
+                                    texts = toolTexts,
                                 ),
+                                texts = toolTexts,
                             ),
                             snapshotEpochs = epochs,
                             exposedTargets = targets,

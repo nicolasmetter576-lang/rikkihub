@@ -28,7 +28,7 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.web.BadRequestException
 
 /**
- * 工具调用并行执行（`Settings.toolExecution` + 各 MCP 工具的 `parallel`）。App 与 Web
+ * 工具执行设置（`Settings.toolExecution` + 各 MCP 工具的 `parallel`）。App 与 Web
  * 改的是同一份。`GET` 返回全局配置、内置工具目录与 MCP 工具的生效值；`PUT` 为
  * merge-patch：只改出现的键，缺键保留；覆盖值 `null` = 恢复默认。
  */
@@ -56,6 +56,7 @@ data class ToolExecutionDto(
     val maxParallelLimit: Int = MAX_PARALLEL_TOOL_CALLS,
     val builtinTools: List<BuiltinToolExecutionDto>,
     val mcpTools: List<McpToolExecutionDto>,
+    val freehandContextUsage: Boolean = false,
 )
 
 @Serializable
@@ -89,6 +90,7 @@ fun projectToolExecution(settings: Settings): ToolExecutionDto {
     return ToolExecutionDto(
         parallel = config.parallel,
         maxParallel = config.maxParallel.coerceIn(1, MAX_PARALLEL_TOOL_CALLS),
+        freehandContextUsage = config.freehandContextUsage,
         builtinTools = ToolConcurrencyDefaults.configurableIds().map { id ->
             val spec = BuiltinToolCatalog.require(id)
             BuiltinToolExecutionDto(
@@ -117,13 +119,13 @@ fun projectToolExecution(settings: Settings): ToolExecutionDto {
     )
 }
 
-private val TOOL_EXECUTION_KEYS = setOf("parallel", "maxParallel", "builtinOverrides", "mcpTools")
+private val TOOL_EXECUTION_KEYS = setOf("parallel", "maxParallel", "builtinOverrides", "mcpTools", "freehandContextUsage")
 private val MCP_TOOL_PATCH_KEYS = setOf("serverId", "tool", "parallel")
 
 /**
  * merge-patch（纯函数，单测直接断言）：
  * - 未知键 / 空对象 → 400；
- * - `parallel` 布尔；`maxParallel` 1..[MAX_PARALLEL_TOOL_CALLS] 的 JSON 整数；
+ * - `parallel`、`freehandContextUsage` 布尔；`maxParallel` 1..[MAX_PARALLEL_TOOL_CALLS] 的 JSON 整数；
  * - `builtinOverrides`：`{id: true|false|null}`，id 必须是可配置的内置工具；与默认值相同
  *   或为 null 时移除覆盖；
  * - `mcpTools`：`[{serverId, tool, parallel: true|false|null}]`，服务器与工具必须存在。
@@ -135,6 +137,9 @@ fun mergeToolExecution(settings: Settings, body: JsonObject): Settings {
     var config: ToolExecutionConfig = settings.toolExecution
     body["parallel"]?.let { value ->
         config = config.copy(parallel = value.booleanOrThrow("parallel"))
+    }
+    body["freehandContextUsage"]?.let { value ->
+        config = config.copy(freehandContextUsage = value.booleanOrThrow("freehandContextUsage"))
     }
     body["maxParallel"]?.let { value ->
         config = config.copy(maxParallel = value.boundedIntOrThrow("maxParallel", 1, MAX_PARALLEL_TOOL_CALLS))

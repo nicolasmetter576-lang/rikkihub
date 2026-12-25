@@ -17,6 +17,9 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import me.rerere.rikkihub.data.ai.ScreenshotVisionParsed
+import me.rerere.rikkihub.data.ai.ScreenshotVisionProgress
+import me.rerere.rikkihub.data.ai.ScreenshotVisionStreamEvent
 import me.rerere.rikkihub.data.ai.TranslationRunner
 import me.rerere.rikkihub.data.mutation.MutationRuntime
 import me.rerere.rikkihub.data.datastore.Settings
@@ -72,6 +75,7 @@ class FloatingTranslateSessionTest {
             initialSource = "Hello   world",
             scope = this,
             runner = lazyOf(runner),
+            settings = { Settings(init = false) },
             fallbackErrorMessage = "Unknown error",
         )
 
@@ -133,6 +137,7 @@ class FloatingTranslateSessionTest {
             initialSource = "first",
             scope = this,
             runner = lazyOf(runner),
+            settings = { Settings(init = false) },
             fallbackErrorMessage = "Unknown error",
         )
 
@@ -191,6 +196,7 @@ class FloatingTranslateSessionTest {
             initialSource = "panel-src",
             scope = this,
             runner = lazyOf(runner),
+            settings = { Settings(init = false) },
             fallbackErrorMessage = "Unknown error",
         )
         val otherSession = FloatingTranslateSession(
@@ -198,6 +204,7 @@ class FloatingTranslateSessionTest {
             initialSource = "page-src",
             scope = this,
             runner = lazyOf(runner),
+            settings = { Settings(init = false) },
             fallbackErrorMessage = "Unknown error",
         )
 
@@ -240,6 +247,7 @@ class FloatingTranslateSessionTest {
             initialSource = "hello",
             scope = this,
             runner = lazyOf(runner),
+            settings = { Settings(init = false) },
             fallbackErrorMessage = "Unknown error",
         )
 
@@ -274,6 +282,7 @@ class FloatingTranslateSessionTest {
             initialSource = "hello",
             scope = this,
             runner = lazyOf(runner),
+            settings = { Settings(init = false) },
             fallbackErrorMessage = "Unknown error",
             onHistorySaveFailure = historyFailures::add,
         )
@@ -343,6 +352,7 @@ class FloatingTranslateSessionTest {
                 initialSource = "from-panel",
                 scope = backgroundScope,
                 runner = lazyOf(sharedRunner),
+                settings = { settingsStore.settingsFlow.value },
                 fallbackErrorMessage = "Unknown error",
             )
 
@@ -390,6 +400,99 @@ class FloatingTranslateSessionTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `result is marked previous once source, language, model or effort differ and unmarked when they match again`() = runTest(mainDispatcher) {
+        var current = Settings(init = false, translateTargetLanguage = "zh-CN")
+        val runner = TranslationRunner(
+            readSettings = { current },
+            streamTranslation = { _, _, _ -> flowOf("译文") },
+            recordHistory = { _, _, _, _ -> },
+        )
+        val session = FloatingTranslateSession(
+            origin = TranslateOrigin.MANUAL,
+            initialSource = "Hello world",
+            scope = this,
+            runner = lazyOf(runner),
+            settings = { current },
+            fallbackErrorMessage = "Unknown error",
+        )
+        assertFalse("nothing translated yet", session.isPreviousResult(current))
+
+        // 只译选段，整段原文没变
+        session.updateSourceField(TextFieldValue("Hello world", selection = TextRange(0, 5)))
+        session.translate(overrideText = session.selectedSourceText())
+        advanceUntilIdle()
+        assertEquals("译文", session.translatedText)
+        assertFalse("selection only", session.isPreviousResult(current))
+
+        session.updateSourceField(TextFieldValue("Hello there"))
+        assertTrue("edited", session.isPreviousResult(current))
+        session.updateSourceField(TextFieldValue("Hello world"))
+        assertFalse("edited back", session.isPreviousResult(current))
+        session.replaceSourceText("pasted")
+        assertTrue("pasted", session.isPreviousResult(current))
+        session.updateSourceField(TextFieldValue(""))
+        assertTrue("source removed by hand", session.isPreviousResult(current))
+        session.updateSourceField(TextFieldValue("Hello world"))
+
+        assertTrue("language", session.isPreviousResult(current.copy(translateTargetLanguage = "ja-JP")))
+        assertTrue("model", session.isPreviousResult(current.copy(translateModeId = Uuid.random())))
+        assertTrue("effort", session.isPreviousResult(current.copy(translateCliEffort = "high")))
+
+        current = current.copy(translateTargetLanguage = "ja-JP")
+        session.translate()
+        advanceUntilIdle()
+        assertFalse("translated again", session.isPreviousResult(current))
+
+        session.clearSource()
+        assertFalse("cleared", session.isPreviousResult(current))
+    }
+
+    @Test
+    fun `screenshot result belongs to the recognized text even when the user edits during recognition`() = runTest(mainDispatcher) {
+        val current = Settings(init = false)
+        val gate = CompletableDeferred<Unit>()
+        val runner = TranslationRunner(
+            readSettings = { current },
+            streamTranslation = { _, _, _ -> flowOf() },
+            recordHistory = { _, _, _, _ -> },
+            streamVisionTranslation = { _, _, _ ->
+                flow {
+                    emit(ScreenshotVisionStreamEvent.Partial(ScreenshotVisionProgress("On", "")))
+                    emit(ScreenshotVisionStreamEvent.Partial(ScreenshotVisionProgress("On screen", "屏")))
+                    gate.await()
+                    emit(ScreenshotVisionStreamEvent.Completed(
+                        ScreenshotVisionParsed.Complete("On screen now", "屏幕上"), current.translateModeId,
+                    ))
+                }
+            },
+        )
+        fun start() = FloatingTranslateSession(
+            origin = TranslateOrigin.SCREENSHOT,
+            initialSource = "",
+            scope = this,
+            runner = lazyOf(runner),
+            settings = { current },
+            fallbackErrorMessage = "Unknown error",
+        ).also {
+            it.runScreenshotVision("data:", it.editRevision, "", "", "", "", "")
+        }
+        val untouched = start()
+        val edited = start()
+        advanceUntilIdle()
+        assertEquals("On screen", untouched.sourceField.text)
+        assertFalse("streaming", untouched.isPreviousResult(current))
+
+        edited.updateSourceField(TextFieldValue("mine"))
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("On screen now", untouched.sourceField.text)
+        assertFalse("finished", untouched.isPreviousResult(current))
+        assertEquals("mine", edited.sourceField.text)
+        assertEquals("屏幕上", edited.translatedText)
+        assertTrue("edited while recognizing", edited.isPreviousResult(current))
     }
 
     private class InMemoryTranslationHistoryDAO : TranslationHistoryDAO {

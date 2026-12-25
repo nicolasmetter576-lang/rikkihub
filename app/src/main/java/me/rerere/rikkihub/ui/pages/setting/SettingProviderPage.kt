@@ -12,7 +12,18 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.ui.draw.alpha
 import android.net.Uri
@@ -68,8 +79,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
@@ -80,6 +93,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.R
@@ -116,32 +131,143 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 
+internal data class ProviderSearchResolution(
+    val searchQuery: String,
+    val scrollIndex: Int,
+    val highlightId: Uuid?,
+)
+
+internal fun resolveCodexProviderSearch(
+    providers: List<ProviderSetting>,
+    codexLabel: String,
+): ProviderSearchResolution {
+    val matches = providers.filter {
+        it is ProviderSetting.Codex || it.name.trim().equals(codexLabel, ignoreCase = true)
+    }
+    val target = matches.singleOrNull()
+    return when {
+        target != null -> ProviderSearchResolution(
+            searchQuery = "",
+            scrollIndex = providers.indexOfFirst { it.id == target.id },
+            highlightId = target.id,
+        )
+        matches.size > 1 -> ProviderSearchResolution(
+            searchQuery = codexLabel,
+            scrollIndex = 0,
+            highlightId = null,
+        )
+        else -> ProviderSearchResolution(
+            searchQuery = "",
+            scrollIndex = 0,
+            highlightId = null,
+        )
+    }
+}
+
+internal fun filterProviders(
+    providers: List<ProviderSetting>,
+    searchQuery: String,
+    codexLabel: String,
+): List<ProviderSetting> {
+    val query = searchQuery.trim()
+    if (query.isEmpty()) return providers
+    return providers.filter {
+        it.name.contains(query, ignoreCase = true) ||
+            (it is ProviderSetting.Codex && query.equals(codexLabel, ignoreCase = true))
+    }
+}
+
 @Composable
 fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val lazyListState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
     val selected = if (LocalDirectory.current) (LocalDetail.current as? Screen.SettingProviderDetail)?.providerId else null
+    val codex = stringResource(R.string.codex_provider)
+    val request = navController.settingSearch?.takeIf {
+        it.screen == Screen.SettingProvider && it.key == R.string.codex_provider
+    }
+    var highlighted by remember(request) { mutableStateOf<Uuid?>(null) }
+    // LazyColumn anchors the old first row by key, which can hide the row moved above it
+    // or leave the new first row scrolled off the top when row 0 moves down.
+    var movingToTop by remember { mutableStateOf<Uuid?>(null) }
+
+    LaunchedEffect(request, settings.init) {
+        if (request == null || settings.init) return@LaunchedEffect
+        try {
+            movingToTop = null
+            val resolution = resolveCodexProviderSearch(settings.providers, codex)
+            searchQuery = resolution.searchQuery
+            withFrameNanos { }
+            withFrameNanos { }
+            lazyListState.requestScrollToItem(resolution.scrollIndex)
+            if (resolution.highlightId != null) {
+                highlighted = resolution.highlightId
+                delay(1800)
+            }
+        } finally {
+            if (navController.settingSearch === request) {
+                highlighted = null
+                navController.settingSearch = null
+            }
+        }
+    }
     val currentSearchQuery by rememberUpdatedState(searchQuery)
+    fun changeSearch(value: String) {
+        highlighted = null
+        if (navController.settingSearch === request) navController.settingSearch = null
+        if (value.trim() != searchQuery.trim()) {
+            movingToTop = null
+            lazyListState.requestScrollToItem(0)
+        }
+        searchQuery = value
+    }
+
+    val firstId = settings.providers.firstOrNull()?.id
+    LaunchedEffect(firstId, movingToTop) {
+        val target = movingToTop ?: return@LaunchedEffect
+        if (firstId == target && searchQuery.isBlank()) {
+            lazyListState.requestScrollToItem(0)
+            movingToTop = null
+        }
+    }
+
+    fun moveProvider(id: Uuid, step: Int): Boolean {
+        val query = currentSearchQuery
+        reorderProvidersByStep(vm.settings.value.providers, query, id, step) ?: return false
+        coroutineScope.launch {
+            var movedTop: Uuid? = null
+            val saved = vm.saveProvider { latest ->
+                val reordered = reorderProvidersByStep(latest.providers, query, id, step)
+                movedTop = topProviderIdAfterReorder(latest.providers, reordered)
+                reordered?.let { latest.copy(providers = it) } ?: latest
+            }.await()
+            if (saved && movedTop != null) movingToTop = movedTop
+        }
+        return true
+    }
+
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
         // Search indices belong to the visible subset, not the stored provider list.
         // 按 key 在最新的提供商列表上重放，期间后台写回的模型列表等不会被旧快照覆盖
         val query = currentSearchQuery
-        vm.updateSettings { latest ->
-            reorderProvidersByKey(latest.providers, query, from.key, to.key)
-                ?.let { latest.copy(providers = it) } ?: latest
-        }
+        reorderProvidersByKey(vm.settings.value.providers, query, from.key, to.key)
+            ?: return@rememberReorderableLazyListState
+        coroutineScope.launch {
+            var movedTop: Uuid? = null
+            val saved = vm.saveProvider { latest ->
+                val reordered = reorderProvidersByKey(latest.providers, query, from.key, to.key)
+                movedTop = topProviderIdAfterReorder(latest.providers, reordered)
+                reordered?.let { latest.copy(providers = it) } ?: latest
+            }.await()
+            if (saved && movedTop != null) movingToTop = movedTop
+        }.join()
     }
 
-    val filteredProviders = remember(settings.providers, searchQuery) {
-        if (searchQuery.isBlank()) {
-            settings.providers
-        } else {
-            settings.providers.filter { provider ->
-                provider.name.contains(searchQuery, ignoreCase = true)
-            }
-        }
+    val filteredProviders = remember(settings.providers, searchQuery, codex) {
+        filterProviders(settings.providers, searchQuery, codex)
     }
 
     // 设置是异步写入的，等新提供商真正出现在列表里再滚过去。
@@ -200,17 +326,19 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(HugeIcons.Search01, null, Modifier.size(18.dp), colors.onSurfaceVariant)
+                val searchLabel = stringResource(R.string.setting_provider_page_search_providers)
                 BasicTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier.weight(1f),
+                    onValueChange = ::changeSearch,
+                    modifier = Modifier.weight(1f).semantics { contentDescription = searchLabel },
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
                     cursorBrush = SolidColor(colors.primary),
                     singleLine = true,
                     decorationBox = { input ->
                         Box(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
                             if (searchQuery.isEmpty()) Text(
-                                stringResource(R.string.setting_provider_page_search_providers),
+                                searchLabel,
+                                modifier = Modifier.clearAndSetSemantics {},
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = colors.onSurfaceVariant,
                             )
@@ -219,7 +347,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                     },
                 )
                 if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { changeSearch("") }, modifier = Modifier.size(32.dp)) {
                         Icon(HugeIcons.Cancel01, stringResource(R.string.setting_page_search_clear))
                     }
                 }
@@ -234,6 +362,23 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                     PaddingValues(bottom = innerPadding.calculateBottomPadding()),
                 state = lazyListState,
             ) {
+                if (settings.providers.isNotEmpty() && filteredProviders.isEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                stringResource(R.string.setting_provider_page_search_no_result),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(onClick = { changeSearch("") }) {
+                                Text(stringResource(R.string.setting_page_search_clear))
+                            }
+                        }
+                    }
+                }
                 itemsIndexed(filteredProviders, key = { _, provider -> provider.id }) { index, provider ->
                     ReorderableItem(
                         state = reorderableState,
@@ -242,7 +387,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                         ProviderItem(
                             modifier = Modifier
                                 .scale(if (isDragging) 0.95f else 1f)
-                                .directorySelection(selected == provider.id.toString())
+                                .directorySelection(selected == provider.id.toString() || highlighted == provider.id)
                                 .fillMaxWidth(),
                             provider = provider,
                             shape = cardGroupItemShape(index, filteredProviders.size),
@@ -256,13 +401,23 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                             },
                             dragHandle = {
                                 val haptic = LocalHapticFeedback.current
-                                IconButton(
-                                    onClick = {},
-                                    enabled = searchQuery.isBlank(),
+                                val label = stringResource(R.string.setting_provider_page_reorder, provider.name)
+                                val up = stringResource(R.string.assistive_move_up)
+                                val down = stringResource(R.string.assistive_move_down)
+                                val canMove = searchQuery.isBlank() && filteredProviders.size > 1
+                                val actions = buildList {
+                                    if (canMove && index > 0) {
+                                        add(CustomAccessibilityAction(up) { moveProvider(provider.id, -1) })
+                                    }
+                                    if (canMove && index < filteredProviders.lastIndex) {
+                                        add(CustomAccessibilityAction(down) { moveProvider(provider.id, 1) })
+                                    }
+                                }
+                                Box(
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .size(48.dp)
                                         .longPressDraggableHandle(
-                                            enabled = searchQuery.isBlank(),
+                                            enabled = canMove,
                                             onDragStarted = {
                                                 haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
                                             },
@@ -270,10 +425,26 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                                                 haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
                                             }
                                         )
+                                        .semantics {
+                                            contentDescription = label
+                                            if (!canMove) disabled()
+                                            customActions = actions
+                                        }
+                                        .onKeyEvent { event ->
+                                            if (!canMove || event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                                            when (event.key) {
+                                                Key.DirectionUp -> index > 0 && moveProvider(provider.id, -1)
+                                                Key.DirectionDown -> index < filteredProviders.lastIndex && moveProvider(provider.id, 1)
+                                                else -> false
+                                            }
+                                        }
+                                        .focusable(enabled = canMove)
+                                        .alpha(if (canMove) 1f else .38f),
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
                                         imageVector = HugeIcons.DragDropHorizontal,
-                                        contentDescription = null
+                                        contentDescription = null,
                                     )
                                 }
                             },
@@ -427,7 +598,7 @@ private fun ImportProviderButton(
             showImportDialog = true
         }
     ) {
-        Icon(HugeIcons.FileImport, null)
+        Icon(HugeIcons.FileImport, stringResource(R.string.setting_provider_page_import_provider))
     }
 
     if (showImportDialog) {
@@ -662,46 +833,50 @@ private fun ProviderItem(
             },
             contentColor = if (provider.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
         ),
-        onClick = {
-            onClick()
-        }
     ) {
         if (divider) CardGroupDivider()
         Row(
-            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val badge = Modifier.size(28.dp).alpha(if (provider.enabled) 1f else .62f)
-            if (LocalIconPack.current.id == "physical" && computeAIIconByName(provider.name) != null) {
-                ComposerModelIcon(provider.name, badge)
-            } else {
-                AutoAIIcon(name = provider.name, modifier = badge)
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
+            Row(
+                modifier = Modifier.weight(1f).clickable(onClick = onClick)
+                    .heightIn(min = 48.dp).padding(start = 12.dp, end = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = provider.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                ProvideTextStyle(MaterialTheme.typography.labelSmall) {
-                    CompositionLocalProvider(LocalContentColor provides LocalContentColor.current.copy(alpha = 0.7f)) {
-                        when (provider) {
-                            is ProviderSetting.AntigravityCli -> Text(stringResource(R.string.agy_local))
-                            is ProviderSetting.Antigravity -> Text(stringResource(R.string.agy_cloud))
-                            else -> provider.BuiltInShortDescription()
+                val badge = Modifier.size(28.dp).alpha(if (provider.enabled) 1f else .62f)
+                if (LocalIconPack.current.id == "physical" && computeAIIconByName(provider.name) != null) {
+                    ComposerModelIcon(provider.name, badge)
+                } else {
+                    AutoAIIcon(name = provider.name, modifier = badge)
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = provider.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    ProvideTextStyle(MaterialTheme.typography.labelSmall) {
+                        CompositionLocalProvider(LocalContentColor provides LocalContentColor.current.copy(alpha = 0.7f)) {
+                            when (provider) {
+                                is ProviderSetting.AntigravityCli -> Text(stringResource(R.string.agy_local))
+                                is ProviderSetting.Antigravity -> Text(stringResource(R.string.agy_cloud))
+                                else -> provider.BuiltInShortDescription()
+                            }
                         }
                     }
+                    Text(
+                        text = stringResource(R.string.setting_provider_page_model_count, provider.models.size),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    text = stringResource(R.string.setting_provider_page_model_count, provider.models.size),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
             Switch(
                 checked = provider.enabled,

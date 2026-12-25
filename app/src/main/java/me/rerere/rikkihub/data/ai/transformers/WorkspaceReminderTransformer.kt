@@ -4,11 +4,13 @@ import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.workspace.deviceCpuArch
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 import me.rerere.rikkihub.data.workspace.workspaceAgentsInstructions
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.workspace.RootfsEnvironment
 
 /**
  * Workspace 系统提示注入转换器
@@ -26,8 +28,8 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
  */
 class WorkspaceReminderTransformer internal constructor(
     private val loadWorkspace: suspend (String) -> WorkspaceEntity?,
-    /** Rendered shell/distribution lines for the legacy (no snapshot) path. */
-    private val rootfsEnvironment: (WorkspaceEntity) -> String = { "" },
+    /** Shell and distribution for the legacy (no snapshot) path. */
+    private val rootfsEnvironment: (WorkspaceEntity) -> RootfsEnvironment? = { null },
     /** Lightweight remote_path projection for the legacy (no snapshot) path. */
     private val readRemotePath: suspend (String) -> String? = { null },
     /** (workspaceId, guest path, files scope) → text; the scope confines the read. */
@@ -35,7 +37,7 @@ class WorkspaceReminderTransformer internal constructor(
 ) : InputMessageTransformer {
     constructor(workspaceRepository: WorkspaceRepository) : this(
         loadWorkspace = workspaceRepository::getById,
-        rootfsEnvironment = { rootfsEnvironmentPromptLines(workspaceRepository.rootfsEnvironment(it)) },
+        rootfsEnvironment = workspaceRepository::rootfsEnvironment,
         readRemotePath = workspaceRepository::remotePath,
         readInstructions = workspaceRepository::readAgentsInstructions,
     )
@@ -45,6 +47,7 @@ class WorkspaceReminderTransformer internal constructor(
     ): List<UIMessage> {
         val workspaceId = ctx.assistant.workspaceId?.toString() ?: return messages
 
+        val texts = ctx.settings.promptTexts(ctx.assistant)
         val reminder: String
         val instructionsEligible: Boolean
         val instructionsCwd: String?
@@ -65,7 +68,7 @@ class WorkspaceReminderTransformer internal constructor(
                 cwd = if (caps.instructionsEligible) caps.instructionsCwd else ctx.workspaceCwd,
                 overrides = caps.effectiveReminderOverrides ?: ctx.settings.toolOverrides,
                 capabilities = caps,
-                texts = ctx.settings.promptTexts(ctx.assistant),
+                texts = texts,
             )
         } else {
             // 旧路径（未提供快照的调用方）：查 DB + filesReady 门 + 按模式固定清单。
@@ -111,11 +114,10 @@ class WorkspaceReminderTransformer internal constructor(
                     cwd = ctx.workspaceCwd,
                     overrides = ctx.settings.toolOverrides,
                     capabilities = null,
-                    rootfsEnvironment = rootfsEnvironment(workspace),
                     remoteEnabled = true,
                     remotePath = remotePath,
                     hideRemotePath = hideRemotePath,
-                    texts = ctx.settings.promptTexts(ctx.assistant),
+                    texts = texts,
                 )
             } else {
                 effectiveFilesScope = null
@@ -126,10 +128,12 @@ class WorkspaceReminderTransformer internal constructor(
                     cwd = ctx.workspaceCwd,
                     overrides = ctx.settings.toolOverrides,
                     capabilities = null,
-                    rootfsEnvironment = if (workspace.shellReady) rootfsEnvironment(workspace) else "",
+                    rootfsEnvironment = if (workspace.shellReady) {
+                        rootfsEnvironmentPromptLines(rootfsEnvironment(workspace), deviceCpuArch, texts)
+                    } else "",
                     remoteEnabled = false,
                     shellReady = workspace.shellReady,
-                    texts = ctx.settings.promptTexts(ctx.assistant),
+                    texts = texts,
                 )
             }
         }

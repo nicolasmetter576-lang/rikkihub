@@ -669,7 +669,7 @@ com.github.rikkahub:markdown:d79a97cc8e
 Apache-2.0
 https://github.com/rikkahub/markdown/blob/d79a97cc8e350e6ab3155772a49ac126dc4908cd/LICENSE
 
-com.github.rikkahub:sqlite-android:-SNAPSHOT:80cedc8888-1
+com.github.rikkahub:sqlite-android:80cedc8888
 Apache-2.0 · SQLite public domain
 https://github.com/rikkahub/sqlite-android/blob/80cedc8888df2fe1d22d7f9bf8d9287f621624be/LICENSE
 
@@ -864,14 +864,6 @@ https://lysine.dev/okhttp/
 com.squareup.okio:okio-jvm:3.18.1
 Apache-2.0
 https://github.com/lysine-dev/okio/
-
-com.squareup.retrofit2:converter-kotlinx-serialization:3.0.0
-Apache-2.0
-https://github.com/square/retrofit
-
-com.squareup.retrofit2:retrofit:3.0.0
-Apache-2.0
-https://github.com/square/retrofit
 
 com.termux.termux-app:terminal-emulator:0.118.0
 GPL-3.0-only AND Apache-2.0 AND MIT

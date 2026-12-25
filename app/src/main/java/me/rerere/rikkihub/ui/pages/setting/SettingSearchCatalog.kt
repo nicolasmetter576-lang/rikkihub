@@ -20,6 +20,7 @@ private fun display(get: (DisplaySetting) -> Boolean, set: (DisplaySetting, Bool
 internal val settingSearchAliases = mapOf(
     R.string.reading_appearance to "读写外观 讀寫外觀 纸纹 紙紋 背景图 背景圖 纸张 字色 配色 调色盘 暖炭 青墨 米纸 paper texture wallpaper reading background",
     R.string.agy_provider to "agy CLI 本机 本機 Linux GEMINI_API_KEY",
+    R.string.codex_provider to "Codex OAuth",
     R.string.setting_page_providers to "API Key APIKey 密钥 金鑰 密鑰 接口 服务商 服務商 provider token base URL",
     R.string.setting_page_default_model to "换模型 換模型 切换模型 切換模型 聊天模型 switch model",
     R.string.setting_provider_page_catalog to "参考模型目录 參考模型目錄 模型价格 模型價格 pricing catalog",

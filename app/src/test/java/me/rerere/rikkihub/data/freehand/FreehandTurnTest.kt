@@ -95,9 +95,8 @@ class FreehandTurnTest {
             assertEquals(false, (tool.parameters() as InputSchema.Obj).additionalProperties)
             val rendered = FreehandPrompts.render("/.freehand/transcript.json", tool.name)
             assertEquals(13, rendered.lines().size)
-            assertTrue(rendered.contains("你可以使用的工具是 $expected。"))
-            assertTrue(rendered.contains("""{"type": "image", "path": "图片路径"}"""))
-            assertFalse(rendered.contains("统计"))
+            assertTrue(rendered.contains("The tool available to you is $expected."))
+            assertTrue(rendered.contains("""{"type": "image", "path": "image path"}"""))
         }
     }
 }

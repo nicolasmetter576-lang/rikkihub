@@ -251,6 +251,13 @@ private fun Choices(items: List<String>, selection: Int, choose: (Int) -> Unit) 
     }
 }
 
+/** 换搜索词后，仍在生效的 [selected] 可能不在 [values] 里，照样列出并保持选中。 */
+@Composable
+internal fun ValueChoices(all: String, values: List<String>, selected: String, choose: (String) -> Unit) {
+    val items = if (selected.isEmpty() || selected in values) values else (values + selected).sorted()
+    Choices(listOf(all) + items, items.indexOf(selected) + 1) { choose(items.getOrNull(it - 1).orEmpty()) }
+}
+
 @Composable
 internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
     var local by rememberSaveable { mutableStateOf(route.target == "projects" || route.target == "vault") }
@@ -557,9 +564,7 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
             group = it
             tag = ""
         }
-        if (group == 3) Choices(listOf(stringResource(R.string.hub_all)) + tags, tags.indexOf(tag) + 1) {
-            tag = tags.getOrNull(it - 1).orEmpty()
-        }
+        if (group == 3) ValueChoices(stringResource(R.string.hub_all), tags, tag) { tag = it }
         if (!filter && (period != 0 || type.isNotBlank() || origin.isNotBlank() || order != 0)) {
             TextButton(onClick = { period = 0; type = ""; origin = ""; order = 0 }) {
                 Text(stringResource(R.string.hub_reset_filters))
@@ -570,14 +575,10 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
                 Choices(orders.map { stringResource(it) }, order) { order = it }
                 Choices(periods.map { stringResource(it) }, period) { period = it }
                 if (extensions.isNotEmpty() || type.isNotBlank()) {
-                    Choices(listOf(stringResource(R.string.hub_types)) + extensions, extensions.indexOf(type) + 1) {
-                        type = extensions.getOrNull(it - 1).orEmpty()
-                    }
+                    ValueChoices(stringResource(R.string.hub_types), extensions, type) { type = it }
                 }
                 if (origins.isNotEmpty() || origin.isNotBlank()) {
-                    Choices(listOf(stringResource(R.string.hub_sources)) + origins, origins.indexOf(origin) + 1) {
-                        origin = origins.getOrNull(it - 1).orEmpty()
-                    }
+                    ValueChoices(stringResource(R.string.hub_sources), origins, origin) { origin = it }
                 }
             }
         }
@@ -588,7 +589,10 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
                 TextButton(onClick = ::retry) { Text(stringResource(R.string.chat_page_voice_retry)) }
             }
         }
-        if (visible.isEmpty() && !loading && !error) Text(stringResource(R.string.work_empty))
+        if (visible.isEmpty() && !loading && !error) {
+            val narrowed = query.isNotEmpty() || period != 0 || type.isNotEmpty() || origin.isNotEmpty() || tag.isNotEmpty()
+            Text(stringResource(if (narrowed) R.string.board_catalog_no_results else R.string.work_empty))
+        }
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 16.dp)) {
             items(visible) { hit ->
                 @Composable fun resultRow(select: () -> Unit) {

@@ -31,14 +31,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import me.rerere.rikkihub.ui.components.ui.AssistChip
+import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
@@ -155,6 +158,116 @@ internal fun List<ProviderSetting>.selectableFor(
         })
     }
 
+internal enum class ModelListSetupBanner {
+    NONE,
+    UNCONFIGURED,
+    NO_MATCHING_MODELS,
+}
+
+internal data class ModelListHeaderState(
+    val showNoSearchResults: Boolean,
+    val setupBanner: ModelListSetupBanner,
+    val showClearInBanner: Boolean,
+    val emptyReason: ModelListEmptyReason?,
+) {
+    val hasContent: Boolean
+        get() = showNoSearchResults ||
+            setupBanner != ModelListSetupBanner.NONE ||
+            showClearInBanner ||
+            emptyReason != null
+}
+
+internal fun matchesKeywords(text: String, query: String): Boolean {
+    val keywords = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (keywords.isEmpty()) return true
+    return keywords.all { text.contains(it, ignoreCase = true) }
+}
+
+internal fun filterVisibleModelListProviders(
+    selectableProviders: List<ProviderSetting>,
+    matchingModelsByProvider: Map<Uuid, List<Model>>,
+    searchKeywords: String,
+): List<ProviderSetting> {
+    if (searchKeywords.isBlank()) return selectableProviders
+    return selectableProviders.fastFilter { provider ->
+        !matchingModelsByProvider[provider.id].isNullOrEmpty() ||
+            (provider is ProviderSetting.AntigravityCli && matchesKeywords(provider.name, searchKeywords))
+    }
+}
+
+internal fun modelListSetupBanner(
+    allProviders: List<ProviderSetting>,
+    selectableProviders: List<ProviderSetting>,
+    modelType: ModelType,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
+    allowProviderSetup: Boolean = true,
+): ModelListSetupBanner {
+    if (!allowProviderSetup || modelType != ModelType.CHAT) return ModelListSetupBanner.NONE
+    val unconfigured = allProviders.isNotEmpty() && allProviders.all { it.models.isEmpty() }
+    val emptyReason = modelListEmptyReason(allProviders, modelType, modelFilter)
+    val eligible = emptyReason == null || (unconfigured && emptyReason == ModelListEmptyReason.NO_MATCHING_MODELS)
+    if (!eligible) return ModelListSetupBanner.NONE
+    // An empty CLI group can install a runtime, but it cannot supply a chat model yet.
+    val hasMatchingModel = selectableProviders.fastAny { provider ->
+        provider.models.fastAny { model ->
+            model.type == modelType && (modelFilter == null || modelFilter(model, provider))
+        }
+    }
+    if (hasMatchingModel) return ModelListSetupBanner.NONE
+    return if (unconfigured) ModelListSetupBanner.UNCONFIGURED else ModelListSetupBanner.NO_MATCHING_MODELS
+}
+
+internal fun modelListHeaderState(
+    allProviders: List<ProviderSetting>,
+    selectableProviders: List<ProviderSetting>,
+    visibleProviders: List<ProviderSetting>,
+    modelType: ModelType,
+    searchKeywords: String,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
+    allowProviderSetup: Boolean = true,
+): ModelListHeaderState {
+    val emptyReason = modelListEmptyReason(allProviders, modelType, modelFilter)
+    val setupBanner = modelListSetupBanner(
+        allProviders = allProviders,
+        selectableProviders = selectableProviders,
+        modelType = modelType,
+        modelFilter = modelFilter,
+        allowProviderSetup = allowProviderSetup,
+    )
+    val searchMissed = searchKeywords.isNotBlank() && visibleProviders.isEmpty()
+    return when (setupBanner) {
+        ModelListSetupBanner.UNCONFIGURED -> ModelListHeaderState(
+            showNoSearchResults = searchMissed,
+            setupBanner = ModelListSetupBanner.UNCONFIGURED,
+            showClearInBanner = false,
+            emptyReason = null,
+        )
+
+        ModelListSetupBanner.NO_MATCHING_MODELS -> ModelListHeaderState(
+            showNoSearchResults = false,
+            setupBanner = ModelListSetupBanner.NO_MATCHING_MODELS,
+            showClearInBanner = searchMissed,
+            emptyReason = null,
+        )
+
+        ModelListSetupBanner.NONE -> if (emptyReason != null) {
+            ModelListHeaderState(
+                showNoSearchResults = false,
+                setupBanner = ModelListSetupBanner.NONE,
+                showClearInBanner = false,
+                emptyReason = emptyReason,
+            )
+        } else {
+            ModelListHeaderState(
+                showNoSearchResults = searchMissed,
+                setupBanner = ModelListSetupBanner.NONE,
+                showClearInBanner = false,
+                emptyReason = null,
+            )
+        }
+    }
+}
+
 internal fun reorderFavoriteModelsById(
     favorites: List<Uuid>,
     fromId: Uuid,
@@ -255,6 +368,7 @@ fun ModelSelector(
     modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
     currentCliEffort: String? = null,
     onSelectWithEffort: ((Model, String?) -> Unit)? = null,
+    allowProviderSetup: Boolean = true,
     onSelect: (Model) -> Unit = {},
 ) {
     val state = rememberModelListState(
@@ -336,6 +450,7 @@ fun ModelSelector(
         state = state,
         currentCliEffort = currentCliEffort,
         onSelectWithEffort = onSelectWithEffort,
+        allowProviderSetup = allowProviderSetup,
         onSelect = onSelect,
     )
 }
@@ -346,6 +461,7 @@ fun ModelListSheet(
     header: (@Composable () -> Unit)? = null,
     currentCliEffort: String? = null,
     onSelectWithEffort: ((Model, String?) -> Unit)? = null,
+    allowProviderSetup: Boolean = true,
     onSelect: (Model) -> Unit = {},
 ) {
     if (!state.visible) return
@@ -379,12 +495,13 @@ fun ModelListSheet(
             header?.invoke()
             ModelList(
                 currentModel = state.modelId,
-                providers = state.filteredProviders,
+                selectableProviders = state.filteredProviders,
                 allProviders = state.providers,
                 modelType = state.type,
                 modelFilter = state.modelFilter,
                 currentCliEffort = currentCliEffort,
                 allowEffort = onSelectWithEffort != null,
+                allowProviderSetup = allowProviderSetup,
                 onSelect = { model, effort ->
                     onSelectWithEffort?.invoke(model, effort) ?: onSelect(model)
                     dismiss()
@@ -400,12 +517,13 @@ fun ModelListSheet(
 @Composable
 private fun ColumnScope.ModelList(
     currentModel: Uuid? = null,
-    providers: List<ProviderSetting>,
+    selectableProviders: List<ProviderSetting>,
     allProviders: List<ProviderSetting>,
     modelType: ModelType,
     modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
     currentCliEffort: String?,
     allowEffort: Boolean,
+    allowProviderSetup: Boolean = true,
     onSelect: (Model, String?) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -420,7 +538,7 @@ private fun ColumnScope.ModelList(
         settingsValue.favoriteModels.toSet()
     }
 
-    val favoriteModels = remember(settingsValue.favoriteModels, allProviders, modelType, modelFilter) {
+    val allFavorites = remember(settingsValue.favoriteModels, allProviders, modelType, modelFilter) {
         // modelId → model 和 modelId → provider 的索引，避免每个收藏项都线性扫描全部 provider
         val modelsById = buildMap<Uuid, Model> {
             allProviders.forEach { p ->
@@ -464,15 +582,32 @@ private fun ColumnScope.ModelList(
         )
     }
 
-    val searchFilteredModelsByProvider = remember(providers, modelType, modelFilter, searchKeywords) {
-        providers.associate { provider ->
+    val searchFilteredModelsByProvider = remember(selectableProviders, modelType, modelFilter, searchKeywords) {
+        selectableProviders.associate { provider ->
             provider.id to provider.models
                 .fastFilter { it.type == modelType && (provider is ProviderSetting.AntigravityCli || modelFilter == null || modelFilter(it, provider)) }
                 .filterByKeywords(searchKeywords)
         }
     }
 
-    val emptyReason = modelListEmptyReason(allProviders, modelType, modelFilter)
+    val searching = searchKeywords.isNotBlank()
+    val providers = filterVisibleModelListProviders(
+        selectableProviders = selectableProviders,
+        matchingModelsByProvider = searchFilteredModelsByProvider,
+        searchKeywords = searchKeywords,
+    )
+    val favoriteModels = if (!searching) allFavorites else allFavorites.fastFilter { (model, provider) ->
+        searchFilteredModelsByProvider[provider.id]?.any { it.id == model.id } == true
+    }
+    val headerState = modelListHeaderState(
+        allProviders = allProviders,
+        selectableProviders = selectableProviders,
+        visibleProviders = providers,
+        modelType = modelType,
+        searchKeywords = searchKeywords,
+        modelFilter = modelFilter,
+        allowProviderSetup = allowProviderSetup,
+    )
     // 调用方 settings 还没加载完（VM 初始值 providers=emptyList）时显示加载态，
     // 避免闪现"没有可用AI提供商"
     val isLoading = settingsValue.init ||
@@ -481,7 +616,7 @@ private fun ColumnScope.ModelList(
         !provider.enabled && (provider is ProviderSetting.AntigravityCli && modelType == ModelType.CHAT ||
             provider.models.fastAny { it.type == modelType && (modelFilter == null || modelFilter(it, provider)) })
     }
-    val prefixItemCount = if (isLoading || emptyReason != null) 1 else 0
+    val prefixItemCount = if (isLoading || headerState.hasContent) 1 else 0
     val visibilityProjection = remember(
         providers, searchFilteredModelsByProvider, collapsedProviders, searchKeywords,
         favoriteModels, prefixItemCount,
@@ -554,7 +689,10 @@ private fun ColumnScope.ModelList(
     val showNotice = remember { !collapsePreferences.getBoolean("agy_catalog_notice_seen", false) }
     OutlinedTextField(
         value = searchKeywords,
-        onValueChange = { searchKeywords = it },
+        onValueChange = {
+            searchKeywords = it
+            lazyListState.requestScrollToItem(0)
+        },
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
         placeholder = { Text(stringResource(R.string.model_list_search_placeholder)) },
         leadingIcon = { Icon(HugeIcons.Search01, null) },
@@ -583,14 +721,135 @@ private fun ColumnScope.ModelList(
                 }
             }
 
-            emptyReason != null -> {
+            headerState.hasContent -> {
                 item {
-                    ModelListEmptyState(
-                        reason = emptyReason,
-                        modelType = modelType,
-                        canEnableHere = disabledProviders.isNotEmpty(),
-                        onDismiss = onDismiss,
-                    )
+                    Column(Modifier.fillMaxWidth()) {
+                        if (headerState.showNoSearchResults) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    stringResource(R.string.model_list_search_no_result),
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                TextButton(onClick = {
+                                    searchKeywords = ""
+                                    lazyListState.requestScrollToItem(0)
+                                }) {
+                                    Text(stringResource(R.string.setting_page_search_clear))
+                                }
+                            }
+                            if (headerState.setupBanner == ModelListSetupBanner.UNCONFIGURED) {
+                                HorizontalDivider()
+                            }
+                        }
+                        when (headerState.setupBanner) {
+                            ModelListSetupBanner.UNCONFIGURED -> {
+                                val navigator = LocalNavController.current
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            stringResource(R.string.setting_page_config_api_title),
+                                            style = MaterialTheme.typography.titleSmall,
+                                        )
+                                        Text(
+                                            stringResource(R.string.model_list_setup_hint),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onDismiss()
+                                            navigator.navigate(Screen.SettingProvider)
+                                        },
+                                        modifier = Modifier.widthIn(max = 152.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    ) {
+                                        Text(stringResource(R.string.model_list_setup_provider))
+                                    }
+                                }
+                                if (providers.isNotEmpty()) HorizontalDivider()
+                            }
+
+                            ModelListSetupBanner.NO_MATCHING_MODELS -> {
+                                val navigator = LocalNavController.current
+                                if (headerState.showClearInBanner) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            stringResource(R.string.model_list_no_matching_models),
+                                            style = MaterialTheme.typography.titleSmall,
+                                        )
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            TextButton(
+                                                onClick = {
+                                                    searchKeywords = ""
+                                                    lazyListState.requestScrollToItem(0)
+                                                },
+                                            ) {
+                                                Text(stringResource(R.string.setting_page_search_clear))
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    onDismiss()
+                                                    navigator.navigate(Screen.SettingProvider)
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                            ) {
+                                                Text(stringResource(R.string.model_list_setup_provider))
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            stringResource(R.string.model_list_no_matching_models),
+                                            modifier = Modifier.weight(1f),
+                                            style = MaterialTheme.typography.titleSmall,
+                                        )
+                                        Button(
+                                            onClick = {
+                                                onDismiss()
+                                                navigator.navigate(Screen.SettingProvider)
+                                            },
+                                            modifier = Modifier.widthIn(max = 152.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(stringResource(R.string.model_list_setup_provider))
+                                        }
+                                    }
+                                }
+                                if (providers.isNotEmpty()) HorizontalDivider()
+                            }
+
+                            ModelListSetupBanner.NONE -> {
+                                headerState.emptyReason?.let { reason ->
+                                    ModelListEmptyState(
+                                        reason = reason,
+                                        modelType = modelType,
+                                        canEnableHere = disabledProviders.isNotEmpty(),
+                                        allowProviderSetup = allowProviderSetup,
+                                        onDismiss = onDismiss,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -880,6 +1139,7 @@ private fun ModelListEmptyState(
     reason: ModelListEmptyReason,
     modelType: ModelType,
     canEnableHere: Boolean,
+    allowProviderSetup: Boolean = true,
     onDismiss: () -> Unit,
 ) {
     val navController = LocalNavController.current
@@ -909,7 +1169,7 @@ private fun ModelListEmptyState(
                 color = MaterialTheme.extendColors.gray6,
             )
         }
-        if (reason != ModelListEmptyReason.ALL_DISABLED || !canEnableHere) {
+        if (allowProviderSetup && (reason != ModelListEmptyReason.ALL_DISABLED || !canEnableHere)) {
             TextButton(
                 onClick = {
                     onDismiss()

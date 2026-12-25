@@ -396,15 +396,18 @@ internal const val DEFAULT_UNKNOWN_WINDOW_CHUNK_BUDGET = 64_000
 private const val DEFAULT_AUTO_CARRY_BUDGET = 16_000
 private const val CARRY_HEADER_TOKENS = 16
 
+/** 模型的上下文窗口。模型 id 没被识别、也没手动填过（仍是默认的 100 万）时返回 null。 */
+internal fun Model.knownContextWindow(): Int? = contextLength.takeIf {
+    it > 0 && (codexManualContext == true || it != DEFAULT_MODEL_CONTEXT_LENGTH ||
+        ModelRegistry.MODEL_CONTEXT_LENGTH.getData(modelId) != null)
+}
+
 /**
  * 输入预算：上下文窗口减去输出预留和 5% 余量。窗口未知（模型 id 没被识别、也没手动填过，仍是默认的 100 万）
  * 时返回 null，自动压缩不触发。
  */
 internal fun compressionInputBudget(model: Model, maxOutputTokens: Int?): Int? {
-    val window = model.contextLength
-    val known = model.codexManualContext == true || window != DEFAULT_MODEL_CONTEXT_LENGTH ||
-        ModelRegistry.MODEL_CONTEXT_LENGTH.getData(model.modelId) != null
-    if (!known || window <= 0) return null
+    val window = model.knownContextWindow() ?: return null
     val output = (maxOutputTokens ?: DEFAULT_OUTPUT_RESERVE).coerceIn(0, window / 2)
     return (window - output - ceil(window * 0.05).toInt()).takeIf { it > 0 }
 }

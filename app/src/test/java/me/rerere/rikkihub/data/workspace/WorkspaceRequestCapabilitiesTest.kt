@@ -106,16 +106,15 @@ class WorkspaceRequestCapabilitiesTest {
     // ---------- caps==null legacy path ----------
 
     @Test
-    fun `null capabilities reproduces the legacy fixed block verbatim`() {
+    fun `null capabilities lists the fixed tools and explains the mounts`() {
         val normal = availableWorkspaceToolsBlock(null)
-        assertTrue(normal.contains("`workspace_read_file`: read file contents."))
-        assertTrue(normal.contains("`workspace_write_file` / `workspace_edit_file`"))
+        assertTrue(normal.contains("`workspace_read_file`: read a file"))
+        assertTrue(normal.contains("`workspace_write_file`: create or overwrite files."))
         assertTrue(normal.contains("`workspace_shell`: run shell commands"))
         assertTrue(normal.contains("`subagent`"))
         assertTrue(normal.contains("Prefer `workspace_shell`"))
         assertTrue(normal.contains("prefer `workspace_edit_file` for targeted edits"))
 
-        // 旧路径挂载文案逐字保留（无回读弱化措辞）
         val prompt = workspaceReminderPrompt(
             workspaceName = "ws",
             exposedTargets = setOf("/skills", "/upload", "/tool_outputs"),
@@ -123,7 +122,7 @@ class WorkspaceRequestCapabilitiesTest {
         )
         assertTrue(prompt.contains("mounted at `/skills`"))
         assertTrue(prompt.contains("mounted at `/upload`. Treat `/upload` as READ-ONLY"))
-        assertTrue(prompt.contains("Use the shell to read those files"))
+        assertTrue(prompt.contains("Use the shell to read parts of those files"))
         assertTrue(prompt.contains("- Current working directory: `/workspace`"))
     }
 

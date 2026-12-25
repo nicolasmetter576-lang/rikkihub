@@ -254,7 +254,7 @@ internal suspend fun <T> withWorkspaceSubagentTools(
             toolRunner = runner,
             caller = WorkspaceToolCaller.SUBAGENT_CHILD,
             loadWorkspace = { loadWorkspace() },
-            placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = latest.name),
+            placeholders = builtinToolPlaceholders(cwd = cwd, workspaceName = latest.name, texts = texts),
             snapshotEpochs = epochs,
             exposedTargets = if (review == null) repository.executionMountTargets(latest, filesScope) else emptySet(),
             filesScope = filesScope,

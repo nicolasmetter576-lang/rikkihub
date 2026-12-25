@@ -1376,7 +1376,7 @@ class SshWorkspaceBackend(
         private val relative = WorkspaceFilesScope.normalize(cwd).orEmpty()
         val directory = "/tmp/rikkihub-freehand-$token"
         val base = SshRemotePaths.normalizeRemoteBase(endpoint.remotePath)
-        private val working = SshRemotePaths.joinRemote(base, relative)
+        val working = SshRemotePaths.joinRemote(base, relative)
         private lateinit var bash: String
 
         init {

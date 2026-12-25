@@ -317,7 +317,7 @@ export default function SettingsCompressionPage() {
       {editing ? (
         <TemplateEditor
           template={editing.template}
-          isNew={!editing.original}
+          original={editing.original}
           isDefault={config.templateId === editing.template.id}
           maxName={config.maxTemplateName}
           maxPrompt={config.maxTemplatePrompt}
@@ -345,7 +345,9 @@ export default function SettingsCompressionPage() {
             }).then(next => {
               if (!next || !removed) return;
               setEditing(current => current === editing ? null : current);
-              toast.success(t("common.deleted"), { action: {
+              toast.success(wasDefault
+                ? t("compression.template_deleted_default", { name: removed.name, value: templateName(next, next.templateId, t) })
+                : t("compression.template_deleted", { name: removed.name }), { action: {
                 label: t("common.undo"),
                 onClick: () => void updateTemplates(items => {
                   if (items.some(item => item.id === removed!.id)) return items;
@@ -411,7 +413,7 @@ function PercentSlider({
 
 function TemplateEditor({
   template,
-  isNew,
+  original,
   isDefault,
   maxName,
   maxPrompt,
@@ -421,7 +423,7 @@ function TemplateEditor({
   onClose,
 }: {
   template: CompressionTemplate;
-  isNew: boolean;
+  original?: CompressionTemplate;
   isDefault: boolean;
   maxName: number;
   maxPrompt: number;
@@ -435,11 +437,12 @@ function TemplateEditor({
   const valid = name.trim().length > 0 && name.trim().length <= maxName &&
     prompt.trim().length > 0 && prompt.trim().length <= maxPrompt;
   const saved = () => ({ ...template, name: name.trim(), prompt: prompt.trim() });
+  const changed = !original || name.trim() !== original.name || prompt.trim() !== original.prompt;
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <SettingsDialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle className="truncate pr-7">{isNew ? t("compression.template_add") : template.name}</DialogTitle>
+          <DialogTitle className="truncate pr-7">{!original ? t("compression.template_add") : template.name}</DialogTitle>
         </DialogHeader>
         <div className="min-h-0 space-y-3 overflow-y-auto px-1">
           <Input aria-label={t("compression.template_name")} value={name} placeholder={t("compression.template_name")}
@@ -452,12 +455,12 @@ function TemplateEditor({
           <p className="text-xs text-muted-foreground">{t("compression.template_prompt_hint")}</p>
         </div>
         <DialogFooter className="shrink-0 flex-row flex-wrap gap-2">
-          {!isNew ? (
+          {original ? (
             <Button variant="ghost" className="text-destructive" onClick={onDelete}>{t("common.delete")}</Button>
           ) : null}
           {!isDefault ? (
             <Button variant="outline" disabled={!valid} onClick={() => onSave(saved(), true)}>
-              {t("compression.set_default")}
+              {t(changed ? "compression.save_default" : "compression.set_default")}
             </Button>
           ) : null}
           <Button disabled={!valid} onClick={() => onSave(saved(), false)} data-testid="compression-template-save">

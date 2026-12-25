@@ -1192,12 +1192,6 @@ class ChatService(
     }
 
     /**
-     * 会话缓存保活状态（claudelife）。会话未装载或无 warmer 时为 null（UI 显示「未启用」）。
-     */
-    fun getCacheWarmStatusFlow(conversationId: Uuid): StateFlow<CacheWarmStatus>? =
-        sessions[conversationId]?.cacheWarmer?.status
-
-    /**
      * 会话缓存保活状态流（App / Web 共用）。会话装载与否都能订阅：
      * 未装载或会话被回收时发 [CacheWarmStatus.Inactive]；装载后跟随该会话 warmer。
      * 全局关闭时恒为 Inactive（warmer 关闭即停，状态自然回落）。
@@ -2985,9 +2979,6 @@ class ChatService(
         session.dispatch.value = dispatch
         return dispatch
     }
-
-    internal suspend fun hasPendingChatSends(conversationId: Uuid): Boolean =
-        conversationRepo.chatSends.hasPending(conversationId)
 
     internal suspend fun hasQueuedChatSends(conversationId: Uuid): Boolean =
         conversationRepo.chatSends.hasQueuedInputs(conversationId)
@@ -5211,7 +5202,7 @@ class ChatService(
                         val history = projected.currentMessages + message
                         val turn = prepared ?: prepareTurn(currentConversation, resolved, model, history,
                             GenerationType.NORMAL, commit = false, freehandMode = true)
-                        turn.build(runtime.project(history, wire, readOnly = true), runtime.prompt(wire, snapshot.tools))
+                        turn.build(runtime.project(history, wire, readOnly = true), runtime.prompt(wire, snapshot.tools, snapshot.texts))
                         prepared = turn
                         executor = runtime
                     }
@@ -14158,10 +14149,12 @@ class ChatService(
             val snapshot = initial.withSafeProviderRenamesAndFilter(model, settings, policy)
             if (freehand != null) {
                 val name = snapshot.freehandWireName()
-                val history = freehand.project(all, name, readOnly = true)
-                freehandRetainedIds = history.mapTo(hashSetOf()) { it.id.toString() }
-                memory = freehand.store.summary(all.limitContext(assistant.contextMessageLimit), history)
-                val freehandPrompt = freehand.prompt(name, snapshot.tools)
+                val projected = freehand.project(all, name, readOnly = true)
+                freehandRetainedIds = projected.mapTo(hashSetOf()) { it.id.toString() }
+                memory = freehand.store.summary(all.limitContext(assistant.contextMessageLimit), projected)
+                val history = freehand.annotate(projected, snapshot.texts,
+                    usage = freehand.contextUsage && model.findProvider(settings.providers) !is ProviderSetting.AntigravityCli)
+                val freehandPrompt = freehand.prompt(name, snapshot.tools, snapshot.texts)
                 val freehandSegments = if (freehandPrompt.isNotBlank()) listOf(
                     ContextSegment("freehand_guide", "", freehandPrompt.trim(), "Freehand", workspaceId?.let { "workspace/$it" }),
                 ) else emptyList()
@@ -14511,7 +14504,9 @@ class ChatService(
             )
             activeLorebookCount = turn.activations.size
             if (freehand != null) {
-                systemPromptTokens += TokenCounter.count(freehand.prompt(freehandName, snapshot?.tools.orEmpty()))
+                systemPromptTokens += TokenCounter.count(
+                    freehand.prompt(freehandName, snapshot?.tools.orEmpty(), settings.promptTexts(assistant)),
+                )
             } else {
                 DiceRecord.systemBlocks(activeMessages).forEach { systemPromptTokens += TokenCounter.count(it) }
                 if (assistant.enableMessageTitle && settings.messageTitlePrompt.isNotBlank()) {

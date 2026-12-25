@@ -86,6 +86,16 @@ class ToolExecutionRoutesTest {
     }
 
     @Test
+    fun `freehand context usage is off until asked for and leaves parallel settings alone`() {
+        assertFalse(projectToolExecution(settings).freehandContextUsage)
+        val on = mergeToolExecution(settings, buildJsonObject { put("freehandContextUsage", true) })
+        assertTrue(projectToolExecution(on).freehandContextUsage)
+        assertEquals(settings.toolExecution, on.toolExecution.copy(freehandContextUsage = false))
+        assertTrue(mergeToolExecution(on, buildJsonObject { put("maxParallel", 4) }).toolExecution.freehandContextUsage)
+        assertBadRequest(buildJsonObject { put("freehandContextUsage", "yes") })
+    }
+
+    @Test
     fun `builtin overrides store only differences from the default`() {
         val merged = mergeToolExecution(
             settings,

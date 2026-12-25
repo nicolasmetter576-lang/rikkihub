@@ -17,6 +17,24 @@ import androidx.compose.foundation.lazy.LazyListState
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.pages.setting.SettingSearchField
 import me.rerere.hugeicons.stroke.Cancel01
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.semantics.Role
+import me.rerere.rikkihub.ui.components.ui.keySurface
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -585,9 +603,25 @@ private fun NoteRows(
     var preparing by remember { mutableStateOf(false) }
     var confirmedReceiver by remember(list) { mutableStateOf<(suspend (NotePaste) -> Boolean)?>(null) }
     DisposableEffect(list) { onDispose { list.confirmFile = false } }
+    val chosen = selected.mapNotNull { id -> notes.find { it.id == id } }
+    val scrollable by remember(list) { derivedStateOf { list.scroll.canScrollForward || list.scroll.canScrollBackward } }
+    var chosenShown by remember { mutableStateOf(true) }
+    LaunchedEffect(search, selected.size) { chosenShown = true }
+    val followScroll = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (consumed.y != 0f) chosenShown = consumed.y > 0f
+                return Offset.Zero
+            }
+        }
+    }
     val visibleNotes = remember(notes, search) {
         val query = search.trim()
         if (query.isEmpty()) notes else notes.filter { it.content.contains(query, ignoreCase = true) }
+    }
+
+    fun toggle(id: String) {
+        if (!selected.remove(id)) selected.add(id)
     }
 
     fun prepare(mode: AssistiveNotePasteMode) {
@@ -645,61 +679,68 @@ private fun NoteRows(
 
     Box(Modifier.fillMaxSize()) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list.scroll) {
-                if (onOpen != null) items(conflicts.entries.toList(), key = { "draft-${it.key}" }) { (token, text) ->
-                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                        Text(stringResource(R.string.tablet_note_changed), color = MaterialTheme.colorScheme.error)
-                        Text(text, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                        TextButton(onClick = { context.writeClipboardText(text) }) { Text(stringResource(R.string.copy)) }
-                        TextButton(onClick = { repository.setConflict(token, null) }) { Text(stringResource(R.string.tablet_discard)) }
-                        Button(onClick = {
-                            scope.launch {
-                                try {
-                                    repository.saveConflict(token)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    Toast.makeText(context, R.string.workspace_editor_save_failed, Toast.LENGTH_SHORT).show()
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                LazyColumn(
+                    Modifier.fillMaxSize().nestedScroll(followScroll),
+                    state = list.scroll,
+                    // The list of chosen notes floats over the rows; the last row must still scroll clear of it.
+                    contentPadding = PaddingValues(bottom = if (onPaste != null && chosen.isNotEmpty()) 48.dp else 0.dp),
+                ) {
+                    if (onOpen != null) items(conflicts.entries.toList(), key = { "draft-${it.key}" }) { (token, text) ->
+                        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                            Text(stringResource(R.string.tablet_note_changed), color = MaterialTheme.colorScheme.error)
+                            Text(text, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                            TextButton(onClick = { context.writeClipboardText(text) }) { Text(stringResource(R.string.copy)) }
+                            TextButton(onClick = { repository.setConflict(token, null) }) { Text(stringResource(R.string.tablet_discard)) }
+                            Button(onClick = {
+                                scope.launch {
+                                    try {
+                                        repository.saveConflict(token)
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, R.string.workspace_editor_save_failed, Toast.LENGTH_SHORT).show()
+                                    }
                                 }
-                            }
-                        }) { Text(stringResource(R.string.tablet_save_as_note)) }
-                    }
-                }
-                if (visibleNotes.isEmpty() && (onOpen == null || conflicts.isEmpty())) {
-                    item {
-                        Text(stringResource(R.string.note_empty), Modifier.fillMaxWidth().padding(8.dp),
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                items(visibleNotes, key = { it.id }) { note ->
-                    val checked = note.id in selected
-                    fun toggle() {
-                        if (!selected.remove(note.id)) selected.add(note.id)
-                    }
-                    val open = note.id == openedId
-                    val row = Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                    Row(
-                        if (onOpen == null) row.clickable(enabled = !preparing) { toggle() }
-                        else row.then(
-                            if (open) Modifier.background(MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.shapes.small)
-                            else Modifier
-                        ).selectable(open, enabled = !preparing) { onOpen(note.id) },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (onPaste != null) Checkbox(checked, onCheckedChange = { toggle() }, enabled = !preparing)
-                        Text(
-                            noteTitle(note.content), Modifier.weight(1f).padding(vertical = 8.dp),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = if (open) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
-                            color = if (open) MaterialTheme.colorScheme.onSecondaryContainer else LocalContentColor.current,
-                        )
-                        if (onOpen != null) {
-                            TextButton(onClick = { scope.launch { repository.setPinned(note.id, !note.pinned) } }) {
-                                Text(stringResource(if (note.pinned) R.string.note_unpin else R.string.note_pin))
-                            }
+                            }) { Text(stringResource(R.string.tablet_save_as_note)) }
                         }
                     }
-                    CardGroupDivider()
+                    if (visibleNotes.isEmpty() && (onOpen == null || conflicts.isEmpty())) {
+                        item {
+                            Text(stringResource(R.string.note_empty), Modifier.fillMaxWidth().padding(8.dp),
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    items(visibleNotes, key = { it.id }) { note ->
+                        val checked = note.id in selected
+                        val open = note.id == openedId
+                        val row = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                        Row(
+                            if (onOpen == null) row.clickable(enabled = !preparing) { toggle(note.id) }
+                            else row.then(
+                                if (open) Modifier.background(MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.shapes.small)
+                                else Modifier
+                            ).selectable(open, enabled = !preparing) { onOpen(note.id) },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (onPaste != null) Checkbox(checked, onCheckedChange = { toggle(note.id) }, enabled = !preparing)
+                            Text(
+                                noteTitle(note.content), Modifier.weight(1f).padding(vertical = 8.dp),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = if (open) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+                                color = if (open) MaterialTheme.colorScheme.onSecondaryContainer else LocalContentColor.current,
+                            )
+                            if (onOpen != null) {
+                                TextButton(onClick = { scope.launch { repository.setPinned(note.id, !note.pinned) } }) {
+                                    Text(stringResource(if (note.pinned) R.string.note_unpin else R.string.note_pin))
+                                }
+                            }
+                        }
+                        CardGroupDivider()
+                    }
+                }
+                if (onPaste != null && chosen.isNotEmpty()) {
+                    ChosenNotes(chosen, chosenShown || !scrollable, !preparing, ::toggle, Modifier.align(Alignment.BottomCenter))
                 }
             }
             if (onPaste != null && selected.isNotEmpty()) {
@@ -722,6 +763,66 @@ private fun NoteRows(
         if (list.confirmFile) NotePrompt(stringResource(R.string.note_paste_too_long), onDismiss = { list.confirmFile = false }) {
             TextButton(onClick = { list.confirmFile = false }) { Text(stringResource(R.string.note_paste_discard)) }
             Button(onClick = { prepare(AssistiveNotePasteMode.AS_FILE) }, enabled = !preparing) { Text(stringResource(R.string.note_paste_convert)) }
+        }
+    }
+}
+
+/** Everything ticked so far, in paste order, whatever the search currently shows. */
+@Composable
+private fun ChosenNotes(
+    notes: List<NoteEntity>,
+    visible: Boolean,
+    enabled: Boolean,
+    onRemove: (String) -> Unit,
+    modifier: Modifier,
+) {
+    AnimatedVisibility(
+        visible, modifier,
+        enter = slideInVertically { it } + fadeIn(),
+        exit = slideOutVertically { it } + fadeOut(),
+    ) {
+        val row = rememberLazyListState()
+        LaunchedEffect(notes.last().id) { row.animateScrollToItem(notes.lastIndex) }
+        Row(
+            Modifier.fillMaxWidth().composerSurface(MaterialTheme.shapes.medium).height(42.dp).padding(start = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(stringResource(R.string.note_chosen_count, notes.size), style = MaterialTheme.typography.labelLarge)
+            LazyRow(
+                Modifier.weight(1f),
+                state = row,
+                contentPadding = PaddingValues(end = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(notes, key = { it.id }) { note ->
+                    val title = noteTitle(note.content)
+                    Row(
+                        Modifier.height(30.dp).keySurface(
+                            MaterialTheme.colorScheme.surface, MaterialTheme.shapes.small,
+                            pressed = false, surface = LocalFinishes.current.control,
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            title, Modifier.widthIn(max = 144.dp).padding(start = 10.dp),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        Box(
+                            Modifier.width(34.dp).fillMaxHeight()
+                                .clickable(enabled = enabled, role = Role.Button) { onRemove(note.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                HugeIcons.Cancel01, stringResource(R.string.note_chosen_remove, title),
+                                Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

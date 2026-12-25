@@ -43,6 +43,7 @@ import me.rerere.rikkihub.ui.floating.assistive.AssistiveChatTargetTracker
 import me.rerere.rikkihub.service.ChatNotificationManager
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceTerminalSessionManager
+import me.rerere.rikkihub.ui.pages.translator.TranslatorDraftStore
 import me.rerere.rikkihub.web.routes.WebWorkspaceTerminalManager
 import me.rerere.rikkihub.utils.EmojiData
 import me.rerere.rikkihub.utils.EmojiUtils
@@ -83,6 +84,13 @@ val appModule = module {
 
     single {
         AppScope()
+    }
+
+    single {
+        TranslatorDraftStore(
+            context = get(),
+            appScope = get(),
+        )
     }
 
     single<EmojiData> {

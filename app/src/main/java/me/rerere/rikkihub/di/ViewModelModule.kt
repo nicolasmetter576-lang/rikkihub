@@ -81,7 +81,14 @@ val viewModelModule = module {
             memoryRepository = get(),
         )
     }
-    viewModelOf(::TranslatorVM)
+    viewModel {
+        TranslatorVM(
+            settingsStore = get(),
+            translationRunner = get(),
+            historyRepository = get(),
+            draftStore = get(),
+        )
+    }
     viewModelOf(::MediaCreationSessionsVM)
     viewModel<MediaCreationVM> {
         MediaCreationVM(

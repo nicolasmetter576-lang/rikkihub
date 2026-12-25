@@ -24,6 +24,8 @@ import {
   SettingsSwitchRow,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
+import { queueSetting } from "@overlay/hooks/use-settings-draft";
+import { updateToolExecution } from "@overlay/lib/tool-execution";
 import { WorkspaceDevicePanel } from "@overlay/components/workspace/workspace-device-panel";
 import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
 import {
@@ -127,6 +129,7 @@ function WorkspaceDetail({ id }: { id: string }) {
   const [modeNotice, setModeNotice] = React.useState("");
   const [modePreflighting, setModePreflighting] = React.useState(false);
   const toolOverrides = useSettingsStore((state) => state.settings?.toolOverrides);
+  const contextUsage = useSettingsStore((state) => state.settings?.toolExecution?.freehandContextUsage === true);
   const providers = useSettingsStore((state) => state.settings?.providers);
   const toolModels = React.useMemo(() => {
     const models: Array<{ value: string; label: string }> = [];
@@ -565,6 +568,12 @@ function WorkspaceDetail({ id }: { id: string }) {
                     disabled={updateMutation.isPending || modePreflighting}
                     onCheckedChange={checked => applyPatch({ toolApprovals: { bash: checked, workspace_shell: checked } })} />
                   <p className="text-xs text-muted-foreground">{t("freehand.shared")}</p>
+                  <SettingsSwitchRow label={t("freehand.context_usage")} checked={contextUsage}
+                    onCheckedChange={checked => {
+                      void queueSetting("tool-execution", () => updateToolExecution({ freehandContextUsage: checked }))
+                        .catch(error => reportSettingsError(error, t("detail.save_failed")));
+                    }} />
+                  <p className="text-xs text-muted-foreground">{t("freehand.context_usage_hint")}</p>
                   <p className="text-xs text-muted-foreground">{t("freehand.paused")}</p>
                 </div>
               )}

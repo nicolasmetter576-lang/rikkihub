@@ -245,12 +245,6 @@ data class ConversationMetadataPatch(
 )
 
 @Serializable
-data class FinishEditQueuedMessageRequest(
-    // null 取消编辑（仅解锁，不动附件）；非 null 更新排队内容
-    val parts: List<UIMessagePart>? = null,
-)
-
-@Serializable
 data class TranslateMessageRequest(
     val language: String,
 )
@@ -527,12 +521,6 @@ data class MessageSearchResultDto(
 // ========== SSE Event DTOs ==========
 
 @Serializable
-data class ConversationUpdateEvent(
-    val type: String = "update",
-    val conversation: ConversationDto
-)
-
-@Serializable
 data class ConversationSnapshotEvent(
     val type: String = "snapshot",
     val seq: Long,
@@ -555,12 +543,6 @@ data class ConversationNodeUpdateEvent(
     val replyEpoch: Long = 0,
     val replyPathKey: String = "",
     val pathStamp: String? = null,
-)
-
-@Serializable
-data class GenerationDoneEvent(
-    val type: String = "done",
-    val conversationId: String
 )
 
 @Serializable

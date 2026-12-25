@@ -13,7 +13,7 @@ import me.rerere.rikkihub.data.ai.mcp.McpTool
 const val MAX_PARALLEL_TOOL_CALLS = 10
 
 /**
- * 工具调用并行执行配置（`Settings.toolExecution`）。独立于 `toolOverrides`：改它不应
+ * 工具执行配置（`Settings.toolExecution`）：并行执行和 Freehand 的上下文用量。独立于 `toolOverrides`：改它不应
  * 触发工具改名那套失效逻辑（会停掉缓存保活）。
  */
 @Serializable
@@ -24,6 +24,8 @@ data class ToolExecutionConfig(
     val maxParallel: Int = MAX_PARALLEL_TOOL_CALLS,
     /** 内置工具稳定 id → 是否可并行；缺键 = 默认分类（[ToolConcurrencyDefaults]）。 */
     val parallelOverrides: Map<String, Boolean> = emptyMap(),
+    /** Freehand 工作区里是否把当前上下文大小和模型窗口上限告诉模型。 */
+    val freehandContextUsage: Boolean = false,
 ) {
     /** 生成循环实际使用的同时运行数：关闭并行为 1，越界值夹到合法范围。 */
     fun effectiveLimit(): Int = if (!parallel) 1 else maxParallel.coerceIn(1, MAX_PARALLEL_TOOL_CALLS)

@@ -1,8 +1,11 @@
 package me.rerere.common.cache
 
+import me.rerere.common.android.Logging
 import java.util.LinkedHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+
+private const val TAG = "LruCache"
 
 class LruCache<K, V>(
     private val capacity: Int,
@@ -20,7 +23,8 @@ class LruCache<K, V>(
                 if (deleteOnEvict) {
                     try {
                         store.remove(eldest.key)
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Logging.log(TAG, "evict: $e")
                     }
                 }
             }
@@ -43,7 +47,8 @@ class LruCache<K, V>(
                         if (map.size >= capacity) break
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Logging.log(TAG, "preload: $e")
             }
         }
     }
@@ -75,7 +80,8 @@ class LruCache<K, V>(
         lock.withLock { map[key] = entry }
         try {
             store.saveEntry(key, entry)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Logging.log(TAG, "save: $e")
         }
     }
 
@@ -83,7 +89,8 @@ class LruCache<K, V>(
         lock.withLock { map.remove(key) }
         try {
             store.remove(key)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Logging.log(TAG, "remove: $e")
         }
     }
 
@@ -91,7 +98,8 @@ class LruCache<K, V>(
         lock.withLock { map.clear() }
         try {
             store.clear()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Logging.log(TAG, "clear: $e")
         }
     }
 }

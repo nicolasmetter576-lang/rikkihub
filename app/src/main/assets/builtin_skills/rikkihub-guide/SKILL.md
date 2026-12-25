@@ -4,7 +4,7 @@ description: >-
   RikkiHub 使用指南，介绍应用功能、设置入口、操作步骤与常见问题。
   用户询问如何使用 RikkiHub、在哪里设置或某个开关的用途时使用。
   How to use and configure the RikkiHub app itself: where a setting is, what a feature does, troubleshooting.
-rikkihub-version: "2.154"
+rikkihub-version: "2.155"
 ---
 
 # RikkiHub 使用指南
@@ -39,7 +39,7 @@ rikkihub-version: "2.154"
 - [看板、换板保留历史、添加面板和皮肤、改数值、查看更新、地图聚焦与迷雾、档案和图片、导出及角色卡](guide/board.md)
 - [助手、提示词、提示词库、世界书、骰子、正则、记忆、上下文压缩、MCP、本地工具、技能、配置 RikkiHub、通用子代理](guide/assistants.md)
 - [酒馆、角色卡、用户设定、预设、世界书、宏、正则、酒馆助手脚本与工具排查](guide/tavern.md)
-- [标准和 Freehand 工作区、首次关联、核对待发消息去向、接回前文、分段读大文件和局部修改、找回命令输出、工具审批和并行等待、工作稿整理与恢复原文、电脑直连（SSH）与转为本地 / 同步回电脑、局域网同步、Linux 环境、终端、CLI 持久会话和配置变动、文件管理器、文件预览与编辑器、选区翻译](guide/workspace.md)
+- [标准和 Freehand 工作区、首次关联、核对待发消息去向、接回前文、分段读大文件和局部修改、找回命令输出、工具审批和并行等待、工作稿整理与恢复原文、告诉模型上下文用量、电脑直连（SSH）与转为本地 / 同步回电脑、局域网同步、Linux 环境、终端、CLI 持久会话和配置变动、文件管理器、文件预览与编辑器、选区翻译](guide/workspace.md)
 - [写作、长文分段与断点续做、推敲、再造、去八股分批精修和旧书稿位置](guide/writing.md)
 - [服务、搜索服务、内置工具、语音、媒体生成、CC 伪装、缓存保活、网络](guide/services.md)
 - [数据、备份与恢复、聊天附件、请求日志、请求记录、用量统计、升级须知](guide/data.md)
