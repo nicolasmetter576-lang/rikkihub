@@ -12,6 +12,7 @@ import me.rerere.rikkihub.ui.pages.chat.ChatDrawerVM
 import me.rerere.rikkihub.ui.pages.character.CharacterVM
 import me.rerere.rikkihub.ui.pages.chat.ChatVM
 import me.rerere.rikkihub.ui.pages.debug.DebugVM
+import me.rerere.rikkihub.ui.pages.distill.DistillVM
 import me.rerere.rikkihub.ui.pages.favorite.FavoriteVM
 import me.rerere.rikkihub.ui.pages.search.SearchVM
 import me.rerere.rikkihub.ui.pages.history.HistoryVM
@@ -131,4 +132,16 @@ val viewModelModule = module {
     viewModelOf(::FavoriteVM)
     viewModelOf(::SearchVM)
     viewModelOf(::StatsVM)
+    viewModel {
+        DistillVM(
+            savedStateHandle = get(),
+            context = get(),
+            repository = get(),
+            settingsStore = get(),
+            templateLoader = get(),
+            coverStore = get(),
+            jobService = get(),
+            appScope = get(),
+        )
+    }
 }

@@ -5,14 +5,18 @@ import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.ui.hooks.WorkspaceSelection
@@ -27,19 +31,87 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.model.Assistant
-import me.rerere.rikkihub.data.model.CollaborationConfig
-import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.model.Avatar
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.DistillEntrySource
+import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.model.Tag
+import me.rerere.rikkihub.data.model.defaultDistillInsertBeforeIdentifier
+import me.rerere.rikkihub.data.model.distillEntrySource
+import me.rerere.rikkihub.data.model.newPromptTextEntry
+import me.rerere.rikkihub.data.model.preservingDistillMetadataFrom
+import me.rerere.rikkihub.data.model.withDistillEntryLiteral
+import me.rerere.rikkihub.data.model.withEntryAdded
+import me.rerere.rikkihub.data.model.withPromptEntryRemoved
 import me.rerere.rikkihub.data.repository.MemoryConflictStrategy
 import me.rerere.rikkihub.data.repository.MemoryMigrationOutcome
 import me.rerere.rikkihub.data.repository.MemoryMigrationPreview
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.tavern.core.PromptRole
 import kotlin.uuid.Uuid
 
 private const val TAG = "AssistantDetailVM"
+
+/**
+ * 进程内按助手保留的未解决提示词草稿冲突与写入回执流。
+ * 失焦或离开提示词页后在 [AppScope] 内才检测到并发冲突时，原条目最新内容与本地草稿双方均不丢失，
+ * 重新进入提示词页或详情页可继续对照处理。不写日志或全局事件，避免泄露私稿正文。
+ */
+private object RetainedPromptConflicts {
+    private val conflictsByAssistant = MutableStateFlow<Map<Uuid, Map<String, PromptDraftConflict>>>(emptyMap())
+    private val receiptBus = MutableSharedFlow<Pair<Uuid, PromptWriteReceipt>>(extraBufferCapacity = 16)
+
+    fun conflictsFor(assistantId: Uuid): List<PromptDraftConflict> =
+        conflictsByAssistant.value[assistantId]?.values
+            ?.sortedWith(compareBy<PromptDraftConflict> { it.detectedAtMillis }.thenBy { it.entryId })
+            .orEmpty()
+
+    fun conflictFor(assistantId: Uuid, entryId: String): PromptDraftConflict? =
+        conflictsByAssistant.value[assistantId]?.get(entryId)
+
+    fun observe(assistantId: Uuid): Flow<List<PromptDraftConflict>> =
+        conflictsByAssistant.map { byAssistant ->
+            byAssistant[assistantId]?.values
+                ?.sortedWith(compareBy<PromptDraftConflict> { it.detectedAtMillis }.thenBy { it.entryId })
+                .orEmpty()
+        }.distinctUntilChanged()
+
+    fun receiptsFor(assistantId: Uuid): Flow<PromptWriteReceipt> =
+        receiptBus.filter { it.first == assistantId }.map { it.second }
+
+    fun upsert(assistantId: Uuid, conflict: PromptDraftConflict) {
+        conflictsByAssistant.update { all ->
+            val current = all[assistantId].orEmpty()
+            if (current[conflict.entryId] == conflict) return@update all
+            all + (assistantId to (current + (conflict.entryId to conflict)))
+        }
+    }
+
+    fun remove(assistantId: Uuid, entryId: String) {
+        conflictsByAssistant.update { all ->
+            val current = all[assistantId] ?: return@update all
+            if (entryId !in current) return@update all
+            val next = current - entryId
+            if (next.isEmpty()) all - assistantId else all + (assistantId to next)
+        }
+    }
+
+    fun clearAssistant(assistantId: Uuid) {
+        conflictsByAssistant.update { all ->
+            if (assistantId in all) all - assistantId else all
+        }
+    }
+
+    fun emitReceipt(assistantId: Uuid, receipt: PromptWriteReceipt) {
+        receiptBus.tryEmit(assistantId to receipt)
+    }
+}
+
+internal fun clearRetainedPromptConflicts(assistantId: Uuid) {
+    RetainedPromptConflicts.clearAssistant(assistantId)
+}
 
 class AssistantDetailVM(
     private val id: String,
@@ -208,6 +280,271 @@ class AssistantDetailVM(
         }
     }
 
+    /** 本助手待处理的提示词草稿并发冲突（含离开页面后在写锁中触发的保留草稿）。 */
+    internal val promptDraftConflicts: StateFlow<List<PromptDraftConflict>> =
+        RetainedPromptConflicts.observe(assistantId)
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = RetainedPromptConflicts.conflictsFor(assistantId),
+            )
+
+    /** 提示词条目正文写入、冲突、另存副本与写失败回执流，供界面提示与冲突展示。 */
+    internal val promptWriteReceipts: Flow<PromptWriteReceipt> =
+        RetainedPromptConflicts.receiptsFor(assistantId)
+
+    private var promptDraftsInitialized = false
+
+    /** 绑定写锁基线校验、回执通知与跨离页冲突保留的提示词草稿管理器，供提示词页复用。 */
+    internal val promptDrafts: PromptDrafts by lazy {
+        promptDraftsInitialized = true
+        PromptDrafts(
+            committer = PromptEntryCommitter { entryId, expectedContent, newContent, entryName, token, onReceipt ->
+                commitPromptEntryContent(
+                    entryId = entryId,
+                    expectedContent = expectedContent,
+                    newContent = newContent,
+                    entryName = entryName,
+                    token = token,
+                    onReceipt = onReceipt,
+                )
+            },
+            onConflictUpdated = { conflict ->
+                RetainedPromptConflicts.upsert(assistantId, conflict)
+            },
+            onConflictCleared = { entryId ->
+                RetainedPromptConflicts.remove(assistantId, entryId)
+            },
+        ).apply {
+            restoreConflicts(RetainedPromptConflicts.conflictsFor(assistantId))
+            val current = assistant.value
+            if (current.id == assistantId) {
+                sync(current)
+            }
+        }
+    }
+
+    /**
+     * 在 Settings 写锁内按冻结基线 [expectedContent] 逐项比对并写入提示词正文。
+     * 若目标条目已被并发修改或删除，不覆盖最新内容也不复活已删条目，保留双方并返回冲突回执。
+     */
+    internal fun commitPromptEntryContent(
+        entryId: String,
+        expectedContent: String,
+        newContent: String,
+        entryName: String = "",
+        token: Long = 0L,
+        originalBaseline: String = expectedContent,
+        onReceipt: (PromptWriteReceipt) -> Unit = {},
+    ) {
+        appScope.launch {
+            var outcome: PromptWriteReceipt? = null
+            val saved = settingsStore.tryUpdate { latest ->
+                val current = latest.assistants.find { it.id == assistantId }
+                if (current == null) {
+                    outcome = PromptWriteReceipt.Conflict(
+                        conflict = PromptDraftConflict(
+                            entryId = entryId,
+                            entryName = entryName,
+                            baselineContent = originalBaseline,
+                            latestContent = null,
+                            draftContent = newContent,
+                            entryMissing = true,
+                        ),
+                        token = token,
+                    )
+                    return@tryUpdate latest
+                }
+                val (updated, receipt) = applyPromptEntryContentEdit(
+                    current = current,
+                    entryId = entryId,
+                    expectedContent = expectedContent,
+                    newContent = newContent,
+                    entryName = entryName,
+                    token = token,
+                    originalBaseline = originalBaseline,
+                )
+                outcome = receipt
+                if (updated === current) latest
+                else latest.copy(assistants = latest.assistants.map { if (it.id == assistantId) updated else it })
+            }
+            val finalOutcome = outcome
+            val receipt = when {
+                !saved && finalOutcome !is PromptWriteReceipt.Conflict -> PromptWriteReceipt.Failed(
+                    entryId = entryId,
+                    entryName = entryName,
+                    baselineContent = originalBaseline,
+                    draftContent = newContent,
+                    token = token,
+                )
+                finalOutcome != null -> finalOutcome
+                else -> PromptWriteReceipt.Failed(
+                    entryId = entryId,
+                    entryName = entryName,
+                    baselineContent = originalBaseline,
+                    draftContent = newContent,
+                    token = token,
+                )
+            }
+            recordPromptWriteReceipt(receipt)
+            onReceipt(receipt)
+        }
+    }
+
+    /** 冲突解决：以用户已核对的当前最新正文为基线，强制写入本地草稿。若期间再次变化则刷新冲突不盲覆盖。 */
+    internal fun resolvePromptConflictKeepMine(entryId: String) {
+        val conflict = (if (promptDraftsInitialized) promptDrafts.conflictFor(entryId) else null)
+            ?: RetainedPromptConflicts.conflictFor(assistantId, entryId)
+            ?: return
+        val expectedLatest = conflict.latestContent ?: return
+        if (conflict.entryMissing) return
+        commitPromptEntryContent(
+            entryId = entryId,
+            expectedContent = expectedLatest,
+            newContent = conflict.draftContent,
+            entryName = conflict.entryName,
+            token = 0L,
+            originalBaseline = conflict.baselineContent,
+            onReceipt = { receipt ->
+                if (promptDraftsInitialized) promptDrafts.applyReceipt(receipt)
+            },
+        )
+    }
+
+    /** 冲突解决：采用助手最新内容（或关闭已消失条目的本地草稿），放弃冲突草稿。 */
+    internal fun resolvePromptConflictKeepLatest(entryId: String) {
+        if (promptDraftsInitialized) {
+            promptDrafts.acceptLatest(entryId)
+        } else {
+            RetainedPromptConflicts.remove(assistantId, entryId)
+        }
+    }
+
+    /**
+     * 冲突解决：保留原条目最新内容及其来源映射不变，将本地草稿另存为一条独立新条目。
+     * 原条目来自提炼文风时，新副本仅继承字面选择（不继承来源与重合入目标）。
+     */
+    internal fun resolvePromptConflictSaveCopy(entryId: String, copyName: String? = null) {
+        val conflict = (if (promptDraftsInitialized) promptDrafts.conflictFor(entryId) else null)
+            ?: RetainedPromptConflicts.conflictFor(assistantId, entryId)
+            ?: return
+        appScope.launch {
+            var outcome: PromptWriteReceipt? = null
+            val saved = settingsStore.tryUpdate { latest ->
+                val current = latest.assistants.find { it.id == assistantId }
+                if (current == null) {
+                    outcome = PromptWriteReceipt.Failed(
+                        entryId = entryId,
+                        entryName = conflict.entryName,
+                        baselineContent = conflict.baselineContent,
+                        draftContent = conflict.draftContent,
+                        token = 0L,
+                    )
+                    return@tryUpdate latest
+                }
+                val layoutEntries = current.promptPreset.layout().entries
+                val origIndex = layoutEntries.indexOfFirst { it.identifier == entryId }
+                val originalEntry = layoutEntries.getOrNull(origIndex)
+                    ?: current.promptPreset.prompts.firstOrNull { it.identifier == entryId }
+                val baseName = originalEntry?.name?.takeIf { it.isNotBlank() }
+                    ?: conflict.entryName.takeIf { it.isNotBlank() }
+                    ?: entryId
+                val resolvedCopyName = copyName?.takeIf { it.isNotBlank() } ?: "$baseName (2)"
+                val newEntryId = Uuid.random().toString()
+                val baseNewEntry = newPromptTextEntry(
+                    name = resolvedCopyName,
+                    content = conflict.draftContent,
+                    identifier = newEntryId,
+                    enabled = originalEntry?.enabled ?: true,
+                )
+                val newEntry = if (originalEntry != null) {
+                    baseNewEntry.copy(
+                        role = originalEntry.role ?: PromptRole.SYSTEM,
+                        injectionPosition = originalEntry.injectionPosition,
+                        injectionDepth = originalEntry.injectionDepth,
+                        injectionOrder = originalEntry.injectionOrder,
+                        injectionTrigger = originalEntry.injectionTrigger,
+                    )
+                } else {
+                    baseNewEntry
+                }
+                val beforeId = if (origIndex >= 0) {
+                    layoutEntries.getOrNull(origIndex + 1)?.identifier
+                        ?: current.defaultDistillInsertBeforeIdentifier()
+                } else {
+                    current.defaultDistillInsertBeforeIdentifier()
+                }
+                var updated = current.copy(
+                    promptPreset = current.promptPreset.withEntryAdded(newEntry, beforeIdentifier = beforeId),
+                )
+                val sourceMeta = current.distillEntrySource(entryId)
+                    ?: current.distillDeletedSources.values.firstOrNull { it.entryId == entryId }?.previousSource
+                if (sourceMeta != null || conflict.isDistillEntry) {
+                    val literal = sourceMeta?.literalText ?: conflict.literalText
+                    updated = updated.copy(
+                        distillEntrySources = updated.distillEntrySources + (newEntryId to DistillEntrySource(literalText = literal)),
+                    )
+                }
+                outcome = PromptWriteReceipt.CopySaved(
+                    entryId = entryId,
+                    entryName = conflict.entryName,
+                    copiedEntryId = newEntryId,
+                    copiedEntryName = resolvedCopyName,
+                )
+                latest.copy(assistants = latest.assistants.map { if (it.id == assistantId) updated else it })
+            }
+            val finalOutcome = outcome
+            val receipt = if (saved && finalOutcome is PromptWriteReceipt.CopySaved) {
+                finalOutcome
+            } else {
+                PromptWriteReceipt.Failed(
+                    entryId = entryId,
+                    entryName = conflict.entryName,
+                    baselineContent = conflict.baselineContent,
+                    draftContent = conflict.draftContent,
+                    token = 0L,
+                )
+            }
+            recordPromptWriteReceipt(receipt)
+            if (promptDraftsInitialized) promptDrafts.applyReceipt(receipt)
+        }
+    }
+
+    /** 重试写失败后保留在本地的提示词正文草稿。 */
+    internal fun retryPromptSave(entryId: String) {
+        if (promptDraftsInitialized) promptDrafts.retry(entryId)
+    }
+
+    /** 主动提交全部待保存提示词草稿（如进入提炼合入前）。 */
+    internal fun commitPendingPromptDrafts() {
+        if (promptDraftsInitialized) promptDrafts.commitAll()
+    }
+
+    /** 显式删除提示词条目：清理本页草稿并同笔在最新助手上移除条目及写入提炼删除记录。 */
+    internal fun removePromptEntry(entryId: String) {
+        if (promptDraftsInitialized) {
+            promptDrafts.discard(entryId)
+        } else {
+            RetainedPromptConflicts.remove(assistantId, entryId)
+        }
+        updatePrompt { it.withPromptEntryRemoved(entryId) }
+    }
+
+    /** 切换已存在提炼条目的字面文本开关（在写锁内仅对当前仍存在的对应条目生效）。 */
+    internal fun setPromptEntryLiteral(entryId: String, literal: Boolean) {
+        updatePrompt { it.withDistillEntryLiteral(entryId, literal) }
+    }
+
+    private fun recordPromptWriteReceipt(receipt: PromptWriteReceipt) {
+        when (receipt) {
+            is PromptWriteReceipt.Committed -> RetainedPromptConflicts.remove(assistantId, receipt.entryId)
+            is PromptWriteReceipt.CopySaved -> RetainedPromptConflicts.remove(assistantId, receipt.entryId)
+            is PromptWriteReceipt.Conflict -> RetainedPromptConflicts.upsert(assistantId, receipt.conflict)
+            is PromptWriteReceipt.Failed -> Unit
+        }
+        RetainedPromptConflicts.emitReceipt(assistantId, receipt)
+    }
+
     internal fun changeWorkspace(seen: Assistant, bindingId: String, workspaceId: Uuid?) {
         WorkspaceSelection.select(settingsStore, appScope, seen, bindingId, workspaceId)
     }
@@ -231,6 +568,7 @@ class AssistantDetailVM(
                         subagents = current.subagents,
                         defaultGenericSubagentEnabled = current.defaultGenericSubagentEnabled,
                     ) }
+                    .preservingDistillMetadataFrom(current)
                 replaced = current to merged
                 latest.copy(assistants = latest.assistants.map { if (it.id == assistant.id) merged else it })
             }

@@ -226,6 +226,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 折りたたみブロック [switch]
   - 細切れの行をつなぐ [switch]
   - 自動で推敲する [switch]
+- 文体抽出
 
 ## 酒場
 

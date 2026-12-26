@@ -36,6 +36,8 @@ data class BackupManifestStats(
     val attachmentFileCount: Int = 0,
     val databaseBytes: Long = 0L,
     val noteCount: Int = 0,
+    val distillStyleCount: Int = 0,
+    val distillTemplateCount: Int = 0,
 )
 
 @Serializable

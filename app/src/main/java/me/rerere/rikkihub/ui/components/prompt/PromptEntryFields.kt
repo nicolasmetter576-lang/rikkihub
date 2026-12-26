@@ -60,6 +60,9 @@ fun PromptEntryFields(
     showName: Boolean = true,
     showContent: Boolean = true,
     showForbidOverrides: Boolean = true,
+    isDistillEntry: Boolean = false,
+    distillLiteralText: Boolean = true,
+    onDistillLiteralChange: ((Boolean) -> Unit)? = null,
 ) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (showName) {
@@ -127,6 +130,20 @@ fun PromptEntryFields(
                     checked = entry.forbidOverrides == true,
                     onCheckedChange = { on -> onChange { it.copy(forbidOverrides = on) } },
                     contentDescription = stringResource(R.string.prompt_layout_forbid_overrides),
+                )
+            }
+        }
+
+        if (scope == PromptEntryScope.LAYOUT && isDistillEntry && onDistillLiteralChange != null) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.distill_literal_entry_title), style = MaterialTheme.typography.bodyMedium)
+                    Hint(R.string.distill_literal_entry_desc)
+                }
+                Switch(
+                    checked = distillLiteralText,
+                    onCheckedChange = onDistillLiteralChange,
+                    contentDescription = stringResource(R.string.distill_literal_entry_title),
                 )
             }
         }

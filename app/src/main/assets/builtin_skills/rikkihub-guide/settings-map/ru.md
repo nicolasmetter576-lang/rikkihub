@@ -226,6 +226,7 @@ A path reads: Настройки › <page> › <item>. `##` headings are the gr
   - Свёрнутые блоки [switch]
   - Склеивать рубленые строки [switch]
   - Править автоматически [switch]
+- Стиль
 
 ## Таверна
 

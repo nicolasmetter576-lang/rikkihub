@@ -1,8 +1,18 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.http.HttpStatusCode
+import me.rerere.rikkihub.data.model.DistillLiteralConflict
+import me.rerere.rikkihub.data.model.DistillLiteralUpdate
+import me.rerere.rikkihub.data.model.applyDistillLiteralUpdates
+import me.rerere.rikkihub.data.model.defaultPromptInsertBeforeIdentifier
+import me.rerere.rikkihub.data.model.preservingDistillMetadataFrom
 import me.rerere.rikkihub.data.model.promptLibraryIds
+import me.rerere.rikkihub.data.model.recordingDistillEntriesRemoved
 import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.data.model.withRegexScripts
+import me.rerere.tavern.prompt.PromptEntry
+import me.rerere.tavern.prompt.PromptOrderEntry
+import me.rerere.tavern.prompt.PromptOrderList
 import me.rerere.tavern.prompt.PromptPreset
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -10,7 +20,9 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ApiKeyEntry
 import me.rerere.ai.provider.CredentialRotationStrategy
 import me.rerere.ai.provider.CustomBody
@@ -108,6 +120,222 @@ internal fun parseEnabledSkillsField(rawBody: JsonObject?): Set<String>? {
     }
 }
 
+internal val PROMPT_COORDINATION_KEYS: Set<String> = setOf(
+    "promptBaseEntries",
+    "promptBaseOrderIds",
+    "deletedPromptEntryIds",
+    "promptBaseEnabled",
+    "distillLiteralUpdates",
+)
+
+private val ASSISTANT_PROTECTED_KEYS: Set<String> = setOf(
+    "collaboration",
+    "subagents",
+    "defaultGenericSubagentEnabled",
+    "distillEntrySources",
+    "distillDeletedSources",
+    "distillLiterals",
+) + PROMPT_COORDINATION_KEYS
+
+internal data class PromptPresetSyncOptions(
+    /** Frozen entry snapshots at first edit (`null` value = newly created locally; `null` map = legacy whole-payload mode). */
+    val baseEntries: Map<String, PromptEntry?>? = null,
+    /** Frozen global `prompt_order` identifier list at first explicit reorder/insertion. */
+    val baseOrderIds: List<String>? = null,
+    /** Entry identifiers explicitly deleted by the user. */
+    val deletedEntryIds: Set<String> = emptySet(),
+    /** Optional frozen enabled flags in global order (`entryId -> Boolean?`). */
+    val baseEnabled: Map<String, Boolean?>? = null,
+) {
+    val hasCoordination: Boolean
+        get() = baseEntries != null || baseOrderIds != null || deletedEntryIds.isNotEmpty() || baseEnabled != null
+}
+
+internal enum class PromptConflictKind(val wire: String) {
+    MODIFIED_ELSEWHERE("modified_elsewhere"),
+    DELETED_ELSEWHERE("deleted_elsewhere"),
+    MODIFIED_BEFORE_DELETE("modified_before_delete"),
+    STALE_OVERWRITE("stale_overwrite"),
+}
+
+internal data class PromptEntryConflictInfo(
+    val entryId: String,
+    val kind: PromptConflictKind,
+    val entryName: String,
+    val isDistillEntry: Boolean,
+    val baseEntry: PromptEntry? = null,
+    val baseEnabled: Boolean? = null,
+    val currentEntry: PromptEntry? = null,
+    val currentEnabled: Boolean? = null,
+    val incomingEntry: PromptEntry? = null,
+    val incomingEnabled: Boolean? = null,
+)
+
+internal data class PromptPresetMergeResult(
+    val preset: PromptPreset,
+    val explicitlyDeletedIds: Set<String>,
+    val conflicts: List<PromptEntryConflictInfo>,
+)
+
+internal data class AssistantMergeResult(
+    val assistant: Assistant,
+    val explicitlyDeletedIds: Set<String>,
+    val promptConflicts: List<PromptEntryConflictInfo>,
+    val literalConflicts: List<DistillLiteralConflict>,
+)
+
+internal fun parsePromptPresetSyncOptions(
+    request: JsonObject,
+    changes: JsonObject = request,
+): PromptPresetSyncOptions {
+    fun rawField(key: String): JsonElement? = request[key] ?: changes[key]
+
+    val baseEntries: Map<String, PromptEntry?>? = rawField("promptBaseEntries")?.takeUnless { it is JsonNull }?.let { raw ->
+        val obj = raw as? JsonObject ?: throw BadRequestException("promptBaseEntries must be an object")
+        val map = LinkedHashMap<String, PromptEntry?>(obj.size)
+        for ((key, value) in obj) {
+            if (key.isBlank()) throw BadRequestException("promptBaseEntries keys must not be blank")
+            map[key] = when (value) {
+                JsonNull -> null
+                is JsonObject -> {
+                    val decoded = PromptEntry.fromJson(value)
+                    when {
+                        decoded.identifier.isBlank() -> decoded.copy(identifier = key)
+                        decoded.identifier != key -> throw BadRequestException("promptBaseEntries[$key].identifier mismatch")
+                        else -> decoded
+                    }
+                }
+                else -> throw BadRequestException("promptBaseEntries values must be objects or null")
+            }
+        }
+        map
+    }
+
+    val baseOrderIds: List<String>? = rawField("promptBaseOrderIds")?.takeUnless { it is JsonNull }?.let { raw ->
+        val arr = raw as? JsonArray ?: throw BadRequestException("promptBaseOrderIds must be an array")
+        arr.map { element ->
+            (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: throw BadRequestException("promptBaseOrderIds entries must be strings")
+        }
+    }
+
+    val deletedEntryIds: Set<String> = rawField("deletedPromptEntryIds")?.takeUnless { it is JsonNull }?.let { raw ->
+        val arr = raw as? JsonArray ?: throw BadRequestException("deletedPromptEntryIds must be an array")
+        arr.mapTo(LinkedHashSet()) { element ->
+            (element as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+                ?: throw BadRequestException("deletedPromptEntryIds entries must be non-empty strings")
+        }
+    } ?: emptySet()
+
+    val baseEnabled: Map<String, Boolean?>? = rawField("promptBaseEnabled")?.takeUnless { it is JsonNull }?.let { raw ->
+        val obj = raw as? JsonObject ?: throw BadRequestException("promptBaseEnabled must be an object")
+        val map = LinkedHashMap<String, Boolean?>(obj.size)
+        for ((key, value) in obj) {
+            if (key.isBlank()) throw BadRequestException("promptBaseEnabled keys must not be blank")
+            map[key] = when (value) {
+                JsonNull -> null
+                is JsonPrimitive -> value.takeIf { !it.isString }?.booleanOrNull
+                    ?: throw BadRequestException("promptBaseEnabled values must be booleans or null")
+                else -> throw BadRequestException("promptBaseEnabled values must be booleans or null")
+            }
+        }
+        map
+    }
+
+    return PromptPresetSyncOptions(
+        baseEntries = baseEntries,
+        baseOrderIds = baseOrderIds,
+        deletedEntryIds = deletedEntryIds,
+        baseEnabled = baseEnabled,
+    )
+}
+
+internal fun parseDistillLiteralUpdates(
+    request: JsonObject,
+    changes: JsonObject = request,
+): List<DistillLiteralUpdate> {
+    val raw = (request["distillLiteralUpdates"] ?: changes["distillLiteralUpdates"])
+        ?.takeUnless { it is JsonNull }
+        ?: return emptyList()
+    val arr = raw as? JsonArray ?: throw BadRequestException("distillLiteralUpdates must be an array")
+    val seen = HashSet<String>(arr.size)
+    return arr.map { element ->
+        val obj = element as? JsonObject ?: throw BadRequestException("distillLiteralUpdates entries must be objects")
+        val entryId = (obj["entryId"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+            ?: throw BadRequestException("distillLiteralUpdates[].entryId must be a non-empty string")
+        if (!seen.add(entryId)) {
+            throw BadRequestException("Duplicate entryId in distillLiteralUpdates: $entryId")
+        }
+        val expectedLiteral = (obj["expectedLiteral"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+            ?: throw BadRequestException("distillLiteralUpdates[].expectedLiteral must be a boolean")
+        val literal = (obj["literal"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+            ?: throw BadRequestException("distillLiteralUpdates[].literal must be a boolean")
+        DistillLiteralUpdate(
+            entryId = entryId,
+            expectedLiteral = expectedLiteral,
+            literal = literal,
+        )
+    }
+}
+
+internal fun buildAssistantConflictResponse(
+    projectedAssistant: JsonObject,
+    committed: Boolean,
+    promptConflicts: List<PromptEntryConflictInfo>,
+    literalConflicts: List<DistillLiteralConflict>,
+): JsonObject {
+    val errorCode = if (promptConflicts.isNotEmpty()) "PROMPT_CONFLICT" else "DISTILL_LITERAL_CONFLICT"
+    val message = if (promptConflicts.isNotEmpty()) {
+        "Prompt entries changed concurrently"
+    } else {
+        "Distill literal flags changed concurrently"
+    }
+    return buildJsonObject {
+        put("error", message)
+        put("code", HttpStatusCode.Conflict.value)
+        put("errorCode", errorCode)
+        put("committed", committed)
+        put("assistant", projectedAssistant)
+        if (promptConflicts.isNotEmpty()) {
+            put(
+                "promptConflicts",
+                JsonArray(
+                    promptConflicts.map { conflict ->
+                        buildJsonObject {
+                            put("entryId", conflict.entryId)
+                            put("kind", conflict.kind.wire)
+                            put("entryName", conflict.entryName)
+                            put("isDistillEntry", conflict.isDistillEntry)
+                            put("baseEntry", conflict.baseEntry?.toJson() ?: JsonNull)
+                            put("baseEnabled", conflict.baseEnabled?.let(::JsonPrimitive) ?: JsonNull)
+                            put("currentEntry", conflict.currentEntry?.toJson() ?: JsonNull)
+                            put("currentEnabled", conflict.currentEnabled?.let(::JsonPrimitive) ?: JsonNull)
+                            put("incomingEntry", conflict.incomingEntry?.toJson() ?: JsonNull)
+                            put("incomingEnabled", conflict.incomingEnabled?.let(::JsonPrimitive) ?: JsonNull)
+                        }
+                    },
+                ),
+            )
+        }
+        if (literalConflicts.isNotEmpty()) {
+            put(
+                "literalConflicts",
+                JsonArray(
+                    literalConflicts.map { conflict ->
+                        buildJsonObject {
+                            put("entryId", conflict.entryId)
+                            put("expectedLiteral", conflict.expectedLiteral)
+                            put("actualLiteral", conflict.actualLiteral?.let(::JsonPrimitive) ?: JsonNull)
+                            put("entryExists", conflict.entryExists)
+                            put("isDistillEntry", conflict.isDistillEntry)
+                        }
+                    },
+                ),
+            )
+        }
+    }
+}
+
 /**
  * Shared PUT /assistants/{id} body decoding: presence-aware `localTools`
  * extraction plus the Assistant decode, with every decode/validation failure
@@ -129,9 +357,11 @@ internal fun parseAssistantUpdate(
 ): Pair<Assistant, List<LocalToolOption>?> {
     val localTools = parseLocalToolsField(rawBody)
     val incoming = try {
-        // Collaboration and file grants have their own versioned editors.
-        JsonInstant.decodeFromJsonElement(Assistant.serializer(),
-            JsonObject(rawBody - "collaboration" - "subagents" - "defaultGenericSubagentEnabled"))
+        // Collaboration, file grants and distill provenance/literal maps have their own dedicated boundaries.
+        JsonInstant.decodeFromJsonElement(
+            Assistant.serializer(),
+            JsonObject(rawBody.filterKeys { it !in ASSISTANT_PROTECTED_KEYS }),
+        )
     } catch (e: IllegalArgumentException) {
         throw BadRequestException("Invalid assistant payload")
     }
@@ -167,16 +397,406 @@ internal fun withWorkspaceId(assistants: List<Assistant>, id: Uuid, workspaceId:
     return assistants.map { if (it.id == id) it.withWorkspace(workspaceId) else it }
 }
 
+private fun PromptEntry.sameContentAndMeta(other: PromptEntry): Boolean =
+    identifier == other.identifier &&
+        name == other.name &&
+        role == other.role &&
+        content == other.content &&
+        systemPrompt == other.systemPrompt &&
+        marker == other.marker &&
+        injectionPosition == other.injectionPosition &&
+        injectionDepth == other.injectionDepth &&
+        injectionOrder == other.injectionOrder &&
+        injectionTrigger == other.injectionTrigger &&
+        forbidOverrides == other.forbidOverrides &&
+        extra == other.extra
+
+private fun PromptEntry.displayNameFallback(other: PromptEntry?): String =
+    name?.trim()?.takeIf { it.isNotEmpty() }
+        ?: other?.name?.trim()?.takeIf { it.isNotEmpty() }
+        ?: identifier
+
+private fun PromptPreset.effectiveGlobalOrder(): List<PromptOrderEntry> {
+    val globalId = PromptPreset.GLOBAL_ORDER_ID.toString()
+    val explicit = promptOrder.firstOrNull { it.characterIdString == globalId }?.order
+    if (!explicit.isNullOrEmpty()) return explicit
+    return layout().entries.map { PromptOrderEntry(it.identifier, it.enabled) }
+}
+
+private fun reconcileOrderWithNeighbors(
+    primaryOrder: List<String>,
+    anchorOrder: List<String>,
+    survivingIds: Set<String>,
+    baseOrderIds: Set<String>,
+): List<String> {
+    val result = primaryOrder.filter { it in survivingIds }.distinct().toMutableList()
+    val seen = result.toHashSet()
+    for (i in anchorOrder.indices) {
+        val id = anchorOrder[i]
+        if (id !in survivingIds || id in seen) continue
+        if (id in baseOrderIds) {
+            result.add(id)
+            seen += id
+            continue
+        }
+        var inserted = false
+        for (nextIdx in (i + 1) until anchorOrder.size) {
+            val pos = result.indexOf(anchorOrder[nextIdx])
+            if (pos >= 0) {
+                result.add(pos, id)
+                inserted = true
+                break
+            }
+        }
+        if (!inserted) {
+            for (prevIdx in (i - 1) downTo 0) {
+                val pos = result.indexOf(anchorOrder[prevIdx])
+                if (pos >= 0) {
+                    result.add(pos + 1, id)
+                    inserted = true
+                    break
+                }
+            }
+        }
+        if (!inserted) result.add(id)
+        seen += id
+    }
+    return result
+}
+
+private fun insertUsingAnchorOrder(
+    result: MutableList<String>,
+    id: String,
+    anchorOrder: List<String>,
+    fallbackPreset: PromptPreset,
+) {
+    val idx = anchorOrder.indexOf(id)
+    if (idx >= 0) {
+        for (nextIdx in (idx + 1) until anchorOrder.size) {
+            val pos = result.indexOf(anchorOrder[nextIdx])
+            if (pos >= 0) {
+                result.add(pos, id)
+                return
+            }
+        }
+        for (prevIdx in (idx - 1) downTo 0) {
+            val pos = result.indexOf(anchorOrder[prevIdx])
+            if (pos >= 0) {
+                result.add(pos + 1, id)
+                return
+            }
+        }
+    }
+    val defaultAnchor = fallbackPreset.defaultPromptInsertBeforeIdentifier()
+    val pos = if (defaultAnchor != null) result.indexOf(defaultAnchor) else -1
+    if (pos >= 0) result.add(pos, id) else result.add(id)
+}
+
 /**
  * 提示词预设按「提示词、顺序、选项、助手作用域正则」四块合并，预设里其余的字段（导入时带进来的采样参数等）保留最新值。
- * 网页端编辑器拿到的是完整预设，改完整块交回来。
+ * 无文风条目且未携带并发基线时沿用整块替换；存在文风条目或增量基线时，逐项保留未涉及的最新文风条目及顺序，
+ * 旧整包缺项不算删除，过期覆盖或并发冲突保留最新条目并回传双方供对照，普通条目原有语义不变。
  */
 internal fun mergePromptPreset(existing: PromptPreset, incoming: PromptPreset): PromptPreset =
-    existing.copy(
-        prompts = incoming.prompts,
-        promptOrder = incoming.promptOrder,
-        options = incoming.options,
-    ).withRegexScripts(incoming.regexScripts)
+    mergePromptPreset(existing, incoming, distillEntryIds = emptySet()).preset
+
+internal fun mergePromptPreset(
+    existing: PromptPreset,
+    incoming: PromptPreset,
+    distillEntryIds: Set<String>,
+    sync: PromptPresetSyncOptions = PromptPresetSyncOptions(),
+    deletedDistillEntryIds: Set<String> = emptySet(),
+): PromptPresetMergeResult {
+    if (distillEntryIds.isEmpty() && !sync.hasCoordination) {
+        return PromptPresetMergeResult(
+            preset = existing.copy(
+                prompts = incoming.prompts,
+                promptOrder = incoming.promptOrder,
+                options = incoming.options,
+            ).withRegexScripts(incoming.regexScripts),
+            explicitlyDeletedIds = emptySet(),
+            conflicts = emptyList(),
+        )
+    }
+
+    val globalId = PromptPreset.GLOBAL_ORDER_ID.toString()
+    val existingPrompts = LinkedHashMap<String, PromptEntry>()
+    for (entry in existing.prompts) existingPrompts.putIfAbsent(entry.identifier, entry)
+    val incomingPrompts = LinkedHashMap<String, PromptEntry>()
+    for (entry in incoming.prompts) incomingPrompts.putIfAbsent(entry.identifier, entry)
+
+    val existingGlobalOrder = existing.effectiveGlobalOrder()
+    val incomingGlobalOrder = incoming.effectiveGlobalOrder()
+    val existingOrderById = LinkedHashMap<String, PromptOrderEntry>()
+    for (item in existingGlobalOrder) existingOrderById.putIfAbsent(item.identifier, item)
+    val incomingOrderById = LinkedHashMap<String, PromptOrderEntry>()
+    for (item in incomingGlobalOrder) incomingOrderById.putIfAbsent(item.identifier, item)
+
+    val existingEnabledById = existingOrderById.mapValues { it.value.enabled == true }
+    val incomingEnabledById = incomingOrderById.mapValues { it.value.enabled == true }
+
+    val conflicts = ArrayList<PromptEntryConflictInfo>()
+    val explicitlyDeletedIds = LinkedHashSet<String>()
+    val finalPromptsById = LinkedHashMap<String, PromptEntry>()
+    val finalEnabledById = LinkedHashMap<String, Boolean>()
+    val addedIds = LinkedHashSet<String>()
+
+    // Order-only saves from incremental editors omit promptBaseEntries when no entry body changed.
+    val incrementalEntries = sync.baseEntries != null || (sync.baseOrderIds != null && sync.deletedEntryIds.isEmpty())
+
+    if (incrementalEntries) {
+        val baseEntries = sync.baseEntries ?: emptyMap()
+        val baseEnabledMap = sync.baseEnabled ?: emptyMap()
+
+        for ((id, currentEntry) in existingPrompts) {
+            val currentEnabled = existingEnabledById[id] ?: true
+            val isDistill = id in distillEntryIds
+
+            if (id in sync.deletedEntryIds) {
+                if (currentEntry.marker == true) {
+                    finalPromptsById[id] = currentEntry
+                    finalEnabledById[id] = currentEnabled
+                    continue
+                }
+                val baseEntry = baseEntries[id]
+                val baseEnabled = baseEnabledMap[id]
+                val entryModified = baseEntry != null && !currentEntry.sameContentAndMeta(baseEntry)
+                val enabledModified = baseEnabled != null && currentEnabled != baseEnabled
+                if (entryModified || enabledModified) {
+                    finalPromptsById[id] = currentEntry
+                    finalEnabledById[id] = currentEnabled
+                    conflicts += PromptEntryConflictInfo(
+                        entryId = id,
+                        kind = PromptConflictKind.MODIFIED_BEFORE_DELETE,
+                        entryName = currentEntry.displayNameFallback(baseEntry),
+                        isDistillEntry = isDistill,
+                        baseEntry = baseEntry,
+                        baseEnabled = baseEnabled,
+                        currentEntry = currentEntry,
+                        currentEnabled = currentEnabled,
+                        incomingEntry = null,
+                        incomingEnabled = null,
+                    )
+                } else {
+                    explicitlyDeletedIds += id
+                }
+                continue
+            }
+
+            if (id !in baseEntries) {
+                finalPromptsById[id] = currentEntry
+                finalEnabledById[id] = currentEnabled
+                continue
+            }
+
+            val baseEntry = baseEntries[id]
+            val incomingEntry = incomingPrompts[id]
+            val incomingEnabled = incomingEnabledById[id] ?: currentEnabled
+            if (incomingEntry == null) {
+                finalPromptsById[id] = currentEntry
+                finalEnabledById[id] = currentEnabled
+                continue
+            }
+
+            if (currentEntry.sameContentAndMeta(incomingEntry) && currentEnabled == incomingEnabled) {
+                finalPromptsById[id] = currentEntry
+                finalEnabledById[id] = currentEnabled
+                continue
+            }
+
+            if (baseEntry == null) {
+                finalPromptsById[id] = currentEntry
+                finalEnabledById[id] = currentEnabled
+                conflicts += PromptEntryConflictInfo(
+                    entryId = id,
+                    kind = PromptConflictKind.MODIFIED_ELSEWHERE,
+                    entryName = currentEntry.displayNameFallback(incomingEntry),
+                    isDistillEntry = isDistill,
+                    baseEntry = null,
+                    baseEnabled = null,
+                    currentEntry = currentEntry,
+                    currentEnabled = currentEnabled,
+                    incomingEntry = incomingEntry,
+                    incomingEnabled = incomingEnabled,
+                )
+                continue
+            }
+
+            val baseEnabled = baseEnabledMap[id]
+            val entryMatchesBase = currentEntry.sameContentAndMeta(baseEntry)
+            val enabledMatchesBase = baseEnabled == null || currentEnabled == baseEnabled
+            if (entryMatchesBase && enabledMatchesBase) {
+                finalPromptsById[id] = incomingEntry
+                finalEnabledById[id] = incomingEnabled
+            } else {
+                finalPromptsById[id] = currentEntry
+                finalEnabledById[id] = currentEnabled
+                conflicts += PromptEntryConflictInfo(
+                    entryId = id,
+                    kind = PromptConflictKind.MODIFIED_ELSEWHERE,
+                    entryName = currentEntry.displayNameFallback(incomingEntry),
+                    isDistillEntry = isDistill,
+                    baseEntry = baseEntry,
+                    baseEnabled = baseEnabled,
+                    currentEntry = currentEntry,
+                    currentEnabled = currentEnabled,
+                    incomingEntry = incomingEntry,
+                    incomingEnabled = incomingEnabled,
+                )
+            }
+        }
+
+        for ((id, baseEntry) in baseEntries) {
+            if (id in existingPrompts || id in sync.deletedEntryIds) continue
+            val incomingEntry = incomingPrompts[id] ?: continue
+            val incomingEnabled = incomingEnabledById[id] ?: true
+            if (baseEntry == null) {
+                finalPromptsById[id] = incomingEntry
+                finalEnabledById[id] = incomingEnabled
+                addedIds += id
+            } else {
+                conflicts += PromptEntryConflictInfo(
+                    entryId = id,
+                    kind = PromptConflictKind.DELETED_ELSEWHERE,
+                    entryName = incomingEntry.displayNameFallback(baseEntry),
+                    isDistillEntry = id in distillEntryIds || id in deletedDistillEntryIds,
+                    baseEntry = baseEntry,
+                    baseEnabled = baseEnabledMap[id],
+                    currentEntry = null,
+                    currentEnabled = null,
+                    incomingEntry = incomingEntry,
+                    incomingEnabled = incomingEnabled,
+                )
+            }
+        }
+    } else {
+        for ((id, incomingEntry) in incomingPrompts) {
+            val currentEntry = existingPrompts[id]
+            if (id in sync.deletedEntryIds) {
+                if (currentEntry?.marker == true) {
+                    finalPromptsById[id] = currentEntry
+                    finalEnabledById[id] = existingEnabledById[id] ?: true
+                } else if (currentEntry != null) {
+                    explicitlyDeletedIds += id
+                }
+                continue
+            }
+            val incomingEnabled = incomingEnabledById[id] ?: (existingEnabledById[id] ?: true)
+            if (id in distillEntryIds && currentEntry != null) {
+                val currentEnabled = existingEnabledById[id] ?: true
+                if (currentEntry.sameContentAndMeta(incomingEntry) && currentEnabled == incomingEnabled) {
+                    finalPromptsById[id] = currentEntry
+                    finalEnabledById[id] = currentEnabled
+                } else {
+                    finalPromptsById[id] = currentEntry
+                    finalEnabledById[id] = currentEnabled
+                    conflicts += PromptEntryConflictInfo(
+                        entryId = id,
+                        kind = PromptConflictKind.STALE_OVERWRITE,
+                        entryName = currentEntry.displayNameFallback(incomingEntry),
+                        isDistillEntry = true,
+                        baseEntry = null,
+                        baseEnabled = null,
+                        currentEntry = currentEntry,
+                        currentEnabled = currentEnabled,
+                        incomingEntry = incomingEntry,
+                        incomingEnabled = incomingEnabled,
+                    )
+                }
+            } else {
+                finalPromptsById[id] = incomingEntry
+                finalEnabledById[id] = incomingEnabled
+                if (currentEntry == null) addedIds += id
+            }
+        }
+
+        for ((id, currentEntry) in existingPrompts) {
+            if (id in finalPromptsById) continue
+            if (id in sync.deletedEntryIds) {
+                if (currentEntry.marker == true) {
+                    finalPromptsById[id] = currentEntry
+                    finalEnabledById[id] = existingEnabledById[id] ?: true
+                } else {
+                    explicitlyDeletedIds += id
+                }
+                continue
+            }
+            if (id in distillEntryIds) {
+                finalPromptsById[id] = currentEntry
+                finalEnabledById[id] = existingEnabledById[id] ?: true
+            }
+        }
+    }
+
+    val survivingIds = finalPromptsById.keys
+    val existingOrderIds = existingGlobalOrder.map { it.identifier }
+    val incomingOrderIds = incomingGlobalOrder.map { it.identifier }
+
+    val mergedOrderIds: List<String> = when {
+        sync.baseOrderIds != null -> reconcileOrderWithNeighbors(
+            primaryOrder = incomingOrderIds,
+            anchorOrder = existingOrderIds,
+            survivingIds = survivingIds,
+            baseOrderIds = sync.baseOrderIds.toSet(),
+        )
+        incrementalEntries -> {
+            val result = existingOrderIds.filter { it in survivingIds }.distinct().toMutableList()
+            val seen = result.toHashSet()
+            val toInsert = incomingOrderIds.filter { it in addedIds && it in survivingIds && it !in seen }.distinct() +
+                addedIds.filter { it in survivingIds && it !in seen && it !in incomingOrderIds }
+            for (id in toInsert) {
+                if (id in seen) continue
+                insertUsingAnchorOrder(result, id, incomingOrderIds, existing)
+                seen += id
+            }
+            result
+        }
+        else -> reconcileOrderWithNeighbors(
+            primaryOrder = incomingOrderIds,
+            anchorOrder = existingOrderIds,
+            survivingIds = survivingIds,
+            baseOrderIds = emptySet(),
+        )
+    }
+
+    val mergedGlobalOrderEntries = mergedOrderIds.map { id ->
+        val template = existingOrderById[id] ?: incomingOrderById[id]
+        val enabled = finalEnabledById[id] ?: true
+        template?.copy(identifier = id, enabled = enabled) ?: PromptOrderEntry(id, enabled)
+    }
+
+    val baseOrderSource = if (incrementalEntries) existing.promptOrder else incoming.promptOrder
+    val strayOrderEntries = baseOrderSource
+        .firstOrNull { it.characterIdString == globalId }
+        ?.order
+        .orEmpty()
+        .filter { it.identifier !in existingPrompts && it.identifier !in incomingPrompts && it.identifier !in explicitlyDeletedIds }
+    val finalGlobalOrder = mergedGlobalOrderEntries + strayOrderEntries
+    val hasGlobalList = baseOrderSource.any { it.characterIdString == globalId }
+    val mergedPromptOrder = if (hasGlobalList) {
+        baseOrderSource.map { list ->
+            if (list.characterIdString == globalId) {
+                list.copy(order = finalGlobalOrder)
+            } else {
+                list.copy(order = list.order.filter { it.identifier !in explicitlyDeletedIds })
+            }
+        }
+    } else {
+        baseOrderSource.map { list ->
+            list.copy(order = list.order.filter { it.identifier !in explicitlyDeletedIds })
+        } + PromptOrderList(JsonPrimitive(PromptPreset.GLOBAL_ORDER_ID), finalGlobalOrder)
+    }
+
+    return PromptPresetMergeResult(
+        preset = existing.copy(
+            prompts = finalPromptsById.values.toList(),
+            promptOrder = mergedPromptOrder,
+            options = incoming.options,
+        ).withRegexScripts(incoming.regexScripts),
+        explicitlyDeletedIds = explicitlyDeletedIds,
+        conflicts = conflicts,
+    )
+}
 
 /**
  * 全量保存时模板选择按请求里有没有这个键决定：带了键就用请求的值（显式 null = 跟随全局），
@@ -193,7 +813,26 @@ internal fun mergeAssistant(
     enabledSkills: Set<String>? = null,
     // PATCH lists only additions in incoming. A null removed means the original full PUT contract.
     removed: Assistant? = null,
-): Assistant {
+): Assistant = mergeAssistantWithCoordination(
+    existing = existing,
+    incoming = incoming,
+    localTools = localTools,
+    presentKeys = presentKeys,
+    enabledSkills = enabledSkills,
+    removed = removed,
+).assistant
+
+internal fun mergeAssistantWithCoordination(
+    existing: Assistant,
+    incoming: Assistant,
+    localTools: List<LocalToolOption>? = null,
+    presentKeys: Set<String>? = null,
+    enabledSkills: Set<String>? = null,
+    // PATCH lists only additions in incoming. A null removed means the original full PUT contract.
+    removed: Assistant? = null,
+    promptSync: PromptPresetSyncOptions = PromptPresetSyncOptions(),
+    distillLiteralUpdates: List<DistillLiteralUpdate> = emptyList(),
+): AssistantMergeResult {
     fun present(key: String) = presentKeys == null || key in presentKeys
     fun update(key: String) = removed == null || present(key)
     fun <T> selection(current: Set<T>, added: Set<T>, deleted: Set<T>): Set<T> =
@@ -201,7 +840,26 @@ internal fun mergeAssistant(
     fun <T> listSelection(current: List<T>, added: List<T>, deleted: List<T>): List<T> =
         if (added.isEmpty() && deleted.isEmpty()) current else (current - deleted.toSet()) + (added - current.toSet())
 
-    return existing.withWorkspace(if (present("workspaceId")) incoming.workspaceId else existing.workspaceId).copy(
+    val deletedDistillIds = existing.distillDeletedSources.values.mapNotNullTo(HashSet()) { it.entryId }
+    val promptMerge = when {
+        present("promptPreset") -> mergePromptPreset(
+            existing = existing.promptPreset,
+            incoming = incoming.promptPreset,
+            distillEntryIds = existing.distillEntrySources.keys,
+            sync = promptSync,
+            deletedDistillEntryIds = deletedDistillIds,
+        )
+        promptSync.deletedEntryIds.isNotEmpty() -> mergePromptPreset(
+            existing = existing.promptPreset,
+            incoming = existing.promptPreset,
+            distillEntryIds = existing.distillEntrySources.keys,
+            sync = promptSync,
+            deletedDistillEntryIds = deletedDistillIds,
+        )
+        else -> PromptPresetMergeResult(existing.promptPreset, emptySet(), emptyList())
+    }
+
+    var merged = existing.withWorkspace(if (present("workspaceId")) incoming.workspaceId else existing.workspaceId).copy(
         localTools = if (removed == null) localTools ?: existing.localTools
             else listSelection(existing.localTools, localTools.orEmpty(), removed.localTools),
         enabledSkills = if (removed == null) enabledSkills ?: existing.enabledSkills
@@ -257,7 +915,7 @@ internal fun mergeAssistant(
             present("libraryEntryIds") -> incoming.libraryEntryIds
             else -> existing.libraryEntryIds
         },
-        promptPreset = if (present("promptPreset")) mergePromptPreset(existing.promptPreset, incoming.promptPreset) else existing.promptPreset,
+        promptPreset = promptMerge.preset,
         // 采样参数：键不在请求里就保持原样（旧页面不带），在则按请求（null = 不发送）
         topK = if (present("topK")) incoming.topK else existing.topK,
         frequencyPenalty = if (present("frequencyPenalty")) incoming.frequencyPenalty else existing.frequencyPenalty,
@@ -269,6 +927,20 @@ internal fun mergeAssistant(
         // 双栏卡片展示字段：网页端不带这两个键时保留 App 原值
         cardNote = if (present("cardNote")) incoming.cardNote else existing.cardNote,
         cardWide = if (present("cardWide")) incoming.cardWide else existing.cardWide,
+    ).preservingDistillMetadataFrom(existing)
+
+    if (promptMerge.explicitlyDeletedIds.isNotEmpty()) {
+        merged = merged.recordingDistillEntriesRemoved(promptMerge.explicitlyDeletedIds)
+    }
+
+    val literalResult = merged.applyDistillLiteralUpdates(distillLiteralUpdates)
+    merged = literalResult.assistant
+
+    return AssistantMergeResult(
+        assistant = merged,
+        explicitlyDeletedIds = promptMerge.explicitlyDeletedIds,
+        promptConflicts = promptMerge.conflicts,
+        literalConflicts = literalResult.conflicts,
     )
 }
 

@@ -315,6 +315,7 @@ class WebServerManager(
     private val boardChanges: Flow<Unit>? = null,
     private val draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     private val creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
+    private val distillServices: me.rerere.rikkihub.web.routes.WebDistillServices? = null,
 ) {
     companion object {
         @Volatile
@@ -393,6 +394,7 @@ class WebServerManager(
                                 boardChanges = boardChanges,
                                 draftHandoffs = draftHandoffs,
                                 creatorSkill = creatorSkill,
+                                distillServices = distillServices,
                             )
                         }.start(wait = false)
                     }

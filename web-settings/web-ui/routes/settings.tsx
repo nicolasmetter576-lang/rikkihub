@@ -7,7 +7,7 @@ import { AppearanceIcon, settingIcons } from "~/components/appearance-icon";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { useTranslation } from "react-i18next";
 
-import { hasCapability } from "~/lib/runtime-capabilities";
+import { hasCapability, isDistillAvailable } from "~/lib/runtime-capabilities";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
@@ -51,14 +51,21 @@ const NAV_GROUPS = [
       { to: "/settings/tuiqiao", slot: "tuiqiao_title", capability: "tuiqiao" },
       { to: "/settings/zaizao", slot: "zaizao_title", capability: "zaizao" },
       { to: "/settings/qubagu", slot: "qubagu_title", capability: "qubagu" },
+      { to: "/settings/distill", slot: "distill_title", capability: "distill" },
     ],
   },
 ] as const;
 
-export function getVisibleSettingsNavGroups(settings: Pick<Settings, "runtime"> | null | undefined) {
+export function getVisibleSettingsNavGroups(
+  settings: Pick<Settings, "runtime" | "distillAvailable"> | null | undefined,
+) {
   return NAV_GROUPS.map((group) => ({
     title: group.title,
-    items: group.items.filter((item) => hasCapability(settings, item.capability)),
+    items: group.items.filter((item) =>
+      item.capability === "distill"
+        ? isDistillAvailable(settings)
+        : hasCapability(settings, item.capability),
+    ),
     showGlobalScripts: group.title === "nav.tavern" && hasCapability(settings, "tavern"),
   })).filter((group) => group.items.length > 0 || group.showGlobalScripts);
 }

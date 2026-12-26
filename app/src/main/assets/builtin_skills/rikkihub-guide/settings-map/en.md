@@ -226,6 +226,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Collapsed blocks [switch]
   - Join choppy lines [switch]
   - Refine automatically [switch]
+- Distill
 
 ## Tavern
 

@@ -110,6 +110,7 @@
     "tuiqiao": "Refine",
     "zaizao": "Recast",
     "qubagu": "Cliché cleanup",
+    "distill": "Distill",
     "prompt_polish": "Polish",
     "characters": "Characters",
     "persona": "Your persona",
@@ -1095,6 +1096,7 @@
       "SUBAGENT": "Subagents",
       "KEEPALIVE": "Cache keep-alive",
       "QUBAGU": "Cliché cleanup",
+      "DISTILL": "Distill",
       "BOOK": "Books"
     },
     "quota_daily": "Daily quota",

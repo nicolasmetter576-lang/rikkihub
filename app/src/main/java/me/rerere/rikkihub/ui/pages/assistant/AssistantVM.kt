@@ -29,9 +29,11 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.SubagentPolicy
+import me.rerere.rikkihub.data.model.withClonedDistillMetadata
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
+import me.rerere.rikkihub.ui.pages.assistant.detail.clearRetainedPromptConflicts
 
 class AssistantVM(
     private val settingsStore: SettingsStore,
@@ -149,6 +151,7 @@ class AssistantVM(
                 latest.copy(assistants = latest.assistants.filterNot { it.id == assistant.id })
             }
             if (!saved) return@launch
+            clearRetainedPromptConflicts(assistant.id)
             cleanupAssistantFiles(removed ?: return@launch)
             memoryRepository.deleteFilesOfAssistant(assistant.id.toString())
             conversationRepo.deleteConversationOfAssistant(assistant.id)
@@ -177,7 +180,7 @@ class AssistantVM(
                     name = "${source.name} (Clone)",
                     avatar = if (source.avatar is Avatar.Image) Avatar.Dummy else source.avatar,
                     subagents = source.subagents.forNewAssistant(),
-                )
+                ).withClonedDistillMetadata(source)
                 latest.copy(assistants = latest.assistants + copiedAssistant)
             }
         }

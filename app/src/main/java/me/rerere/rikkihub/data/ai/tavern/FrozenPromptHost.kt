@@ -26,7 +26,7 @@ internal class FrozenPromptHost(
     @Volatile var history: List<UIMessage> = emptyList(),
     /** 组装预算有限时要真实计数；预算不设限（默认）时历史用估算，省掉每步给全部历史分词。 */
     private val exactHistoryTokens: Boolean,
-    private val project: (String, String, Boolean) -> String = { _, text, _ -> text },
+    private val project: (Int, String, String, Boolean) -> String = { _, _, text, _ -> text },
 ) : PromptHost {
     private val memo = LinkedHashMap<String, String>()
     private val tokenCache = object : LinkedHashMap<String, Int>(256, 0.75f, true) {
@@ -41,12 +41,41 @@ internal class FrozenPromptHost(
         return synchronized(memo) { memo.getOrPut(text) { result } }
     }
 
-    private val resolved = mutableMapOf<String, String>()
+    private data class ProjectedEntry(
+        val content: String,
+        val cardOverride: Boolean,
+    )
+
+    private val resolved = mutableMapOf<String, ProjectedEntry>()
+    private val resolvedByIndex = mutableMapOf<Int, ProjectedEntry>()
 
     override fun projectEntry(identifier: String, content: String, cardOverride: Boolean): String =
-        project(identifier, content, cardOverride).also { synchronized(resolved) { resolved[identifier] = it } }
+        projectEntry(-1, identifier, content, cardOverride)
 
-    fun resolvedEntry(identifier: String): String = synchronized(resolved) { resolved[identifier].orEmpty() }
+    override fun projectEntry(
+        entryIndex: Int,
+        identifier: String,
+        content: String,
+        cardOverride: Boolean,
+    ): String = project(entryIndex, identifier, content, cardOverride).also { projected ->
+        val record = ProjectedEntry(projected, cardOverride)
+        synchronized(resolved) {
+            if (entryIndex >= 0) resolvedByIndex[entryIndex] = record
+            resolved[identifier] = record
+        }
+    }
+
+    fun resolvedEntry(identifier: String): String = synchronized(resolved) { resolved[identifier]?.content.orEmpty() }
+
+    fun resolvedEntry(entryIndex: Int, identifier: String): String = synchronized(resolved) {
+        if (entryIndex >= 0) resolvedByIndex[entryIndex]?.content.orEmpty()
+        else resolved[identifier]?.content.orEmpty()
+    }
+
+    fun isCardOverridden(entryIndex: Int, identifier: String): Boolean = synchronized(resolved) {
+        if (entryIndex >= 0) resolvedByIndex[entryIndex]?.cardOverride == true
+        else resolved[identifier]?.cardOverride == true
+    }
 
     override fun countTokens(text: String): Int {
         if (text.startsWith(OPAQUE_PREFIX)) {

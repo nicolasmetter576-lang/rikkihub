@@ -14,7 +14,7 @@ import java.util.UUID
 
 internal fun restoreGeneration(noBackupFilesDir: File): String {
     val file = File(noBackupFilesDir, "backup-restore/generation")
-    return if (!file.exists()) "" else UUID.fromString(file.readText()).toString()
+    return if (!file.exists()) "" else UUID.fromString(file.readText().trim()).toString()
 }
 
 /**
@@ -337,6 +337,9 @@ internal class PendingRestore(
                 val relative = path.removePrefix("files/")
                 if (relative.startsWith("${FileFolders.READING_BACKGROUNDS}/")) {
                     require(BackupManager.isManagedAttachmentPath(relative)) { "Invalid reading background path" }
+                }
+                if (relative.startsWith("${FileFolders.DISTILL_COVERS}/")) {
+                    require(BackupManager.isManagedAttachmentPath(relative)) { "Invalid distill cover path" }
                 }
                 resolveInside(filesDir, relative)
             }

@@ -554,6 +554,32 @@ val appModule = module {
         )
     }
 
+    // ---- 提炼域 ----
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillTemplateLoader(context = get<Context>())
+    }
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillJobService(
+            context = get(),
+            appScope = get<AppScope>(),
+            database = get(),
+            settingsStore = get(),
+            providerManager = get(),
+            usageRecorder = get(),
+            templateLoader = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillMergeService(
+            context = get(),
+            database = get(),
+            settingsStore = get(),
+        )
+    }
+
     single {
         WebServerManager(
             context = get(),
@@ -602,6 +628,18 @@ val appModule = module {
             ),
             boardMediaGenCoordinator = get(),
             draftHandoffs = get(),
+            distillServices = run {
+                val backupManager = get<me.rerere.rikkihub.data.sync.BackupManager>()
+                me.rerere.rikkihub.web.routes.WebDistillServices(
+                    repository = get(),
+                    coverStore = get(),
+                    templateLoader = get(),
+                    jobService = get(),
+                    mergeService = get(),
+                    appScope = get<AppScope>(),
+                    canSweepCovers = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
+                )
+            },
             boardChanges = merge(
                 get<me.rerere.rikkihub.data.db.AppDatabase>().invalidationTracker.createFlow(
                     "board",

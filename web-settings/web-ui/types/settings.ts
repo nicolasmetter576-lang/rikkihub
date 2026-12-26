@@ -173,7 +173,15 @@ export interface AssistantProfile {
   localTools?: LocalToolOption[];
   /** Names of enabled skills; the server drops names that no longer exist. */
   enabledSkills?: string[];
+  /** Projected by Android when the assistant has distill style copies: entryId -> literal flag (false still marks a distill entry). */
+  distillLiterals?: Record<string, boolean>;
   [key: string]: unknown;
+}
+
+export interface DistillLiteralUpdate {
+  entryId: string;
+  expectedLiteral: boolean;
+  literal: boolean;
 }
 
 export interface McpToolOption {
@@ -503,6 +511,8 @@ export interface DesktopRuntimeInfo {
 
 export interface Settings {
   runtime?: DesktopRuntimeInfo;
+  /** Explicit opt-in flag emitted by Android WebSettingsProjection; absent on legacy hosts and desktop. */
+  distillAvailable?: boolean;
   dynamicColor: boolean;
   themeId: string;
   translateTargetLanguage?: string;

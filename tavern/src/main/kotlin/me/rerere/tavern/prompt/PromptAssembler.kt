@@ -50,8 +50,9 @@ object PromptAssembler {
         /** `preparePrompt`：内容求值；original 非空时 `{{original}}` 换成它（上游传 options.original，一次性）。 */
         fun preparePrompt(p: P, original: String? = null): P {
             val copy = p.copy()
-            // rikkihubContext 是调用方给的成品文本（记忆/工具说明可能原样含 `{{…}}`），不再求值（见 AssemblyInput.rikkihubContext）
-            copy.content = if (p.identifier == PromptMarkers.RIKKIHUB_CONTEXT) p.content
+            // rikkihubContext 是调用方给的成品文本（记忆/工具说明可能原样含 `{{…}}`），不再求值（见 AssemblyInput.rikkihubContext）；
+            // 显式标为字面文本的布局条目同样跳过宏求值，保留原字。
+            copy.content = if (p.identifier == PromptMarkers.RIKKIHUB_CONTEXT || p.literal) p.content
             else if (original != null)
                 host.substitute(p.content.replace("{{original}}", original))
             else host.substitute(p.content)
@@ -123,6 +124,11 @@ object PromptAssembler {
 
         // ---------------------------------------------------------------- 历史消息视图
 
+        private data class PromptSegment(
+            val text: String,
+            val literal: Boolean,
+        )
+
         private data class HistoryMsg(
             var role: PromptRole,
             var content: String,
@@ -130,6 +136,7 @@ object PromptAssembler {
             var injected: Boolean,
             val originalIndex: Int,
             val presetTokens: Int? = null,
+            val contentSegments: List<PromptSegment>? = null,
         )
 
         /** names_behavior 在 setOpenAIMessages 里的内容改写（单人聊天：DEFAULT/NONE/COMPLETION 不改内容）。 */
@@ -208,6 +215,10 @@ object PromptAssembler {
             var extension: Boolean = false,
             var name: String? = null,
             var orderEnabled: Boolean = true,      // 布局 order 条目 enabled（保留，禁用判断走 isDisabled/布局）
+            var literal: Boolean = false,
+            var segments: List<PromptSegment>? = null,
+            var layoutIndex: Int = -1,
+            var cardOverridden: Boolean = false,
         )
 
         private class PromptCollection(val collection: MutableList<P> = ArrayList()) {
@@ -222,7 +233,7 @@ object PromptAssembler {
             }
         }
 
-        private fun entryToP(entry: PromptEntry): P =
+        private fun entryToP(entry: PromptEntry, layoutIndex: Int): P =
             P(
                 identifier = entry.identifier,
                 role = entry.role ?: PromptRole.SYSTEM,
@@ -233,6 +244,8 @@ object PromptAssembler {
                 injectionOrder = entry.injectionOrder ?: DEFAULT_INJECTION_ORDER,
                 forbidOverrides = entry.forbidOverrides,
                 orderEnabled = entry.enabled,
+                literal = entry.marker != true && entry.literalContent,
+                layoutIndex = layoutIndex,
             )
 
         /**
@@ -246,8 +259,8 @@ object PromptAssembler {
 
             // getPromptCollection：enabled + trigger 才收；main 永远收（空内容占位）
             val prompts = PromptCollection()
-            for (entry in input.layout.entries) {
-                val p = entryToP(entry)
+            input.layout.entries.forEachIndexed { index, entry ->
+                val p = entryToP(entry, index)
                 val allowedTrigger = entry.appliesTo(type)
                 if (allowedTrigger) {
                     prompts.add(preparePrompt(p))
@@ -338,33 +351,59 @@ object PromptAssembler {
                     val markerEntry = prompts.collection[markerIndex]
                     newPrompt.orderEnabled = markerEntry.orderEnabled
                     newPrompt.forbidOverrides = markerEntry.forbidOverrides
+                    newPrompt.layoutIndex = markerEntry.layoutIndex
                     prompts.collection[markerIndex] = newPrompt
                 } else prompts.add(newPrompt)
             }
 
             // main/jailbreak 覆盖（上游 preparePromptsForChatCompletion:1496-1513，1B 用）
-            input.systemPromptOverride?.let { override ->
-                val main = prompts.get("main")
-                if (override.isNotEmpty() && main != null && main.forbidOverrides != true && isEnabled("main")) {
-                    val original = main.content
-                    main.content = override
-                    prompts.override(preparePrompt(main, original), prompts.index("main"))
+            fun applyCardOverride(identifier: String, override: String?) {
+                if (override.isNullOrEmpty()) return
+                val target = prompts.get(identifier) ?: return
+                if (target.forbidOverrides == true || !isEnabled(identifier)) return
+                val original = target.content
+                val overridden = if (target.literal && "{{original}}" in override) {
+                    val parts = override.split("{{original}}")
+                    val segments = ArrayList<PromptSegment>(parts.size * 2 - 1)
+                    parts.forEachIndexed { idx, part ->
+                        if (part.isNotEmpty()) {
+                            segments.add(PromptSegment(host.substitute(part), literal = false))
+                        }
+                        if (idx < parts.lastIndex && original.isNotEmpty()) {
+                            segments.add(PromptSegment(original, literal = true))
+                        }
+                    }
+                    target.copy(
+                        content = segments.joinToString("") { it.text },
+                        literal = false,
+                        segments = segments,
+                        cardOverridden = true,
+                    )
+                } else {
+                    preparePrompt(
+                        target.copy(
+                            content = override,
+                            literal = false,
+                            segments = null,
+                            cardOverridden = true,
+                        ),
+                        original,
+                    )
                 }
+                prompts.override(overridden, prompts.index(identifier))
             }
-            input.jailbreakPromptOverride?.let { override ->
-                val jb = prompts.get("jailbreak")
-                if (override.isNotEmpty() && jb != null && jb.forbidOverrides != true && isEnabled("jailbreak")) {
-                    val original = jb.content
-                    jb.content = override
-                    prompts.override(preparePrompt(jb, original), prompts.index("jailbreak"))
-                }
-            }
+            applyCardOverride("main", input.systemPromptOverride)
+            applyCardOverride("jailbreak", input.jailbreakPromptOverride)
 
-            for (entry in input.layout.entries) {
+            for (p in prompts.collection) {
+                val entry = input.layout.entries.getOrNull(p.layoutIndex) ?: continue
                 if (entry.marker == true || !entry.enabled) continue
-                val p = prompts.get(entry.identifier) ?: continue
                 if (p.content.isNotBlank()) {
-                    p.content = host.projectEntry(entry.identifier, p.content, entry.identifier in prompts.overriddenPrompts)
+                    val projected = host.projectEntry(p.layoutIndex, p.identifier, p.content, p.cardOverridden)
+                    if (projected != p.content) {
+                        p.content = projected
+                        p.segments = null
+                    }
                 }
             }
             return prompts
@@ -487,10 +526,17 @@ object PromptAssembler {
 
             // 系统条目（nsfw/jailbreak）+ 非 system_prompt 的相对条目
             val systemPromptIds = listOf("nsfw", "jailbreak")
-            val userRelative = prompts.collection
-                .filter { !it.systemPrompt && it.injectionPosition != InjectionPosition.ABSOLUTE }
-                .map { it.identifier }
-            for (id in systemPromptIds + userRelative) addToChatCompletion(id)
+            for (id in systemPromptIds) addToChatCompletion(id)
+            for ((idx, p) in prompts.collection.withIndex()) {
+                if (p.systemPrompt || p.injectionPosition == InjectionPosition.ABSOLUTE) continue
+                if ((p.identifier == PromptMarkers.MAIN || p.identifier in systemPromptIds) && idx == prompts.index(p.identifier)) {
+                    continue
+                }
+                if (!p.orderEnabled && p.identifier != PromptMarkers.MAIN) continue
+                val coll = MessageCollection(p.identifier)
+                coll.add(makeMessage(p.role, p.content, p.identifier))
+                chatCompletion.add(coll, idx)
+            }
             if (prompts.has("enhanceDefinitions")) addToChatCompletion("enhanceDefinitions")
             if (input.bias.jsTrim().isNotEmpty()) addToChatCompletion("bias")
 
@@ -590,15 +636,49 @@ object PromptAssembler {
                 val roleMessages = ArrayList<HistoryMsg>()
                 for ((order, orderPrompts) in orderGroups) {
                     for (role in listOf(PromptRole.SYSTEM, PromptRole.USER, PromptRole.ASSISTANT)) {
-                        val rolePrompts = orderPrompts.filter { it.role == role }
-                            .joinToString("\n") { it.content }
+                        val roleEntries = orderPrompts.filter { it.role == role }
                         val extensionPrompt = if (order == 100)
                             getExtensionPrompt(extensionPrompts, i, role)
                         else ""
-                        val joint = listOf(rolePrompts, extensionPrompt).filter { it.isNotEmpty() }
-                            .joinToString("\n") { it.jsTrim() }
-                        if (joint.isNotEmpty()) {
-                            roleMessages.add(HistoryMsg(role, joint, null, injected = true, originalIndex = -1))
+                        if (roleEntries.none { it.literal || it.segments != null }) {
+                            val rolePrompts = roleEntries.joinToString("\n") { it.content }
+                            val joint = listOf(rolePrompts, extensionPrompt).filter { it.isNotEmpty() }
+                                .joinToString("\n") { it.jsTrim() }
+                            if (joint.isNotEmpty()) {
+                                roleMessages.add(HistoryMsg(role, joint, null, injected = true, originalIndex = -1))
+                            }
+                        } else {
+                            val rawRoleSegments = ArrayList<PromptSegment>()
+                            roleEntries.forEachIndexed { idx, p ->
+                                if (idx > 0) rawRoleSegments.add(PromptSegment("\n", literal = true))
+                                val segs = p.segments
+                                if (segs != null) rawRoleSegments.addAll(segs)
+                                else rawRoleSegments.add(PromptSegment(p.content, literal = p.literal))
+                            }
+                            val hasRoleText = rawRoleSegments.any { it.text.isNotEmpty() }
+                            val trimmedRole = trimSegmentsJs(rawRoleSegments)
+                            val trimmedExt = extensionPrompt.jsTrim()
+                            val jointSegments = ArrayList<PromptSegment>()
+                            if (hasRoleText) jointSegments.addAll(trimmedRole)
+                            if (hasRoleText && extensionPrompt.isNotEmpty()) {
+                                jointSegments.add(PromptSegment("\n", literal = true))
+                            }
+                            if (trimmedExt.isNotEmpty()) {
+                                jointSegments.add(PromptSegment(trimmedExt, literal = false))
+                            }
+                            val joint = jointSegments.joinToString("") { it.text }
+                            if (joint.isNotEmpty()) {
+                                roleMessages.add(
+                                    HistoryMsg(
+                                        role = role,
+                                        content = joint,
+                                        name = null,
+                                        injected = true,
+                                        originalIndex = -1,
+                                        contentSegments = jointSegments,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -612,6 +692,42 @@ object PromptAssembler {
             }
 
             return InjectedMessages(messages, blocks)
+        }
+
+        private fun trimSegmentsJs(segments: List<PromptSegment>): List<PromptSegment> {
+            if (segments.isEmpty()) return emptyList()
+            val out = segments.toMutableList()
+            while (out.isNotEmpty()) {
+                val first = out.first()
+                val trimmed = first.text.trimStart(::isJsWhitespace)
+                if (trimmed.isEmpty()) {
+                    out.removeAt(0)
+                } else {
+                    if (trimmed.length != first.text.length) out[0] = first.copy(text = trimmed)
+                    break
+                }
+            }
+            while (out.isNotEmpty()) {
+                val last = out.last()
+                val trimmed = last.text.trimEnd(::isJsWhitespace)
+                if (trimmed.isEmpty()) {
+                    out.removeAt(out.lastIndex)
+                } else {
+                    if (trimmed.length != last.text.length) out[out.lastIndex] = last.copy(text = trimmed)
+                    break
+                }
+            }
+            return out
+        }
+
+        private fun resolveHistoryContent(chatPrompt: HistoryMsg): String {
+            val segments = chatPrompt.contentSegments ?: return substitute(chatPrompt.content)
+            return buildString {
+                for (segment in segments) {
+                    if (segment.text.isEmpty()) continue
+                    append(if (segment.literal) segment.text else substitute(segment.text))
+                }
+            }
         }
 
         /** `getExtensionPrompt`（script.js:3301）：IN_CHAT + depth + role 过滤，键排序拼接，wrap=false，substitute。 */
@@ -708,8 +824,9 @@ object PromptAssembler {
                 // 这里用原始历史下标，保证 AssembledItem.History(originalIndex) 指回输入
                 // 注入条目（absolute / 扩展提示词）没有对应的输入历史，用独立标识符；借用 chatHistory-0 会被反查成 History(-1)
                 val identifier = if (chatPrompt.injected) "injectedHistory" else "chatHistory-${chatPrompt.originalIndex + 1}"
-                // 上游对每条历史消息过 preparePrompt（substituteParams），含注入消息（二次求值，幂等）
-                val chatMessage = makeMessage(chatPrompt.role, substitute(chatPrompt.content), identifier)
+                // 上游对每条历史消息过 preparePrompt（substituteParams），含注入消息（二次求值，幂等）；
+                // 含字面条目的深度注入组按来源片段分别处理，跳过字面片段的二次求值。
+                val chatMessage = makeMessage(chatPrompt.role, resolveHistoryContent(chatPrompt), identifier)
                 chatPrompt.presetTokens?.let { chatMessage.setTokens(it) }
                 val promptName = chatPrompt.name
                 if (namesInCompletion && promptName != null) {

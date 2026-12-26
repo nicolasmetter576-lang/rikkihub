@@ -309,7 +309,21 @@
     "markerDesc": "由应用自动填入，只能开关和挪动位置。",
     "tavernMode": "酒馆模式",
     "tavernModeHelp": "酒馆模式说明",
-    "tavernModeDesc": "开启后使用完整布局、角色卡、用户设定、作者注释和组装选项。关闭时使用精简布局，选中的提示词库条目和手动选择的世界书仍会生效。世界书的作者注释上方/下方位置仍需开启酒馆模式且本回合有有效注释。其余设置保留但不生效。"
+    "tavernModeDesc": "开启后使用完整布局、角色卡、用户设定、作者注释和组装选项。关闭时使用精简布局，选中的提示词库条目和手动选择的世界书仍会生效。世界书的作者注释上方/下方位置仍需开启酒馆模式且本回合有有效注释。其余设置保留但不生效。",
+    "addFromDistill": "从文风库添加",
+    "distillBadge": "文风",
+    "distillLiteral": "保留文风原字",
+    "distillLiteralDesc": "开启时跳过此文风条目的原生宏展开；关闭后按原生宏规则求值并可在预览中查看展开效果。",
+    "distillLiteralMacroEnabled": "已启用原生宏",
+    "distillLiteralBadge": "字面原字",
+    "distillLiteralConflict": "该文风条目的字面设置已在别处修改，请核对最新状态后再保存。",
+    "distillDeletedHint": "已记录该文风条目的删除；以后重合入同一文风时不会自动重新加入。",
+    "distillConflictTitle": "提示词条目存在并发修改",
+    "distillConflictDesc": "部分提示词条目已在别处更新，双方内容均已保留，请选择保留现稿或采用最新版本。",
+    "distillConflictKeepMine": "保留我的修改",
+    "distillConflictKeepLatest": "采用最新版本",
+    "distillConflictSaveCopy": "同时另留一份",
+    "distillPreviewLiteralNote": "字面文风条目按原字发送，不展开 {{宏}}。"
   },
   "library": {
     "inChatDepth": "聊天内 · 深度 {{p1}}",

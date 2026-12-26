@@ -25,6 +25,7 @@ export default [
     route("settings/tuiqiao", "routes/settings.tuiqiao.tsx"),
     route("settings/zaizao", "routes/settings.zaizao.tsx"),
     route("settings/qubagu", "routes/settings.qubagu.tsx"),
+    route("settings/distill", "routes/settings.distill.tsx"),
     route("settings/prompt-polish", "routes/settings.prompt-polish.tsx"),
     route("settings/global-memory", "routes/settings.global-memory.tsx"),
     route("settings/compression", "routes/settings.compression.tsx"),
@@ -36,6 +37,7 @@ export default [
     route("workspaces/:id", "routes/workspaces.$id.tsx"),
   ]),
   route("translator", "routes/translator.tsx"),
+  route("distill", "routes/distill.tsx"),
   route("storage", "routes/storage.tsx"),
   route("files", "routes/files.tsx"),
 ] satisfies RouteConfig;

@@ -10,6 +10,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.Glyph
 import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.finish
@@ -20,10 +21,12 @@ import me.rerere.rikkihub.ui.theme.amoledOutline
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -146,6 +150,13 @@ private class DrawerSelection(val assistantId: Uuid, val filter: DrawerFilter) {
         items.clear()
     }
 }
+
+private val DistillDrawerGlyph = Glyph(
+    id = "drawer/distill",
+    label = R.string.distill_title,
+    physical = R.drawable.rk_object_book_text,
+    line = R.drawable.rk_line_book_text,
+)
 
 private enum class DrawerDialog { Delete, Regenerate, Folder, NewFolder, Assistant }
 
@@ -526,73 +537,96 @@ private fun ChatDrawerBody(
                 )
             }
 
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp),
             ) {
-                DrawerAction(
-                    icon = {
-                        GlyphIcon(Glyphs.Translator, size = 25.dp)
+                Row(
+                    horizontalArrangement = if (maxWidth >= 274.dp) {
+                        Arrangement.SpaceBetween
+                    } else {
+                        Arrangement.spacedBy(4.dp)
                     },
-                    label = {
-                        Text(stringResource(R.string.chat_page_menu_ai_translator))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Translator)
-                    },
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .widthIn(min = maxWidth),
+                ) {
+                    DrawerAction(
+                        icon = {
+                            GlyphIcon(Glyphs.Translator, size = 25.dp)
+                        },
+                        label = {
+                            Text(stringResource(R.string.chat_page_menu_ai_translator))
+                        },
+                        onClick = {
+                            navController.navigate(Screen.Translator)
+                        },
+                    )
 
-                DrawerAction(
-                    icon = {
-                        GlyphIcon(Glyphs.Media, size = 25.dp)
-                    },
-                    label = {
-                        Text(stringResource(R.string.media_creation_title))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.MediaCreationSessions)
-                    },
-                )
+                    DrawerAction(
+                        icon = {
+                            GlyphIcon(Glyphs.Media, size = 25.dp)
+                        },
+                        label = {
+                            Text(stringResource(R.string.media_creation_title))
+                        },
+                        onClick = {
+                            navController.navigate(Screen.MediaCreationSessions)
+                        },
+                    )
 
-                DrawerAction(
-                    icon = {
-                        if (LocalIconPack.current.id == "physical") {
-                            Box(
-                                Modifier.size(24.dp).keySurface(Color(0xFF9A4E60), RoundedCornerShape(5.dp), pressed = false),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title), Modifier.size(17.dp), Color(0xFFFFF1D8))
-                            }
-                        } else Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
-                    },
-                    label = {
-                        Text(stringResource(R.string.favorite_page_title))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Favorite)
-                    },
-                )
+                    DrawerAction(
+                        modifier = Modifier.testTag("drawer_distill"),
+                        icon = {
+                            GlyphIcon(DistillDrawerGlyph, size = 25.dp)
+                        },
+                        label = {
+                            Text(stringResource(R.string.distill_title))
+                        },
+                        onClick = {
+                            navController.navigate(Screen.Distill())
+                        },
+                    )
 
-                DrawerAction(
-                    icon = {
-                        GlyphIcon(Glyphs.Statistics, size = 25.dp)
-                    },
-                    label = {
-                        Text(stringResource(R.string.stats_page_title))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Stats)
-                    },
-                )
+                    DrawerAction(
+                        icon = {
+                            if (LocalIconPack.current.id == "physical") {
+                                Box(
+                                    Modifier.size(24.dp).keySurface(Color(0xFF9A4E60), RoundedCornerShape(5.dp), pressed = false),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title), Modifier.size(17.dp), Color(0xFFFFF1D8))
+                                }
+                            } else Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
+                        },
+                        label = {
+                            Text(stringResource(R.string.favorite_page_title))
+                        },
+                        onClick = {
+                            navController.navigate(Screen.Favorite)
+                        },
+                    )
 
-                DrawerAction(
-                    icon = { GlyphIcon(Glyphs.DrawerNotes, size = 25.dp) },
-                    label = { Text(stringResource(R.string.notes)) },
-                    onClick = { navController.navigate(Screen.Notes) },
-                )
+                    DrawerAction(
+                        icon = {
+                            GlyphIcon(Glyphs.Statistics, size = 25.dp)
+                        },
+                        label = {
+                            Text(stringResource(R.string.stats_page_title))
+                        },
+                        onClick = {
+                            navController.navigate(Screen.Stats)
+                        },
+                    )
+
+                    DrawerAction(
+                        icon = { GlyphIcon(Glyphs.DrawerNotes, size = 25.dp) },
+                        label = { Text(stringResource(R.string.notes)) },
+                        onClick = { navController.navigate(Screen.Notes) },
+                    )
+                }
             }
         }
     }

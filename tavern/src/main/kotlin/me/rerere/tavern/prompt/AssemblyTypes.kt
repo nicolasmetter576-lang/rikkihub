@@ -46,6 +46,13 @@ interface PromptHost {
 
     fun projectEntry(identifier: String, content: String, cardOverride: Boolean): String = content
 
+    fun projectEntry(
+        entryIndex: Int,
+        identifier: String,
+        content: String,
+        cardOverride: Boolean,
+    ): String = projectEntry(identifier, content, cardOverride)
+
     /** ST `tokenHandler.countAsync` 的文本计数（cl100k 等），消息开销由组装器自己加。 */
     fun countTokens(text: String): Int
 
@@ -100,7 +107,8 @@ data class ExtensionPromptInput(
  *   组装器不会再对它们求值。
  * - 预设/设置文本（`main`/`jailbreak`/`nsfw` 等条目内容、`new_chat_prompt`、`scenario_format` 包装结果、
  *   `impersonation_prompt`、`continue_nudge_prompt`、`send_if_empty`、作者注释、`quietPrompt`、`bias`、
- *   extension prompt 的 value）：由组装器调 [PromptHost.substitute] 求值，与上游 `preparePrompt`/`getExtensionPrompt` 一致。
+ *   extension prompt 的 value）：由组装器调 [PromptHost.substitute] 求值，与上游 `preparePrompt`/`getExtensionPrompt` 一致；
+ *   布局条目显式标记 [PromptEntry.literalContent] 时跳过求值（含深度注入的二次求值），仍经过 [PromptHost.projectEntry]。
  * - [history].text：**组装器会求值**（上游 `populateChatHistory` 对每条历史消息过 `preparePrompt`，golden 里
  *   `Hi {{char}}!` → `Hi Seraphina!` 证实）。未知宏原样保留，但 `{{user}}` 这类已知宏会被替换——聊天里原样写着
  *   宏名的内容（比如讨论模板语法）也会被换掉，这是酒馆的行为；接入层要原样保留的文本得自己转义。

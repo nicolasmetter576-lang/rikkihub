@@ -142,6 +142,8 @@ import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantRequestPage
 import me.rerere.rikkihub.ui.pages.backup.BackupPage
 import me.rerere.rikkihub.ui.pages.chat.ChatPage
 import me.rerere.rikkihub.ui.pages.debug.DebugPage
+import me.rerere.rikkihub.ui.pages.distill.DistillPage
+import me.rerere.rikkihub.ui.pages.distill.DistillSettingsPage
 import me.rerere.rikkihub.ui.pages.extensions.LorebookDetailPage
 import me.rerere.rikkihub.ui.pages.extensions.DiceDetailPage
 import me.rerere.rikkihub.ui.pages.extensions.PromptPage
@@ -762,6 +764,20 @@ class RouteActivity : ComponentActivity() {
                             TranslatorPage()
                         }
 
+                        entry<Screen.Distill> { key ->
+                            DistillPage(
+                                initialStyleId = key.styleId,
+                                initialTab = key.tab,
+                                targetAssistantId = key.targetAssistantId,
+                                targetEntryId = key.targetEntryId,
+                                initialJobId = key.jobId,
+                            )
+                        }
+
+                        entry<Screen.SettingDistill> {
+                            DistillSettingsPage()
+                        }
+
                         entry<Screen.Setting> {
                             SettingPage()
                         }
@@ -1279,6 +1295,18 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object Translator : Screen
+
+    @Serializable
+    data class Distill(
+        val styleId: String? = null,
+        val tab: String? = null,
+        val targetAssistantId: String? = null,
+        val targetEntryId: String? = null,
+        val jobId: String? = null,
+    ) : Screen
+
+    @Serializable
+    data object SettingDistill : Screen
 
     @Serializable
     data object Setting : Screen

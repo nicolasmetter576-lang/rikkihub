@@ -35,6 +35,16 @@ export function hasLoadedCapability(settings: SettingsRuntimeLike, capability: s
   return settings != null && hasCapability(settings, capability);
 }
 
+/**
+ * Distill routes exist only on Android hosts that explicitly project `distillAvailable: true`.
+ * Missing/false on legacy Android hosts and standalone desktop hides entries and prevents requests.
+ */
+export function isDistillAvailable(
+  settings: Pick<Settings, "distillAvailable"> | null | undefined,
+): boolean {
+  return settings?.distillAvailable === true;
+}
+
 export function usesServerDraftStorage(settings: SettingsRuntimeLike): boolean {
   return settings?.runtime?.draftStorage === "server";
 }

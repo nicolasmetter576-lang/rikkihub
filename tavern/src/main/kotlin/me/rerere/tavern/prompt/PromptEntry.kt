@@ -44,6 +44,8 @@ object PromptMarkers {
  * - [enabled] 不属于预设 JSON 里的提示词对象：在上游它存在于 `prompt_order[].order[]` 里，
  *   这里把“布局条目 = 提示词 + 是否启用”合成一条，由 [PromptPreset.layout] 填入；序列化时不输出。
  *   （若旧预设的 prompts 里自带 `enabled` 字段，它按未知键进 [extra] 原样保留。）
+ * - [literalContent] 同样只是组装期布局标记，不写入预设 JSON，也不从 JSON 读取；
+ *   为 `true` 时，[PromptAssembler] 跳过该条目的宏求值（含聊天内深度注入的二次求值），仍经过 `projectEntry`。
  * - [keyOrder] 记录解码时的键顺序，编码时按原顺序输出。
  */
 data class PromptEntry(
@@ -61,6 +63,7 @@ data class PromptEntry(
     val enabled: Boolean = true,
     val extra: JsonObject = EMPTY_OBJECT,
     val keyOrder: List<String> = emptyList(),
+    val literalContent: Boolean = false,
 ) {
     fun appliesTo(type: String): Boolean = enabled && (injectionTrigger.isNullOrEmpty() || type in injectionTrigger)
 

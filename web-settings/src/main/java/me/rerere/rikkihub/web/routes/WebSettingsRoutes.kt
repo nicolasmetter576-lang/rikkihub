@@ -39,6 +39,7 @@ fun Route.installWebSettingsRoutes(
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
+    distillServices: WebDistillServices? = null,
 ) {
     assistantRoutes(
         settingsStore, conversationRepo, memoryRepo, filesManager,
@@ -73,6 +74,7 @@ fun Route.installWebSettingsRoutes(
         qubaguRoutes(settingsStore, me.rerere.rikkihub.data.ai.qubagu.Qubagu(tavernRuntime.regexFactory), chatService, conversationRepo)
     }
     if (usageStats != null) statsRoutes(settingsStore, usageStats)
+    if (distillServices != null) distillRoutes(distillServices)
     editorTypographyRoutes(settingsStore)
     if (editorFonts != null) fontRoutes(editorFonts, settingsStore)
     if (chatService != null) {

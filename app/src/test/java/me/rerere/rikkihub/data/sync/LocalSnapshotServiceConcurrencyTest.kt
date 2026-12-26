@@ -30,6 +30,7 @@ import me.rerere.rikkihub.data.db.StorageMaintenanceCoordinator
 import me.rerere.rikkihub.data.db.dao.ConversationDAO
 import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.dao.NoteDAO
+import me.rerere.rikkihub.data.distill.DistillDao
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.mutation.MutationRuntime
 import me.rerere.rikkihub.utils.JsonInstant
@@ -135,6 +136,16 @@ class LocalSnapshotServiceConcurrencyTest {
             Proxy.newProxyInstance(NoteDAO::class.java.classLoader, arrayOf(NoteDAO::class.java)) { _, m, _ ->
                 if (m.name == "countAll") 1 else null
             } as NoteDAO
+
+        override fun distillDao(): DistillDao =
+            Proxy.newProxyInstance(DistillDao::class.java.classLoader, arrayOf(DistillDao::class.java)) { _, m, _ ->
+                when (m.name) {
+                    "countActiveStyles", "countUserTemplates" -> 0
+                    "hasLiveData" -> false
+                    "allReferencedCoverIds" -> emptyList<String>()
+                    else -> error("Unexpected DistillDao.${m.name}")
+                }
+            } as DistillDao
 
         override fun memoryDao() = error("unused")
         override fun memoryConsolidationDao() = error("unused")

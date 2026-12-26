@@ -246,6 +246,7 @@ class MemoryConsolidatorCliFilterTest {
         override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
         override fun boardStewardDao(): BoardStewardDAO = unusedProxy()
         override fun workDao() = error("unused")
+        override fun distillDao() = error("unused")
         override fun noteDao(): me.rerere.rikkihub.data.db.dao.NoteDAO = unusedProxy()
     }
 

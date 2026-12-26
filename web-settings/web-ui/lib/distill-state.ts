@@ -1,0 +1,417 @@
+import * as React from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { getPanelDraft, panelSession, setPanelDraft } from "~/hooks/use-panel-draft";
+import { WEB_SESSION_CHANGED_EVENT } from "~/services/api";
+import { useSettingsStore } from "~/stores";
+import {
+  acceptMonotonicJobSnapshot,
+  distillApi,
+  isDistillJobActive,
+} from "./distill";
+import type { DistillJob, DistillJobBrief } from "./distill-types";
+
+export const DISTILL_QUERY_KEYS = {
+  all: ["distill"] as const,
+  styles: () => ["distill", "styles"] as const,
+  style: (id: string) => ["distill", "style", id] as const,
+  versions: (id: string) => ["distill", "versions", id] as const,
+  candidates: (id: string) => ["distill", "candidates", id] as const,
+  templates: () => ["distill", "templates"] as const,
+  config: () => ["distill", "config"] as const,
+  job: (id: string) => ["distill", "job", id] as const,
+};
+
+const DRAFT_STYLE_KEY_PREFIX = "distill:draft-style:";
+
+export function getCreatedStyleIdForDraft(draftId: string | null | undefined): string | null {
+  if (!draftId) return null;
+  const saved = getPanelDraft<string>(DRAFT_STYLE_KEY_PREFIX + draftId, { persist: true });
+  return typeof saved === "string" && saved.length > 0 ? saved : null;
+}
+
+export function rememberCreatedStyleForDraft(draftId: string | null | undefined, styleId: string): void {
+  if (!draftId || !styleId) return;
+  setPanelDraft<string>(DRAFT_STYLE_KEY_PREFIX + draftId, styleId, {
+    persist: true,
+    expectedSession: panelSession(),
+  });
+}
+
+const POLL_BASE_MS = 1_500;
+const POLL_MAX_BACKOFF_MS = 8_000;
+
+function isDocumentVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
+
+function isBrowserOnline(): boolean {
+  return typeof navigator === "undefined" || navigator.onLine !== false;
+}
+
+export interface UseDistillJobPollingOptions {
+  /** Must be `isDistillAvailable(settings)` so legacy/desktop hosts never poll. */
+  enabled: boolean;
+  jobId: string | null | undefined;
+  initialJob?: DistillJob | null;
+  initialBrief?: DistillJobBrief | null;
+  onJobSnapshot?: (job: DistillJob) => void;
+  onTerminal?: (job: DistillJob) => void;
+  /** Called on reconnect / visibility return / session change so caller re-reads draftId & jobId via GET. */
+  onReconnect?: () => void;
+}
+
+export interface UseDistillJobPollingResult {
+  job: DistillJob | null;
+  isPolling: boolean;
+  reconnecting: boolean;
+  pollError: unknown;
+  applyJobSnapshot: (incoming: DistillJob) => DistillJob;
+  refreshNow: () => Promise<DistillJob | null>;
+}
+
+/**
+ * Active-job polling & reconnect hook (H1 shared contract for H2/H3/library):
+ * - Polls `GET /api/distill/jobs/{id}` ONLY while `enabled`, `document.visibilityState === "visible"`,
+ *   online, and the job is active (`queued` / `running` / `pausing` / `stopping`).
+ * - Stops immediately once a non-active state arrives (`completed`, `partial`, `truncated`,
+ *   `failed`, `stopped`, `paused`, `needs_verification`).
+ * - Rejects lower `(attempt, seq)` snapshots and ignores stale in-flight responses after `jobId` changes.
+ * - On visibility restore (hidden -> visible), network reconnect, web session change, or settings
+ *   SSE recovery, re-reads snapshots via GET even when idle and NEVER auto-resends POST.
+ */
+export function useDistillJobPolling({
+  enabled,
+  jobId,
+  initialJob = null,
+  initialBrief = null,
+  onJobSnapshot,
+  onTerminal,
+  onReconnect,
+}: UseDistillJobPollingOptions): UseDistillJobPollingResult {
+  const settingsStatus = useSettingsStore((state) => state.settingsStatus);
+  const queryClient = useQueryClient();
+
+  const [job, setJob] = React.useState<DistillJob | null>(() =>
+    initialJob && (!jobId || initialJob.id === jobId) ? initialJob : null,
+  );
+  const [isPolling, setIsPolling] = React.useState(false);
+  const [reconnecting, setReconnecting] = React.useState(false);
+  const [pollError, setPollError] = React.useState<unknown>(null);
+
+  const activeJobIdRef = React.useRef<string | null>(jobId ?? null);
+  activeJobIdRef.current = jobId ?? null;
+  const jobRef = React.useRef<DistillJob | null>(job);
+  jobRef.current = job;
+  const refreshControllerRef = React.useRef<AbortController | null>(null);
+  const onJobSnapshotRef = React.useRef(onJobSnapshot);
+  onJobSnapshotRef.current = onJobSnapshot;
+  const onTerminalRef = React.useRef(onTerminal);
+  onTerminalRef.current = onTerminal;
+  const onReconnectRef = React.useRef(onReconnect);
+  onReconnectRef.current = onReconnect;
+
+  const applyJobSnapshot = React.useCallback(
+    (incoming: DistillJob): DistillJob => {
+      const cached = queryClient.getQueryData<DistillJob>(DISTILL_QUERY_KEYS.job(incoming.id));
+      const cacheMerged = acceptMonotonicJobSnapshot(cached, incoming);
+      if (cacheMerged !== cached) {
+        queryClient.setQueryData(DISTILL_QUERY_KEYS.job(cacheMerged.id), cacheMerged);
+      }
+
+      if (activeJobIdRef.current !== incoming.id) {
+        return cacheMerged;
+      }
+
+      const previous = jobRef.current && jobRef.current.id === incoming.id ? jobRef.current : null;
+      const merged = acceptMonotonicJobSnapshot(previous, cacheMerged);
+      if (merged !== previous) {
+        jobRef.current = merged;
+        setJob(merged);
+        onJobSnapshotRef.current?.(merged);
+        if (
+          (!previous || isDistillJobActive(previous.status)) &&
+          !isDistillJobActive(merged.status)
+        ) {
+          onTerminalRef.current?.(merged);
+        }
+      }
+      return merged;
+    },
+    [queryClient],
+  );
+
+  React.useEffect(() => {
+    refreshControllerRef.current?.abort();
+    refreshControllerRef.current = null;
+
+    if (!jobId) {
+      jobRef.current = null;
+      setJob(null);
+      setIsPolling(false);
+      setPollError(null);
+      return;
+    }
+
+    const cached = queryClient.getQueryData<DistillJob>(DISTILL_QUERY_KEYS.job(jobId)) ?? null;
+    const candidate =
+      initialJob && initialJob.id === jobId
+        ? acceptMonotonicJobSnapshot(cached, initialJob)
+        : cached;
+
+    if (jobRef.current && jobRef.current.id !== jobId) {
+      jobRef.current = candidate;
+      setJob(candidate);
+      setPollError(null);
+    } else if (candidate) {
+      applyJobSnapshot(candidate);
+    }
+  }, [applyJobSnapshot, initialJob, jobId, queryClient]);
+
+  const refreshNow = React.useCallback(async (): Promise<DistillJob | null> => {
+    const targetJobId = activeJobIdRef.current;
+    if (!enabled || !targetJobId) return null;
+
+    refreshControllerRef.current?.abort();
+    const controller = new AbortController();
+    refreshControllerRef.current = controller;
+
+    try {
+      const fetched = await distillApi.getJob(targetJobId, { signal: controller.signal });
+      if (controller.signal.aborted || activeJobIdRef.current !== targetJobId) {
+        return null;
+      }
+      setPollError(null);
+      setReconnecting(false);
+      return applyJobSnapshot(fetched);
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        activeJobIdRef.current !== targetJobId ||
+        (error instanceof Error && error.name === "AbortError")
+      ) {
+        return null;
+      }
+      setPollError(error);
+      setReconnecting(false);
+      return null;
+    } finally {
+      if (refreshControllerRef.current === controller) {
+        refreshControllerRef.current = null;
+      }
+    }
+  }, [applyJobSnapshot, enabled]);
+
+  React.useEffect(() => {
+    return () => {
+      refreshControllerRef.current?.abort();
+      refreshControllerRef.current = null;
+    };
+  }, []);
+
+  // Re-read GET snapshots on visibility restore (hidden -> visible), online, session change, or SSE recovery,
+  // even when no active job is currently polling. Never auto-resends POST.
+  const triggerReconnectRefresh = React.useCallback(() => {
+    if (!enabled || !isDocumentVisible() || !isBrowserOnline()) return;
+    setReconnecting(true);
+    onReconnectRef.current?.();
+    if (activeJobIdRef.current) {
+      void refreshNow();
+    } else {
+      setReconnecting(false);
+    }
+  }, [enabled, refreshNow]);
+
+  React.useEffect(() => {
+    if (!enabled) return;
+    let wasHidden = !isDocumentVisible();
+
+    const handleVisibilityChange = () => {
+      const visible = isDocumentVisible();
+      if (!visible) {
+        wasHidden = true;
+        return;
+      }
+      if (wasHidden) {
+        wasHidden = false;
+        triggerReconnectRefresh();
+      }
+    };
+
+    const handleResumeEvent = () => {
+      triggerReconnectRefresh();
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", handleResumeEvent);
+      window.addEventListener(WEB_SESSION_CHANGED_EVENT, handleResumeEvent);
+    }
+
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", handleResumeEvent);
+        window.removeEventListener(WEB_SESSION_CHANGED_EVENT, handleResumeEvent);
+      }
+    };
+  }, [enabled, triggerReconnectRefresh]);
+
+  const prevSettingsStatusRef = React.useRef(settingsStatus);
+  React.useEffect(() => {
+    const prev = prevSettingsStatusRef.current;
+    prevSettingsStatusRef.current = settingsStatus;
+    if (enabled && prev === "interrupted" && settingsStatus === "ready") {
+      triggerReconnectRefresh();
+    }
+  }, [enabled, settingsStatus, triggerReconnectRefresh]);
+
+  // Scoped current job snapshot for the requested jobId only (never leaks another style's job).
+  const scopedJob = jobId && job && job.id === jobId ? job : null;
+
+  // Known status from either full job or brief hint; hydrate once if only a brief is known.
+  const needsInitialHydration = Boolean(enabled && jobId && scopedJob === null);
+  const knownStatus =
+    scopedJob !== null
+      ? scopedJob.status
+      : initialBrief && initialBrief.jobId === jobId
+        ? initialBrief.status
+        : null;
+
+  React.useEffect(() => {
+    if (!enabled || !jobId) {
+      setIsPolling(false);
+      return;
+    }
+    if (!needsInitialHydration && knownStatus !== null && !isDistillJobActive(knownStatus)) {
+      setIsPolling(false);
+      return;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+    let consecutiveFailures = 0;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const scheduleNext = (delayMs: number) => {
+      clearTimer();
+      if (cancelled || !isDocumentVisible() || !isBrowserOnline()) {
+        setIsPolling(false);
+        return;
+      }
+      timer = setTimeout(() => {
+        void pollOnce();
+      }, delayMs);
+    };
+
+    const pollOnce = async () => {
+      if (cancelled || !isDocumentVisible() || !isBrowserOnline()) {
+        setIsPolling(false);
+        return;
+      }
+      const current = jobRef.current;
+      if (current && current.id === jobId && !isDistillJobActive(current.status)) {
+        setIsPolling(false);
+        return;
+      }
+
+      const activeExpected = knownStatus === null || isDistillJobActive(knownStatus);
+      if (activeExpected) {
+        setIsPolling(true);
+      }
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        const fetched = await distillApi.getJob(jobId, { signal: controller.signal });
+        if (cancelled || activeJobIdRef.current !== jobId) return;
+        consecutiveFailures = 0;
+        setPollError(null);
+        setReconnecting(false);
+        const latest = applyJobSnapshot(fetched);
+        if (isDistillJobActive(latest.status)) {
+          setIsPolling(true);
+          scheduleNext(POLL_BASE_MS);
+        } else {
+          setIsPolling(false);
+        }
+      } catch (error) {
+        if (cancelled || (error instanceof Error && error.name === "AbortError")) return;
+        consecutiveFailures += 1;
+        setPollError(error);
+        if (!activeExpected) {
+          setIsPolling(false);
+          return;
+        }
+        const delay = Math.min(
+          POLL_MAX_BACKOFF_MS,
+          POLL_BASE_MS * 2 ** Math.min(consecutiveFailures, 3),
+        );
+        scheduleNext(delay);
+      }
+    };
+
+    const handleWake = () => {
+      if (cancelled || !isDocumentVisible() || !isBrowserOnline()) {
+        clearTimer();
+        controller?.abort();
+        setIsPolling(false);
+        return;
+      }
+      clearTimer();
+      void pollOnce();
+    };
+
+    const handleOffline = () => {
+      clearTimer();
+      controller?.abort();
+      setIsPolling(false);
+    };
+
+    if (isDocumentVisible() && isBrowserOnline()) {
+      void pollOnce();
+    }
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleWake);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", handleWake);
+      window.addEventListener("offline", handleOffline);
+      window.addEventListener(WEB_SESSION_CHANGED_EVENT, handleWake);
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      controller?.abort();
+      setIsPolling(false);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleWake);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", handleWake);
+        window.removeEventListener("offline", handleOffline);
+        window.removeEventListener(WEB_SESSION_CHANGED_EVENT, handleWake);
+      }
+    };
+  }, [applyJobSnapshot, enabled, jobId, knownStatus, needsInitialHydration]);
+
+  return {
+    job: scopedJob,
+    isPolling,
+    reconnecting,
+    pollError,
+    applyJobSnapshot,
+    refreshNow,
+  };
+}

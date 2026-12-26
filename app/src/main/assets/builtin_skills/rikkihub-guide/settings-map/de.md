@@ -226,6 +226,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Eingeklappte Blöcke [switch]
   - Abgehackte Zeilen verbinden [switch]
   - Automatisch verfeinern [switch]
+- Stil-Extrakt
 
 ## Taverne
 

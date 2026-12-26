@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,15 +20,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -45,6 +50,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -60,12 +66,14 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.Alert02
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Refresh03
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.datastore.Settings
@@ -85,8 +93,14 @@ import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ai.TavernScriptSettings
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.Select
 import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.ChatFontProvider
@@ -108,6 +122,7 @@ fun AssistantPromptPage(id: String) {
     val vm: AssistantDetailVM = koinViewModel(parameters = { parametersOf(id) })
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val retainedConflicts by vm.promptDraftConflicts.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
@@ -122,8 +137,11 @@ fun AssistantPromptPage(id: String) {
         if (assistant.id.toString().equals(id, ignoreCase = true)) {
             key(id) {
                 AssistantPromptContent(
-                    assistant, settings, vm::updatePrompt,
-                    Modifier.fillMaxSize().padding(innerPadding).imePadding(),
+                    vm = vm,
+                    assistant = assistant,
+                    settings = settings,
+                    retainedConflicts = retainedConflicts,
+                    modifier = Modifier.fillMaxSize().padding(innerPadding).imePadding(),
                 )
             }
         }
@@ -138,17 +156,22 @@ private enum class PromptTab(val label: Int) {
 
 @Composable
 private fun AssistantPromptContent(
+    vm: AssistantDetailVM,
     assistant: Assistant,
     settings: Settings,
-    onUpdate: ((Assistant) -> Assistant) -> Unit,
+    retainedConflicts: List<PromptDraftConflict>,
     modifier: Modifier,
 ) {
+    val navController = LocalNavController.current
+    val toaster = LocalToaster.current
+    val context = LocalContext.current
+    val onUpdate: ((Assistant) -> Assistant) -> Unit = vm::updatePrompt
     val model = remember(settings.providers, assistant.chatModelId, settings.chatModelId) {
         settings.findModelById(assistant.chatModelId, settings.chatModelId)
     }
-    val drafts = remember { PromptDrafts(onUpdate) }
+    val drafts = vm.promptDrafts
     val visible = remember(assistant.promptPreset, assistant.tavernMode) { assistant.visiblePromptEntries() }
-    LaunchedEffect(assistant.promptPreset) { drafts.sync(assistant.promptPreset) }
+    LaunchedEffect(assistant) { drafts.sync(assistant) }
     val entries = drafts.overlay(visible)
     val merged = assistant.mergedSheetEntries(entries)
     val preview = assistant.needsPromptPreview(entries)
@@ -157,9 +180,53 @@ private fun AssistantPromptContent(
     var singleId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var advancedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var conflictDialogOpen by rememberSaveable { mutableStateOf(false) }
     var requestedId by remember { mutableStateOf<String?>(null) }
     var focusId by remember { mutableStateOf<String?>(null) }
     val single = entries.firstOrNull { it.identifier == singleId && it.marker != true }
+    val activeConflicts = remember(drafts.conflicts, retainedConflicts) {
+        val byId = LinkedHashMap<String, PromptDraftConflict>()
+        retainedConflicts.forEach { byId[it.entryId] = it }
+        drafts.conflicts.forEach { byId[it.entryId] = it }
+        byId.values.toList()
+    }
+    val conflictEntryIds = remember(activeConflicts) { activeConflicts.mapTo(HashSet()) { it.entryId } }
+    val failedEntryIds = drafts.failedEntryIds
+
+    LaunchedEffect(vm) {
+        vm.promptWriteReceipts.collect { receipt ->
+            when (receipt) {
+                is PromptWriteReceipt.Committed -> Unit
+                is PromptWriteReceipt.Conflict -> {
+                    toaster.show(
+                        message = context.getString(receipt.titleRes),
+                        type = ToastType.Warning,
+                        action = ToastAction(context.getString(R.string.distill_prompt_conflict_review)) {
+                            conflictDialogOpen = true
+                        },
+                    )
+                }
+                is PromptWriteReceipt.CopySaved -> {
+                    toaster.show(
+                        message = context.getString(receipt.noticeRes),
+                        type = ToastType.Info,
+                    )
+                }
+                is PromptWriteReceipt.Failed -> {
+                    toaster.show(
+                        message = context.getString(receipt.messageRes),
+                        type = ToastType.Error,
+                        action = ToastAction(context.getString(R.string.distill_retry)) {
+                            vm.retryPromptSave(receipt.entryId)
+                        },
+                    )
+                }
+            }
+        }
+    }
+    LaunchedEffect(activeConflicts.isEmpty()) {
+        if (activeConflicts.isEmpty()) conflictDialogOpen = false
+    }
     LaunchedEffect(preview) {
         if (!preview && tab == PromptTab.PREVIEW) tab = PromptTab.MERGED
     }
@@ -206,6 +273,11 @@ private fun AssistantPromptContent(
                 onEdit = { requestedId = it },
                 onAdvanced = { advancedId = it },
                 onUpdate = onUpdate,
+                onAddFromDistill = {
+                    vm.commitPendingPromptDrafts()
+                    navController.navigate(Screen.Distill(targetAssistantId = assistant.id.toString()))
+                },
+                conflictEntryIds = conflictEntryIds,
             )
         }
         Row(Modifier.fillMaxSize()) {
@@ -229,6 +301,17 @@ private fun AssistantPromptContent(
                         tab = it
                     },
                 )
+                if (activeConflicts.isNotEmpty()) {
+                    PromptConflictBanner(
+                        count = activeConflicts.size,
+                        onReview = { conflictDialogOpen = true },
+                    )
+                }
+                if (failedEntryIds.isNotEmpty()) {
+                    PromptSaveFailedBanner(
+                        onRetryAll = { failedEntryIds.forEach(vm::retryPromptSave) },
+                    )
+                }
                 if (wide && single != null) {
                     SinglePromptEditor(
                         single, drafts, wide = true,
@@ -269,7 +352,247 @@ private fun AssistantPromptContent(
                 onUpdate = onUpdate,
             )
         }
-        PromptEntryDialogs(entries, advancedId, assistant.tavernMode, onDismiss = { advancedId = null }, onUpdate)
+        PromptEntryDialogs(
+            assistant = assistant,
+            entries = entries,
+            advancedId = advancedId,
+            onDismiss = { advancedId = null },
+            onUpdate = onUpdate,
+            onRemoveEntry = vm::removePromptEntry,
+            onSetEntryLiteral = vm::setPromptEntryLiteral,
+        )
+        if (conflictDialogOpen && activeConflicts.isNotEmpty()) {
+            PromptDraftConflictSheet(
+                conflicts = activeConflicts,
+                onKeepMine = vm::resolvePromptConflictKeepMine,
+                onKeepLatest = vm::resolvePromptConflictKeepLatest,
+                onSaveCopy = { vm.resolvePromptConflictSaveCopy(it) },
+                onDismiss = { conflictDialogOpen = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PromptConflictBanner(
+    count: Int,
+    onReview: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onReview,
+        shape = MaterialTheme.shapes.small,
+        color = colors.errorContainer.copy(alpha = 0.65f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 6.dp)
+            .testTag("prompt_draft_conflict_banner"),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(HugeIcons.Alert02, null, Modifier.size(16.dp), tint = colors.error)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.distill_conflict_title) + if (count > 1) " ($count)" else "",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.onErrorContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(R.string.distill_conflict_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onErrorContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            TextButton(onClick = onReview) {
+                Text(stringResource(R.string.distill_prompt_conflict_review))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PromptSaveFailedBanner(
+    onRetryAll: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = colors.tertiaryContainer.copy(alpha = 0.65f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 6.dp)
+            .testTag("prompt_draft_save_failed_banner"),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_save_failed),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onTertiaryContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onRetryAll) {
+                Text(stringResource(R.string.distill_retry))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PromptDraftConflictSheet(
+    conflicts: List<PromptDraftConflict>,
+    onKeepMine: (String) -> Unit,
+    onKeepLatest: (String) -> Unit,
+    onSaveCopy: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val colors = MaterialTheme.colorScheme
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = AppSpacing.md, end = AppSpacing.md, bottom = AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_conflict_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(R.string.distill_conflict_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            conflicts.forEach { conflict ->
+                key(conflict.entryId) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("prompt_conflict_card_${conflict.entryId}"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = conflict.entryName.ifBlank { conflict.entryId },
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            if (conflict.entryMissing) {
+                                Text(
+                                    text = stringResource(R.string.distill_prompt_conflict_removed),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.error,
+                                )
+                            } else {
+                                if (conflict.baselineContent.isNotEmpty() &&
+                                    conflict.baselineContent != conflict.latestContent &&
+                                    conflict.baselineContent != conflict.draftContent
+                                ) {
+                                    PromptConflictTextBox(
+                                        label = stringResource(R.string.distill_merge_compare_last),
+                                        text = conflict.baselineContent,
+                                        highlighted = false,
+                                    )
+                                }
+                                if (conflict.latestContent != null) {
+                                    PromptConflictTextBox(
+                                        label = stringResource(R.string.distill_conflict_keep_latest),
+                                        text = conflict.latestContent,
+                                        highlighted = false,
+                                    )
+                                }
+                            }
+                            PromptConflictTextBox(
+                                label = stringResource(R.string.distill_conflict_keep_mine),
+                                text = conflict.draftContent,
+                                highlighted = true,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (conflict.entryMissing) {
+                                    Button(onClick = { onSaveCopy(conflict.entryId) }) {
+                                        Text(stringResource(R.string.distill_prompt_conflict_restore_entry))
+                                    }
+                                    OutlinedButton(onClick = { onKeepLatest(conflict.entryId) }) {
+                                        Text(stringResource(R.string.distill_prompt_conflict_discard))
+                                    }
+                                } else {
+                                    Button(onClick = { onKeepMine(conflict.entryId) }) {
+                                        Text(stringResource(R.string.distill_conflict_keep_mine))
+                                    }
+                                    OutlinedButton(onClick = { onKeepLatest(conflict.entryId) }) {
+                                        Text(stringResource(R.string.distill_conflict_keep_latest))
+                                    }
+                                    OutlinedButton(onClick = { onSaveCopy(conflict.entryId) }) {
+                                        Text(stringResource(R.string.distill_conflict_save_copy))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.distill_close))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PromptConflictTextBox(
+    label: String,
+    text: String,
+    highlighted: Boolean,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .background(
+                if (highlighted) colors.primaryContainer.copy(alpha = 0.25f)
+                else colors.surfaceContainerLow,
+            )
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (highlighted) colors.primary else colors.onSurfaceVariant,
+        )
+        SelectionContainer {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurface,
+            )
+        }
     }
 }
 

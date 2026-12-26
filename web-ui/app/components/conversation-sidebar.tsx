@@ -84,9 +84,10 @@ import {
 } from "~/components/sidebar-icon-mode";
 import { ConversationRail } from "~/components/conversation-rail";
 import { AppearanceDialog } from "~/components/appearance-dialog";
+import { AppearanceIcon } from "~/components/appearance-icon";
 import { CustomThemeDialog } from "~/components/custom-theme-dialog";
 import { getAssistantDisplayName } from "~/lib/display";
-import { hasCapability, hasLoadedCapability } from "~/lib/runtime-capabilities";
+import { hasCapability, hasLoadedCapability, isDistillAvailable } from "~/lib/runtime-capabilities";
 import { cn } from "~/lib/utils";
 import { logoutWebAuth } from "~/services/api";
 import type {
@@ -917,6 +918,7 @@ export const ConversationSidebar = React.memo(
     const canFavorites = hasCapability(settings, "favorites");
     const canTavern = hasCapability(settings, "tavern");
     const canCharacterStrip = hasLoadedCapability(settings, "tavern");
+    const canDistill = isDistillAvailable(settings);
     const visibleFooterLinks = React.useMemo(
       () => FOOTER_LINKS.filter((item) => !item.capability || hasCapability(settings, item.capability)),
       [settings],
@@ -1395,6 +1397,39 @@ export const ConversationSidebar = React.memo(
             initialCss={customThemeCss}
             onSave={handleCustomThemeSave}
           />
+
+          {canDistill && (
+            <div
+              data-testid="sidebar-distill-actions"
+              className="flex items-center gap-1 group-data-[collapsible=icon]:flex-col"
+            >
+              <SidebarIconTooltip label={t("settings:nav.distill")} collapsedOnly>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className={cn(
+                    "h-8 w-full justify-start text-foreground",
+                    SIDEBAR_ICON_MODE_BUTTON_CLASS,
+                  )}
+                  asChild
+                >
+                  <Link
+                    to="/distill"
+                    aria-label={t("settings:nav.distill")}
+                    onClick={() => {
+                      setPickerOpen(false);
+                      if (isMobile) setOpenMobile(false);
+                    }}
+                  >
+                    <AppearanceIcon slot="settings/distill_title" className="size-4 shrink-0" />
+                    <span className={SIDEBAR_ICON_MODE_HIDDEN_CLASS}>
+                      {t("settings:nav.distill")}
+                    </span>
+                  </Link>
+                </Button>
+              </SidebarIconTooltip>
+            </div>
+          )}
 
           <div
             data-testid="sidebar-footer-actions"

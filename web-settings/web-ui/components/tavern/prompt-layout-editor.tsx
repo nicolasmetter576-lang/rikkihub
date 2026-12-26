@@ -91,6 +91,10 @@ export function PromptLayoutEditor({
   messageTemplate,
   hasPresetMessages,
   tavernMode = true,
+  distillLiterals,
+  onDistillLiteralChange,
+  distillLiteralConflicts,
+  onDeleteEntry,
 }: {
   assistantId?: string;
   preset: PromptPreset;
@@ -99,6 +103,12 @@ export function PromptLayoutEditor({
   messageTemplate?: string | null;
   hasPresetMessages?: boolean;
   tavernMode?: boolean;
+  /** Projected literal flags keyed by visible distill entry identifier (`false` still marks a distill entry). */
+  distillLiterals?: Record<string, boolean>;
+  onDistillLiteralChange?: (entryId: string, literal: boolean) => void;
+  distillLiteralConflicts?: ReadonlySet<string>;
+  /** Explicit deletion hook so the caller can record deleted entry IDs alongside the preset change. */
+  onDeleteEntry?: (entryId: string) => void;
 }) {
   const { t } = useTranslation("tavern");
   const entryTitle = useEntryTitle();
@@ -122,6 +132,10 @@ export function PromptLayoutEditor({
   const advancedIndex = layout.findIndex(({ entry }) => entry.identifier === advancedId);
   const advanced = layout[advancedIndex]?.entry;
   const showList = mobile && (view === "entries" || view === "single");
+  const distillLiteralOf = (identifier: string): boolean | undefined =>
+    distillLiterals && Object.prototype.hasOwnProperty.call(distillLiterals, identifier)
+      ? distillLiterals[identifier]
+      : undefined;
 
 
   function selectEntry(identifier: string, entries: LayoutEntry[]) {
@@ -229,6 +243,7 @@ export function PromptLayoutEditor({
                   entry={entry}
                   title={entryTitle(entry)}
                   enabled={enabled}
+                  distillLiteral={distillLiteralOf(entry.identifier)}
                   onClick={() => entry.marker ? setAdvancedId(entry.identifier) : selectEntry(entry.identifier, merged)}
                   onLongPress={() => setAdvancedId(entry.identifier)}
                 />
@@ -283,6 +298,7 @@ export function PromptLayoutEditor({
               layout={layout}
               squash={!tavernMode || optionsOf(preset).squashSystemMessages}
               messageTemplate={messageTemplate}
+              distillLiterals={distillLiterals}
             />
           ) : (
             <SeamlessMergedEditor
@@ -311,6 +327,13 @@ export function PromptLayoutEditor({
           tavernMode={tavernMode}
           isFirst={advancedIndex === 0}
           isLast={advancedIndex === layout.length - 1}
+          distillLiteral={distillLiteralOf(advanced.identifier)}
+          onDistillLiteralChange={
+            onDistillLiteralChange
+              ? (literal) => onDistillLiteralChange(advanced.identifier, literal)
+              : undefined
+          }
+          distillLiteralConflict={distillLiteralConflicts?.has(advanced.identifier) === true}
           onMove={(delta) => {
             const target = layout[advancedIndex + delta].entry;
             onChange(withEntryMovedTo(preset, advanced.identifier, target.identifier));
@@ -329,10 +352,19 @@ export function PromptLayoutEditor({
           if (!open) setDeleting(null);
         }}
         title={t("layout.deleteTitle")}
-        description={t("layout.deleteMessage", { p1: deleting ? entryTitle(deleting) : "" })}
+        description={
+          deleting
+            ? distillLiteralOf(deleting.identifier) !== undefined
+              ? `${t("layout.deleteMessage", { p1: entryTitle(deleting) })} ${t("layout.distillDeletedHint")}`
+              : t("layout.deleteMessage", { p1: entryTitle(deleting) })
+            : ""
+        }
         loading={false}
         onConfirm={() => {
-          if (deleting) onChange(withEntryRemoved(preset, deleting.identifier));
+          if (deleting) {
+            if (onDeleteEntry) onDeleteEntry(deleting.identifier);
+            else onChange(withEntryRemoved(preset, deleting.identifier));
+          }
           setDeleting(null);
         }}
       />
@@ -344,12 +376,14 @@ function EntryTitleButton({
   entry,
   title,
   enabled,
+  distillLiteral,
   onClick,
   onLongPress,
 }: {
   entry: PromptEntry;
   title: string;
   enabled: boolean;
+  distillLiteral?: boolean;
   onClick: () => void;
   onLongPress: () => void;
 }) {
@@ -393,6 +427,11 @@ function EntryTitleButton({
     >
       <span className="flex items-center gap-1">
         <span className={cn("flex-1 truncate text-[13px] font-medium", entry.marker && "text-xs text-muted-foreground")}>{title}</span>
+        {distillLiteral !== undefined ? (
+          <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">
+            {distillLiteral ? t("layout.distillBadge") : t("layout.distillLiteralMacroEnabled")}
+          </span>
+        ) : null}
         {entry.marker ? <span className="sr-only">{t("layout.marker")}</span> : (
           <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">{content.length}</span>
         )}
@@ -624,10 +663,12 @@ export function PromptPreview({
   layout,
   squash,
   messageTemplate,
+  distillLiterals,
 }: {
   layout: LayoutEntry[];
   squash: boolean;
   messageTemplate?: string | null;
+  distillLiterals?: Record<string, boolean>;
 }) {
   const { t } = useTranslation("tavern");
   const entryTitle = useEntryTitle();
@@ -654,12 +695,18 @@ export function PromptPreview({
 
   const blocks: { entry: PromptEntry; content: string }[] = [];
   let previousSystem = false;
+  let hasLiteralEntry = false;
   for (const entry of ordered) {
     const system = !entry.marker && isPlainPromptEntry(entry) &&
       (entry.role ?? "system") === "system" && entryPlacement(entry) === "relative";
     if (!entry.marker && (entry.role ?? "system") === "system" && !entry.content) continue;
-    const content = (entry.content ?? "").replace(/\{\{\s*(date|time|user|char)\s*\}\}/gi,
-      (_, name: string) => examples[name.toLowerCase()]);
+    // Evaluate macros per entry before squashing adjacent SYSTEM entries so literal distill text stays verbatim.
+    const isLiteral = !entry.marker && distillLiterals?.[entry.identifier] === true;
+    if (isLiteral) hasLiteralEntry = true;
+    const content = isLiteral
+      ? (entry.content ?? "")
+      : (entry.content ?? "").replace(/\{\{\s*(date|time|user|char)\s*\}\}/gi,
+          (_, name: string) => examples[name.toLowerCase()]);
     if (squash && system && previousSystem) {
       blocks[blocks.length - 1].content += "\n" + content;
     } else {
@@ -673,6 +720,9 @@ export function PromptPreview({
 
   return (
     <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+      {hasLiteralEntry ? (
+        <p className="text-xs text-muted-foreground">{t("layout.distillPreviewLiteralNote")}</p>
+      ) : null}
       {blocks.map(({ entry, content }) => {
         if (entry.marker) {
           return (
@@ -709,11 +759,26 @@ export function PromptPreview({
   );
 }
 
-function EntrySettings({ entry, tavernMode, isFirst, isLast, onMove, onChange, onDelete, onClose }: {
+function EntrySettings({
+  entry,
+  tavernMode,
+  isFirst,
+  isLast,
+  distillLiteral,
+  onDistillLiteralChange,
+  distillLiteralConflict,
+  onMove,
+  onChange,
+  onDelete,
+  onClose,
+}: {
   entry: PromptEntry;
   tavernMode: boolean;
   isFirst: boolean;
   isLast: boolean;
+  distillLiteral?: boolean;
+  onDistillLiteralChange?: (literal: boolean) => void;
+  distillLiteralConflict?: boolean;
   onMove: (delta: number) => void;
   onChange: EntryChange;
   onDelete: () => void;
@@ -736,6 +801,9 @@ function EntrySettings({ entry, tavernMode, isFirst, isLast, onMove, onChange, o
             live
             showContent={false}
             showForbidOverrides={tavernMode}
+            distillLiteral={distillLiteral}
+            onDistillLiteralChange={onDistillLiteralChange}
+            distillLiteralConflict={distillLiteralConflict}
           />
         ) : null}
         <div className="flex flex-wrap items-center gap-1">

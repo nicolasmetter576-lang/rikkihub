@@ -6,6 +6,7 @@ import me.rerere.rikkihub.data.creator.definition.AssistantRegistry
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Lorebook
+import me.rerere.rikkihub.data.model.reconcileDistillEntriesAfterPresetChange
 import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.data.model.withRegexScripts
 import me.rerere.tavern.prompt.PromptEntry
@@ -172,11 +173,16 @@ internal object NativeCollections {
         fields = NativeViews.PRESET_ENTRY_FIELDS, refPrefix = "preset:$assistantId/",
         read = { s -> NativeViews.presetEntryViews(assistant(s, assistantId).promptPreset) },
         create = { _, id -> NativeViews.presetEntryJson(NativeViews.newPresetEntry(id)) },
-        write = { s, new, _ ->
+        write = { s, new, old ->
             require(new.size <= MAX_PRESET_ENTRIES) { "an assistant's prompt holds at most $MAX_PRESET_ENTRIES entries" }
             assistant(s, assistantId)
+            val oldIds = old.mapTo(LinkedHashSet()) { it.idText() }
             s.copy(assistants = s.assistants.map { a ->
-                if (a.id != assistantId) a else a.copy(promptPreset = NativeViews.applyPresetEntries(a.promptPreset, new))
+                if (a.id != assistantId) a else {
+                    val updatedPreset = NativeViews.applyPresetEntries(a.promptPreset, new)
+                    a.copy(promptPreset = updatedPreset)
+                        .reconcileDistillEntriesAfterPresetChange(previousEntryIds = oldIds)
+                }
             })
         },
     )

@@ -148,5 +148,6 @@ class LocalSnapshotReanchorTest {
         override fun codexDialogDao(): me.rerere.rikkihub.data.codex.CodexDialogDao = error("unused")
         override fun boardStewardDao() = error("unused")
         override fun workDao() = error("unused")
+        override fun distillDao() = error("unused")
     }
 }

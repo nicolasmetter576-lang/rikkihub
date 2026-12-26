@@ -70,6 +70,7 @@ import me.rerere.rikkihub.data.sync.LocalSnapshotSkipReason
 import me.rerere.rikkihub.data.sync.LocalSnapshotStore
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.distill.DistillCoverStore
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.service.ChatService
@@ -195,6 +196,10 @@ val dataSourceModule = module {
 
     single {
         get<AppDatabase>().usageRecordDao()
+    }
+
+    single {
+        get<AppDatabase>().distillDao()
     }
 
     single { UsageRecorder(dao = get(), scope = get<AppScope>()) }
@@ -576,7 +581,17 @@ val dataSourceModule = module {
 
     single { LocalSnapshotStore(LocalSnapshotStore.directory(get()), get()) }
 
-    single { BackupManager(context = get(), database = get(), settingsStore = get(), json = get()) }
+    single { DistillCoverStore(context = get()) }
+
+    single {
+        BackupManager(
+            context = get(),
+            database = get(),
+            settingsStore = get(),
+            json = get(),
+            distillCovers = get(),
+        )
+    }
 
     single {
         val koin = this

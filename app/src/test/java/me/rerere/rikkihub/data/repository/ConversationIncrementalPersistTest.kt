@@ -1108,6 +1108,7 @@ class ConversationIncrementalPersistTest {
                     else -> error("Unexpected WorkDAO.${method.name}")
                 }
             } as WorkDAO
+            override fun distillDao() = error("unused")
         }
 
         val repo: ConversationRepository by lazy {

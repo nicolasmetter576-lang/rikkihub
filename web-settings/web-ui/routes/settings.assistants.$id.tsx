@@ -34,9 +34,10 @@ import {
 } from "@overlay/components/settings/settings-ui";
 import { AssistantMemoryPanel } from "@overlay/components/settings/assistant-memory-panel";
 import { AssistantPromptSection } from "@overlay/components/tavern/assistant-prompt-section";
-import { GLOBAL_ORDER_ID, isUuid, MARKER_MAIN } from "@overlay/lib/tavern";
-import type { PromptEntry, PromptPreset } from "@overlay/types/tavern";
-import { hasCapability, hasLoadedCapability } from "~/lib/runtime-capabilities";
+import { createId } from "@overlay/lib/id";
+import { GLOBAL_ORDER_ID, isUuid, MARKER_MAIN, presetLayout, withEntryAdded } from "@overlay/lib/tavern";
+import type { PromptEntry, PromptOrderEntry, PromptPreset } from "@overlay/types/tavern";
+import { hasCapability, hasLoadedCapability, isDistillAvailable } from "~/lib/runtime-capabilities";
 import { presetExportHref, startDownload } from "@overlay/lib/characters";
 import { SamplingFields } from "@overlay/components/settings/assistant-sampling";
 import { skillTitle, type SkillSummary } from "@overlay/lib/skills";
@@ -55,9 +56,16 @@ import {
 } from "@overlay/lib/settings";
 import { safeStringArray } from "~/lib/type-guards";
 import api, { ApiError } from "~/services/api";
+import { workspaceBindingCommitted } from "~/services/events";
 import { commitWorkspace, workspaceExpectation } from "~/lib/workspace-binding";
 import { useSettingsStore } from "~/stores";
-import type { AssistantProfile, AssistantTag, ModelChoice, ReasoningLevel } from "@overlay/types/settings";
+import type {
+  AssistantProfile,
+  AssistantTag,
+  DistillLiteralUpdate,
+  ModelChoice,
+  ReasoningLevel,
+} from "@overlay/types/settings";
 
 function asIdList(value: unknown): string[] {
   if (Array.isArray(value)) {
@@ -100,6 +108,547 @@ export function buildAssistantSavePatch(
 function difference(items: unknown[], exclude: unknown[]) {
   const keys = new Set(exclude.map((item) => JSON.stringify(item)));
   return items.filter((item) => !keys.has(JSON.stringify(item)));
+}
+
+const PROMPT_OPTION_KEYS = [
+  "openai_max_context",
+  "openai_max_tokens",
+  "squash_system_messages",
+  "new_chat_prompt",
+  "wi_format",
+] as const;
+
+interface PromptEntryDraft {
+  /** Frozen entry snapshot at first local edit (`null` when newly created in this draft). */
+  baseEntry: PromptEntry | null;
+  /** Frozen enabled flag in global order at first local edit (`null` when newly created). */
+  baseEnabled: boolean | null;
+  entry: PromptEntry;
+  enabled: boolean;
+}
+
+interface PromptDeletedEntryDraft {
+  entryId: string;
+  baseEntry: PromptEntry;
+  /** Frozen enabled flag in global order at deletion time (optional for restored older drafts). */
+  baseEnabled?: boolean | null;
+}
+
+interface PromptOrderDraft {
+  /** Global order IDs frozen on the first explicit reorder or insertion in this draft. */
+  baseOrderIds: string[];
+  orderIds: string[];
+}
+
+interface PromptDraftState {
+  entryEdits: Record<string, PromptEntryDraft>;
+  deletedEntries: Record<string, PromptDeletedEntryDraft>;
+  orderEdit: PromptOrderDraft | null;
+  optionEdits: Record<string, { base: unknown; next: unknown }>;
+  regexEdit: { base: unknown; next: unknown } | null;
+}
+
+interface PromptEntryConflict {
+  entryId: string;
+  kind: "modified_elsewhere" | "deleted_elsewhere" | "modified_before_delete";
+  entryName: string;
+  latestEntry: PromptEntry | null;
+  draftEntry: PromptEntry | null;
+}
+
+interface PromptCoordinationExtras {
+  promptBaseEntries?: Record<string, PromptEntry | null>;
+  promptBaseOrderIds?: string[];
+  deletedPromptEntryIds?: string[];
+  promptBaseEnabled?: Record<string, boolean | null>;
+  distillLiteralUpdates?: DistillLiteralUpdate[];
+}
+
+/** Wire items emitted by D4 (`SettingsMutationUtils.kt#buildAssistantConflictResponse`) on HTTP 409. */
+interface ServerPromptConflictItem {
+  entryId: string;
+  kind: string;
+}
+
+interface ServerLiteralConflictItem {
+  entryId: string;
+  expectedLiteral: boolean;
+  actualLiteral: boolean | null;
+  entryExists: boolean;
+  isDistillEntry: boolean;
+}
+
+function parseServerPromptConflicts(raw: unknown): ServerPromptConflictItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: ServerPromptConflictItem[] = [];
+  for (const elem of raw) {
+    if (!elem || typeof elem !== "object") continue;
+    const obj = elem as Record<string, unknown>;
+    if (typeof obj.entryId === "string" && obj.entryId.length > 0) {
+      items.push({
+        entryId: obj.entryId,
+        kind: typeof obj.kind === "string" ? obj.kind : "modified_elsewhere",
+      });
+    }
+  }
+  return items;
+}
+
+function parseServerLiteralConflicts(raw: unknown): ServerLiteralConflictItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: ServerLiteralConflictItem[] = [];
+  for (const elem of raw) {
+    if (!elem || typeof elem !== "object") continue;
+    const obj = elem as Record<string, unknown>;
+    if (typeof obj.entryId === "string" && obj.entryId.length > 0) {
+      items.push({
+        entryId: obj.entryId,
+        expectedLiteral: obj.expectedLiteral === true,
+        actualLiteral: typeof obj.actualLiteral === "boolean" ? obj.actualLiteral : null,
+        entryExists: obj.entryExists === true,
+        isDistillEntry: obj.isDistillEntry === true,
+      });
+    }
+  }
+  return items;
+}
+
+function parseServerAssistantProfile(raw: unknown, expectedId: string): AssistantProfile | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as AssistantProfile;
+  return candidate.id === expectedId ? candidate : null;
+}
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function globalOrderEntriesOf(preset: PromptPreset | undefined): PromptOrderEntry[] {
+  if (!preset) return [];
+  const existing = (preset.prompt_order ?? []).find(
+    (list) => String(list.character_id) === String(GLOBAL_ORDER_ID),
+  );
+  if (existing) return existing.order;
+  return presetLayout(preset).map(({ entry, enabled }) => ({
+    identifier: entry.identifier,
+    enabled,
+  }));
+}
+
+function withGlobalOrderEntries(preset: PromptPreset, order: PromptOrderEntry[]): PromptPreset {
+  const lists = Array.isArray(preset.prompt_order) ? preset.prompt_order : [];
+  const hasGlobal = lists.some((list) => String(list.character_id) === String(GLOBAL_ORDER_ID));
+  return {
+    ...preset,
+    prompt_order: hasGlobal
+      ? lists.map((list) =>
+          String(list.character_id) === String(GLOBAL_ORDER_ID) ? { ...list, order } : list,
+        )
+      : [...lists, { character_id: GLOBAL_ORDER_ID, order }],
+  };
+}
+
+function isPromptDraftEmpty(draft: PromptDraftState): boolean {
+  return (
+    Object.keys(draft.entryEdits).length === 0 &&
+    Object.keys(draft.deletedEntries).length === 0 &&
+    draft.orderEdit === null &&
+    Object.keys(draft.optionEdits).length === 0 &&
+    draft.regexEdit === null
+  );
+}
+
+function reconcileOrderIds(
+  latestOrderIds: string[],
+  orderEdit: PromptOrderDraft,
+  validIds: ReadonlySet<string>,
+): string[] {
+  const baseSet = new Set(orderEdit.baseOrderIds);
+  const result = orderEdit.orderIds.filter((id) => validIds.has(id));
+  const seen = new Set(result);
+
+  // Preserve entries newly merged or added elsewhere by inserting them near their latest neighbors.
+  for (let i = 0; i < latestOrderIds.length; i += 1) {
+    const id = latestOrderIds[i];
+    if (!validIds.has(id) || seen.has(id)) continue;
+    if (baseSet.has(id)) {
+      result.push(id);
+      seen.add(id);
+      continue;
+    }
+    let inserted = false;
+    for (let nextIdx = i + 1; nextIdx < latestOrderIds.length; nextIdx += 1) {
+      const pos = result.indexOf(latestOrderIds[nextIdx]);
+      if (pos >= 0) {
+        result.splice(pos, 0, id);
+        inserted = true;
+        break;
+      }
+    }
+    if (!inserted) {
+      for (let prevIdx = i - 1; prevIdx >= 0; prevIdx -= 1) {
+        const pos = result.indexOf(latestOrderIds[prevIdx]);
+        if (pos >= 0) {
+          result.splice(pos + 1, 0, id);
+          inserted = true;
+          break;
+        }
+      }
+    }
+    if (!inserted) result.push(id);
+    seen.add(id);
+  }
+
+  for (const id of validIds) {
+    if (!seen.has(id)) {
+      result.push(id);
+      seen.add(id);
+    }
+  }
+  return result;
+}
+
+function applyPromptPresetEdit(
+  prevDraft: PromptDraftState | null,
+  previousComposed: PromptPreset | undefined,
+  latestPreset: PromptPreset | undefined,
+  nextPreset: PromptPreset,
+): PromptDraftState | null {
+  const draft: PromptDraftState = prevDraft
+    ? {
+        entryEdits: { ...prevDraft.entryEdits },
+        deletedEntries: { ...prevDraft.deletedEntries },
+        orderEdit: prevDraft.orderEdit
+          ? {
+              baseOrderIds: [...prevDraft.orderEdit.baseOrderIds],
+              orderIds: [...prevDraft.orderEdit.orderIds],
+            }
+          : null,
+        optionEdits: { ...prevDraft.optionEdits },
+        regexEdit: prevDraft.regexEdit ? { ...prevDraft.regexEdit } : null,
+      }
+    : {
+        entryEdits: {},
+        deletedEntries: {},
+        orderEdit: null,
+        optionEdits: {},
+        regexEdit: null,
+      };
+
+  const prevPrompts = new Map((previousComposed?.prompts ?? []).map((e) => [e.identifier, e]));
+  const nextPrompts = new Map((nextPreset.prompts ?? []).map((e) => [e.identifier, e]));
+  const latestPrompts = new Map((latestPreset?.prompts ?? []).map((e) => [e.identifier, e]));
+
+  const prevOrder = globalOrderEntriesOf(previousComposed);
+  const nextOrder = globalOrderEntriesOf(nextPreset);
+  const latestOrder = globalOrderEntriesOf(latestPreset);
+  const prevEnabledMap = new Map(prevOrder.map((o) => [o.identifier, o.enabled]));
+  const nextEnabledMap = new Map(nextOrder.map((o) => [o.identifier, o.enabled]));
+  const latestEnabledMap = new Map(latestOrder.map((o) => [o.identifier, o.enabled]));
+
+  for (const [id, nextEntry] of nextPrompts) {
+    const prevEntry = prevPrompts.get(id);
+    const prevEnabled = prevEnabledMap.get(id) ?? true;
+    const nextEnabled = nextEnabledMap.get(id) ?? true;
+    if (prevEntry && sameJsonValue(prevEntry, nextEntry) && prevEnabled === nextEnabled) {
+      continue;
+    }
+    const existing = draft.entryEdits[id];
+    if (existing) {
+      if (
+        existing.baseEntry !== null &&
+        sameJsonValue(existing.baseEntry, nextEntry) &&
+        existing.baseEnabled === nextEnabled
+      ) {
+        delete draft.entryEdits[id];
+      } else {
+        draft.entryEdits[id] = { ...existing, entry: nextEntry, enabled: nextEnabled };
+      }
+    } else {
+      const latestEntry = latestPrompts.get(id) ?? null;
+      const latestEnabled = latestEntry ? (latestEnabledMap.get(id) ?? true) : null;
+      if (
+        latestEntry !== null &&
+        sameJsonValue(latestEntry, nextEntry) &&
+        latestEnabled === nextEnabled
+      ) {
+        delete draft.entryEdits[id];
+      } else {
+        draft.entryEdits[id] = {
+          baseEntry: latestEntry,
+          baseEnabled: latestEnabled,
+          entry: nextEntry,
+          enabled: nextEnabled,
+        };
+      }
+    }
+    delete draft.deletedEntries[id];
+  }
+
+  const prevOrderIds = prevOrder.map((o) => o.identifier);
+  const nextOrderIds = nextOrder.map((o) => o.identifier);
+  if (!sameJsonValue(prevOrderIds, nextOrderIds)) {
+    const baseOrderIds = draft.orderEdit?.baseOrderIds ?? latestOrder.map((o) => o.identifier);
+    if (sameJsonValue(baseOrderIds, nextOrderIds)) {
+      draft.orderEdit = null;
+    } else {
+      draft.orderEdit = { baseOrderIds, orderIds: nextOrderIds };
+    }
+  }
+
+  for (const key of PROMPT_OPTION_KEYS) {
+    const prevVal = previousComposed?.[key];
+    const nextVal = nextPreset[key];
+    if (sameJsonValue(prevVal, nextVal)) continue;
+    const baseVal =
+      key in draft.optionEdits ? draft.optionEdits[key].base : latestPreset?.[key];
+    if (sameJsonValue(baseVal, nextVal)) {
+      delete draft.optionEdits[key];
+    } else {
+      draft.optionEdits[key] = { base: baseVal, next: nextVal };
+    }
+  }
+
+  const prevRegex = previousComposed?.extensions?.regex_scripts;
+  const nextRegex = nextPreset.extensions?.regex_scripts;
+  if (!sameJsonValue(prevRegex, nextRegex)) {
+    const baseRegex = draft.regexEdit ? draft.regexEdit.base : latestPreset?.extensions?.regex_scripts;
+    if (sameJsonValue(baseRegex, nextRegex)) {
+      draft.regexEdit = null;
+    } else {
+      draft.regexEdit = { base: baseRegex, next: nextRegex };
+    }
+  }
+
+  return isPromptDraftEmpty(draft) ? null : draft;
+}
+
+function recordExplicitPromptDeletion(
+  prevDraft: PromptDraftState | null,
+  latestPreset: PromptPreset | undefined,
+  entryId: string,
+): PromptDraftState | null {
+  const latestPrompts = new Map((latestPreset?.prompts ?? []).map((e) => [e.identifier, e]));
+  const latestEnabledMap = new Map(
+    globalOrderEntriesOf(latestPreset).map((o) => [o.identifier, o.enabled]),
+  );
+  const existingEdit = prevDraft?.entryEdits[entryId];
+  const draft: PromptDraftState = prevDraft
+    ? {
+        entryEdits: { ...prevDraft.entryEdits },
+        deletedEntries: { ...prevDraft.deletedEntries },
+        orderEdit: prevDraft.orderEdit
+          ? {
+              baseOrderIds: [...prevDraft.orderEdit.baseOrderIds],
+              orderIds: prevDraft.orderEdit.orderIds.filter((id) => id !== entryId),
+            }
+          : null,
+        optionEdits: { ...prevDraft.optionEdits },
+        regexEdit: prevDraft.regexEdit ? { ...prevDraft.regexEdit } : null,
+      }
+    : {
+        entryEdits: {},
+        deletedEntries: {},
+        orderEdit: null,
+        optionEdits: {},
+        regexEdit: null,
+      };
+
+  delete draft.entryEdits[entryId];
+  if (draft.orderEdit && sameJsonValue(draft.orderEdit.baseOrderIds, draft.orderEdit.orderIds)) {
+    draft.orderEdit = null;
+  }
+
+  // Only record explicit server deletion when the entry existed prior to this unsaved draft.
+  if (!existingEdit || existingEdit.baseEntry !== null) {
+    const baseEntry = existingEdit?.baseEntry ?? latestPrompts.get(entryId);
+    const baseEnabled = existingEdit
+      ? existingEdit.baseEnabled
+      : (latestEnabledMap.get(entryId) ?? true);
+    if (baseEntry && baseEntry.marker !== true) {
+      draft.deletedEntries[entryId] = { entryId, baseEntry, baseEnabled };
+    }
+  }
+
+  return isPromptDraftEmpty(draft) ? null : draft;
+}
+
+function composePromptPresetFromDraft(
+  latestPreset: PromptPreset | undefined,
+  promptDraft: PromptDraftState | null,
+  excludeConflictIds?: ReadonlySet<string>,
+): {
+  preset: PromptPreset | undefined;
+  conflicts: PromptEntryConflict[];
+  conflictIds: Set<string>;
+} {
+  if (!promptDraft) {
+    return { preset: latestPreset, conflicts: [], conflictIds: new Set() };
+  }
+
+  const basePreset: PromptPreset = latestPreset ?? { prompts: [], prompt_order: [] };
+  const latestPrompts = new Map((basePreset.prompts ?? []).map((e) => [e.identifier, e]));
+  const latestOrder = globalOrderEntriesOf(basePreset);
+  const latestOrderIds = latestOrder.map((o) => o.identifier);
+  const latestEnabledMap = new Map(latestOrder.map((o) => [o.identifier, o.enabled]));
+
+  const conflicts: PromptEntryConflict[] = [];
+  const conflictIds = new Set<string>();
+
+  for (const [id, edit] of Object.entries(promptDraft.entryEdits)) {
+    if (edit.baseEntry === null) {
+      const latestEntry = latestPrompts.get(id);
+      if (latestEntry) {
+        const latestEnabled = latestEnabledMap.get(id) ?? true;
+        const draftMatchesLatest =
+          sameJsonValue(latestEntry, edit.entry) && latestEnabled === edit.enabled;
+        if (!draftMatchesLatest) {
+          conflictIds.add(id);
+          conflicts.push({
+            entryId: id,
+            kind: "modified_elsewhere",
+            entryName: latestEntry.name?.trim() || edit.entry.name?.trim() || id,
+            latestEntry,
+            draftEntry: edit.entry,
+          });
+        }
+      }
+      continue;
+    }
+    const latestEntry = latestPrompts.get(id);
+    if (!latestEntry) {
+      conflictIds.add(id);
+      conflicts.push({
+        entryId: id,
+        kind: "deleted_elsewhere",
+        entryName: edit.entry.name?.trim() || id,
+        latestEntry: null,
+        draftEntry: edit.entry,
+      });
+      continue;
+    }
+    const latestEnabled = latestEnabledMap.get(id) ?? true;
+    const baseMatchesLatest =
+      sameJsonValue(latestEntry, edit.baseEntry) && latestEnabled === edit.baseEnabled;
+    const draftMatchesLatest =
+      sameJsonValue(latestEntry, edit.entry) && latestEnabled === edit.enabled;
+    if (!baseMatchesLatest && !draftMatchesLatest) {
+      conflictIds.add(id);
+      conflicts.push({
+        entryId: id,
+        kind: "modified_elsewhere",
+        entryName: latestEntry.name?.trim() || edit.entry.name?.trim() || id,
+        latestEntry,
+        draftEntry: edit.entry,
+      });
+    }
+  }
+
+  for (const [id, del] of Object.entries(promptDraft.deletedEntries)) {
+    const latestEntry = latestPrompts.get(id);
+    if (!latestEntry) continue;
+    const latestEnabled = latestEnabledMap.get(id) ?? true;
+    const entryModified = !sameJsonValue(latestEntry, del.baseEntry);
+    const enabledModified = del.baseEnabled != null && latestEnabled !== del.baseEnabled;
+    if (entryModified || enabledModified) {
+      conflictIds.add(id);
+      conflicts.push({
+        entryId: id,
+        kind: "modified_before_delete",
+        entryName: latestEntry.name?.trim() || del.baseEntry.name?.trim() || id,
+        latestEntry,
+        draftEntry: null,
+      });
+    }
+  }
+
+  const effectiveDeleted = new Set<string>();
+  for (const id of Object.keys(promptDraft.deletedEntries)) {
+    if (conflictIds.has(id)) continue;
+    effectiveDeleted.add(id);
+  }
+
+  // Start from latest entries so untouched newly merged distill entries are always retained.
+  const nextPrompts: PromptEntry[] = [];
+  const nextEnabledById = new Map<string, boolean>();
+  for (const entry of basePreset.prompts ?? []) {
+    const id = entry.identifier;
+    if (effectiveDeleted.has(id)) continue;
+    const edit = promptDraft.entryEdits[id];
+    const skipForSave = Boolean(excludeConflictIds?.has(id));
+    if (edit && !skipForSave) {
+      nextPrompts.push(edit.entry);
+      nextEnabledById.set(id, edit.enabled);
+    } else {
+      nextPrompts.push(entry);
+      nextEnabledById.set(id, latestEnabledMap.get(id) ?? true);
+    }
+  }
+
+  const addedEntries: PromptEntryDraft[] = [];
+  for (const [id, edit] of Object.entries(promptDraft.entryEdits)) {
+    if (edit.baseEntry !== null || latestPrompts.has(id)) continue;
+    nextPrompts.push(edit.entry);
+    nextEnabledById.set(id, edit.enabled);
+    addedEntries.push(edit);
+  }
+
+  let composed: PromptPreset = { ...basePreset, prompts: nextPrompts };
+  const validIds = new Set(nextPrompts.map((e) => e.identifier));
+
+  if (promptDraft.orderEdit) {
+    const orderIds = reconcileOrderIds(latestOrderIds, promptDraft.orderEdit, validIds);
+    composed = withGlobalOrderEntries(
+      composed,
+      orderIds.map((id) => ({ identifier: id, enabled: nextEnabledById.get(id) ?? true })),
+    );
+  } else {
+    let baseOrder: PromptOrderEntry[] = latestOrder
+      .filter((item) => validIds.has(item.identifier))
+      .map((item) => ({
+        identifier: item.identifier,
+        enabled: nextEnabledById.get(item.identifier) ?? item.enabled === true,
+      }));
+    const inOrder = new Set(baseOrder.map((item) => item.identifier));
+    composed = withGlobalOrderEntries(composed, baseOrder);
+    for (const added of addedEntries) {
+      if (inOrder.has(added.entry.identifier)) continue;
+      // Place newly added entry at the default prompt-block anchor while keeping its enabled flag.
+      const withoutAdded: PromptPreset = {
+        ...composed,
+        prompts: composed.prompts.filter((p) => p.identifier !== added.entry.identifier),
+      };
+      const withAdded = withEntryAdded(withoutAdded, added.entry);
+      baseOrder = globalOrderEntriesOf(withAdded).map((item) =>
+        item.identifier === added.entry.identifier ? { ...item, enabled: added.enabled } : item,
+      );
+      composed = withGlobalOrderEntries({ ...withAdded, prompts: nextPrompts }, baseOrder);
+      inOrder.add(added.entry.identifier);
+    }
+  }
+
+  for (const [key, change] of Object.entries(promptDraft.optionEdits)) {
+    composed = { ...composed, [key]: change.next };
+  }
+
+  if (promptDraft.regexEdit) {
+    const extensions = { ...composed.extensions };
+    if (promptDraft.regexEdit.next === undefined) {
+      delete extensions.regex_scripts;
+    } else {
+      extensions.regex_scripts = promptDraft.regexEdit.next as PromptPreset["extensions"] extends { regex_scripts?: infer R } ? R : never;
+    }
+    if (Object.keys(extensions).length === 0) {
+      const nextCopy = { ...composed };
+      delete nextCopy.extensions;
+      composed = nextCopy;
+    } else {
+      composed = { ...composed, extensions };
+    }
+  }
+
+  return { preset: composed, conflicts, conflictIds };
 }
 
 export function readMainSystemPrompt(preset: PromptPreset | undefined): string {
@@ -166,9 +715,12 @@ function AssistantEditor({ id }: { id?: string }) {
   const [held, setHeld] = useSettingsDraft<AssistantProfile | null>(`assistant-source:${id}`, null);
 
   const [edits, setEdits] = useSettingsDraft<Record<string, FieldEdit>>(`assistant:${id}`, {});
+  const [promptDraft, setPromptDraft] = useSettingsDraft<PromptDraftState | null>(`assistant-prompt-draft:${id}`, null);
+  const [literalEdits, setLiteralEdits] = useSettingsDraft<Record<string, DistillLiteralUpdate>>(`assistant-distill-literals:${id}`, {});
+  const [serverLiteralConflictIds, setServerLiteralConflictIds] = React.useState<Set<string>>(() => new Set());
   const [rename, setRename] = useSettingsDraft<{ value?: string } | null>(`assistant-name:${id}`, null);
   const assistant = storeAssistant ?? (locationAssistant?.id === id ? locationAssistant : undefined)
-    ?? (Object.keys(edits).length || rename ? held : null);
+    ?? (Object.keys(edits).length || promptDraft || Object.keys(literalEdits).length || rename ? held : null);
   const [nameSelection, setNameSelection] = useSettingsDraft<{
     value: string; start: number; end: number; direction: "forward" | "backward" | "none";
   } | null>(`assistant-name-selection:${id}`, null);
@@ -182,6 +734,7 @@ function AssistantEditor({ id }: { id?: string }) {
   const [deleting, setDeleting] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const canTavern = hasCapability(settings, "tavern");
+  const canDistill = isDistillAvailable(settings);
   const canWorkspaces = hasCapability(settings, "workspaces");
   const canSkills = hasCapability(settings, "skills");
   const canMemory = hasCapability(settings, "memory");
@@ -218,11 +771,47 @@ function AssistantEditor({ id }: { id?: string }) {
   // Reapply only unsaved edits over each incoming settings snapshot.
   const draft = { ...latest };
   for (const [key, edit] of Object.entries(edits)) {
+    if (key === "promptPreset") continue;
     if (edit.removed) {
       const kept = difference(latest[key] as unknown[], edit.removed);
       draft[key] = [...kept, ...difference(edit.value as unknown[], kept)];
     } else {
       draft[key] = edit.value;
+    }
+  }
+
+  const promptOverlay = composePromptPresetFromDraft(latest.promptPreset, promptDraft);
+  if (promptOverlay.preset !== undefined) {
+    draft.promptPreset = promptOverlay.preset;
+  }
+
+  const latestLiterals = latest.distillLiterals;
+  const deletedEntryIdSet = new Set(Object.keys(promptDraft?.deletedEntries ?? {}));
+  const literalConflicts = new Set<string>();
+  const effectiveDistillLiterals: Record<string, boolean> | undefined = latestLiterals
+    ? (() => {
+        const next: Record<string, boolean> = {};
+        for (const [entryId, value] of Object.entries(latestLiterals)) {
+          if (deletedEntryIdSet.has(entryId)) continue;
+          const edit = literalEdits[entryId];
+          if (edit) {
+            if (value !== edit.expectedLiteral && value !== edit.literal) {
+              literalConflicts.add(entryId);
+            }
+            next[entryId] = edit.literal;
+          } else {
+            next[entryId] = value;
+          }
+        }
+        return Object.keys(next).length > 0 ? next : undefined;
+      })()
+    : undefined;
+  for (const [entryId] of Object.entries(literalEdits)) {
+    if (deletedEntryIdSet.has(entryId)) continue;
+    if (!latestLiterals || !Object.prototype.hasOwnProperty.call(latestLiterals, entryId)) {
+      literalConflicts.add(entryId);
+    } else if (serverLiteralConflictIds.has(entryId)) {
+      literalConflicts.add(entryId);
     }
   }
 
@@ -258,9 +847,169 @@ function AssistantEditor({ id }: { id?: string }) {
     });
   };
 
+  const handlePromptPresetChange = (nextPreset: PromptPreset) => {
+    setHeld(assistant);
+    setPromptDraft((current) => {
+      const prevComposed = composePromptPresetFromDraft(latest.promptPreset, current).preset;
+      return applyPromptPresetEdit(current, prevComposed, latest.promptPreset, nextPreset);
+    });
+  };
+
+  const handleDeletePromptEntry = (entryId: string) => {
+    setHeld(assistant);
+    setPromptDraft((current) => recordExplicitPromptDeletion(current, latest.promptPreset, entryId));
+    setLiteralEdits((current) => {
+      if (!(entryId in current)) return current;
+      const next = { ...current };
+      delete next[entryId];
+      return next;
+    });
+    setServerLiteralConflictIds((current) => {
+      if (!current.has(entryId)) return current;
+      const next = new Set(current);
+      next.delete(entryId);
+      return next;
+    });
+  };
+
+  const handleDistillLiteralChange = (entryId: string, literal: boolean) => {
+    if (!latestLiterals || !Object.prototype.hasOwnProperty.call(latestLiterals, entryId)) return;
+    setHeld(assistant);
+    const projected = latestLiterals[entryId];
+    const hadServerConflict = serverLiteralConflictIds.has(entryId);
+    if (hadServerConflict) {
+      setServerLiteralConflictIds((current) => {
+        if (!current.has(entryId)) return current;
+        const next = new Set(current);
+        next.delete(entryId);
+        return next;
+      });
+    }
+    setLiteralEdits((current) => {
+      const existing = current[entryId];
+      const expectedLiteral = hadServerConflict ? projected : (existing?.expectedLiteral ?? projected);
+      if (literal === projected && expectedLiteral === projected && !saving) {
+        if (!(entryId in current)) return current;
+        const next = { ...current };
+        delete next[entryId];
+        return next;
+      }
+      return { ...current, [entryId]: { entryId, expectedLiteral, literal } };
+    });
+  };
+
+  const handleResolvePromptConflict = (
+    conflict: PromptEntryConflict,
+    resolution: "keep_mine" | "keep_latest" | "save_copy",
+  ) => {
+    setHeld(assistant);
+    const latestOrder = globalOrderEntriesOf(latest.promptPreset);
+    const latestEnabled = latestOrder.find((item) => item.identifier === conflict.entryId)?.enabled ?? true;
+    setPromptDraft((current) => {
+      if (!current) return null;
+      const next: PromptDraftState = {
+        entryEdits: { ...current.entryEdits },
+        deletedEntries: { ...current.deletedEntries },
+        orderEdit: current.orderEdit
+          ? {
+              baseOrderIds: [...current.orderEdit.baseOrderIds],
+              orderIds: [...current.orderEdit.orderIds],
+            }
+          : null,
+        optionEdits: { ...current.optionEdits },
+        regexEdit: current.regexEdit ? { ...current.regexEdit } : null,
+      };
+
+      if (resolution === "keep_latest") {
+        delete next.entryEdits[conflict.entryId];
+        delete next.deletedEntries[conflict.entryId];
+      } else if (resolution === "keep_mine") {
+        if (conflict.kind === "modified_elsewhere" && conflict.latestEntry) {
+          const edit = next.entryEdits[conflict.entryId];
+          if (edit) {
+            next.entryEdits[conflict.entryId] = {
+              ...edit,
+              baseEntry: conflict.latestEntry,
+              baseEnabled: latestEnabled,
+            };
+          }
+        } else if (conflict.kind === "deleted_elsewhere" && conflict.draftEntry) {
+          const edit = next.entryEdits[conflict.entryId];
+          delete next.entryEdits[conflict.entryId];
+          const copyId = createId();
+          next.entryEdits[copyId] = {
+            baseEntry: null,
+            baseEnabled: null,
+            entry: {
+              ...conflict.draftEntry,
+              identifier: copyId,
+              system_prompt: false,
+              marker: false,
+            },
+            enabled: edit?.enabled ?? true,
+          };
+        } else if (conflict.kind === "modified_before_delete" && conflict.latestEntry) {
+          next.deletedEntries[conflict.entryId] = {
+            entryId: conflict.entryId,
+            baseEntry: conflict.latestEntry,
+            baseEnabled: latestEnabled,
+          };
+        }
+      } else if (resolution === "save_copy" && conflict.draftEntry) {
+        const edit = next.entryEdits[conflict.entryId];
+        delete next.entryEdits[conflict.entryId];
+        delete next.deletedEntries[conflict.entryId];
+        const copyId = createId();
+        const baseName = conflict.draftEntry.name?.trim() || conflict.entryName;
+        next.entryEdits[copyId] = {
+          baseEntry: null,
+          baseEnabled: null,
+          entry: {
+            ...conflict.draftEntry,
+            identifier: copyId,
+            name: baseName ? `${baseName} (2)` : t("common.unnamed"),
+            system_prompt: false,
+            marker: false,
+          },
+          enabled: edit?.enabled ?? true,
+        };
+      }
+      return isPromptDraftEmpty(next) ? null : next;
+    });
+  };
+
+  const handleResolveLiteralConflict = (entryId: string, resolution: "keep_mine" | "keep_latest") => {
+    setServerLiteralConflictIds((current) => {
+      if (!current.has(entryId)) return current;
+      const next = new Set(current);
+      next.delete(entryId);
+      return next;
+    });
+    setLiteralEdits((current) => {
+      const existing = current[entryId];
+      if (!existing) return current;
+      if (resolution === "keep_mine" && latestLiterals && Object.prototype.hasOwnProperty.call(latestLiterals, entryId)) {
+        const latestVal = latestLiterals[entryId];
+        if (latestVal === existing.literal) {
+          const next = { ...current };
+          delete next[entryId];
+          return next;
+        }
+        return { ...current, [entryId]: { ...existing, expectedLiteral: latestVal } };
+      }
+      const next = { ...current };
+      delete next[entryId];
+      return next;
+    });
+  };
+
   const changeModel = ({ modelId, cliEffort }: ModelChoice) => updateDraft({ chatModelId: modelId, chatCliEffort: cliEffort });
 
-  const dirty = Object.keys(edits).length > 0 || (rename?.value !== undefined && rename.value !== draft.name);
+  const dirty =
+    Object.keys(edits).length > 0 ||
+    promptDraft !== null ||
+    Object.keys(literalEdits).length > 0 ||
+    (rename?.value !== undefined && rename.value !== draft.name);
   const save = async () => {
     if (saving || savingRef.current) return false;
     savingRef.current = true;
@@ -268,45 +1017,289 @@ function AssistantEditor({ id }: { id?: string }) {
     try {
       const pendingRename = rename?.value;
       const { changes, removed } = buildAssistantSavePatch(edits, latest.name, draft.name, pendingRename);
-      if (!Object.keys(changes).length && !Object.keys(removed).length) {
+      delete changes.promptPreset;
+
+      // Capture exact non-conflicting prompt & literal edits so conflicts stay preserved while unrelated fields still save.
+      const submittedPromptEntryMap = new Map<string, PromptEntryDraft>();
+      const submittedDeletedMap = new Map<string, PromptDeletedEntryDraft>();
+      const submittedOptionKeys: string[] = [];
+      const submittedOrderEdit = promptDraft?.orderEdit ?? null;
+      const submittedRegexEdit = promptDraft?.regexEdit ?? null;
+      const promptBaseEntries: Record<string, PromptEntry | null> = {};
+      const promptBaseEnabled: Record<string, boolean | null> = {};
+
+      if (promptDraft) {
+        for (const [entryId, edit] of Object.entries(promptDraft.entryEdits)) {
+          if (promptOverlay.conflictIds.has(entryId)) continue;
+          submittedPromptEntryMap.set(entryId, edit);
+          promptBaseEntries[entryId] = edit.baseEntry;
+          promptBaseEnabled[entryId] = edit.baseEnabled;
+        }
+        for (const [entryId, del] of Object.entries(promptDraft.deletedEntries)) {
+          if (promptOverlay.conflictIds.has(entryId)) continue;
+          submittedDeletedMap.set(entryId, del);
+          promptBaseEntries[entryId] = del.baseEntry;
+          if (del.baseEnabled !== undefined) {
+            promptBaseEnabled[entryId] = del.baseEnabled;
+          }
+        }
+        for (const key of Object.keys(promptDraft.optionEdits)) {
+          submittedOptionKeys.push(key);
+        }
+      }
+
+      const hasPromptChangesToSend =
+        submittedPromptEntryMap.size > 0 ||
+        submittedDeletedMap.size > 0 ||
+        submittedOrderEdit !== null ||
+        submittedOptionKeys.length > 0 ||
+        submittedRegexEdit !== null;
+
+      if (hasPromptChangesToSend && promptDraft) {
+        const savePreset = composePromptPresetFromDraft(
+          latest.promptPreset,
+          promptDraft,
+          promptOverlay.conflictIds,
+        ).preset;
+        if (savePreset) {
+          changes.promptPreset = savePreset;
+        }
+      }
+
+      const submittedLiteralMap = new Map<string, DistillLiteralUpdate>();
+      const sentLiteralIds = new Set<string>();
+      const distillLiteralUpdates: DistillLiteralUpdate[] = [];
+      for (const [entryId, edit] of Object.entries(literalEdits)) {
+        if (deletedEntryIdSet.has(entryId) || literalConflicts.has(entryId)) continue;
+        if (latestLiterals && latestLiterals[entryId] === edit.literal && latestLiterals[entryId] !== edit.expectedLiteral) {
+          submittedLiteralMap.set(entryId, edit);
+          continue;
+        }
+        submittedLiteralMap.set(entryId, edit);
+        sentLiteralIds.add(entryId);
+        distillLiteralUpdates.push(edit);
+      }
+
+      const promptExtras: PromptCoordinationExtras = {};
+      if (hasPromptChangesToSend) {
+        // Always supply promptBaseEntries (even empty) so D4 stays in incremental mode for order/option/regex-only saves.
+        promptExtras.promptBaseEntries = promptBaseEntries;
+        if (Object.keys(promptBaseEnabled).length > 0) {
+          promptExtras.promptBaseEnabled = promptBaseEnabled;
+        }
+        if (submittedOrderEdit) {
+          promptExtras.promptBaseOrderIds = submittedOrderEdit.baseOrderIds;
+        }
+        if (submittedDeletedMap.size > 0) {
+          promptExtras.deletedPromptEntryIds = Array.from(submittedDeletedMap.keys());
+        }
+      }
+      if (distillLiteralUpdates.length > 0) {
+        promptExtras.distillLiteralUpdates = distillLiteralUpdates;
+      }
+      const hasPromptExtras = Object.keys(promptExtras).length > 0;
+
+      if (!Object.keys(changes).length && !Object.keys(removed).length && !hasPromptExtras) {
+        if (promptOverlay.conflicts.length > 0) {
+          toast.error(t("tavern:layout.distillConflictTitle"));
+          return false;
+        }
+        if (literalConflicts.size > 0) {
+          toast.error(t("tavern:layout.distillLiteralConflict"));
+          return false;
+        }
+        if (submittedLiteralMap.size > 0) {
+          setLiteralEdits((current) => {
+            const next = { ...current };
+            for (const [entryId, edit] of submittedLiteralMap) {
+              if (next[entryId] === edit) delete next[entryId];
+            }
+            return next;
+          });
+        }
         if (pendingRename !== undefined) {
           setRename((current) => current?.value === pendingRename ? null : current);
         }
         return true;
       }
       const editingWorkspace = "workspaceId" in changes;
+      const confirmCommittedChanges = (
+        saved: AssistantProfile,
+        rejectedPromptIds: ReadonlySet<string>,
+        literalBatchRejected: boolean,
+      ) => {
+        setEdits((current) => Object.fromEntries(
+          Object.entries(current).filter(([key, edit]) => {
+            if (key === "name" && pendingRename !== undefined && edit.value === pendingRename) return false;
+            return edit !== edits[key];
+          }).map(([key, edit]) => key === "workspaceId" && editingWorkspace
+            ? [key, { ...edit, workspace: workspaceExpectation(saved) }] : [key, edit]),
+        ));
+        if (hasPromptChangesToSend) {
+          const savedPrompts = new Map((saved.promptPreset?.prompts ?? []).map((e) => [e.identifier, e]));
+          const savedOrder = globalOrderEntriesOf(saved.promptPreset);
+          const savedEnabledMap = new Map(savedOrder.map((o) => [o.identifier, o.enabled]));
+          setPromptDraft((current) => {
+            if (!current) return null;
+            const nextEntryEdits: Record<string, PromptEntryDraft> = {};
+            for (const [entryId, edit] of Object.entries(current.entryEdits)) {
+              const submitted = submittedPromptEntryMap.get(entryId);
+              if (!submitted || rejectedPromptIds.has(entryId)) {
+                nextEntryEdits[entryId] = edit;
+              } else if (edit !== submitted) {
+                // Advance baseline to the confirmed save for edits typed while saving was in flight.
+                const savedEntry = savedPrompts.get(entryId) ?? edit.baseEntry;
+                const savedEnabled = savedEntry ? (savedEnabledMap.get(entryId) ?? true) : edit.baseEnabled;
+                nextEntryEdits[entryId] = { ...edit, baseEntry: savedEntry, baseEnabled: savedEnabled };
+              }
+            }
+            const nextDeleted: Record<string, PromptDeletedEntryDraft> = {};
+            for (const [entryId, del] of Object.entries(current.deletedEntries)) {
+              if (rejectedPromptIds.has(entryId) || submittedDeletedMap.get(entryId) !== del) {
+                nextDeleted[entryId] = del;
+              }
+            }
+            const nextOrderEdit =
+              current.orderEdit && current.orderEdit !== submittedOrderEdit
+                ? { ...current.orderEdit, baseOrderIds: savedOrder.map((o) => o.identifier) }
+                : null;
+            const nextOptionEdits: Record<string, { base: unknown; next: unknown }> = {};
+            for (const [key, val] of Object.entries(current.optionEdits)) {
+              if (!submittedOptionKeys.includes(key) || val !== promptDraft?.optionEdits[key]) {
+                nextOptionEdits[key] = submittedOptionKeys.includes(key)
+                  ? { ...val, base: saved.promptPreset?.[key as keyof PromptPreset] }
+                  : val;
+              }
+            }
+            const nextRegexEdit =
+              current.regexEdit && current.regexEdit !== submittedRegexEdit
+                ? { ...current.regexEdit, base: saved.promptPreset?.extensions?.regex_scripts }
+                : null;
+            const nextState: PromptDraftState = {
+              entryEdits: nextEntryEdits,
+              deletedEntries: nextDeleted,
+              orderEdit: nextOrderEdit,
+              optionEdits: nextOptionEdits,
+              regexEdit: nextRegexEdit,
+            };
+            return isPromptDraftEmpty(nextState) ? null : nextState;
+          });
+        }
+        if (submittedLiteralMap.size > 0) {
+          setLiteralEdits((current) => {
+            const next: Record<string, DistillLiteralUpdate> = {};
+            for (const [entryId, edit] of Object.entries(current)) {
+              const submitted = submittedLiteralMap.get(entryId);
+              if (!submitted) {
+                next[entryId] = edit;
+                continue;
+              }
+              // D4's applyDistillLiteralUpdates rolls back the whole literal batch whenever any item conflicts.
+              if (literalBatchRejected && sentLiteralIds.has(entryId)) {
+                next[entryId] = edit;
+                continue;
+              }
+              if (edit !== submitted) {
+                const savedVal = saved.distillLiterals?.[entryId];
+                next[entryId] =
+                  typeof savedVal === "boolean" ? { ...edit, expectedLiteral: savedVal } : edit;
+              }
+            }
+            return next;
+          });
+        }
+        if (pendingRename !== undefined) {
+          setRename((current) => current?.value === pendingRename ? null : current);
+        }
+      };
+
       let saved: AssistantProfile;
-      if (editingWorkspace) {
-        saved = await commitWorkspace(
-          assistant,
-          draft.workspaceId ?? null,
-          (fields) => api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed, ...fields }, { retry: 0 }),
-          baseline ?? null,
-        );
-      } else {
-        saved = await api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed }, { retry: 0 });
-        useSettingsStore.setState((state) => {
-          const settings = state.settings;
-          if (!settings?.assistants.includes(assistant)) return state;
-          return { settings: { ...settings, assistants: settings.assistants.map((item) => item === assistant ? saved : item) } };
-        });
+      try {
+        if (editingWorkspace) {
+          saved = await commitWorkspace(
+            assistant,
+            draft.workspaceId ?? null,
+            (fields) => api.patch<AssistantProfile>(
+              `assistants/${assistant.id}`,
+              hasPromptExtras ? { changes, removed, ...promptExtras, ...fields } : { changes, removed, ...fields },
+              { retry: 0 },
+            ),
+            baseline ?? null,
+          );
+        } else {
+          saved = hasPromptExtras
+            ? await api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed, ...promptExtras }, { retry: 0 })
+            : await api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed }, { retry: 0 });
+          useSettingsStore.setState((state) => {
+            const settings = state.settings;
+            if (!settings?.assistants.includes(assistant)) return state;
+            return { settings: { ...settings, assistants: settings.assistants.map((item) => item === assistant ? saved : item) } };
+          });
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.errorCode === "WORKSPACE_CHANGED") {
+          toast.error(t("input:workspace.changed"));
+        } else if (
+          error instanceof ApiError &&
+          error.code === 409 &&
+          (error.errorCode === "PROMPT_CONFLICT" ||
+            error.errorCode === "DISTILL_LITERAL_CONFLICT" ||
+            Array.isArray(error.details?.promptConflicts) ||
+            Array.isArray(error.details?.literalConflicts))
+        ) {
+          const latestFromError = parseServerAssistantProfile(error.details?.assistant, assistant.id);
+          const committed = error.details?.committed === true;
+          const serverPromptConflicts = parseServerPromptConflicts(error.details?.promptConflicts);
+          const serverLiteralConflicts = parseServerLiteralConflicts(error.details?.literalConflicts);
+          const rejectedPromptIds = new Set(serverPromptConflicts.map((item) => item.entryId));
+
+          if (serverLiteralConflicts.length > 0) {
+            setServerLiteralConflictIds((prev) => {
+              const next = new Set(prev);
+              for (const item of serverLiteralConflicts) next.add(item.entryId);
+              return next;
+            });
+          }
+
+          if (latestFromError) {
+            if (editingWorkspace && committed) {
+              workspaceBindingCommitted();
+            }
+            useSettingsStore.setState((state) => {
+              const cur = state.settings;
+              if (!cur?.assistants.some((item) => item.id === latestFromError.id)) return state;
+              return {
+                settings: {
+                  ...cur,
+                  assistants: cur.assistants.map((item) =>
+                    item.id === latestFromError.id ? latestFromError : item,
+                  ),
+                },
+              };
+            });
+            setHeld((cur) => (cur ? latestFromError : cur));
+            // D4 commits all non-conflicting fields before returning 409; confirm succeeded fields while preserving conflict drafts.
+            confirmCommittedChanges(latestFromError, rejectedPromptIds, serverLiteralConflicts.length > 0);
+          }
+
+          const conflictMessage =
+            serverPromptConflicts.length > 0 || error.errorCode === "PROMPT_CONFLICT"
+              ? t("tavern:layout.distillConflictTitle")
+              : t("tavern:layout.distillLiteralConflict");
+          if (committed) {
+            toast.warning(`${t("common.saved")} · ${conflictMessage}`);
+          } else {
+            toast.error(conflictMessage);
+          }
+        } else reportSettingsError(error, t("common.save_failed"));
+        return false;
       }
-      setEdits((current) => Object.fromEntries(
-        Object.entries(current).filter(([key, edit]) => {
-          if (key === "name" && pendingRename !== undefined && edit.value === pendingRename) return false;
-          return edit !== edits[key];
-        }).map(([key, edit]) => key === "workspaceId" && editingWorkspace
-          ? [key, { ...edit, workspace: workspaceExpectation(saved) }] : [key, edit]),
-      ));
-      if (pendingRename !== undefined) {
-        setRename((current) => current?.value === pendingRename ? null : current);
-      }
+      confirmCommittedChanges(saved, new Set(), false);
+      setServerLiteralConflictIds(new Set());
       toast.success(t("common.saved"));
       return true;
     } catch (error) {
-      if (error instanceof ApiError && error.errorCode === "WORKSPACE_CHANGED") {
-        toast.error(t("input:workspace.changed"));
-      } else reportSettingsError(error, t("common.save_failed"));
+      reportSettingsError(error, t("common.save_failed"));
       return false;
     } finally {
       savingRef.current = false;
@@ -441,6 +1434,110 @@ function AssistantEditor({ id }: { id?: string }) {
 
       {defaultLocked ? <Badge variant="secondary">{t("assistants.default_badge")}</Badge> : null}
 
+      {(promptOverlay.conflicts.length > 0 || literalConflicts.size > 0) && (
+        <div
+          role="alert"
+          data-testid="prompt-draft-conflicts"
+          className="space-y-2.5 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-xs"
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold text-amber-900 dark:text-amber-200">
+              {t("tavern:layout.distillConflictTitle")}
+            </div>
+            <p className="text-muted-foreground">{t("tavern:layout.distillConflictDesc")}</p>
+          </div>
+          {promptOverlay.conflicts.map((conflict) => (
+            <div key={conflict.entryId} className="space-y-2 rounded-md border bg-background/85 p-2.5">
+              <div className="font-medium text-foreground">{conflict.entryName}</div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {conflict.latestEntry !== null && (
+                  <div className="space-y-1 rounded border bg-muted/30 p-2">
+                    <div className="text-[11px] font-medium text-muted-foreground">
+                      {t("tavern:layout.distillConflictKeepLatest")}
+                    </div>
+                    <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px]">
+                      {conflict.latestEntry.content ?? ""}
+                    </pre>
+                  </div>
+                )}
+                {conflict.draftEntry !== null && (
+                  <div className="space-y-1 rounded border bg-muted/30 p-2">
+                    <div className="text-[11px] font-medium text-primary">
+                      {t("tavern:layout.distillConflictKeepMine")}
+                    </div>
+                    <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px]">
+                      {conflict.draftEntry.content ?? ""}
+                    </pre>
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => handleResolvePromptConflict(conflict, "keep_mine")}
+                >
+                  {t("tavern:layout.distillConflictKeepMine")}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => handleResolvePromptConflict(conflict, "keep_latest")}
+                >
+                  {t("tavern:layout.distillConflictKeepLatest")}
+                </Button>
+                {conflict.draftEntry !== null && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => handleResolvePromptConflict(conflict, "save_copy")}
+                  >
+                    {t("tavern:layout.distillConflictSaveCopy")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+          {Array.from(literalConflicts).map((entryId) => {
+            const entry = latest.promptPreset?.prompts?.find((item) => item.identifier === entryId);
+            const stillDistill = Boolean(
+              latestLiterals && Object.prototype.hasOwnProperty.call(latestLiterals, entryId),
+            );
+            return (
+              <div key={`literal:${entryId}`} className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/85 p-2">
+                <div className="min-w-0">
+                  <div className="font-medium text-foreground">{entry?.name?.trim() || entryId}</div>
+                  <div className="text-muted-foreground">{t("tavern:layout.distillLiteralConflict")}</div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {stillDistill && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => handleResolveLiteralConflict(entryId, "keep_mine")}
+                    >
+                      {t("tavern:layout.distillConflictKeepMine")}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => handleResolveLiteralConflict(entryId, "keep_latest")}
+                  >
+                    {t("tavern:layout.distillConflictKeepLatest")}
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {canTavern ? (
         <>
           {draft.promptPreset ? (
@@ -448,12 +1545,22 @@ function AssistantEditor({ id }: { id?: string }) {
               key={draft.id}
               assistantId={draft.id}
               preset={draft.promptPreset}
-              onChange={(promptPreset) => updateDraft({ promptPreset })}
+              onChange={handlePromptPresetChange}
               modelContextLength={modelContextLength}
               messageTemplate={draft.messageTemplate}
               hasPresetMessages={Array.isArray(draft.presetMessages) && draft.presetMessages.length > 0}
               tavernMode={draft.tavernMode === true}
               onTavernModeChange={(tavernMode) => updateDraft({ tavernMode })}
+              canDistill={canDistill}
+              onAddFromDistill={() => {
+                void navigate(
+                  `/distill?assistantId=${encodeURIComponent(assistant.id)}&returnTo=${encodeURIComponent(`/settings/assistants/${assistant.id}`)}`,
+                );
+              }}
+              distillLiterals={effectiveDistillLiterals}
+              onDistillLiteralChange={handleDistillLiteralChange}
+              distillLiteralConflicts={literalConflicts}
+              onDeleteEntry={handleDeletePromptEntry}
             />
           ) : null}
           <SettingsField label={t("assistants.fields.message_template")} hint={t("assistants.hints.message_template")}>
@@ -471,7 +1578,7 @@ function AssistantEditor({ id }: { id?: string }) {
             value={readMainSystemPrompt(draft.promptPreset)}
             placeholder={t("assistants.fields.system_prompt_placeholder")}
             onChange={(event) =>
-              updateDraft({ promptPreset: writeMainSystemPrompt(draft.promptPreset, event.target.value) })
+              handlePromptPresetChange(writeMainSystemPrompt(draft.promptPreset, event.target.value))
             }
           />
         </SettingsField>
@@ -840,7 +1947,7 @@ function AssistantEditor({ id }: { id?: string }) {
       )}
 
       <SettingsFormActions onSave={() => void save()} saving={saving} extra={dirty && (
-        <Button variant="ghost" onClick={() => { setEdits({}); setRename(null); setHeld(null); setAction(null); }}>{t("common.discard")}</Button>
+        <Button variant="ghost" onClick={() => { setEdits({}); setPromptDraft(null); setLiteralEdits({}); setServerLiteralConflictIds(new Set()); setRename(null); setHeld(null); setAction(null); }}>{t("common.discard")}</Button>
       )} />
 
       <ConfirmDeleteDialog

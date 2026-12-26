@@ -309,7 +309,21 @@
     "markerDesc": "Filled in by the app. It can only be switched on or off and moved.",
     "tavernMode": "SillyTavern mode",
     "tavernModeHelp": "About SillyTavern mode",
-    "tavernModeDesc": "On: use the full layout, character cards, persona, author's note and assembly options. Off: use a simplified layout; selected prompt library entries and manually selected lorebooks still apply. Lorebook above/below the author's note requires this mode and an active note. Other settings are kept but not used."
+    "tavernModeDesc": "On: use the full layout, character cards, persona, author's note and assembly options. Off: use a simplified layout; selected prompt library entries and manually selected lorebooks still apply. Lorebook above/below the author's note requires this mode and an active note. Other settings are kept but not used.",
+    "addFromDistill": "Add from style library",
+    "distillBadge": "Style",
+    "distillLiteral": "Keep style text literal",
+    "distillLiteralDesc": "Skip native macro expansion for this style entry. Turn off to evaluate native macros and check the expanded result in Preview.",
+    "distillLiteralMacroEnabled": "Native macros on",
+    "distillLiteralBadge": "Literal text",
+    "distillLiteralConflict": "This style entry's literal-text setting changed elsewhere. Review the latest state before saving.",
+    "distillDeletedHint": "Removal recorded for this style entry. Re-merging the same style will not add it back automatically.",
+    "distillConflictTitle": "Prompt entry conflict",
+    "distillConflictDesc": "Some prompt entries changed elsewhere. Both versions are kept so you can choose which one to keep.",
+    "distillConflictKeepMine": "Keep my edits",
+    "distillConflictKeepLatest": "Use latest version",
+    "distillConflictSaveCopy": "Keep both as copy",
+    "distillPreviewLiteralNote": "Literal style entries are sent verbatim without expanding {{macros}}."
   },
   "library": {
     "inChatDepth": "In chat · depth {{p1}}",

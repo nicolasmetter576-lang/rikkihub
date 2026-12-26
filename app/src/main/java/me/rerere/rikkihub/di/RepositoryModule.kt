@@ -270,6 +270,15 @@ val repositoryModule = module {
 
     single { NoteRepository(get(), get<AppScope>()) }
 
+    single {
+        val context = get<Context>()
+        me.rerere.rikkihub.data.distill.DistillRepository(
+            database = get(),
+            dao = getOrNull() ?: get<me.rerere.rikkihub.data.db.AppDatabase>().distillDao(),
+            restoreGeneration = { me.rerere.rikkihub.data.distill.distillStorageRestoreGeneration(context) },
+        )
+    }
+
     single { BoardRepository(dao = get(), assetRoot = java.io.File(get<Context>().filesDir, FileFolders.BOARDS)) }
 
     single {

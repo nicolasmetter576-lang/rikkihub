@@ -82,6 +82,22 @@ fun newPromptTextEntry(name: String): PromptEntry = PromptEntry(
     marker = false,
 )
 
+/** 新建带正文与稳定标识的助手提示词条目（普通系统角色、`systemPrompt=false`、`marker=false`）。 */
+fun newPromptTextEntry(
+    name: String,
+    content: String,
+    identifier: String = Uuid.random().toString(),
+    enabled: Boolean = true,
+): PromptEntry = PromptEntry(
+    identifier = identifier,
+    name = name,
+    role = PromptRole.SYSTEM,
+    content = content,
+    systemPrompt = false,
+    marker = false,
+    enabled = enabled,
+)
+
 // ---------------------------------------------------------------------------------------------
 // 组装选项
 

@@ -51,13 +51,13 @@ object CliTavernAdapter {
     ): Pair<String, List<CliPrompts.PromptSection>> {
         val runtime = CliPrompts.PromptSection("freehand_runtime", "Antigravity · Freehand", runtimePrompt)
         val sections = buildList {
-            for (entry in turn.base.layout.entries) {
-                if (!entry.enabled || entry.injectionPosition == InjectionPosition.ABSOLUTE) continue
+            turn.base.layout.entries.forEachIndexed { index, entry ->
+                if (!entry.enabled || entry.injectionPosition == InjectionPosition.ABSOLUTE) return@forEachIndexed
                 if (entry.marker == true) {
                     if (entry.identifier == PromptMarkers.RIKKIHUB_CONTEXT && runtime !in this) add(runtime)
                 } else {
-                    val text = turn.entryText(entry)
-                    if (text.isBlank()) continue
+                    val text = turn.entryText(index, entry)
+                    if (text.isBlank()) return@forEachIndexed
                     val name = entry.name.orEmpty().ifBlank { entry.identifier }
                     check(entry.role == null || entry.role == PromptRole.SYSTEM) {
                         "Antigravity 无法保留「$name」的独立消息角色，请调整该条目或改用普通对话。"
@@ -116,8 +116,8 @@ object CliTavernAdapter {
         var emittedPersona = false
         var emittedAppendix = false
 
-        for (entry in base.layout.entries) {
-            if (!entry.enabled || entry.injectionPosition == InjectionPosition.ABSOLUTE) continue
+        base.layout.entries.forEachIndexed { index, entry ->
+            if (!entry.enabled || entry.injectionPosition == InjectionPosition.ABSOLUTE) return@forEachIndexed
             if (entry.marker == true) {
                 when (entry.identifier) {
                     PromptMarkers.CHAR_DESCRIPTION -> base.description.trim().takeIf { it.isNotEmpty() }?.let {
@@ -158,7 +158,7 @@ object CliTavernAdapter {
                     else -> Unit
                 }
             } else {
-                turn.entryText(entry).trim().takeIf { it.isNotEmpty() }?.let {
+                turn.entryText(index, entry).trim().takeIf { it.isNotEmpty() }?.let {
                     val label = entry.name?.trim().orEmpty().ifEmpty { entry.identifier.ifBlank { "Prompt entry" } }
                     emit("preset:${entry.identifier}", label, it)
                 }
@@ -238,14 +238,18 @@ object CliTavernAdapter {
 
         // 3. ABSOLUTE / AT_DEPTH prompt library & preset entries
         val absoluteEntries = base.layout.entries
-            .filter {
-                it.enabled &&
-                    it.marker != true &&
-                    it.injectionPosition == InjectionPosition.ABSOLUTE
+            .withIndex()
+            .filter { (_, entry) ->
+                entry.enabled &&
+                    entry.marker != true &&
+                    entry.injectionPosition == InjectionPosition.ABSOLUTE
             }
-            .sortedWith(compareBy<me.rerere.tavern.prompt.PromptEntry> { it.injectionDepth ?: 0 }.thenBy { it.injectionOrder ?: 0 })
-            .mapNotNull { entry ->
-                turn.entryText(entry).let { if (turn.freehandMode) it else it.trim() }.takeIf { it.isNotBlank() }
+            .sortedWith(
+                compareBy<IndexedValue<me.rerere.tavern.prompt.PromptEntry>> { it.value.injectionDepth ?: 0 }
+                    .thenBy { it.value.injectionOrder ?: 0 }
+            )
+            .mapNotNull { (index, entry) ->
+                turn.absoluteEntryText(index, entry).let { if (turn.freehandMode) it else it.trim() }.takeIf { it.isNotBlank() }
             }
         if (absoluteEntries.isNotEmpty()) {
             val block = absoluteEntries.joinToString("\n\n")

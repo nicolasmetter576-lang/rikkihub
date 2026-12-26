@@ -11,6 +11,7 @@ import enUSMarkdown from "./locales/en-US/markdown.json";
 import enUSMessage from "./locales/en-US/message.json";
 import enUSPage from "./locales/en-US/page.json";
 import enUSReading from "./locales/en-US/reading.json";
+import enUSDistill from "./overlay/locales/en-US/distill.json";
 import enUSFileManager from "./overlay/locales/en-US/fileManager.json";
 import enUSSettings from "./overlay/locales/en-US/settings.json";
 import enUSStorage from "./overlay/locales/en-US/storage.json";
@@ -25,6 +26,7 @@ import zhCNMarkdown from "./locales/zh-CN/markdown.json";
 import zhCNMessage from "./locales/zh-CN/message.json";
 import zhCNPage from "./locales/zh-CN/page.json";
 import zhCNReading from "./locales/zh-CN/reading.json";
+import zhCNDistill from "./overlay/locales/zh-CN/distill.json";
 import zhCNFileManager from "./overlay/locales/zh-CN/fileManager.json";
 import zhCNSettings from "./overlay/locales/zh-CN/settings.json";
 import zhCNStorage from "./overlay/locales/zh-CN/storage.json";
@@ -64,6 +66,7 @@ void i18n.use(initReactI18next).init({
       message: zhCNMessage,
       page: zhCNPage,
       reading: zhCNReading,
+      distill: zhCNDistill,
       fileManager: zhCNFileManager,
       settings: zhCNSettings,
       storage: zhCNStorage,
@@ -81,6 +84,7 @@ void i18n.use(initReactI18next).init({
       message: enUSMessage,
       page: enUSPage,
       reading: enUSReading,
+      distill: enUSDistill,
       fileManager: enUSFileManager,
       settings: enUSSettings,
       storage: enUSStorage,
@@ -93,7 +97,7 @@ void i18n.use(initReactI18next).init({
   fallbackLng: "zh-CN",
   supportedLngs: [...SUPPORTED_LANGUAGES],
   defaultNS: "common",
-  ns: ["cli", "board", "boardManagement", "common", "fileManager", "input", "markdown", "message", "page", "reading", "settings", "storage", "tavern", "translator", "workspace"],
+  ns: ["cli", "board", "boardManagement", "common", "distill", "fileManager", "input", "markdown", "message", "page", "reading", "settings", "storage", "tavern", "translator", "workspace"],
   interpolation: {
     escapeValue: false,
   },

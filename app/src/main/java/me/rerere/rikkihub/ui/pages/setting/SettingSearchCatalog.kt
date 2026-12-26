@@ -35,6 +35,7 @@ internal val settingSearchAliases = mapOf(
     R.string.assistant_page_thinking_budget to "思考预算 思考深度 推理强度",
     R.string.setting_page_chat_storage to "存储管理 儲存空間管理 文件管理 清理 附件 空间 空間 cleanup storage management Speicherverwaltung ストレージ管理 저장 공간 관리 Управление хранилищем",
     R.string.lan_sync_title to "局域网 區域網路 LAN sync",
+    R.string.distill_title to "文风 文風 提炼 提煉 文风库 文風庫 小说文风 小說文風 模板 格式 默认模型 style distill writing style template",
 )
 
 internal val settingSearchItems = listOf(

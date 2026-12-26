@@ -153,7 +153,8 @@ object SettingsCollectionInterpreter {
     fun assistantView(assistant: Assistant): JsonObject {
         val base = objectJson(Assistant.serializer(), assistant).filterKeys {
             it !in setOf("promptPreset", "localPresetFields", "presetImportReceipt", "tavernScriptsEnabled",
-                "libraryEntryIds", "collaboration", "subagents", "defaultGenericSubagentEnabled")
+                "libraryEntryIds", "collaboration", "subagents", "defaultGenericSubagentEnabled",
+                "distillEntrySources", "distillDeletedSources")
         }
         return JsonObject(base + mapOf(
             "modeInjectionIds" to JsonArray(assistant.libraryEntryIds.map { JsonPrimitive(it.toString()) }),
@@ -280,7 +281,10 @@ object SettingsCollectionInterpreter {
     fun nextObjectId(settings: Settings, collectionId: String): String? =
         NativeCollections.resolve(collectionId)?.nextId?.invoke(settings)
 
-    private val ASSISTANT_VIEW_ONLY = setOf("modeInjectionIds", "promptOptions", "presetExtra", "systemPrompt", "copyFrom", "fromPreset")
+    private val ASSISTANT_VIEW_ONLY = setOf(
+        "modeInjectionIds", "promptOptions", "presetExtra", "systemPrompt", "copyFrom", "fromPreset",
+        "distillEntrySources", "distillDeletedSources",
+    )
 
     private fun assistantFrom(settings: Settings, current: Assistant, json: JsonObject, workspaceBaseline: Settings): Assistant {
         val ids = strictJson.decodeFromJsonElement(
@@ -301,14 +305,16 @@ object SettingsCollectionInterpreter {
                 localPresetFields = current.localPresetFields,
                 presetImportReceipt = current.presetImportReceipt,
                 tavernScriptsEnabled = current.tavernScriptsEnabled,
-            )
+            ).preservingDistillMetadataFrom(current)
         }
         // json 是当前对象加上改动，分不出「没写」和「写了同样的值」：和当前值一样就当没写，跟着 copyFrom / fromPreset 走
         val tavernModeSet = out.tavernMode != current.tavernMode
+        var copiedFrom: Assistant? = null
         (json["copyFrom"] as? JsonPrimitive)?.content?.let { source ->
             val from = runCatching { Uuid.parse(source) }.getOrNull()?.let { id -> settings.assistants.firstOrNull { it.id == id } }
                 ?: rejectInvalid("copyFrom '$source' is not the id of an assistant")
             AssistantRegistry().requireOrdinaryAssistantId(from.id)
+            copiedFrom = from
             out = out.copy(promptPreset = from.promptPreset, tavernMode = if (tavernModeSet) out.tavernMode else from.tavernMode)
         }
         (json["fromPreset"] as? JsonObject)?.let { preset ->
@@ -325,9 +331,14 @@ object SettingsCollectionInterpreter {
                 repetitionPenalty = imported.repetitionPenalty, minP = imported.minP, topA = imported.topA, seed = imported.seed,
                 maxTokens = imported.maxTokens, streamOutput = imported.streamOutput,
                 tavernMode = if (tavernModeSet) out.tavernMode else imported.tavernMode,
-            )
+            ).withoutDistillMetadata()
         }
         (json["systemPrompt"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { out = out.withMainPromptText(it) }
+        copiedFrom?.let { source ->
+            val copiedEntryIds = source.promptPreset.prompts.mapTo(HashSet()) { it.identifier }
+                .intersect(out.promptPreset.prompts.mapTo(HashSet()) { it.identifier })
+            out = out.withClonedDistillMetadata(source, copiedEntryIds)
+        }
         (json["promptOptions"] as? JsonObject)?.takeIf { it != NativeViews.optionsJson(current.promptPreset.options) }?.let {
             out = out.copy(promptPreset = out.promptPreset.copy(options = NativeViews.optionsFrom(it, out.promptPreset.options)))
         }

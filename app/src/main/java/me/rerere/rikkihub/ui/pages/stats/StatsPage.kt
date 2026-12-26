@@ -774,6 +774,7 @@ private fun sourceLabel(source: String): String = when (runCatching { UsageSourc
     UsageSource.BOOK -> stringResource(R.string.workspace_mode_book)
     UsageSource.BOARD -> stringResource(R.string.board_default_name)
     UsageSource.MEDIA_CREATION -> stringResource(R.string.media_creation_title)
+    UsageSource.DISTILL -> stringResource(R.string.distill_usage_source)
     null -> source
 }
 

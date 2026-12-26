@@ -110,6 +110,7 @@
     "tuiqiao": "推敲",
     "zaizao": "再造",
     "qubagu": "去八股",
+    "distill": "提炼",
     "prompt_polish": "润色",
     "characters": "角色",
     "persona": "用户设定",
@@ -1095,6 +1096,7 @@
       "SUBAGENT": "子代理",
       "KEEPALIVE": "缓存保活",
       "QUBAGU": "去八股",
+      "DISTILL": "提炼",
       "BOOK": "作品"
     },
     "quota_daily": "每日额度",

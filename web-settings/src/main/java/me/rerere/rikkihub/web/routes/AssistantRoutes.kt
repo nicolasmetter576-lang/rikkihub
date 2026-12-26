@@ -22,7 +22,9 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
+import me.rerere.rikkihub.data.model.DistillLiteralConflict
 import me.rerere.rikkihub.data.model.Tag
+import me.rerere.rikkihub.data.model.withClonedDistillMetadata
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -107,21 +109,51 @@ fun Route.assistantRoutes(
             val id = parameters["id"].toUuid("assistantId")
             val changes = if (removed != null) request["changes"] as? JsonObject
                 ?: throw BadRequestException("Missing assistant changes") else request
-            val body = JsonObject(changes - "expectedWorkspaceId" - "expectedWorkspaceBindingId" - "bindingOperation" -
-                "workspaceBindingId" - "workspaceBindingOperation")
+            val promptSync = parsePromptPresetSyncOptions(request, changes)
+            val literalUpdates = parseDistillLiteralUpdates(request, changes)
+            val body = JsonObject(
+                changes.filterKeys {
+                    it !in setOf(
+                        "expectedWorkspaceId",
+                        "expectedWorkspaceBindingId",
+                        "bindingOperation",
+                        "workspaceBindingId",
+                        "workspaceBindingOperation",
+                    ) && it !in PROMPT_COORDINATION_KEYS
+                },
+            )
             val (incoming, localTools) = parseAssistantUpdate(body)
             val enabledSkills = parseEnabledSkillsField(body)?.let { requested ->
                 val available = availableSkillNames?.invoke() ?: return@let requested
                 requested.filterTo(LinkedHashSet()) { it in available }
             }
             var memoryChange: Pair<Assistant, Assistant>? = null
+            var promptConflicts: List<PromptEntryConflictInfo> = emptyList()
+            var literalConflicts: List<DistillLiteralConflict> = emptyList()
+            var committedAnyChange = false
             fun edit(current: Settings, existing: Assistant): Assistant {
-                val merged = mergeAssistant(
-                    existing, incoming, localTools, presentKeys = body.keys, enabledSkills = enabledSkills, removed = removed,
+                memoryChange = null
+                promptConflicts = emptyList()
+                literalConflicts = emptyList()
+                committedAnyChange = false
+
+                val mergeResult = mergeAssistantWithCoordination(
+                    existing = existing,
+                    incoming = incoming,
+                    localTools = localTools,
+                    presentKeys = body.keys,
+                    enabledSkills = enabledSkills,
+                    removed = removed,
+                    promptSync = promptSync,
+                    distillLiteralUpdates = literalUpdates,
                 )
+                val merged = mergeResult.assistant
                 body.effortFor(current, merged.chatModelId, existing.chatModelId, existing.chatCliEffort, "chatCliEffort")
                 // PATCH only includes edited fields. Older, unrelated references must remain writable.
                 validateAssistantWritable(if (removed == null) merged else incoming, current)
+                if (removed != null && ("promptPreset" in body || promptSync.deletedEntryIds.isNotEmpty())) {
+                    validatePromptPreset(merged.promptPreset)
+                }
                 val stored = withPromptTemplateChoice(merged, incoming, existing, body.keys)
                 val chosenTemplate = stored.promptTemplateId
                 if (chosenTemplate != null && chosenTemplate != existing.promptTemplateId &&
@@ -130,6 +162,10 @@ fun Route.assistantRoutes(
                 if (existing.useGlobalMemory != stored.useGlobalMemory || existing.enableMemory != stored.enableMemory) {
                     memoryChange = existing to stored
                 }
+                promptConflicts = mergeResult.promptConflicts
+                literalConflicts = mergeResult.literalConflicts
+                val originalInStore = current.assistants.find { it.id == id } ?: existing
+                committedAnyChange = stored != originalInStore
                 return stored
             }
             val result = if ("workspaceId" in body) {
@@ -140,12 +176,26 @@ fun Route.assistantRoutes(
                     val existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
                     val stored = edit(current, existing)
                     commit = SettingsStore.WorkspaceCommit(stored, current.workspaceBinding(id), current.workspaceBindingOperation(id))
-                    current.copy(assistants = current.assistants.map { if (it.id == id) stored else it })
+                    if (stored == existing) current
+                    else current.copy(assistants = current.assistants.map { if (it.id == id) stored else it })
                 }
                 commit
             }
             memoryChange?.let { (old, next) -> memoryScheduler?.onAssistantMemoryScopeChanged(id, old.memoryId, next.memoryId) }
-            respond(HttpStatusCode.OK, projectAssistantForWeb(result.assistant, result.bindingId, result.bindingOperation))
+            val projected = projectAssistantForWeb(result.assistant, result.bindingId, result.bindingOperation)
+            if (promptConflicts.isNotEmpty() || literalConflicts.isNotEmpty()) {
+                respond(
+                    HttpStatusCode.Conflict,
+                    buildAssistantConflictResponse(
+                        projectedAssistant = projected,
+                        committed = committedAnyChange,
+                        promptConflicts = promptConflicts,
+                        literalConflicts = literalConflicts,
+                    ),
+                )
+            } else {
+                respond(HttpStatusCode.OK, projected)
+            }
         }
 
         put("/{id}") {
@@ -276,7 +326,7 @@ fun Route.assistantRoutes(
                     ),
                     name = "${existing.name} (Clone)",
                     avatar = if (existing.avatar is Avatar.Image) Avatar.Dummy else existing.avatar,
-                )
+                ).withClonedDistillMetadata(existing)
                 current.copy(assistants = current.assistants + cloned)
             }
             call.respond(HttpStatusCode.Created, createdAssistant(cloned.id))

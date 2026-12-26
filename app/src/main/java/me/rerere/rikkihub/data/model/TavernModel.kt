@@ -430,14 +430,56 @@ private val AFTER_PROMPT_BLOCK = listOf(
     PromptMarkers.RIKKIHUB_CONTEXT,
 )
 
-/** 新增一个文本条目，放在 [beforeIdentifier] 之前（缺省放在提示词块的末尾：第一个自动填充标记之前）。 */
+/** 没有上述自动填充标记时的兜底锚点，避免把新提示词排到聊天历史或后置指令之后。 */
+private val PROMPT_SECTION_END_FALLBACKS = listOf(
+    PromptMarkers.WORLD_INFO_AFTER,
+    PromptMarkers.DIALOGUE_EXAMPLES,
+    PromptMarkers.CHAT_HISTORY,
+    PromptMarkers.JAILBREAK,
+)
+
+/** 当前助手模式下可见的布局条目（与布局编辑器一致）。 */
+fun Assistant.effectivePromptLayoutEntries(): List<PromptEntry> =
+    promptPreset.layout().entries.let { all -> if (tavernMode) all else all.filter { it.isPlainPromptEntry } }
+
+/**
+ * 在有效布局中找提示词区结束点（返回应插在其之前的条目标识符，null 表示追加到末尾）。
+ * 优先取自动填充标记，若 `chatHistory` 排得更早则插在 `chatHistory` 之前；均不存在时退回兜底锚点。
+ */
+fun PromptPreset.defaultPromptInsertBeforeIdentifier(): String? {
+    val entries = layout().entries
+    val chatHistoryIndex = entries.indexOfFirst { it.identifier == PromptMarkers.CHAT_HISTORY }
+    val autoMarkerIndex = entries.indexOfFirst { it.identifier in AFTER_PROMPT_BLOCK }
+    val candidateIndex = when {
+        chatHistoryIndex >= 0 && (autoMarkerIndex < 0 || chatHistoryIndex < autoMarkerIndex) -> chatHistoryIndex
+        autoMarkerIndex >= 0 -> autoMarkerIndex
+        else -> entries.indexOfFirst { it.identifier in PROMPT_SECTION_END_FALLBACKS }
+    }
+    return entries.getOrNull(candidateIndex)?.identifier
+}
+
+/** 按当前助手的有效布局找文风条目默认插入点（保证不落在 `chatHistory` 之后）。 */
+fun Assistant.defaultDistillInsertBeforeIdentifier(): String? {
+    if (tavernMode) return promptPreset.defaultPromptInsertBeforeIdentifier()
+    val entries = promptPreset.layout().entries
+    val chatHistoryIndex = entries.indexOfFirst { it.identifier == PromptMarkers.CHAT_HISTORY }
+    val limit = if (chatHistoryIndex >= 0) chatHistoryIndex else entries.size
+    val lastPlainIndex = entries.subList(0, limit).indexOfLast { it.isPlainPromptEntry }
+    if (lastPlainIndex >= 0) {
+        return entries.getOrNull(lastPlainIndex + 1)?.identifier
+    }
+    return promptPreset.defaultPromptInsertBeforeIdentifier()
+}
+
+/** 新增一个文本条目，放在 [beforeIdentifier] 之前（缺省放在提示词区末尾，遇 `chatHistory` 更早时在其之前）。 */
 fun PromptPreset.withEntryAdded(entry: PromptEntry, beforeIdentifier: String? = null): PromptPreset {
     require(prompts.none { it.identifier == entry.identifier }) { "duplicate identifier ${entry.identifier}" }
     val order = globalOrder().order.toMutableList()
-    val at = if (beforeIdentifier != null) {
-        order.indexOfFirst { it.identifier == beforeIdentifier }.takeIf { it >= 0 } ?: order.size
+    val anchor = beforeIdentifier ?: defaultPromptInsertBeforeIdentifier()
+    val at = if (anchor != null) {
+        order.indexOfFirst { it.identifier == anchor }.takeIf { it >= 0 } ?: order.size
     } else {
-        order.indexOfFirst { it.identifier in AFTER_PROMPT_BLOCK }.takeIf { it >= 0 } ?: order.size
+        order.size
     }
     order.add(at, PromptOrderEntry(entry.identifier, entry.enabled))
     return copy(prompts = prompts + entry).withGlobalOrder(order)

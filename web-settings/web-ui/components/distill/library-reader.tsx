@@ -1,0 +1,468 @@
+import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Drawer as VaulDrawer } from "vaul";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  FilePenLine,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Plus,
+  RefreshCw,
+  X,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+
+import { ReadingSurface } from "~/components/reading-surface";
+import { Button } from "~/components/ui/button";
+import { copyTextToClipboard } from "~/lib/clipboard";
+import { cn } from "~/lib/utils";
+import { distillApi } from "@overlay/lib/distill";
+import {
+  formatStylePlainText,
+  isBlockItemSelected,
+  isStyleWholeSelected,
+  matchesBlockFilter,
+  resolveBlockDisplayTitle,
+} from "@overlay/lib/distill-library";
+import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import type {
+  DistillBlockFilter,
+  DistillBlockSummary,
+  DistillSelectionItem,
+  DistillStyleSummary,
+} from "@overlay/lib/distill-types";
+
+const SNAP_HALF = 0.58;
+const SNAP_FULL = 1;
+const SNAP_POINTS: (number | string)[] = [SNAP_HALF, SNAP_FULL];
+
+export interface LibraryReaderProps {
+  open: boolean;
+  styles: readonly DistillStyleSummary[];
+  activeStyleId: string | null;
+  blockFilter: DistillBlockFilter | null;
+  selectionMode: boolean;
+  selectedItems: readonly DistillSelectionItem[];
+  onNavigate: (styleId: string) => void;
+  onClose: (lastViewedStyleId: string | null) => void;
+  onEditStyle: (styleId: string) => void;
+  onToggleStyleSelection: (style: DistillStyleSummary) => void;
+  onToggleBlockSelection: (style: DistillStyleSummary, block: DistillBlockSummary) => void;
+}
+
+function getSelectedText(): string {
+  if (typeof window === "undefined") return "";
+  return window.getSelection()?.toString() ?? "";
+}
+
+export function LibraryReader({
+  open,
+  styles,
+  activeStyleId,
+  blockFilter,
+  selectionMode,
+  selectedItems,
+  onNavigate,
+  onClose,
+  onEditStyle,
+  onToggleStyleSelection,
+  onToggleBlockSelection,
+}: LibraryReaderProps) {
+  const { t } = useTranslation("distill");
+  const [snap, setSnap] = React.useState<number | string | null>(SNAP_HALF);
+  const [copied, setCopied] = React.useState(false);
+  const [selectedSnippet, setSelectedSnippet] = React.useState("");
+  const touchSwipeRef = React.useRef<{ x: number; y: number; time: number; hadSelection: boolean } | null>(null);
+  const bodyRef = React.useRef<HTMLDivElement>(null);
+
+  const currentIndex = React.useMemo(
+    () => (activeStyleId ? styles.findIndex((item) => item.id === activeStyleId) : -1),
+    [activeStyleId, styles],
+  );
+  const currentStyle = currentIndex >= 0 ? styles[currentIndex] : null;
+  const hasPrev = currentIndex > 0;
+  const hasNext = currentIndex >= 0 && currentIndex < styles.length - 1;
+  const isFull = snap === SNAP_FULL;
+
+  const detailQuery = useQuery({
+    queryKey: DISTILL_QUERY_KEYS.style(currentStyle?.id ?? ""),
+    queryFn: ({ signal }) => distillApi.getStyle(currentStyle!.id, { signal }),
+    enabled: open && Boolean(currentStyle?.id),
+    retry: false,
+    staleTime: 15_000,
+  });
+
+  React.useEffect(() => {
+    if (open) {
+      setSnap(SNAP_HALF);
+      setCopied(false);
+      setSelectedSnippet("");
+    }
+  }, [open]);
+
+  React.useEffect(() => {
+    setCopied(false);
+    setSelectedSnippet("");
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [activeStyleId]);
+
+  React.useEffect(() => {
+    if (!open || typeof document === "undefined") return;
+    const onSelectionChange = () => {
+      const text = getSelectedText().trim();
+      setSelectedSnippet(text);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  }, [open]);
+
+  const goPrev = React.useCallback(() => {
+    if (!hasPrev) return;
+    onNavigate(styles[currentIndex - 1].id);
+  }, [currentIndex, hasPrev, onNavigate, styles]);
+
+  const goNext = React.useCallback(() => {
+    if (!hasNext) return;
+    onNavigate(styles[currentIndex + 1].id);
+  }, [currentIndex, hasNext, onNavigate, styles]);
+
+  React.useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+        return;
+      }
+      if (getSelectedText().trim().length > 0) return;
+      if (event.key === "ArrowLeft" && hasPrev) {
+        event.preventDefault();
+        goPrev();
+      } else if (event.key === "ArrowRight" && hasNext) {
+        event.preventDefault();
+        goNext();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [goNext, goPrev, hasNext, hasPrev, open]);
+
+  const displayBlocks = React.useMemo(() => {
+    if (!currentStyle) return [];
+    const detail = detailQuery.data;
+    if (detail && detail.id === currentStyle.id && detail.blocks.length > 0) {
+      const filtered = blockFilter
+        ? detail.blocks.filter((block) =>
+            blockFilter.key ? block.key === blockFilter.key : block.id === blockFilter.blockId,
+          )
+        : detail.blocks.filter((block) => block.enabled && block.content.trim().length > 0);
+      return filtered.map((block) => ({
+        id: block.id,
+        key: block.key ?? null,
+        title: resolveBlockDisplayTitle(block, t),
+        content: block.content,
+        enabled: block.enabled,
+      }));
+    }
+    const summaries = blockFilter
+      ? currentStyle.blocks.filter((block) => matchesBlockFilter(block, blockFilter))
+      : currentStyle.blocks.filter((block) => block.enabled && (block.hasContent || block.preview.trim().length > 0));
+    return summaries.map((block) => ({
+      id: block.id,
+      key: block.key ?? null,
+      title: resolveBlockDisplayTitle(block, t),
+      content: block.preview,
+      enabled: block.enabled,
+    }));
+  }, [blockFilter, currentStyle, detailQuery.data, t]);
+
+  const matchedSummaryBlock = React.useMemo(() => {
+    if (!currentStyle || !blockFilter) return undefined;
+    return currentStyle.blocks.find((block) => matchesBlockFilter(block, blockFilter));
+  }, [blockFilter, currentStyle]);
+
+  const isSelectedHere = React.useMemo(() => {
+    if (!currentStyle) return false;
+    if (matchedSummaryBlock) {
+      return isBlockItemSelected(selectedItems, currentStyle.id, matchedSummaryBlock.id);
+    }
+    return isStyleWholeSelected(selectedItems, currentStyle.id);
+  }, [currentStyle, matchedSummaryBlock, selectedItems]);
+
+  const handleCopy = async () => {
+    const picked = getSelectedText().trim();
+    const payload =
+      picked ||
+      (displayBlocks.length === 1
+        ? displayBlocks[0].content
+        : formatStylePlainText(displayBlocks, true));
+    if (!payload) return;
+    try {
+      await copyTextToClipboard(payload);
+      setCopied(true);
+      toast.success(t("reader.copied"));
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      toast.error(t("library.copyFailed"));
+    }
+  };
+
+  // Touch-only horizontal swipe paging: strictly yields to text selection and vertical scrolling.
+  const handleTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length !== 1) {
+      touchSwipeRef.current = null;
+      return;
+    }
+    const touch = event.touches[0];
+    touchSwipeRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: Date.now(),
+      hadSelection: getSelectedText().trim().length > 0,
+    };
+  };
+
+  const handleTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
+    const start = touchSwipeRef.current;
+    touchSwipeRef.current = null;
+    if (!start || start.hadSelection || event.changedTouches.length !== 1) return;
+    if (getSelectedText().trim().length > 0) return;
+    const elapsed = Date.now() - start.time;
+    if (elapsed > 450) return;
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.8) {
+      if (dx < 0) goNext();
+      else goPrev();
+    }
+  };
+
+  const styleName = currentStyle?.name.trim() || t("library.untitled");
+  const filterLabel = blockFilter ? blockFilter.title : t("reader.allBlocks");
+
+  return (
+    <VaulDrawer.Root
+      open={open && currentStyle !== null}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose(currentStyle?.id ?? activeStyleId);
+      }}
+      handleOnly
+      snapPoints={SNAP_POINTS}
+      fadeFromIndex={0}
+      activeSnapPoint={snap}
+      setActiveSnapPoint={setSnap}
+      modal
+    >
+      <VaulDrawer.Portal>
+        <VaulDrawer.Overlay className="fixed inset-0 z-50 bg-black/45 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <VaulDrawer.Content
+          data-testid="distill-reader-sheet"
+          aria-describedby="distill-reader-meta"
+          className={cn(
+            "fixed inset-x-0 bottom-0 z-50 flex flex-col border-t bg-background shadow-lg outline-none",
+            "h-[100dvh]",
+            isFull ? "rounded-t-xl" : "rounded-t-2xl",
+          )}
+        >
+          <div className="flex min-h-0 flex-col" style={{ height: isFull ? "100%" : SNAP_HALF * 100 + "%" }}>
+          {/* Dedicated drag handle: ONLY this bar drags the Vaul drawer between half and full screen. */}
+          <div
+            data-testid="distill-reader-handle"
+            className="flex shrink-0 cursor-ns-resize touch-none flex-col items-center py-2.5"
+            aria-label={t("reader.dragHandle")}
+          >
+            <VaulDrawer.Handle className="h-1.5 w-12 rounded-full bg-muted-foreground/30" />
+          </div>
+
+          {/* Reader header */}
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-3 pb-2 sm:px-4">
+            <div className="min-w-0 flex-1">
+              <VaulDrawer.Title className="truncate text-base font-semibold">
+                {styleName}
+              </VaulDrawer.Title>
+              <VaulDrawer.Description
+                id="distill-reader-meta"
+                className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
+              >
+                <span>{t("reader.position", { index: currentIndex + 1, total: styles.length })}</span>
+                <span>·</span>
+                <span>{t("reader.currentFilter", { label: filterLabel })}</span>
+              </VaulDrawer.Description>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                className="size-8"
+                disabled={!hasPrev}
+                onClick={goPrev}
+                aria-label={t("reader.prev")}
+                title={t("reader.prev")}
+              >
+                <ChevronLeft className="size-4" />
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                className="size-8"
+                disabled={!hasNext}
+                onClick={goNext}
+                aria-label={t("reader.next")}
+                title={t("reader.next")}
+              >
+                <ChevronRight className="size-4" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="size-8"
+                onClick={() => setSnap(isFull ? SNAP_HALF : SNAP_FULL)}
+                aria-label={isFull ? t("reader.collapseHalf") : t("reader.expandFull")}
+                title={isFull ? t("reader.collapseHalf") : t("reader.expandFull")}
+              >
+                {isFull ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="size-8"
+                onClick={() => onClose(currentStyle?.id ?? activeStyleId)}
+                aria-label={t("reader.close")}
+                title={t("reader.close")}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+          </div>
+
+          {/* Reading content surface: inherits ReadingSurface appearance, no Vaul drag interception, text selection first */}
+          <ReadingSurface
+            scene="preview"
+            containerRef={bodyRef}
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y"
+          >
+            <div
+              data-vaul-no-drag=""
+              data-testid="distill-reader-body"
+              onTouchStart={handleTouchStart}
+              onTouchEnd={handleTouchEnd}
+              className="rw-body mx-auto max-w-2xl select-text space-y-5 px-4 py-4 pb-8 text-[15px] leading-8"
+            >
+              {detailQuery.isFetching && displayBlocks.length === 0 && (
+                <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+                  <Loader2 className="size-4 motion-safe:animate-spin" />
+                  <span>{t("reader.loading")}</span>
+                </p>
+              )}
+
+              {detailQuery.isError && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center gap-2 rounded-md border bg-card/80 px-3 py-2 text-xs text-muted-foreground"
+                >
+                  <span>{t("reader.loadFailed")}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => void detailQuery.refetch()}
+                  >
+                    <RefreshCw className="size-3" />
+                    {t("reader.retry")}
+                  </Button>
+                </div>
+              )}
+
+              {displayBlocks.length === 0 && !detailQuery.isFetching ? (
+                <p className="text-sm text-muted-foreground">{t("reader.emptyBlock")}</p>
+              ) : (
+                displayBlocks.map((block) => (
+                  <section key={block.id} className="space-y-1.5">
+                    {(!blockFilter || displayBlocks.length > 1) && (
+                      <h3 className="text-sm font-semibold tracking-wide text-primary">
+                        {block.title}
+                      </h3>
+                    )}
+                    <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      {block.content}
+                    </div>
+                  </section>
+                ))
+              )}
+            </div>
+          </ReadingSurface>
+
+          {/* Compact footer actions */}
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-t bg-background px-3 py-2 sm:px-4">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleCopy()}
+              disabled={!selectedSnippet && displayBlocks.length === 0}
+            >
+              {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
+              <span>
+                {copied
+                  ? t("reader.copied")
+                  : selectedSnippet
+                    ? t("reader.copySelection")
+                    : blockFilter
+                      ? t("reader.copyBlock")
+                      : t("reader.copyAll")}
+              </span>
+            </Button>
+
+            {currentStyle && (selectionMode || isSelectedHere) && (
+              <Button
+                type="button"
+                variant={isSelectedHere ? "secondary" : "outline"}
+                size="sm"
+                onClick={() => {
+                  if (matchedSummaryBlock) {
+                    onToggleBlockSelection(currentStyle, matchedSummaryBlock);
+                  } else {
+                    onToggleStyleSelection(currentStyle);
+                  }
+                }}
+              >
+                {isSelectedHere ? <Check className="size-4" /> : <Plus className="size-4" />}
+                <span>
+                  {isSelectedHere ? t("reader.selectedInReader") : t("reader.selectInReader")}
+                </span>
+              </Button>
+            )}
+
+            {currentStyle && (
+              <Button
+                type="button"
+                size="sm"
+                className="ml-auto"
+                onClick={() => {
+                  const id = currentStyle.id;
+                  onClose(id);
+                  onEditStyle(id);
+                }}
+              >
+                <FilePenLine className="size-4" />
+                <span>{t("reader.editStyle")}</span>
+              </Button>
+            )}
+          </div>
+          </div>
+        </VaulDrawer.Content>
+      </VaulDrawer.Portal>
+    </VaulDrawer.Root>
+  );
+}

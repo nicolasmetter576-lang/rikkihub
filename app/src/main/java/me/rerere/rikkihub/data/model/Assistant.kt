@@ -92,6 +92,14 @@ data class Assistant(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val defaultGenericSubagentEnabled: Boolean? = null,
+    // 提炼文风条目的本机来源与字面选择映射（key = PromptEntry.identifier）；空时省略序列化，不进公开预设与普通投影。
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val distillEntrySources: Map<String, DistillEntrySource> = emptyMap(),
+    // 显式删除来自提炼文风的条目的本机墓碑记录；空时省略序列化。
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val distillDeletedSources: Map<String, DistillDeletedSource> = emptyMap(),
 ) {
     /** 更新助手绑定的工作区；实际更换/解绑工作区时清空默认 CLI 与其审批覆盖，未变更（含 null -> null）时保留。 */
     fun withWorkspace(newWorkspaceId: Uuid?): Assistant {
@@ -108,6 +116,288 @@ data class Assistant(
             defaultCliPermissionMode = null,
         )
     }
+}
+
+/**
+ * 助手提示词条目的本机提炼文风来源与字面语义元数据。
+ * 仅随本机设置保存，不随公开预设、配置技能或普通网页写入暴露。
+ * 克隆或 `copyFrom` 产出的副本仅保留 [literalText]，[styleId]/[blockId] 及上次写入依据置空。
+ */
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@Serializable
+data class DistillEntrySource(
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val styleId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val blockId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val styleVersionId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val lastWrittenContent: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val lastWrittenDigest: String? = null,
+    val literalText: Boolean = true,
+) {
+    val hasProvenance: Boolean
+        get() = !styleId.isNullOrBlank() && !blockId.isNullOrBlank()
+
+    fun detachedForCopy(): DistillEntrySource = DistillEntrySource(literalText = literalText)
+}
+
+/**
+ * 显式删除提炼文风提示词条目的本机记录：
+ * 后续重合入不自行复活已删来源；原生撤销以同 entryId 重建时可对应恢复原来源与字面选择。
+ */
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@Serializable
+data class DistillDeletedSource(
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val styleId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val blockId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val entryId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val previousSource: DistillEntrySource? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val deletedAtMillis: Long = 0L,
+)
+
+@Serializable
+data class DistillLiteralUpdate(
+    val entryId: String,
+    val expectedLiteral: Boolean,
+    val literal: Boolean,
+)
+
+data class DistillLiteralConflict(
+    val entryId: String,
+    val expectedLiteral: Boolean,
+    val actualLiteral: Boolean?,
+    val entryExists: Boolean,
+    val isDistillEntry: Boolean,
+)
+
+data class DistillLiteralApplyResult(
+    val assistant: Assistant,
+    val appliedEntryIds: Set<String>,
+    val conflicts: List<DistillLiteralConflict>,
+) {
+    val hasConflicts: Boolean get() = conflicts.isNotEmpty()
+}
+
+fun distillSourceKey(styleId: String, blockId: String): String =
+    "source:${styleId.length}:$styleId:$blockId"
+
+fun distillDetachedDeletedKey(entryId: String): String = "entry:$entryId"
+
+fun Assistant.distillEntrySource(entryId: String): DistillEntrySource? = distillEntrySources[entryId]
+
+fun Assistant.isDistillEntry(entryId: String): Boolean = entryId in distillEntrySources
+
+fun Assistant.isDistillLiteralEntry(entryId: String): Boolean = distillEntrySources[entryId]?.literalText == true
+
+/** 当前助手提示词中实际存在且开启字面语义的提炼条目 ID 集合。 */
+fun Assistant.distillLiteralEntryIds(): Set<String> {
+    if (distillEntrySources.isEmpty()) return emptySet()
+    val present = promptPreset.prompts.mapTo(HashSet()) { it.identifier }
+    return distillEntrySources.entries.mapNotNullTo(LinkedHashSet()) { (entryId, source) ->
+        entryId.takeIf { source.literalText && entryId in present }
+    }
+}
+
+/**
+ * 面向网页投影与预览刷新键的字面标志映射：只包含当前可见的提炼条目，`false` 同样标明该条目来自提炼文风。
+ * 无提炼条目时返回空映射。
+ */
+fun Assistant.distillLiteralFlags(): Map<String, Boolean> {
+    if (distillEntrySources.isEmpty()) return emptyMap()
+    val visibleIds = effectivePromptLayoutEntries().mapTo(HashSet()) { it.identifier }
+    return buildMap {
+        for ((entryId, source) in distillEntrySources) {
+            if (entryId in visibleIds) put(entryId, source.literalText)
+        }
+    }
+}
+
+/** 查找当前助手中仍归属于 `(styleId, blockId)` 的有效提示词条目 ID（按布局顺序优先）。 */
+fun Assistant.findDistillEntryIdBySource(styleId: String, blockId: String): String? {
+    if (distillEntrySources.isEmpty()) return null
+    val layoutIds = promptPreset.layout().entries.map { it.identifier }
+    for (id in layoutIds) {
+        val src = distillEntrySources[id] ?: continue
+        if (src.styleId == styleId && src.blockId == blockId) return id
+    }
+    for (entry in promptPreset.prompts) {
+        val src = distillEntrySources[entry.identifier] ?: continue
+        if (src.styleId == styleId && src.blockId == blockId) return entry.identifier
+    }
+    return null
+}
+
+/** 查找 `(styleId, blockId)` 的显式删除记录。 */
+fun Assistant.findDistillDeletedSource(styleId: String, blockId: String): DistillDeletedSource? {
+    if (distillDeletedSources.isEmpty()) return null
+    return distillDeletedSources[distillSourceKey(styleId, blockId)]
+        ?: distillDeletedSources.values.firstOrNull { it.styleId == styleId && it.blockId == blockId }
+}
+
+/** 普通助手更新后显式保留写锁内最新助手的本机提炼来源与删除记录。 */
+fun Assistant.preservingDistillMetadataFrom(current: Assistant): Assistant =
+    if (distillEntrySources == current.distillEntrySources && distillDeletedSources == current.distillDeletedSources) this
+    else copy(
+        distillEntrySources = current.distillEntrySources,
+        distillDeletedSources = current.distillDeletedSources,
+    )
+
+/** 清空本机提炼来源与删除记录（如 `fromPreset` 导入）。 */
+fun Assistant.withoutDistillMetadata(): Assistant =
+    if (distillEntrySources.isEmpty() && distillDeletedSources.isEmpty()) this
+    else copy(distillEntrySources = emptyMap(), distillDeletedSources = emptyMap())
+
+/** 克隆或 `copyFrom` 时仅带入实际复制条目的字面选择，不继承来源、合入依据与墓碑。 */
+fun Assistant.withClonedDistillMetadata(
+    source: Assistant,
+    copiedEntryIds: Set<String> = promptPreset.prompts.mapTo(HashSet()) { it.identifier },
+): Assistant {
+    val copied = buildMap {
+        for ((entryId, meta) in source.distillEntrySources) {
+            if (entryId in copiedEntryIds) put(entryId, meta.detachedForCopy())
+        }
+    }
+    return copy(distillEntrySources = copied, distillDeletedSources = emptyMap())
+}
+
+/** 显式删除单条提示词条目，并在同笔助手更新中为提炼条目留下删除记录。 */
+fun Assistant.withPromptEntryRemoved(
+    identifier: String,
+    deletedAtMillis: Long = System.currentTimeMillis(),
+): Assistant {
+    val target = promptPreset.prompts.firstOrNull { it.identifier == identifier } ?: return this
+    if (target.marker == true) return this
+    return copy(promptPreset = promptPreset.withEntryRemoved(identifier))
+        .recordingDistillEntriesRemoved(listOf(identifier), deletedAtMillis)
+}
+
+/** 显式删除多条提示词条目，并同笔记录对应提炼条目的删除事实。 */
+fun Assistant.withPromptEntriesRemoved(
+    identifiers: Collection<String>,
+    deletedAtMillis: Long = System.currentTimeMillis(),
+): Assistant {
+    if (identifiers.isEmpty()) return this
+    var next = this
+    for (id in identifiers) {
+        next = next.withPromptEntryRemoved(id, deletedAtMillis)
+    }
+    return next
+}
+
+/** 对已从预设显式移除的条目 ID 同步移除来源映射并写入墓碑。 */
+fun Assistant.recordingDistillEntriesRemoved(
+    identifiers: Collection<String>,
+    deletedAtMillis: Long = System.currentTimeMillis(),
+): Assistant {
+    if (identifiers.isEmpty() || distillEntrySources.isEmpty()) return this
+    var nextSources: MutableMap<String, DistillEntrySource>? = null
+    var nextDeleted: MutableMap<String, DistillDeletedSource>? = null
+    for (id in identifiers) {
+        val previous = (nextSources ?: distillEntrySources)[id] ?: continue
+        val sources = nextSources ?: distillEntrySources.toMutableMap().also { nextSources = it }
+        val deleted = nextDeleted ?: distillDeletedSources.toMutableMap().also { nextDeleted = it }
+        sources.remove(id)
+        val stillTrackedElsewhere = previous.hasProvenance &&
+            sources.values.any { it.styleId == previous.styleId && it.blockId == previous.blockId }
+        val key = if (previous.hasProvenance && !stillTrackedElsewhere) {
+            distillSourceKey(previous.styleId!!, previous.blockId!!)
+        } else {
+            distillDetachedDeletedKey(id)
+        }
+        deleted[key] = DistillDeletedSource(
+            styleId = previous.styleId,
+            blockId = previous.blockId,
+            entryId = id,
+            previousSource = previous,
+            deletedAtMillis = deletedAtMillis,
+        )
+    }
+    return if (nextSources == null) this else copy(
+        distillEntrySources = nextSources,
+        distillDeletedSources = nextDeleted ?: distillDeletedSources,
+    )
+}
+
+/**
+ * 预设条目集合发生真实增删（如配置技能 `presetEntries` 的 old/new 差异）时同步维护本机来源与墓碑：
+ * - 仅改正文、名称、启停、排序的条目保留原来源与字面选择；
+ * - 真实移除的提炼条目写入删除记录；
+ * - 原生撤销重建同 ID 时从墓碑恢复原来源与字面选择。
+ */
+fun Assistant.reconcileDistillEntriesAfterPresetChange(
+    previousEntryIds: Set<String>,
+    currentEntryIds: Set<String> = promptPreset.prompts.mapTo(HashSet()) { it.identifier },
+    deletedAtMillis: Long = System.currentTimeMillis(),
+): Assistant {
+    val removedIds = previousEntryIds - currentEntryIds
+    val addedIds = currentEntryIds - previousEntryIds
+    var next = if (removedIds.isEmpty()) this else recordingDistillEntriesRemoved(removedIds, deletedAtMillis)
+    if (addedIds.isEmpty() || next.distillDeletedSources.isEmpty()) return next
+    var nextSources: MutableMap<String, DistillEntrySource>? = null
+    var nextDeleted: MutableMap<String, DistillDeletedSource>? = null
+    for (id in addedIds) {
+        if (id in (nextSources ?: next.distillEntrySources)) continue
+        val deletedMap = nextDeleted ?: next.distillDeletedSources
+        val matched = deletedMap.entries.firstOrNull { (_, record) ->
+            record.entryId == id && record.previousSource != null
+        } ?: continue
+        val sources = nextSources ?: next.distillEntrySources.toMutableMap().also { nextSources = it }
+        val deleted = nextDeleted ?: next.distillDeletedSources.toMutableMap().also { nextDeleted = it }
+        sources[id] = matched.value.previousSource!!
+        deleted.remove(matched.key)
+    }
+    return if (nextSources == null) next else next.copy(
+        distillEntrySources = nextSources,
+        distillDeletedSources = nextDeleted ?: next.distillDeletedSources,
+    )
+}
+
+/** 更新单条已存在提炼条目的字面开关（仅对该条目存在于预设与来源映射时生效）。 */
+fun Assistant.withDistillEntryLiteral(identifier: String, literal: Boolean): Assistant {
+    if (promptPreset.prompts.none { it.identifier == identifier }) return this
+    val current = distillEntrySources[identifier] ?: return this
+    if (current.literalText == literal) return this
+    return copy(distillEntrySources = distillEntrySources + (identifier to current.copy(literalText = literal)))
+}
+
+/** 按基线逐项校验并应用网页提交的提炼条目字面开关变更；存在任一冲突时不部分写入。 */
+fun Assistant.applyDistillLiteralUpdates(updates: List<DistillLiteralUpdate>): DistillLiteralApplyResult {
+    if (updates.isEmpty()) return DistillLiteralApplyResult(this, emptySet(), emptyList())
+    val presentIds = promptPreset.prompts.mapTo(HashSet()) { it.identifier }
+    val conflicts = ArrayList<DistillLiteralConflict>()
+    val working = distillEntrySources.toMutableMap()
+    val applied = LinkedHashSet<String>()
+    for (update in updates) {
+        val exists = update.entryId in presentIds
+        val current = working[update.entryId]
+        if (!exists || current == null || current.literalText != update.expectedLiteral) {
+            conflicts += DistillLiteralConflict(
+                entryId = update.entryId,
+                expectedLiteral = update.expectedLiteral,
+                actualLiteral = current?.literalText,
+                entryExists = exists,
+                isDistillEntry = current != null,
+            )
+            continue
+        }
+        if (current.literalText != update.literal) {
+            working[update.entryId] = current.copy(literalText = update.literal)
+        }
+        applied += update.entryId
+    }
+    if (conflicts.isNotEmpty()) {
+        return DistillLiteralApplyResult(this, emptySet(), conflicts)
+    }
+    val updated = if (working == distillEntrySources) this else copy(distillEntrySources = working)
+    return DistillLiteralApplyResult(updated, applied, emptyList())
 }
 
 @Serializable

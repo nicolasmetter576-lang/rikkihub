@@ -103,6 +103,7 @@ fun Application.configureWebApi(
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     creatorSkill: CreatorSkillService? = null,
+    distillServices: me.rerere.rikkihub.web.routes.WebDistillServices? = null,
 ) {
     install(ContentNegotiation) {
         json(JsonInstant)
@@ -212,6 +213,7 @@ fun Application.configureWebApi(
                     boardChanges = boardChanges,
                     draftHandoffs = draftHandoffs,
                     creatorSkill = creatorSkill,
+                    distillServices = distillServices,
                 )
             }
 
@@ -267,6 +269,7 @@ private fun Route.installApiRoutes(
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     draftHandoffs: me.rerere.rikkihub.data.repository.DraftHandoffStore? = null,
     creatorSkill: CreatorSkillService? = null,
+    distillServices: me.rerere.rikkihub.web.routes.WebDistillServices? = null,
 ) {
     if (modelsDevUpdater != null) {
         get("/providers/models-dev") { call.respond(modelsDevUpdater.status.value) }
@@ -325,6 +328,7 @@ private fun Route.installApiRoutes(
         envSetupService = envSetupService,
         localConversion = localConversion,
         lanSync = lanSync,
+        distillServices = distillServices,
     )
     filesRoutes(filesManager, context, settingsStore)
     assetsRoutes(context)

@@ -1165,6 +1165,9 @@ object FileFolders {
     const val COMPANION_MATERIALS = "companion_materials"
     const val READING_BACKGROUNDS = "reading_backgrounds"
 
+    /** 提炼文风封面：应用生成的唯一文件名，随备份走。 */
+    const val DISTILL_COVERS = "distill_covers"
+
     /** 子代理运行日志专用持久目录: 不在启动时清空, 重启后仍可读历史运行过程 */
     const val SUBAGENT_RUNS = "subagent_runs"
 

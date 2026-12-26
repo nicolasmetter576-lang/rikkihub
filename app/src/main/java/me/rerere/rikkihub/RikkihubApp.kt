@@ -171,6 +171,28 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             runCatching { get<me.rerere.rikkihub.data.repository.BoardRepository>().sweepOrphanAssets() }
         }
 
+        // distill covers & crashed temp files not referenced by any live/soft-deleted style, version, or active pin;
+        // also reconcile any in-flight distill jobs left by a dead process or backup restore (never auto-retry).
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                val repository = get<me.rerere.rikkihub.data.distill.DistillRepository>()
+                val backupManager = get<BackupManager>()
+                get<me.rerere.rikkihub.data.distill.DistillCoverStore>().sweepOrphans(
+                    collectReferencedCoverIds = repository::referencedCoverIds,
+                    canSweepNow = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
+                )
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill cover orphan sweep failed", it)
+            }
+            runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillJobService>().reconcileOrphanedJobs()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill job startup reconciliation failed", it)
+            }
+        }
+
         // 用量统计：订阅类提供商的额度读数在后台记录，有新用量时自动刷新额度
         runCatching {
             val quotaTracker = get<me.rerere.rikkihub.data.ai.QuotaTracker>()

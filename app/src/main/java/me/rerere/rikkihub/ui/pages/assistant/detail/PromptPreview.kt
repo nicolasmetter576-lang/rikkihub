@@ -28,6 +28,8 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.EntryPlacement
 import me.rerere.rikkihub.data.model.depth
+import me.rerere.rikkihub.data.model.distillLiteralFlags
+import me.rerere.rikkihub.data.model.isDistillLiteralEntry
 import me.rerere.rikkihub.data.model.isPlainPromptEntry
 import me.rerere.rikkihub.data.model.order
 import me.rerere.rikkihub.data.model.placement
@@ -43,14 +45,43 @@ import me.rerere.tavern.prompt.PromptMarkers
 import org.koin.compose.koinInject
 import java.time.ZoneId
 
-internal fun Assistant.promptPreviewEntries(entries: List<PromptEntry> = visiblePromptEntries()): List<PromptEntry> {
+internal fun Assistant.previewEntryContent(
+    entry: PromptEntry,
+    engine: MacroEngine,
+    env: MacroEnv,
+): String {
+    val raw = entry.content.orEmpty()
+    if (entry.marker == true || isDistillLiteralEntry(entry.identifier)) return raw
+    return previewMacros(raw, engine, env)
+}
+
+internal fun Assistant.promptPreviewEntries(
+    entries: List<PromptEntry> = visiblePromptEntries(),
+): List<PromptEntry> = promptPreviewEntries(entries, transformContent = null)
+
+internal fun Assistant.promptPreviewEntries(
+    entries: List<PromptEntry> = visiblePromptEntries(),
+    engine: MacroEngine,
+    env: MacroEnv,
+): List<PromptEntry> = promptPreviewEntries(entries) { entry ->
+    previewEntryContent(entry, engine, env)
+}
+
+private fun Assistant.promptPreviewEntries(
+    entries: List<PromptEntry>,
+    transformContent: ((PromptEntry) -> String)?,
+): List<PromptEntry> {
     val squash = !tavernMode || promptPreset.options.squashSystemMessages
+    fun resolved(entry: PromptEntry): PromptEntry {
+        if (transformContent == null || entry.marker == true) return entry
+        return entry.copy(content = transformContent(entry))
+    }
     val (inChat, relative) = entries.filter { it.enabled }.partition {
         it.marker != true && it.placement == EntryPlacement.IN_CHAT
     }
     val injections = inChat.sortedWith(
         compareByDescending<PromptEntry> { it.depth }.thenBy { it.order }.thenByDescending { it.role ?: PromptRole.SYSTEM }
-    )
+    ).map(::resolved)
     val history = relative.indexOfFirst { it.identifier == PromptMarkers.CHAT_HISTORY }
     return buildList {
         val system = mutableListOf<PromptEntry>()
@@ -61,15 +92,16 @@ internal fun Assistant.promptPreviewEntries(entries: List<PromptEntry> = visible
         }
         relative.forEachIndexed { index, entry ->
             if (entry.isPlainPromptEntry && (entry.role ?: PromptRole.SYSTEM) == PromptRole.SYSTEM) {
-                if (!entry.content.isNullOrEmpty()) {
-                    system += entry
+                val evaluated = resolved(entry)
+                if (!evaluated.content.isNullOrEmpty()) {
+                    system += evaluated
                     if (!squash) flush()
                 }
             } else {
                 flush()
                 // 用历史槽位代表最新消息，深度 0 在其后，其他深度在其前。
                 if (index == history) addAll(injections.filter { it.depth > 0 })
-                add(entry)
+                add(resolved(entry))
                 if (index == history) addAll(injections.filter { it.depth == 0 })
             }
         }
@@ -107,8 +139,18 @@ internal fun PromptPreview(
             clock = FixedTavernClock(System.currentTimeMillis(), ZoneId.systemDefault()),
         )
     }
-    val blocks = remember(entries, assistant.tavernMode, assistant.promptPreset.options.squashSystemMessages) {
-        assistant.promptPreviewEntries(entries)
+    val literalFlags = remember(assistant.distillEntrySources, assistant.promptPreset, assistant.tavernMode) {
+        assistant.distillLiteralFlags()
+    }
+    val blocks = remember(
+        entries,
+        assistant.tavernMode,
+        assistant.promptPreset.options.squashSystemMessages,
+        literalFlags,
+        engine,
+        env,
+    ) {
+        assistant.promptPreviewEntries(entries, engine, env)
     }
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -142,8 +184,7 @@ internal fun PromptPreview(
                         "$role · ${entryTitle(block)}"
                     else -> role
                 }
-                val content = remember(block.content, env) { previewMacros(block.content.orEmpty(), engine, env) }
-                PreviewMessage(header, content)
+                PreviewMessage(header, block.content.orEmpty())
             }
         }
         if (assistant.messageTemplate.trim() != DefaultMessageTemplate) {

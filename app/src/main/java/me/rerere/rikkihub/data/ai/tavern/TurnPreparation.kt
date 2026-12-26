@@ -8,6 +8,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
+import me.rerere.rikkihub.data.model.distillLiteralEntryIds
 import me.rerere.rikkihub.data.model.libraryEnabled
 import me.rerere.rikkihub.data.model.plainLayout
 import me.rerere.rikkihub.data.model.regexScripts
@@ -48,6 +49,7 @@ import me.rerere.tavern.worldinfo.WorldInfoCharacterContext
 import me.rerere.tavern.worldinfo.WorldInfoGlobalScanData
 import me.rerere.tavern.worldinfo.WorldInfoEngine
 import me.rerere.tavern.worldinfo.WorldInfoHost
+import java.util.IdentityHashMap
 import kotlin.uuid.Uuid
 
 /** 一次生成需要的全部酒馆输入。 */
@@ -104,6 +106,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         // 酒馆模式关：用精简布局，提示词库和手动选用的世界书照常生效，角色卡和作者注释不用
         val tavern = assistant.tavernMode
         val character = if (tavern && !freehand) request.character else null
+        val conversationOverride = assistant.allowConversationSystemPrompt && !request.customSystemPrompt.isNullOrBlank()
         val preset = effectivePreset(assistant, request.customSystemPrompt).let { if (tavern) it else it.plainLayout() }
         val options = preset.options
         val maxContext = minOf(options.contextSize, request.model.contextLength).coerceAtLeast(1)
@@ -236,7 +239,25 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         if (request.collectSources) for (entry in disabledLibrary) {
             sources += ContextSection("template", entry.name.orEmpty().take(96), "", entry.identifier.take(96), omitted = "disabled", origin = "library")
         }
-        val layout = PromptLayout(LibraryLayout.dropBlankText(LibraryLayout.merge(preset.layout().entries, library)))
+        val assistantLiteralIds = assistant.distillLiteralEntryIds()
+        val mainOverridden = conversationOverride || policy?.prompt != null
+        val presetEntries = preset.layout().entries.map { entry ->
+            val literal = entry.marker != true &&
+                entry.identifier in assistantLiteralIds &&
+                !(mainOverridden && entry.identifier == PromptMarkers.MAIN)
+            if (entry.literalContent == literal) entry else entry.copy(literalContent = literal)
+        }
+        val libraryEntries = library.map { it.copy(literalContent = false) }
+        val libraryRefs = IdentityHashMap<PromptEntry, Unit>().apply {
+            for (entry in libraryEntries) put(entry, Unit)
+        }
+        val mergedLayout = LibraryLayout.merge(presetEntries, libraryEntries)
+        val libraryIndices = buildSet {
+            mergedLayout.forEachIndexed { index, entry ->
+                if (libraryRefs.containsKey(entry)) add(index)
+            }
+        }
+        val layout = PromptLayout(LibraryLayout.dropBlankText(mergedLayout))
 
         if (freehand) {
             val marker = layout.entries.singleOrNull { it.identifier == PromptMarkers.RIKKIHUB_CONTEXT }
@@ -245,22 +266,21 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             }
         }
 
-        fun owner(id: String, overridden: Boolean): String = when {
+        fun owner(entryIndex: Int, id: String, overridden: Boolean): String = when {
             overridden && character != null -> "character/${character.id}"
-            id in libraryIds -> "library"
-            id == PromptMarkers.MAIN && assistant.allowConversationSystemPrompt &&
-                !request.customSystemPrompt.isNullOrBlank() -> "conversation"
+            if (entryIndex >= 0) entryIndex in libraryIndices else id in libraryIds -> "library"
+            id == PromptMarkers.MAIN && conversationOverride -> "conversation"
             else -> "assistant/${assistant.id}"
         }
-        val origins = mutableMapOf<String, Pair<String, String>>()
+        val originsByIndex = mutableMapOf<Int, Pair<String, String>>()
         val host = FrozenPromptHost(
             evaluate = macros::evaluate,
             history = history,
             exactHistoryTokens = options.contextSize < UNLIMITED_CONTEXT,
-            project = { id, text, overridden ->
-                val origin = owner(id, overridden)
+            project = { entryIndex, id, text, overridden ->
+                val origin = owner(entryIndex, id, overridden)
                 val key = "preset/$origin/$id"
-                origins[id] = key to origin
+                if (entryIndex >= 0) originsByIndex[entryIndex] = key to origin
                 policy?.applyTemporary(key, text) ?: text
             },
         )
@@ -297,11 +317,12 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             constantWorldInfoKeys = constantWorldInfoKeys,
             budgetOverflowed = worldInfo.budgetOverflowed,
             libraryIdentifiers = library.mapTo(HashSet()) { it.identifier },
+            libraryIndices = libraryIndices,
             local = local,
             variableOverrides = request.variableOverrides,
             sources = sources,
-            origins = origins,
-            sourceOwner = { id -> owner(id, false) },
+            originsByIndex = originsByIndex,
+            sourceOwner = { index, id -> owner(index, id, false) },
             global = global,
             timedEffects = if (freehand) state.timedEffects else worldInfo.timedEffects,
             state = state,
@@ -361,11 +382,12 @@ class PreparedTurn internal constructor(
     internal val constantWorldInfoKeys: Set<String> = emptySet(),
     val budgetOverflowed: Boolean,
     internal val libraryIdentifiers: Set<String> = emptySet(),
+    private val libraryIndices: Set<Int> = emptySet(),
     private val local: VariableScope,
     private val variableOverrides: JsonObject?,
     private val sources: List<ContextSection>,
-    private val origins: Map<String, Pair<String, String>>,
-    private val sourceOwner: (String) -> String,
+    private val originsByIndex: Map<Int, Pair<String, String>>,
+    private val sourceOwner: (Int, String) -> String,
     private val global: VariableScope,
     private val timedEffects: me.rerere.tavern.worldinfo.TimedEffectsState,
     private val state: TavernConversationState,
@@ -382,13 +404,30 @@ class PreparedTurn internal constructor(
     internal fun entryText(entry: PromptEntry): String =
         if (entry.enabled && entry.marker != true) host.resolvedEntry(entry.identifier) else ""
 
+    internal fun entryText(entryIndex: Int, entry: PromptEntry): String =
+        if (entry.enabled && entry.marker != true) host.resolvedEntry(entryIndex, entry.identifier) else ""
+
+    internal fun absoluteEntryText(entryIndex: Int, entry: PromptEntry): String {
+        val text = entryText(entryIndex, entry)
+        if (text.isEmpty()) return ""
+        if (!entry.literalContent) return host.substitute(text)
+        if (!host.isCardOverridden(entryIndex, entry.identifier)) return text
+        val override = cardOverride(entry)
+        if (override == null || "{{original}}" !in override) return host.substitute(text)
+        val original = if (entry.appliesTo(base.generationType.wire)) entry.content.orEmpty() else ""
+        val parts = override.split("{{original}}")
+        val pass1 = parts.joinToString(original) { if (it.isEmpty()) "" else host.substitute(it) }
+        if (text != pass1) return host.substitute(text)
+        return parts.joinToString(original) { if (it.isEmpty()) "" else host.substitute(host.substitute(it)) }
+    }
+
     internal fun contextSources(): List<ContextSection> = buildList {
-        for (entry in base.layout.entries) {
-            if (entry.marker == true) continue
+        base.layout.entries.forEachIndexed { index, entry ->
+            if (entry.marker == true) return@forEachIndexed
             val id = entry.identifier
             val title = entry.name.orEmpty().ifBlank { id }.take(96)
             val source = id.take(96)
-            val override = cardOverride(entry)
+            val override = if (index in libraryIndices) null else cardOverride(entry)
             val reason = when {
                 !entry.enabled -> "disabled"
                 !entry.appliesTo(base.generationType.wire) -> "trigger"
@@ -396,15 +435,15 @@ class PreparedTurn internal constructor(
                 else -> null
             }
             if (reason != null && !entry.content.isNullOrBlank()) {
-                add(ContextSection("template", title, "", source, omitted = reason, origin = sourceOwner(id)))
+                add(ContextSection("template", title, "", source, omitted = reason, origin = sourceOwner(index, id)))
             }
-            val output = entryText(entry)
+            val output = entryText(index, entry)
+            val location = originsByIndex[index]
             if (output.isNotBlank()) {
                 val origin = if (override == null) source else "character · $source"
-                val location = origins[id]
                 add(ContextSection("template", title, output, origin, temporaryKey = location?.first, origin = location?.second))
-            } else if (reason == null && origins[id] != null) {
-                add(ContextSection("template", title, "", source, omitted = "excluded", origin = origins[id]?.second))
+            } else if (reason == null && location != null) {
+                add(ContextSection("template", title, "", source, omitted = "excluded", origin = location.second))
             }
         }
         addAll(sources.map { if (it.omitted == null) it else it.copy(text = "") })

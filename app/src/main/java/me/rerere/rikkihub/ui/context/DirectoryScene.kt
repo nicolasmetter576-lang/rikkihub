@@ -52,7 +52,7 @@ internal val Screen.directory: Screen?
         Screen.SettingMessageDisplay, Screen.SettingPreferencesNetwork, Screen.SettingLanSync,
         Screen.SettingPreferencesWorkspace, Screen.SettingCCDisguise, Screen.SettingCacheKeepAlive, Screen.SettingTools,
         is Screen.SettingSubagentPresets, Screen.SettingProvider, Screen.SettingModels, Screen.SettingTranslate,
-        Screen.SettingAbout, Screen.SettingTuiqiao, Screen.SettingZaizao, Screen.SettingQubagu,
+        Screen.SettingAbout, Screen.SettingTuiqiao, Screen.SettingZaizao, Screen.SettingQubagu, Screen.SettingDistill,
         Screen.SettingPromptTemplates, Screen.SettingPromptPolish, Screen.SettingMemoryDream,
         Screen.SettingCompression, Screen.SettingImageSend, Screen.SettingSearch, Screen.SettingSpeech, Screen.SettingMedia, Screen.SettingMcp,
         Screen.SettingCli, Screen.SettingFiles, Screen.SettingWeb, Screen.SettingWorldInfo, Screen.SettingRegex, Screen.GlobalTavernScripts,
@@ -88,7 +88,8 @@ internal object DirectoryStrategy : SceneStrategy<NavKey> {
         val list = entries.getOrNull(index)
         val detail = entries.last()
         val prior = entries.dropLast(1)
-        val isForm = top.directory != null && top !is Screen.WorkspaceDetail && top !is Screen.SettingPromptTemplateEdit
+        val isForm = top.directory != null && top !is Screen.WorkspaceDetail &&
+            top !is Screen.SettingPromptTemplateEdit && top !is Screen.SettingDistill
         return object : Scene<NavKey> {
             override val key = list?.contentKey ?: detail.contentKey
             override val previousEntries = prior

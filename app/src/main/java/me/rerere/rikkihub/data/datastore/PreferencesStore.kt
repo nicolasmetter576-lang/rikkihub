@@ -321,6 +321,8 @@ class SettingsStore private constructor(
             workspaceExists = workspaceExists,
         )
         private val SETTINGS_MUTATION_LEDGER = stringPreferencesKey("settings_mutation_ledger")
+        internal const val DEFAULT_DISTILL_SETTINGS_RESTORE_GENERATION = "initial"
+        private val DISTILL_SETTINGS_RESTORE_GENERATION = stringPreferencesKey("distill_settings_restore_generation")
         private const val RECEIPT_RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
         private const val MAX_RETAINED_RECEIPTS = 4096
         val ASSISTANT_TAGS = stringPreferencesKey("assistant_tags")
@@ -415,6 +417,7 @@ class SettingsStore private constructor(
                     sharedCliWorkspaceId = preferences[SHARED_CLI_WORKSPACE_ID]?.trim()?.takeIf { it.isNotEmpty() },
                 )
                 persistSettingsIn(preferences, restored)
+                preferences[DISTILL_SETTINGS_RESTORE_GENERATION] = Uuid.random().toString()
                 preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(
                     ledger.withWorkspaceChanges(before, restored, WorkspaceOrigin.RESTORE)
                         .withAgyAuth(null, restored),
@@ -1062,6 +1065,60 @@ class SettingsStore private constructor(
         block = block,
     )
 
+    internal data class DistillSettingsSnapshot(
+        val settings: Settings,
+        val settingsEpoch: Long,
+        val settingsRestoreGeneration: String,
+        val receipt: SettingsOperationReceipt?,
+    )
+
+    private fun readDistillSettingsRestoreGeneration(preferences: Preferences): String =
+        preferences[DISTILL_SETTINGS_RESTORE_GENERATION]
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_DISTILL_SETTINGS_RESTORE_GENERATION
+
+    suspend fun distillSettingsRestoreGeneration(): String {
+        ensureInitialized()
+        return readDistillSettingsRestoreGeneration(dataStore.data.withSettingsReadRetry().first())
+    }
+
+    internal suspend fun readDistillSettingsSnapshot(operationId: String? = null): DistillSettingsSnapshot {
+        ensureInitialized()
+        return updateMutex.withLock {
+            val preferences = dataStore.data.withSettingsReadRetry().first()
+            val ledger = readLedger(preferences)
+            val epoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS)
+            val generation = readDistillSettingsRestoreGeneration(preferences)
+            val settings = stamped(preferences)
+            DistillSettingsSnapshot(
+                settings = settings,
+                settingsEpoch = epoch,
+                settingsRestoreGeneration = generation,
+                receipt = operationId?.let { ledger.receipts[it] },
+            )
+        }
+    }
+
+    internal suspend fun mutateForDistill(
+        operationId: String,
+        requestFingerprint: String,
+        expectedSettingsEpoch: Long,
+        expectedSettingsRestoreGeneration: String,
+        actor: MutationActor = MutationActor.APP,
+        expected: ExpectedVersions = ExpectedVersions.EMPTY,
+        block: (Settings) -> Settings,
+    ): MutationOutcome = mutateInternal(
+        operationId = operationId,
+        actor = actor,
+        expected = expected,
+        requestFingerprint = requestFingerprint,
+        replaceAll = false,
+        workspaceOrigin = WorkspaceOrigin.OTHER,
+        expectedSettingsEpoch = expectedSettingsEpoch,
+        expectedDistillSettingsRestoreGeneration = expectedSettingsRestoreGeneration,
+        block = block,
+    )
+
     private suspend fun mutateInternal(
         operationId: String,
         actor: MutationActor,
@@ -1070,6 +1127,8 @@ class SettingsStore private constructor(
         replaceAll: Boolean,
         workspaceOrigin: WorkspaceOrigin,
         workspaceWrite: WorkspaceWrite? = null,
+        expectedSettingsEpoch: Long? = null,
+        expectedDistillSettingsRestoreGeneration: String? = null,
         block: (Settings) -> Settings,
     ): MutationOutcome {
         require(operationId.isNotBlank() && operationId.length <= 512)
@@ -1084,6 +1143,14 @@ class SettingsStore private constructor(
                 mutationRuntime.ensureReady()
                 val epoch = mutationRuntime.epochs.epoch(MutationDomain.SETTINGS)
                 val ledger = readLedger(preferences)
+                if (expectedSettingsEpoch != null && epoch != expectedSettingsEpoch) {
+                    throw MutationConflictException("DISTILL_SETTINGS_EPOCH_CHANGED")
+                }
+                if (expectedDistillSettingsRestoreGeneration != null &&
+                    readDistillSettingsRestoreGeneration(preferences) != expectedDistillSettingsRestoreGeneration
+                ) {
+                    throw MutationConflictException("DISTILL_SETTINGS_GENERATION_CHANGED")
+                }
                 ledger.receipts[operationId]?.let { previous ->
                     if (workspaceWrite != null) {
                         if (previous.epoch != epoch) throw MutationConflictException("WORKSPACE_CHANGED")
@@ -1159,6 +1226,9 @@ class SettingsStore private constructor(
                     workspaceEditKeys = workspaceWrite?.editKeys.orEmpty())
                 hook?.capture(cleanBase, next)
                 persistSettingsIn(preferences, next, cleanBase)
+                if (replaceAll) {
+                    preferences[DISTILL_SETTINGS_RESTORE_GENERATION] = Uuid.random().toString()
+                }
                 preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(
                     nextLedger.copy(receipts = retainedReceipts(ledger.receipts, committed, actor, fingerprint)))
                 publication = next.stamped(nextLedger, epoch)

@@ -46,6 +46,9 @@ export function PromptEntryFields({
   showName = true,
   showContent = true,
   showForbidOverrides = true,
+  distillLiteral,
+  onDistillLiteralChange,
+  distillLiteralConflict = false,
 }: {
   entry: PromptEntry;
   scope: EntryScope;
@@ -56,6 +59,10 @@ export function PromptEntryFields({
   showContent?: boolean;
   /** "Keep original text" only matters in SillyTavern mode (only a character card replaces the main prompt). */
   showForbidOverrides?: boolean;
+  /** Present only for distill-derived layout entries (false still marks a distill entry with native macros enabled). */
+  distillLiteral?: boolean;
+  onDistillLiteralChange?: (literal: boolean) => void;
+  distillLiteralConflict?: boolean;
 }) {
   const { t } = useTranslation("tavern");
   const placement = entryPlacement(entry);
@@ -171,6 +178,22 @@ export function PromptEntryFields({
           checked={entry.forbid_overrides === true}
           onCheckedChange={(on) => onChange((current) => ({ ...current, forbid_overrides: on }))}
         />
+      ) : null}
+
+      {scope === "layout" && distillLiteral !== undefined && onDistillLiteralChange ? (
+        <div className="flex flex-col gap-1.5" data-distill-literal-field="">
+          <SwitchField
+            title={t("layout.distillLiteral")}
+            description={t("layout.distillLiteralDesc")}
+            checked={distillLiteral}
+            onCheckedChange={onDistillLiteralChange}
+          />
+          {distillLiteralConflict ? (
+            <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+              {t("layout.distillLiteralConflict")}
+            </p>
+          ) : null}
+        </div>
       ) : null}
 
       {showContent ? (

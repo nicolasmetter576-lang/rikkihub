@@ -6,6 +6,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -38,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -47,6 +50,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.DragDropVertical
 import me.rerere.hugeicons.stroke.Settings03
@@ -56,18 +60,21 @@ import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.EntryPlacement
 import me.rerere.rikkihub.data.model.contextUnlimited
 import me.rerere.rikkihub.data.model.depth
+import me.rerere.rikkihub.data.model.isDistillEntry
+import me.rerere.rikkihub.data.model.isDistillLiteralEntry
 import me.rerere.rikkihub.data.model.isPlainPromptEntry
 import me.rerere.rikkihub.data.model.newPromptTextEntry
 import me.rerere.rikkihub.data.model.order
 import me.rerere.rikkihub.data.model.placement
 import me.rerere.rikkihub.data.model.textEntries
 import me.rerere.rikkihub.data.model.withContextSize
+import me.rerere.rikkihub.data.model.withDistillEntryLiteral
 import me.rerere.rikkihub.data.model.withEntryAdded
 import me.rerere.rikkihub.data.model.withEntryEnabled
 import me.rerere.rikkihub.data.model.withEntryMovedTo
-import me.rerere.rikkihub.data.model.withEntryRemoved
 import me.rerere.rikkihub.data.model.withEntryUpdated
 import me.rerere.rikkihub.data.model.withOptions
+import me.rerere.rikkihub.data.model.withPromptEntryRemoved
 import me.rerere.rikkihub.ui.components.prompt.Hint
 import me.rerere.rikkihub.ui.components.prompt.IntField
 import me.rerere.rikkihub.ui.components.prompt.PromptEntryFields
@@ -111,6 +118,7 @@ internal fun roleLabel(role: PromptRole?) = stringResource(
     }
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PromptLayoutEditor(
     assistant: Assistant,
@@ -121,6 +129,8 @@ internal fun PromptLayoutEditor(
     onEdit: (String) -> Unit,
     onAdvanced: (String) -> Unit,
     onUpdate: ((Assistant) -> Assistant) -> Unit,
+    onAddFromDistill: (() -> Unit)? = null,
+    conflictEntryIds: Set<String> = emptySet(),
 ) {
     val haptic = LocalHapticFeedback.current
     val newName = stringResource(R.string.prompt_layout_new_entry)
@@ -163,6 +173,9 @@ internal fun PromptLayoutEditor(
                         PromptEntryRow(
                             entry = entry,
                             selected = selectedId == id,
+                            isDistillEntry = assistant.isDistillEntry(id),
+                            isDistillLiteral = assistant.isDistillLiteralEntry(id),
+                            hasConflict = id in conflictEntryIds,
                             modifier = Modifier.scale(if (isDragging) .97f else 1f),
                             dragHandle = Modifier.width(32.dp).height(50.dp).draggableHandle(
                                 onDragStarted = { haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) },
@@ -178,9 +191,24 @@ internal fun PromptLayoutEditor(
             }
         }
     }
-    TextButton(onClick = ::addEntry, modifier = Modifier.fillMaxWidth()) {
-        Icon(HugeIcons.Add01, null, Modifier.size(18.dp))
-        Text(stringResource(R.string.prompt_layout_add), modifier = Modifier.padding(start = 6.dp))
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        TextButton(onClick = ::addEntry) {
+            Icon(HugeIcons.Add01, null, Modifier.size(18.dp))
+            Text(stringResource(R.string.prompt_layout_add), modifier = Modifier.padding(start = 4.dp))
+        }
+        if (onAddFromDistill != null) {
+            TextButton(
+                onClick = onAddFromDistill,
+                modifier = Modifier.testTag("prompt_layout_add_from_distill"),
+            ) {
+                Icon(HugeIcons.BookOpen01, null, Modifier.size(17.dp))
+                Text(stringResource(R.string.distill_add_from_library), modifier = Modifier.padding(start = 4.dp))
+            }
+        }
     }
     if (assistant.tavernMode) {
         AssemblyOptionsCard(
@@ -195,6 +223,9 @@ internal fun PromptLayoutEditor(
 private fun PromptEntryRow(
     entry: PromptEntry,
     selected: Boolean,
+    isDistillEntry: Boolean,
+    isDistillLiteral: Boolean,
+    hasConflict: Boolean = false,
     modifier: Modifier,
     dragHandle: Modifier,
     onEdit: () -> Unit,
@@ -233,7 +264,11 @@ private fun PromptEntryRow(
                     Text(
                         entryTitle(entry), Modifier.weight(1f),
                         style = MaterialTheme.typography.titleSmall, fontSize = 13.sp, lineHeight = 18.sp,
-                        color = if (entry.enabled && !marker) colors.onSurface else muted,
+                        color = when {
+                            hasConflict -> colors.error
+                            entry.enabled && !marker -> colors.onSurface
+                            else -> muted
+                        },
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     if (!marker) Text(content.length.toString(), color = muted, fontSize = 11.sp, lineHeight = 14.sp)
@@ -245,8 +280,14 @@ private fun PromptEntryRow(
                     val placement = if (entry.placement == EntryPlacement.IN_CHAT) {
                         " · " + stringResource(R.string.prompt_layout_chat_depth, entry.depth)
                     } else ""
+                    val distillTag = if (isDistillEntry) {
+                        " · " + stringResource(
+                            if (isDistillLiteral) R.string.distill_prompt_badge_literal
+                            else R.string.distill_prompt_badge_macro,
+                        )
+                    } else ""
                     val snippet = content.take(30).replace('\n', ' ').replace('\r', ' ').trim()
-                    if (snippet.isEmpty()) "$role$placement" else "$role$placement · $snippet"
+                    if (snippet.isEmpty()) "$role$placement$distillTag" else "$role$placement$distillTag · $snippet"
                 }
                 Text(summary, color = muted, fontSize = 11.sp, lineHeight = 16.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -261,20 +302,26 @@ private fun PromptEntryRow(
 
 @Composable
 internal fun PromptEntryDialogs(
+    assistant: Assistant,
     entries: List<PromptEntry>,
     advancedId: String?,
-    tavernMode: Boolean,
     onDismiss: () -> Unit,
     onUpdate: ((Assistant) -> Assistant) -> Unit,
+    onRemoveEntry: ((String) -> Unit)? = null,
+    onSetEntryLiteral: ((String, Boolean) -> Unit)? = null,
 ) {
     var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
     val index = entries.indexOfFirst { it.identifier == advancedId }
     entries.getOrNull(index)?.let { entry ->
         val id = entry.identifier
+        val isDistill = assistant.isDistillEntry(id)
+        val distillLiteral = assistant.isDistillLiteralEntry(id)
         key(id) {
             EntryAdvancedSheet(
                 entry = entry,
-                tavernMode = tavernMode,
+                tavernMode = assistant.tavernMode,
+                isDistillEntry = isDistill,
+                distillLiteralText = distillLiteral,
                 isFirst = index == 0,
                 isLast = index == entries.lastIndex,
                 onMove = { delta ->
@@ -282,6 +329,12 @@ internal fun PromptEntryDialogs(
                     onUpdate { it.copy(promptPreset = it.promptPreset.withEntryMovedTo(id, target)) }
                 },
                 onChange = { transform -> onUpdate { it.copy(promptPreset = it.promptPreset.withEntryUpdated(id, transform)) } },
+                onDistillLiteralChange = if (isDistill) {
+                    { literal ->
+                        if (onSetEntryLiteral != null) onSetEntryLiteral(id, literal)
+                        else onUpdate { it.withDistillEntryLiteral(id, literal) }
+                    }
+                } else null,
                 onDelete = {
                     onDismiss()
                     pendingDelete = id
@@ -292,18 +345,31 @@ internal fun PromptEntryDialogs(
     }
 
     val deleting = entries.firstOrNull { it.identifier == pendingDelete }
+    val deletingIsDistill = deleting != null && assistant.isDistillEntry(deleting.identifier)
     RikkaConfirmDialog(
         show = deleting != null,
         title = stringResource(R.string.prompt_layout_delete_title),
         confirmText = stringResource(R.string.delete),
         dismissText = stringResource(R.string.cancel),
         onConfirm = {
-            deleting?.let { entry -> onUpdate { it.copy(promptPreset = it.promptPreset.withEntryRemoved(entry.identifier)) } }
+            deleting?.let { entry ->
+                if (onRemoveEntry != null) onRemoveEntry(entry.identifier)
+                else onUpdate { it.withPromptEntryRemoved(entry.identifier) }
+            }
             pendingDelete = null
         },
         onDismiss = { pendingDelete = null },
     ) {
-        Text(stringResource(R.string.prompt_layout_delete_message, deleting?.let { entryTitle(it) }.orEmpty()))
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(R.string.prompt_layout_delete_message, deleting?.let { entryTitle(it) }.orEmpty()))
+            if (deletingIsDistill) {
+                Text(
+                    text = stringResource(R.string.distill_prompt_delete_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -343,10 +409,13 @@ internal fun PromptEntrySwitches(
 private fun EntryAdvancedSheet(
     entry: PromptEntry,
     tavernMode: Boolean,
+    isDistillEntry: Boolean,
+    distillLiteralText: Boolean,
     isFirst: Boolean,
     isLast: Boolean,
     onMove: (Int) -> Unit,
     onChange: ((PromptEntry) -> PromptEntry) -> Unit,
+    onDistillLiteralChange: ((Boolean) -> Unit)?,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -380,6 +449,9 @@ private fun EntryAdvancedSheet(
                     onChange = onChange,
                     showContent = false,
                     showForbidOverrides = tavernMode,
+                    isDistillEntry = isDistillEntry,
+                    distillLiteralText = distillLiteralText,
+                    onDistillLiteralChange = onDistillLiteralChange,
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

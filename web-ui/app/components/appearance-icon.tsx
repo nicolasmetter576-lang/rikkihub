@@ -1,5 +1,5 @@
 import {
-  ArrowDown, ArrowUp, BarChart3, Bot, Brain, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight,
+  ArrowDown, ArrowUp, BarChart3, BookText, Bot, Brain, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight,
   CodeXml, Copy, Earth, Ellipsis, Eraser, Feather, File, Flame, Folder, FolderOpen, Highlighter, Image, Languages, Layers, MessageSquareText, Network,
   NotebookPen, NotebookText, Package, PenLine, Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, Server,
   Shrink, Smartphone, SquareTerminal, Tags, UserRound, UsersRound, WandSparkles, Wrench, Zap, type LucideIcon,
@@ -40,6 +40,7 @@ export const settingIcons = {
   tuiqiao_title: ["tuiqiao", "object_pen_line", PenLine],
   zaizao_title: ["zaizao", "object_rotate_ccw", RotateCcw],
   qubagu_title: ["qubagu", "object_highlighter", Highlighter],
+  distill_title: ["distill", "object_book_text", BookText],
 } as const;
 
 export const actionIcons = {

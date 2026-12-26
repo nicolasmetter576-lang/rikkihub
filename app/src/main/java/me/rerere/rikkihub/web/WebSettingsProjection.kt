@@ -19,6 +19,7 @@ import me.rerere.rikkihub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Lorebook
+import me.rerere.rikkihub.data.model.distillLiteralFlags
 import me.rerere.rikkihub.ui.theme.Appearance
 import me.rerere.rikkihub.utils.JsonInstant
 import java.lang.ref.WeakReference
@@ -151,11 +152,18 @@ fun projectSettingsForWeb(settings: Settings, canUseSiwc: Boolean = false): Json
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)
         put("canUseSiwc", canUseSiwc)
+        put("distillAvailable", true)
         // 助手、提示词库、酒馆设置照原生数据下发（预设 JSON、库条目 JSON）。
         val projectedAssistants = (tree["assistants"] as? JsonArray)?.let { array ->
             JsonArray(array.mapIndexed { index, element ->
-                val id = settings.assistants[index].id
-                projectAssistantTree(element.jsonObject, settings.workspaceBinding(id), settings.workspaceBindingOperation(id))
+                val assistant = settings.assistants[index]
+                val id = assistant.id
+                projectAssistantTree(
+                    element.jsonObject,
+                    settings.workspaceBinding(id),
+                    settings.workspaceBindingOperation(id),
+                    assistant.distillLiteralFlags(),
+                )
             })
         } ?: projectAssistantListForWeb(settings.assistants, settings)
         put("assistants", projectedAssistants)
@@ -178,14 +186,26 @@ fun projectModelForWeb(model: Model): JsonObject =
 fun projectMcpServerForWeb(server: McpServerConfig): JsonObject =
     projectSettingsTree(JsonInstant.encodeToJsonElement(McpServerConfig.serializer(), server).jsonObject)
 
-private fun projectAssistantTree(tree: JsonObject, bindingId: String?, bindingOperation: String?): JsonObject {
+private fun projectAssistantTree(
+    tree: JsonObject,
+    bindingId: String?,
+    bindingOperation: String?,
+    distillLiterals: Map<String, Boolean> = emptyMap(),
+): JsonObject {
     val projected = projectSettingsTree(JsonObject(
-        tree - "promptPreset" - "subagents" - "defaultGenericSubagentEnabled" - "localPresetFields" - "presetImportReceipt",
+        tree - "promptPreset" - "subagents" - "defaultGenericSubagentEnabled" -
+            "localPresetFields" - "presetImportReceipt" -
+            "distillEntrySources" - "distillDeletedSources",
     ))
     // 预设 JSON（提示词、顺序、选项、助手正则、导入时带进来的字段）是用户内容，不按键名遍历
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)
         tree["promptPreset"]?.let { put("promptPreset", it) }
+        if (distillLiterals.isNotEmpty()) {
+            put("distillLiterals", buildJsonObject {
+                for ((entryId, literal) in distillLiterals) put(entryId, JsonPrimitive(literal))
+            })
+        }
         if (bindingId != null) {
             put("workspaceBindingId", bindingId)
             put("workspaceBindingOperation", bindingOperation)
@@ -198,7 +218,10 @@ fun projectAssistantForWeb(
     bindingId: String? = null,
     bindingOperation: String? = null,
 ): JsonObject = projectAssistantTree(
-    JsonInstant.encodeToJsonElement(Assistant.serializer(), assistant).jsonObject, bindingId, bindingOperation,
+    JsonInstant.encodeToJsonElement(Assistant.serializer(), assistant).jsonObject,
+    bindingId,
+    bindingOperation,
+    assistant.distillLiteralFlags(),
 )
 
 fun projectAssistantListForWeb(assistants: List<Assistant>, settings: Settings? = null): JsonArray =

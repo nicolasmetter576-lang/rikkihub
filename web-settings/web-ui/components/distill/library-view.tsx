@@ -1,0 +1,878 @@
+import * as React from "react";
+import { Link } from "react-router";
+import {
+  ArrowLeft,
+  CheckSquare,
+  Columns2,
+  List,
+  Loader2,
+  PenLine,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  Star,
+  X,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { copyTextToClipboard } from "~/lib/clipboard";
+import { extractErrorMessage } from "~/lib/error";
+import { cn } from "~/lib/utils";
+import { CreateNameDialog, SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import {
+  createDistillOperationId,
+  distillApi,
+  isDistillJobActive,
+  isDistillJobAttention,
+} from "@overlay/lib/distill";
+import {
+  buildCombineBlockSelections,
+  buildSelectionMergeSources,
+  captureLibraryScrollAnchor,
+  collectLibraryBlockFilters,
+  collectLibraryTags,
+  distributeMasonryColumns,
+  filterAndSortStyles,
+  formatStylePlainText,
+  readDistillLayout,
+  removeSelectionByKey,
+  restoreLibraryScrollAnchor,
+  toggleBlockSelection,
+  toggleStyleSelection,
+  writeDistillLayout,
+  type LibraryScrollAnchor,
+} from "@overlay/lib/distill-library";
+import type {
+  DistillBlockFilter,
+  DistillBlockSummary,
+  DistillJobBrief,
+  DistillLibraryLayout,
+  DistillLibrarySort,
+  DistillMergeSourceSpec,
+  DistillMergeTargetContext,
+  DistillSelectionItem,
+  DistillStyleDetail,
+  DistillStyleSummary,
+} from "@overlay/lib/distill-types";
+import { LibraryCard } from "./library-card";
+import { LibraryMetaDialog } from "./library-meta-dialog";
+import { LibraryReader } from "./library-reader";
+import { LibrarySelectionBar } from "./library-selection-bar";
+
+export interface LibraryViewProps {
+  chatPath: string;
+  styles: readonly DistillStyleSummary[];
+  activeJobs: readonly DistillJobBrief[];
+  loading: boolean;
+  error: unknown;
+  mergeTarget?: DistillMergeTargetContext | null;
+  onClearMergeTarget?: () => void;
+  onRefresh: () => Promise<void>;
+  onCreateNew: (tab?: "source" | "style") => void;
+  onOpenStyle: (styleId: string, tab?: "source" | "style") => void;
+  onOpenMerge: (sources: DistillMergeSourceSpec[]) => void;
+  onStyleUpdated: (style: DistillStyleDetail) => void;
+}
+
+export function LibraryView({
+  chatPath,
+  styles,
+  activeJobs,
+  loading,
+  error,
+  mergeTarget,
+  onClearMergeTarget,
+  onRefresh,
+  onCreateNew,
+  onOpenStyle,
+  onOpenMerge,
+  onStyleUpdated,
+}: LibraryViewProps) {
+  const { t } = useTranslation("distill");
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
+  const pendingAnchorRef = React.useRef<LibraryScrollAnchor | null>(null);
+  const measuredHeightsRef = React.useRef<Map<string, number>>(new Map());
+  const lastScrollTopRef = React.useRef(0);
+
+  const [layout, setLayout] = React.useState<DistillLibraryLayout>(() => readDistillLayout());
+  const [query, setQuery] = React.useState("");
+  const [favoritesOnly, setFavoritesOnly] = React.useState(false);
+  const [selectedTag, setSelectedTag] = React.useState<string | null>(null);
+  const [blockFilter, setBlockFilter] = React.useState<DistillBlockFilter | null>(null);
+  const [sort, setSort] = React.useState<DistillLibrarySort>("recently_updated");
+
+  const [expandedIds, setExpandedIds] = React.useState<Set<string>>(() => new Set());
+  const [failedCovers, setFailedCovers] = React.useState<Set<string>>(() => new Set());
+  const [selectionMode, setSelectionMode] = React.useState(false);
+  const [selectedItems, setSelectedItems] = React.useState<DistillSelectionItem[]>([]);
+  const [selectionCollapsed, setSelectionCollapsed] = React.useState(false);
+  const [comboDialogOpen, setComboDialogOpen] = React.useState(false);
+  const [comboSaving, setComboSaving] = React.useState(false);
+
+  const [readerStyleId, setReaderStyleId] = React.useState<string | null>(null);
+  const [editingMetaStyle, setEditingMetaStyle] = React.useState<DistillStyleSummary | null>(null);
+
+  const tags = React.useMemo(() => collectLibraryTags(styles), [styles]);
+  const blockFilters = React.useMemo(() => collectLibraryBlockFilters(styles, t), [styles, t]);
+
+  // Drop stale tag/block filters only if the backing tag disappeared completely.
+  React.useEffect(() => {
+    if (selectedTag && !tags.includes(selectedTag)) {
+      setSelectedTag(null);
+    }
+  }, [selectedTag, tags]);
+
+  const searchTerm = query.trim();
+  const [matches, setMatches] = React.useState<{ query: string; ids: Set<string> } | null>(null);
+  React.useEffect(() => {
+    if (!searchTerm) {
+      setMatches(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await distillApi.listStyles({ signal: controller.signal }, searchTerm);
+        if (!controller.signal.aborted) {
+          setMatches({ query: searchTerm, ids: new Set(result.styles.map((style) => style.id)) });
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setMatches(null);
+          toast.error(t("common.loadFailed"));
+        }
+      }
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchTerm, styles, t]);
+  const filteredStyles = React.useMemo(
+    () =>
+      filterAndSortStyles(matches?.query === searchTerm ? styles.filter((style) => matches.ids.has(style.id)) : styles, {
+        query: matches?.query === searchTerm ? "" : searchTerm,
+        favoritesOnly,
+        selectedTag,
+        blockFilter,
+        sort,
+      }),
+    [blockFilter, favoritesOnly, matches, searchTerm, selectedTag, sort, styles],
+  );
+
+  const hasFilters = Boolean(query.trim() || favoritesOnly || selectedTag || blockFilter);
+
+  const masonryColumns = React.useMemo(
+    () =>
+      layout === "masonry"
+        ? distributeMasonryColumns(filteredStyles, {
+            measuredHeights: measuredHeightsRef.current,
+            failedCovers,
+            expandedIds,
+            blockFilter,
+          })
+        : null,
+    [blockFilter, expandedIds, failedCovers, filteredStyles, layout],
+  );
+
+  // Restore scroll anchor immediately after layout mode switches or reader closes.
+  React.useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    restoreLibraryScrollAnchor(container, anchor);
+    const frameId = requestAnimationFrame(() => {
+      if (pendingAnchorRef.current === anchor) {
+        restoreLibraryScrollAnchor(scrollContainerRef.current, anchor);
+        pendingAnchorRef.current = null;
+      }
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [layout, readerStyleId, filteredStyles]);
+
+  const handleToggleLayout = () => {
+    const anchor = captureLibraryScrollAnchor(scrollContainerRef.current);
+    pendingAnchorRef.current = anchor;
+    const next: DistillLibraryLayout = layout === "single" ? "masonry" : "single";
+    writeDistillLayout(next);
+    setLayout(next);
+  };
+
+  const handleScroll = React.useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const top = container.scrollTop;
+    const delta = top - lastScrollTopRef.current;
+    lastScrollTopRef.current = top;
+    if (pendingAnchorRef.current) return;
+    if (selectionMode && selectedItems.length > 0 && !selectionCollapsed && delta > 18) {
+      setSelectionCollapsed(true);
+    }
+  }, [selectedItems.length, selectionCollapsed, selectionMode]);
+
+  const handleMeasureHeight = React.useCallback((styleId: string, height: number) => {
+    measuredHeightsRef.current.set(styleId, height);
+  }, []);
+
+  const handleCoverError = React.useCallback((coverId: string) => {
+    setFailedCovers((prev) => {
+      if (prev.has(coverId)) return prev;
+      const next = new Set(prev);
+      next.add(coverId);
+      return next;
+    });
+  }, []);
+
+  const handleToggleExpand = React.useCallback((styleId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(styleId)) next.delete(styleId);
+      else next.add(styleId);
+      return next;
+    });
+  }, []);
+
+  const handleOpenReader = React.useCallback((styleId: string) => {
+    const anchor = captureLibraryScrollAnchor(scrollContainerRef.current);
+    pendingAnchorRef.current = anchor ?? { styleId, offset: 0 };
+    setReaderStyleId(styleId);
+  }, []);
+
+  const handleCloseReader = React.useCallback((lastViewedStyleId: string | null) => {
+    if (lastViewedStyleId) {
+      pendingAnchorRef.current = {
+        styleId: lastViewedStyleId,
+        offset: pendingAnchorRef.current?.styleId === lastViewedStyleId ? pendingAnchorRef.current.offset : 12,
+      };
+    }
+    setReaderStyleId(null);
+  }, []);
+
+  const handleToggleFavorite = React.useCallback(
+    async (style: DistillStyleSummary) => {
+      try {
+        const result = await distillApi.updateStyle(style.id, {
+          operationId: createDistillOperationId(),
+          styleId: style.id,
+          baseRevision: style.revision,
+          metadataPatch: {
+            favorite: { base: style.favorite, next: !style.favorite },
+          },
+        });
+        if (result.type === "applied" || result.type === "partial_conflict") {
+          onStyleUpdated(result.style);
+        }
+      } catch (err) {
+        toast.error(extractErrorMessage(err, t("meta.saveFailed")));
+      }
+    },
+    [onStyleUpdated, t],
+  );
+
+  const handleMoveOrder = React.useCallback(
+    async (styleId: string, direction: "up" | "down") => {
+      const currentOrder = [...styles]
+        .sort((a, b) => a.manualOrder - b.manualOrder || b.updatedAt - a.updatedAt)
+        .map((item) => item.id);
+      const index = currentOrder.indexOf(styleId);
+      const targetIndex = direction === "up" ? index - 1 : index + 1;
+      if (index < 0 || targetIndex < 0 || targetIndex >= currentOrder.length) return;
+      [currentOrder[index], currentOrder[targetIndex]] = [
+        currentOrder[targetIndex],
+        currentOrder[index],
+      ];
+      try {
+        await distillApi.reorderStyles(currentOrder);
+        await onRefresh();
+      } catch (err) {
+        toast.error(extractErrorMessage(err, t("library.reorderFailed")));
+      }
+    },
+    [onRefresh, styles, t],
+  );
+
+  const handleCopyStyleText = React.useCallback(
+    async (style: DistillStyleSummary) => {
+      try {
+        const detail = await distillApi.getStyle(style.id);
+        const text = formatStylePlainText(detail.blocks, false);
+        if (!text) return;
+        await copyTextToClipboard(text);
+        toast.success(t("library.copiedToast"));
+      } catch (err) {
+        toast.error(extractErrorMessage(err, t("library.copyFailed")));
+      }
+    },
+    [t],
+  );
+
+  const handleDuplicateStyle = React.useCallback(
+    async (style: DistillStyleSummary) => {
+      try {
+        const created = await distillApi.duplicateStyle(style.id);
+        toast.success(t("library.duplicatedToast", { name: created.name || t("library.untitled") }));
+        await onRefresh();
+      } catch (err) {
+        toast.error(extractErrorMessage(err, t("common.loadFailed")));
+      }
+    },
+    [onRefresh, t],
+  );
+
+  const handleDeleteStyle = React.useCallback(
+    async (style: DistillStyleSummary) => {
+      const displayName = style.name.trim() || t("library.untitled");
+      try {
+        const result = await distillApi.deleteStyle(style.id, { baseRevision: style.revision });
+        setSelectedItems((prev) => prev.filter((item) => item.styleId !== style.id));
+        await onRefresh();
+        toast.success(t("library.deletedToast", { name: displayName }), {
+          duration: 6000,
+          action: {
+            label: t("library.undo"),
+            onClick: () => {
+              void distillApi
+                .restoreStyle(style.id, { undoOperationId: result.undoOperationId })
+                .then(() => onRefresh())
+                .catch((undoErr) => {
+                  toast.error(extractErrorMessage(undoErr, t("library.undoFailed")));
+                });
+            },
+          },
+        });
+      } catch (err) {
+        toast.error(extractErrorMessage(err, t("common.loadFailed")));
+      }
+    },
+    [onRefresh, t],
+  );
+
+  const handleToggleStyleSelection = React.useCallback(
+    (style: DistillStyleSummary) => {
+      setSelectedItems((prev) => toggleStyleSelection(prev, style, t("library.untitled")));
+      setSelectionCollapsed(false);
+    },
+    [t],
+  );
+
+  const handleToggleBlockSelection = React.useCallback(
+    (style: DistillStyleSummary, block: DistillBlockSummary) => {
+      setSelectedItems((prev) =>
+        toggleBlockSelection(
+          prev,
+          style,
+          block,
+          t("library.untitled"),
+          t,
+        ),
+      );
+      setSelectionCollapsed(false);
+    },
+    [t],
+  );
+
+  const handleSaveCombo = async (comboName: string) => {
+    if (selectedItems.length === 0 || comboSaving) return;
+    setComboSaving(true);
+    try {
+      const finalName = comboName.trim() || t("multiselect.comboDefaultName");
+      const summariesById = new Map<string, DistillStyleSummary>(
+        styles.map((summary) => [summary.id, summary]),
+      );
+      const combineSelections = buildCombineBlockSelections(selectedItems, summariesById);
+      if (combineSelections.length === 0) {
+        toast.error(t("multiselect.emptySelection"));
+        return;
+      }
+      const created = await distillApi.combineStyles({
+        name: finalName,
+        selections: combineSelections,
+      });
+      toast.success(t("multiselect.comboSaved", { name: created.name || finalName }));
+      setComboDialogOpen(false);
+      setSelectedItems([]);
+      setSelectionMode(false);
+      await onRefresh();
+      onOpenStyle(created.id, "style");
+    } catch (err) {
+      toast.error(extractErrorMessage(err, t("meta.saveFailed")));
+    } finally {
+      setComboSaving(false);
+    }
+  };
+
+  const attentionJobs = React.useMemo(() => {
+    const byStyleId = new Map<
+      string,
+      { styleId: string; styleName: string; status: DistillJobBrief["status"] }
+    >();
+    for (const job of activeJobs) {
+      if (!isDistillJobAttention(job.status)) continue;
+      const style = styles.find((s) => s.id === job.styleId);
+      byStyleId.set(job.styleId, {
+        styleId: job.styleId,
+        styleName: style?.name.trim() || t("library.untitled"),
+        status: job.status,
+      });
+    }
+    for (const style of styles) {
+      if (
+        style.activeJob &&
+        isDistillJobAttention(style.activeJob.status) &&
+        !byStyleId.has(style.id)
+      ) {
+        byStyleId.set(style.id, {
+          styleId: style.id,
+          styleName: style.name.trim() || t("library.untitled"),
+          status: style.activeJob.status,
+        });
+      }
+    }
+    return Array.from(byStyleId.values());
+  }, [activeJobs, styles, t]);
+
+  const renderCard = (style: DistillStyleSummary, index: number, column: 0 | 1) => (
+    <LibraryCard
+      key={style.id}
+      style={style}
+      index={index}
+      column={column}
+      total={filteredStyles.length}
+      layout={layout}
+      expanded={expandedIds.has(style.id)}
+      blockFilter={blockFilter}
+      manualSort={sort === "manual_order" && !hasFilters}
+      selectionMode={selectionMode}
+      selectedItems={selectedItems}
+      coverFailed={Boolean(style.coverId && failedCovers.has(style.coverId))}
+      onCoverError={handleCoverError}
+      onMeasureHeight={handleMeasureHeight}
+      onOpenStyle={(id) => onOpenStyle(id, "style")}
+      onOpenJob={(id) => onOpenStyle(id, "source")}
+      onToggleExpand={handleToggleExpand}
+      onOpenReader={handleOpenReader}
+      onEditMeta={(item) => setEditingMetaStyle(item)}
+      onToggleFavorite={(item) => void handleToggleFavorite(item)}
+      onMoveOrder={(id, dir) => void handleMoveOrder(id, dir)}
+      onCopyText={(item) => void handleCopyStyleText(item)}
+      onDuplicate={(item) => void handleDuplicateStyle(item)}
+      onMerge={(item) => onOpenMerge([{ styleId: item.id, versionMode: "current", blockIds: null }])}
+      onDelete={(item) => void handleDeleteStyle(item)}
+      onSelectTag={(tag) => setSelectedTag((current) => (current === tag ? null : tag))}
+      onToggleStyleSelection={handleToggleStyleSelection}
+      onToggleBlockSelection={handleToggleBlockSelection}
+    />
+  );
+
+  return (
+    <div className="rk-management flex h-dvh flex-col overflow-hidden">
+      {/* Top navigation bar */}
+      <header className="rk-tool-bar shrink-0 border-b">
+        <div className="mx-auto flex min-h-12 w-full max-w-[1160px] flex-wrap items-center gap-1.5 px-3 py-1 sm:px-4">
+          <Button variant="ghost" size="sm" asChild>
+            <Link to={mergeTarget?.returnTo || chatPath}>
+              <ArrowLeft className="size-4" />
+              <span>{t("nav.backToChat")}</span>
+            </Link>
+          </Button>
+          <h1 className="mr-auto text-sm font-semibold sm:text-base">{t("nav.library")}</h1>
+
+          <Button
+            type="button"
+            variant={selectionMode ? "secondary" : "ghost"}
+            size="sm"
+            aria-pressed={selectionMode}
+            onClick={() => {
+              setSelectionMode((active) => {
+                if (active) setSelectedItems([]);
+                return !active;
+              });
+              setSelectionCollapsed(false);
+            }}
+          >
+            <CheckSquare className="size-4" />
+            <span>{selectionMode ? t("multiselect.exit") : t("multiselect.enter")}</span>
+          </Button>
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={handleToggleLayout}
+            aria-label={layout === "single" ? t("library.layoutMasonry") : t("library.layoutSingle")}
+            title={layout === "single" ? t("library.layoutMasonry") : t("library.layoutSingle")}
+          >
+            {layout === "single" ? <Columns2 className="size-4" /> : <List className="size-4" />}
+          </Button>
+
+          <Button variant="ghost" size="icon-sm" asChild title={t("nav.settings")}>
+            <Link to="/settings/distill" aria-label={t("nav.settings")}>
+              <Settings className="size-4" />
+            </Link>
+          </Button>
+
+          <Button type="button" size="sm" onClick={() => onCreateNew("source")}>
+            <Plus className="size-4" />
+            <span>{t("library.newDistill")}</span>
+          </Button>
+        </div>
+      </header>
+
+      {/* Merge target context banner when entered from Assistant Prompt Layout */}
+      {mergeTarget?.assistantId && (
+        <div className="shrink-0 border-b bg-primary/10 px-3 py-1.5 text-xs text-primary sm:px-4">
+          <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-2">
+            <span className="truncate font-medium">
+              {t("merge.forAssistantBanner", {
+                name: mergeTarget.assistantName || mergeTarget.assistantId,
+              })}
+            </span>
+            {onClearMergeTarget && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="h-6 text-primary"
+                onClick={onClearMergeTarget}
+              >
+                {t("merge.clearTarget")}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Active / needs-check jobs bar */}
+      {attentionJobs.length > 0 && (
+        <div className="shrink-0 border-b bg-muted/40 px-3 py-1.5 sm:px-4">
+          <div className="mx-auto flex max-w-[1160px] flex-wrap items-center gap-1.5 text-xs">
+            <span className="font-medium text-muted-foreground">
+              {t("library.activeJobsCount", { count: attentionJobs.length })}
+            </span>
+            {attentionJobs.map((item) => (
+              <button
+                key={item.styleId}
+                type="button"
+                onClick={() => onOpenStyle(item.styleId, "source")}
+                className="inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary hover:text-primary"
+              >
+                {isDistillJobActive(item.status) && (
+                  <Loader2 className="size-3 text-primary motion-safe:animate-spin" />
+                )}
+                <span className="max-w-36 truncate">{item.styleName}</span>
+                <span className="text-muted-foreground">
+                  {isDistillJobActive(item.status)
+                    ? t("library.statusRunning")
+                    : item.status === "paused"
+                      ? t("library.statusPaused")
+                      : t("library.statusNeedsCheck")}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Search & filter controls */}
+      <div className="shrink-0 border-b bg-background px-3 py-2 sm:px-4">
+        <div className="mx-auto max-w-[1160px] space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-44 flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder={t("library.searchPlaceholder")}
+                aria-label={t("library.searchPlaceholder")}
+                className="h-8 pl-8 pr-8 text-sm"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label={t("library.clearSearch")}
+                  className="absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+
+            <Button
+              type="button"
+              variant={favoritesOnly ? "secondary" : "outline"}
+              size="sm"
+              className="h-8"
+              aria-pressed={favoritesOnly}
+              onClick={() => setFavoritesOnly((prev) => !prev)}
+            >
+              <Star className={cn("size-3.5", favoritesOnly && "fill-current text-amber-500")} />
+              <span>{t("library.filterFavorites")}</span>
+            </Button>
+
+            <SettingsSegmented
+              value={sort === "manual_order" ? "manual_order" : "recently_updated"}
+              onChange={(next) => setSort(next)}
+              options={[
+                { value: "recently_updated", label: t("library.sortRecent") },
+                { value: "manual_order", label: t("library.sortManual") },
+              ]}
+            />
+          </div>
+
+          {/* Content / Block filter strip */}
+          {blockFilters.length > 0 && (
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none]"
+              role="group"
+              aria-label={t("library.viewContent")}
+            >
+              <button
+                type="button"
+                aria-pressed={blockFilter === null}
+                onClick={() => setBlockFilter(null)}
+                className={cn(
+                  "shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+                  blockFilter === null
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                {t("library.viewSummary")}
+              </button>
+              {blockFilters.map((candidate) => {
+                const active = Boolean(
+                  blockFilter &&
+                    (candidate.key
+                      ? blockFilter.key === candidate.key
+                      : blockFilter.blockId === candidate.blockId),
+                );
+                const filterKey = candidate.key ? `key:${candidate.key}` : `id:${candidate.blockId}`;
+                return (
+                  <button
+                    key={filterKey}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setBlockFilter(active ? null : candidate)}
+                    className={cn(
+                      "shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+                      active
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    {candidate.title}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Tag strip: hidden when no tags exist */}
+          {tags.length > 0 && (
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none]"
+              role="group"
+              aria-label={t("library.tagsLabel")}
+            >
+              <button
+                type="button"
+                aria-pressed={selectedTag === null}
+                onClick={() => setSelectedTag(null)}
+                className={cn(
+                  "shrink-0 rounded-md px-2 py-0.5 text-xs transition-colors",
+                  selectedTag === null
+                    ? "bg-secondary font-medium text-secondary-foreground"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                {t("library.filterAll")}
+              </button>
+              {tags.map((tag) => {
+                const active = selectedTag === tag;
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSelectedTag(active ? null : tag)}
+                    className={cn(
+                      "shrink-0 rounded-md px-2 py-0.5 text-xs transition-colors",
+                      active
+                        ? "bg-primary/15 font-medium text-primary"
+                        : "bg-muted/70 text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Main scrollable library container */}
+      <main
+        ref={scrollContainerRef}
+        onWheel={() => { pendingAnchorRef.current = null; }}
+        onTouchStart={() => { pendingAnchorRef.current = null; }}
+        onScroll={handleScroll}
+        data-testid="distill-library-scroll"
+        className="min-h-0 flex-1 overflow-y-auto px-3 py-2 sm:px-4"
+      >
+        <div className="mx-auto max-w-[1160px] pb-8">
+          {Boolean(error) && (
+            <div
+              role="alert"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+            >
+              <span>{extractErrorMessage(error, t("common.loadFailed"))}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => void onRefresh()}
+              >
+                <RefreshCw className="size-3.5" />
+                <span>{t("common.retry")}</span>
+              </Button>
+            </div>
+          )}
+
+          {loading && styles.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground" role="status">
+              <Loader2 className="size-4 motion-safe:animate-spin" />
+              <span>{t("common.loading")}</span>
+            </div>
+          ) : styles.length === 0 ? (
+            <div className="mx-auto max-w-md py-16 text-center space-y-4">
+              <h2 className="text-base font-semibold">{t("library.emptyTitle")}</h2>
+              <p className="text-sm text-muted-foreground">{t("library.emptyDesc")}</p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button type="button" onClick={() => onCreateNew("source")}>
+                  <Plus className="size-4" />
+                  <span>{t("library.emptyActionPaste")}</span>
+                </Button>
+                <Button type="button" variant="outline" onClick={() => onCreateNew("style")}>
+                  <PenLine className="size-4" />
+                  <span>{t("library.emptyActionManual")}</span>
+                </Button>
+              </div>
+            </div>
+          ) : filteredStyles.length === 0 ? (
+            <div className="py-16 text-center space-y-3">
+              <p className="text-sm text-muted-foreground">{t("library.emptyFiltered")}</p>
+              {hasFilters && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setQuery("");
+                    setFavoritesOnly(false);
+                    setSelectedTag(null);
+                    setBlockFilter(null);
+                  }}
+                >
+                  {t("library.resetFilters")}
+                </Button>
+              )}
+            </div>
+          ) : layout === "masonry" && masonryColumns ? (
+            <div
+              data-testid="distill-library-masonry"
+              className="grid grid-cols-2 items-start gap-2.5 pt-1"
+            >
+              <div className="min-w-0">
+                {masonryColumns[0].map((placed) =>
+                  renderCard(placed.style, placed.index, 0),
+                )}
+              </div>
+              <div className="min-w-0">
+                {masonryColumns[1].map((placed) =>
+                  renderCard(placed.style, placed.index, 1),
+                )}
+              </div>
+            </div>
+          ) : (
+            <div data-testid="distill-library-single" className="divide-y-0">
+              {filteredStyles.map((style, index) => renderCard(style, index, 0))}
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Multi-select bottom tray */}
+      {(selectionMode || selectedItems.length > 0) && (
+        <LibrarySelectionBar
+          selected={selectedItems}
+          collapsed={selectionCollapsed}
+          onToggleCollapsed={() => setSelectionCollapsed((prev) => !prev)}
+          onRemoveItem={(key) => setSelectedItems((prev) => removeSelectionByKey(prev, key))}
+          onClear={() => setSelectedItems([])}
+          onExit={() => {
+            setSelectedItems([]);
+            setSelectionMode(false);
+          }}
+          onSaveCombo={() => setComboDialogOpen(true)}
+          onMerge={() => {
+            const sources = buildSelectionMergeSources(selectedItems);
+            if (sources.length === 0) {
+              toast.error(t("multiselect.emptySelection"));
+              return;
+            }
+            onOpenMerge(sources);
+          }}
+        />
+      )}
+
+      {/* Reading drawer */}
+      <LibraryReader
+        open={readerStyleId !== null}
+        styles={filteredStyles}
+        activeStyleId={readerStyleId}
+        blockFilter={blockFilter}
+        selectionMode={selectionMode}
+        selectedItems={selectedItems}
+        onNavigate={(nextId) => setReaderStyleId(nextId)}
+        onClose={handleCloseReader}
+        onEditStyle={(styleId) => onOpenStyle(styleId, "style")}
+        onToggleStyleSelection={handleToggleStyleSelection}
+        onToggleBlockSelection={handleToggleBlockSelection}
+      />
+
+      {/* Metadata & vertical cover edit dialog */}
+      <LibraryMetaDialog
+        style={editingMetaStyle}
+        open={editingMetaStyle !== null}
+        onOpenChange={(open) => {
+          if (!open) setEditingMetaStyle(null);
+        }}
+        onUpdated={(updated) => {
+          onStyleUpdated(updated);
+          setEditingMetaStyle(null);
+        }}
+      />
+
+      {/* Save selection as new combined style */}
+      <CreateNameDialog
+        open={comboDialogOpen}
+        onOpenChange={setComboDialogOpen}
+        title={t("multiselect.comboTitle")}
+        placeholder={t("multiselect.comboPlaceholder")}
+        initialName={t("multiselect.comboDefaultName")}
+        submitLabel={t("common.save")}
+        submittingLabel={t("common.saving")}
+        loading={comboSaving}
+        onSubmit={handleSaveCombo}
+      />
+    </div>
+  );
+}

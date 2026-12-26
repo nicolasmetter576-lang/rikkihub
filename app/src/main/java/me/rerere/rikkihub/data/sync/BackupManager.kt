@@ -32,6 +32,9 @@ import me.rerere.rikkihub.data.datastore.migration.TAVERN_CONVERSATION_ASSISTANT
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.SQLiteConfiguration
+import me.rerere.rikkihub.data.distill.DistillCoverFiles
+import me.rerere.rikkihub.data.distill.DistillCoverPin
+import me.rerere.rikkihub.data.distill.DistillCoverStore
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.files.ReadingFiles
@@ -71,6 +74,8 @@ data class PreparedSnapshotArchive(
     val appVersionCode: Int,
     val databaseSchemaVersion: Int,
     val noteCount: Int = 0,
+    val distillStyleCount: Int = 0,
+    val distillTemplateCount: Int = 0,
 )
 
 /** Shared archive format and restore lifecycle for local, WebDAV and S3 backups. */
@@ -79,6 +84,7 @@ class BackupManager(
     private val database: AppDatabase,
     private val settingsStore: SettingsStore,
     private val json: Json,
+    private val distillCovers: DistillCoverStore = DistillCoverStore(context),
     private val openStagedDatabase: (File) -> AppDatabase = { file ->
         AppDatabaseFactory.create(context, file.absolutePath, initFts = false)
     },
@@ -90,7 +96,8 @@ class BackupManager(
 
     suspend fun hasLiveData(): Boolean = withContext(Dispatchers.IO) {
         database.conversationDao().countAll() > 0 || database.messageNodeDao().countAll() > 0 ||
-            database.noteDao().countAll() > 0 || database.workDao().hasDocuments()
+            database.noteDao().countAll() > 0 || database.workDao().hasDocuments() ||
+            database.distillDao().hasLiveData()
     }
 
     fun hasPendingRestore(): Boolean = pendingRestore(context).hasPending()
@@ -167,6 +174,8 @@ class BackupManager(
                     appVersionName = BuildConfig.VERSION_NAME,
                     appVersionCode = BuildConfig.VERSION_CODE.toIntOrNull() ?: 0,
                     databaseSchemaVersion = AppDatabase.VERSION,
+                    distillStyleCount = stats.distillStyleCount,
+                    distillTemplateCount = stats.distillTemplateCount,
                 )
             } catch (e: Throwable) {
                 archive.delete()
@@ -190,102 +199,145 @@ class BackupManager(
         var conversationCount = 0
         var messageNodeCount = 0
         var noteCount = 0
+        var distillStyleCount = 0
+        var distillTemplateCount = 0
         var databaseBytes = 0L
         var attachmentFileCount = 0
+        var distillCoverPin: DistillCoverPin? = null
 
-        ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), IO_BUFFER_BYTES)).use { zip ->
-            val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(IO_BUFFER_BYTES) }
-            zip.putNextEntry(ZipEntry("settings.json"))
-            json.encodeToStream(Settings.serializer(), settings, zip)
-            zip.closeEntry()
+        try {
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), IO_BUFFER_BYTES)).use { zip ->
+                val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(IO_BUFFER_BYTES) }
+                zip.putNextEntry(ZipEntry("settings.json"))
+                json.encodeToStream(Settings.serializer(), settings, zip)
+                zip.closeEntry()
 
-            if (includeDatabase) {
-                val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
-                try {
-                    DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
-                    val copy = openStagedDatabase(snapshot)
+                if (includeDatabase) {
+                    val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                     try {
-                        detachAgySessions(copy, json, source = database)
-                        conversationCount = copy.conversationDao().countAll()
-                        messageNodeCount = copy.messageNodeDao().countAll()
-                        noteCount = copy.noteDao().countAll()
-                        DatabaseBackup.checkpoint(copy.openHelper.writableDatabase)
+                        val captureSnapshot: suspend () -> Unit = {
+                            DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
+                            val copy = openStagedDatabase(snapshot)
+                            try {
+                                freezeDistillJobs(copy.openHelper.writableDatabase)
+                                detachAgySessions(copy, json, source = database)
+                                conversationCount = copy.conversationDao().countAll()
+                                messageNodeCount = copy.messageNodeDao().countAll()
+                                noteCount = copy.noteDao().countAll()
+                                distillStyleCount = copy.distillDao().countActiveStyles()
+                                distillTemplateCount = copy.distillDao().countUserTemplates()
+                                if (includeFiles) {
+                                    distillCoverPin = distillCovers.pinForBackup(
+                                        copy.distillDao().allReferencedCoverIds().toSet()
+                                    )
+                                }
+                                DatabaseBackup.checkpoint(copy.openHelper.writableDatabase)
+                            } finally {
+                                copy.close()
+                            }
+                            DatabaseBackup.removeSidecars(snapshot)
+                        }
+                        if (includeFiles) {
+                            distillCovers.withBackupSnapshotBarrier(captureSnapshot)
+                        } else {
+                            captureSnapshot()
+                        }
+                        databaseBytes = snapshot.length()
+                        addArchiveFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE, buffer)
                     } finally {
-                        copy.close()
+                        snapshot.delete()
                     }
-                    DatabaseBackup.removeSidecars(snapshot)
-                    databaseBytes = snapshot.length()
-                    addArchiveFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE, buffer)
-                } finally {
-                    snapshot.delete()
+                } else if (includeFiles && hasDistillCoversOnDisk()) {
+                    distillCovers.withBackupSnapshotBarrier {
+                        distillCoverPin = distillCovers.pinForBackup(
+                            database.distillDao().allReferencedCoverIds().toSet()
+                        )
+                    }
                 }
-            }
 
-            if (includeDatabase) {
-                val cards = File(context.filesDir, FileFolders.CHARACTERS)
-                for (directory in cards.listFiles().orEmpty()) {
-                    for (source in directory.listFiles().orEmpty()) {
-                        val path = "${FileFolders.CHARACTERS}/${directory.name}/${source.name}"
-                        if (!source.isFile || !isCharacterBookSource(path)) continue
-                        currentCoroutineContext().ensureActive()
-                        PendingRestore.resolveInside(context.filesDir, path)
-                        addArchiveFile(zip, source, path, buffer)
+                if (includeDatabase) {
+                    val cards = File(context.filesDir, FileFolders.CHARACTERS)
+                    for (directory in cards.listFiles().orEmpty()) {
+                        for (source in directory.listFiles().orEmpty()) {
+                            val path = "${FileFolders.CHARACTERS}/${directory.name}/${source.name}"
+                            if (!source.isFile || !isCharacterBookSource(path)) continue
+                            currentCoroutineContext().ensureActive()
+                            PendingRestore.resolveInside(context.filesDir, path)
+                            addArchiveFile(zip, source, path, buffer)
+                        }
                     }
                 }
-            }
-            if (includeFiles) {
-                attachmentFileCount += backupVault(context.filesDir, zip)
-                for (folder in ATTACHMENT_FOLDERS) {
-                    if (folder == WorkVault.DIRECTORY) continue
-                    val directory = File(context.filesDir, folder)
-                    val files = when (folder) {
-                        "work-projects" -> sequenceOf(File(directory, "state.json"))
-                        FileFolders.READING_BACKGROUNDS -> ReadingFiles.references(settings).asSequence()
-                            .mapNotNull { ReadingFiles.asset(context, it) }
-                            .filter(ReadingFiles::matches)
-                        in NESTED_ATTACHMENT_FOLDERS -> directory.walkTopDown().asSequence()
-                        else -> directory.listFiles().orEmpty().asSequence()
-                    }
-                    for (file in files.filter { it.isFile }) {
-                        currentCoroutineContext().ensureActive()
-                        // 还在下载的媒体结果不完整，下完会改名
-                        if (folder == FileFolders.MEDIA_CREATION &&
-                            file.name.endsWith(MediaCreationFiles.PARTIAL_SUFFIX)
-                        ) continue
-                        val relative = if (folder in NESTED_ATTACHMENT_FOLDERS) {
-                            file.relativeTo(directory).invariantSeparatorsPath
-                        } else file.name
-                        if (folder == FileFolders.CHARACTERS && isCharacterBookSource("$folder/$relative")) continue
-                        PendingRestore.resolveInside(directory, relative)
-                        addArchiveFile(zip, file, "$folder/$relative", buffer)
-                        attachmentFileCount++
+                if (includeFiles) {
+                    attachmentFileCount += backupVault(context.filesDir, zip)
+                    for (folder in ATTACHMENT_FOLDERS) {
+                        if (folder == WorkVault.DIRECTORY) continue
+                        val directory = if (folder == FileFolders.DISTILL_COVERS) {
+                            distillCovers.directory()
+                        } else {
+                            File(context.filesDir, folder)
+                        }
+                        val files = when (folder) {
+                            "work-projects" -> sequenceOf(File(directory, "state.json"))
+                            FileFolders.READING_BACKGROUNDS -> ReadingFiles.references(settings).asSequence()
+                                .mapNotNull { ReadingFiles.asset(context, it) }
+                                .filter(ReadingFiles::matches)
+                            FileFolders.DISTILL_COVERS -> distillCoverPin?.coverIds.orEmpty().asSequence()
+                                .mapNotNull { distillCovers.resolveCoverFile(it) }
+                            in NESTED_ATTACHMENT_FOLDERS -> directory.walkTopDown().asSequence()
+                            else -> directory.listFiles().orEmpty().asSequence()
+                        }
+                        for (file in files.filter { it.isFile }) {
+                            currentCoroutineContext().ensureActive()
+                            // 还在下载的媒体结果不完整，下完会改名
+                            if (folder == FileFolders.MEDIA_CREATION &&
+                                file.name.endsWith(MediaCreationFiles.PARTIAL_SUFFIX)
+                            ) continue
+                            val relative = if (folder in NESTED_ATTACHMENT_FOLDERS) {
+                                file.relativeTo(directory).invariantSeparatorsPath
+                            } else file.name
+                            if (folder == FileFolders.CHARACTERS && isCharacterBookSource("$folder/$relative")) continue
+                            PendingRestore.resolveInside(directory, relative)
+                            addArchiveFile(zip, file, "$folder/$relative", buffer)
+                            attachmentFileCount++
+                        }
                     }
                 }
-            }
 
-            val stats = BackupManifestStats(
-                conversationCount = conversationCount,
-                messageNodeCount = messageNodeCount,
-                noteCount = noteCount,
-                attachmentFileCount = attachmentFileCount,
-                databaseBytes = databaseBytes,
-            )
-            val manifest = BackupManifest(
-                createdAtUtc = Instant.now().toString(),
-                appVersionName = BuildConfig.VERSION_NAME,
-                appVersionCode = BuildConfig.VERSION_CODE.toIntOrNull() ?: 0,
-                databaseSchemaVersion = AppDatabase.VERSION,
-                includes = BackupManifestIncludes(
-                    settings = true,
-                    database = includeDatabase,
-                    files = includeFiles,
-                ),
-                stats = stats,
-            )
-            zip.putNextEntry(ZipEntry(BackupManifest.ENTRY_NAME))
-            json.encodeToStream(BackupManifest.serializer(), manifest, zip)
-            zip.closeEntry()
-            return stats
+                val stats = BackupManifestStats(
+                    conversationCount = conversationCount,
+                    messageNodeCount = messageNodeCount,
+                    noteCount = noteCount,
+                    attachmentFileCount = attachmentFileCount,
+                    databaseBytes = databaseBytes,
+                    distillStyleCount = distillStyleCount,
+                    distillTemplateCount = distillTemplateCount,
+                )
+                val manifest = BackupManifest(
+                    createdAtUtc = Instant.now().toString(),
+                    appVersionName = BuildConfig.VERSION_NAME,
+                    appVersionCode = BuildConfig.VERSION_CODE.toIntOrNull() ?: 0,
+                    databaseSchemaVersion = AppDatabase.VERSION,
+                    includes = BackupManifestIncludes(
+                        settings = true,
+                        database = includeDatabase,
+                        files = includeFiles,
+                    ),
+                    stats = stats,
+                )
+                zip.putNextEntry(ZipEntry(BackupManifest.ENTRY_NAME))
+                json.encodeToStream(BackupManifest.serializer(), manifest, zip)
+                zip.closeEntry()
+                return stats
+            }
+        } finally {
+            distillCoverPin?.close()
+        }
+    }
+
+    private fun hasDistillCoversOnDisk(): Boolean {
+        val dir = distillCovers.directory()
+        return dir.isDirectory && dir.listFiles().orEmpty().any {
+            it.isFile && DistillCoverFiles.isValidCoverId(it.name)
         }
     }
 
@@ -414,6 +466,9 @@ class BackupManager(
         if (folder == FileFolders.READING_BACKGROUNDS) {
             require(ReadingFiles.assetName.matches(relative)) { "Invalid reading background name" }
         }
+        if (folder == FileFolders.DISTILL_COVERS) {
+            require(DistillCoverFiles.isValidCoverId(relative)) { "Invalid distill cover name" }
+        }
         require(relative.isNotBlank()) { "Invalid backup attachment: $name" }
         require(folder in NESTED_ATTACHMENT_FOLDERS || '/' !in relative) { "Invalid backup attachment: $name" }
         return true
@@ -441,7 +496,22 @@ class BackupManager(
             WorkArchive(room).verifyContents()
             detachAgySessions(room, json)
             WorkLedger(room).freezeOnStart()
+            freezeDistillJobs(db)
             DatabaseBackup.checkpoint(db)
+        }
+
+        private fun freezeDistillJobs(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+            db.execSQL(
+                """UPDATE distill_job
+                   SET status = 'NEEDS_VERIFICATION',
+                       process_token = '',
+                       output_confirmed = 0,
+                       seq = seq + 1,
+                       updated_at = ?
+                   WHERE status IN ('QUEUED', 'RUNNING', 'PAUSING', 'STOPPING')""",
+                arrayOf(System.currentTimeMillis()),
+            )
+            db.execSQL("UPDATE distill_job SET process_token = '' WHERE process_token <> ''")
         }
 
         private data class SavedChat(
@@ -625,7 +695,7 @@ class BackupManager(
         private val ATTACHMENT_FOLDERS = listOf(
             FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.MEDIA_CREATION,
             FileFolders.CHARACTERS, FileFolders.LIBRARY, FileFolders.BOARDS, FileFolders.COMPANION_MATERIALS,
-            FileFolders.READING_BACKGROUNDS, WorkVault.DIRECTORY, "work-projects",
+            FileFolders.READING_BACKGROUNDS, FileFolders.DISTILL_COVERS, WorkVault.DIRECTORY, "work-projects",
         )
 
         /** 连同子目录一起备份；其余目录只有顶层文件。 */
@@ -692,6 +762,7 @@ class BackupManager(
             if (folder !in ATTACHMENT_FOLDERS || '/' !in name) return false
             val relative = name.substringAfter('/')
             if (folder == FileFolders.READING_BACKGROUNDS) return ReadingFiles.assetName.matches(relative)
+            if (folder == FileFolders.DISTILL_COVERS) return DistillCoverFiles.isValidCoverId(relative)
             if (relative.isBlank() || relative.startsWith('/') || '\\' in relative) return false
             if (relative.split('/').any { it == ".." || it == "." || it.isBlank() }) return false
             return folder in NESTED_ATTACHMENT_FOLDERS || '/' !in relative

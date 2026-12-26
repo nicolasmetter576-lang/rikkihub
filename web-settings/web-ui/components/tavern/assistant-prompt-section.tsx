@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { Info } from "lucide-react";
+import { BookText, Info } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { presetRegexScripts, withPresetRegexScripts } from "../../lib/tavern";
@@ -27,6 +27,12 @@ export function AssistantPromptSection({
   hasPresetMessages,
   tavernMode,
   onTavernModeChange,
+  canDistill = false,
+  onAddFromDistill,
+  distillLiterals,
+  onDistillLiteralChange,
+  distillLiteralConflicts,
+  onDeleteEntry,
 }: {
   assistantId: string;
   preset: PromptPreset;
@@ -36,6 +42,12 @@ export function AssistantPromptSection({
   hasPresetMessages?: boolean;
   tavernMode: boolean;
   onTavernModeChange: (tavernMode: boolean) => void;
+  canDistill?: boolean;
+  onAddFromDistill?: () => void;
+  distillLiterals?: Record<string, boolean>;
+  onDistillLiteralChange?: (entryId: string, literal: boolean) => void;
+  distillLiteralConflicts?: ReadonlySet<string>;
+  onDeleteEntry?: (entryId: string) => void;
 }) {
   const { t } = useTranslation("tavern");
   const tools = useRegexTools(assistantId);
@@ -46,6 +58,12 @@ export function AssistantPromptSection({
       <section className="flex flex-col gap-2" data-section="prompt-layout">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <h3 className="mr-auto text-sm font-medium">{t("layout.title")}</h3>
+          {canDistill && onAddFromDistill ? (
+            <Button type="button" size="sm" variant="outline" onClick={onAddFromDistill}>
+              <BookText className="size-3.5" />
+              {t("layout.addFromDistill")}
+            </Button>
+          ) : null}
           {tavernMode && (
             <Button type="button" size="sm" variant="outline" onClick={() => setManage(true)}>
               {t("scripts.title")}
@@ -72,6 +90,10 @@ export function AssistantPromptSection({
           messageTemplate={messageTemplate}
           hasPresetMessages={hasPresetMessages}
           tavernMode={tavernMode}
+          distillLiterals={distillLiterals}
+          onDistillLiteralChange={onDistillLiteralChange}
+          distillLiteralConflicts={distillLiteralConflicts}
+          onDeleteEntry={onDeleteEntry}
         />
       </section>
       <section className="flex flex-col gap-3" data-section="regex-scripts">

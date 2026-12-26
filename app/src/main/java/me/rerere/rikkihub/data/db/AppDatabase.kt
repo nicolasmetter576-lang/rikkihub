@@ -82,9 +82,21 @@ import me.rerere.rikkihub.data.db.fts.FtsRebuildRuntime
 import me.rerere.rikkihub.data.db.migrations.Migration_16_17
 import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
+import me.rerere.rikkihub.data.distill.DistillBlockEntity
+import me.rerere.rikkihub.data.distill.DistillCandidateEntity
+import me.rerere.rikkihub.data.distill.DistillConfigEntity
+import me.rerere.rikkihub.data.distill.DistillDao
+import me.rerere.rikkihub.data.distill.DistillDraftRecoveryEntity
+import me.rerere.rikkihub.data.distill.DistillJobEntity
+import me.rerere.rikkihub.data.distill.DistillOperationEntity
+import me.rerere.rikkihub.data.distill.DistillSourceEntity
+import me.rerere.rikkihub.data.distill.DistillStyleEntity
+import me.rerere.rikkihub.data.distill.DistillTemplateEntity
+import me.rerere.rikkihub.data.distill.DistillTextChunkEntity
+import me.rerere.rikkihub.data.distill.DistillVersionEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 63
+internal const val APP_DATABASE_VERSION = 64
 
 @Database(
     entities = [
@@ -137,6 +149,17 @@ internal const val APP_DATABASE_VERSION = 63
         WorkVersion::class,
         WorkBlock::class,
         WorkReference::class,
+        DistillTextChunkEntity::class,
+        DistillStyleEntity::class,
+        DistillBlockEntity::class,
+        DistillSourceEntity::class,
+        DistillVersionEntity::class,
+        DistillTemplateEntity::class,
+        DistillConfigEntity::class,
+        DistillJobEntity::class,
+        DistillCandidateEntity::class,
+        DistillOperationEntity::class,
+        DistillDraftRecoveryEntity::class,
     ],
     version = APP_DATABASE_VERSION,
     autoMigrations = [
@@ -194,6 +217,7 @@ internal const val APP_DATABASE_VERSION = 63
         AutoMigration(from = 59, to = 60),
         AutoMigration(from = 61, to = 62),
         AutoMigration(from = 62, to = 63),
+        AutoMigration(from = 63, to = 64),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
@@ -247,6 +271,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun boardStewardDao(): BoardStewardDAO
 
     abstract fun workDao(): WorkDAO
+
+    abstract fun distillDao(): DistillDao
 
     internal val ftsRebuildRuntime: FtsRebuildRuntime = FtsRebuildRuntime()
 
