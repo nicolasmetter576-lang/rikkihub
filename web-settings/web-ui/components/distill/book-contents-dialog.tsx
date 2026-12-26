@@ -1,13 +1,22 @@
 import * as React from "react";
 import {
   ArrowLeft,
+  Ban,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Copy,
+  FileDown,
+  FileScan,
   GitMerge,
+  Highlighter,
   Loader2,
   Pencil,
   Scissors,
   Search,
+  Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import type { TFunction } from "i18next";
@@ -25,6 +34,7 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
+import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
 import { CreateNameDialog } from "@overlay/components/settings/settings-ui";
 import { distillApi } from "@overlay/lib/distill";
@@ -34,6 +44,15 @@ import type {
   DistillMaterialSection,
   DistillTextRange,
 } from "@overlay/lib/distill-types";
+import type { DistillMarkdownRefineMode } from "./distill-extension-contracts";
+import {
+  computeAllowedRanges,
+  getMaterialSampling,
+  intersectRanges,
+  normalizeRanges,
+  snapSurrogateOffset,
+  sumRangeChars,
+} from "./distill-ranges";
 import { formatDistillApiError } from "./job-banner";
 
 const TOC_ROW_HEIGHT = 54;
@@ -247,10 +266,118 @@ function hasActiveTextSelection(): boolean {
   return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
 }
 
+function findParagraphElement(node: Node | null, root: HTMLElement): HTMLElement | null {
+  let current: Node | null = node;
+  while (current && current !== root) {
+    if (
+      current instanceof HTMLElement &&
+      current.hasAttribute("data-para-start") &&
+      current.hasAttribute("data-para-end")
+    ) {
+      return current;
+    }
+    current = current.parentNode;
+  }
+  return null;
+}
+
+function measureLocalOffsetInParagraph(paraEl: HTMLElement, node: Node, offset: number): number {
+  const probe = document.createRange();
+  probe.selectNodeContents(paraEl);
+  probe.setEnd(node, offset);
+  return probe.toString().length;
+}
+
+/**
+ * Resolve the user's DOM selection inside the reader container into an exact UTF-16 half-open
+ * `[start, end)` range anchored to the material's absolute coordinates without string search.
+ */
+function resolveReaderSelectionRange(
+  root: HTMLElement | null,
+  loadedText: string,
+  sectionStart: number,
+  loadedEnd: number,
+): { range: DistillTextRange; text: string } | null {
+  if (!root || typeof window === "undefined") return null;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const domRange = sel.getRangeAt(0);
+  if (
+    !root.contains(domRange.commonAncestorContainer) &&
+    !root.contains(domRange.startContainer) &&
+    !root.contains(domRange.endContainer)
+  ) {
+    return null;
+  }
+
+  let startGlobal: number | null = null;
+  let endGlobal: number | null = null;
+
+  const startPara = findParagraphElement(domRange.startContainer, root);
+  if (startPara) {
+    const paraStart = Number(startPara.getAttribute("data-para-start"));
+    const paraEnd = Number(startPara.getAttribute("data-para-end"));
+    if (Number.isFinite(paraStart) && Number.isFinite(paraEnd)) {
+      const local = measureLocalOffsetInParagraph(
+        startPara,
+        domRange.startContainer,
+        domRange.startOffset,
+      );
+      startGlobal = Math.min(paraEnd, paraStart + local);
+    }
+  }
+
+  const endPara = findParagraphElement(domRange.endContainer, root);
+  if (endPara) {
+    const paraStart = Number(endPara.getAttribute("data-para-start"));
+    const paraEnd = Number(endPara.getAttribute("data-para-end"));
+    if (Number.isFinite(paraStart) && Number.isFinite(paraEnd)) {
+      const local = measureLocalOffsetInParagraph(
+        endPara,
+        domRange.endContainer,
+        domRange.endOffset,
+      );
+      endGlobal = Math.min(paraEnd, paraStart + local);
+    }
+  }
+
+  if (startGlobal === null || endGlobal === null) {
+    const allParas = Array.from(root.querySelectorAll<HTMLElement>("[data-para-start]"));
+    for (const paraEl of allParas) {
+      if (!domRange.intersectsNode(paraEl)) continue;
+      const paraStart = Number(paraEl.getAttribute("data-para-start"));
+      const paraEnd = Number(paraEl.getAttribute("data-para-end"));
+      if (!Number.isFinite(paraStart) || !Number.isFinite(paraEnd)) continue;
+      if (startGlobal === null) startGlobal = paraStart;
+      endGlobal = paraEnd;
+    }
+  }
+
+  if (startGlobal === null || endGlobal === null || endGlobal <= startGlobal) return null;
+
+  const clampedStart = Math.max(sectionStart, Math.min(loadedEnd, startGlobal));
+  const clampedEnd = Math.max(clampedStart, Math.min(loadedEnd, endGlobal));
+  const localStart = snapSurrogateOffset(loadedText, clampedStart - sectionStart, false);
+  const localEnd = snapSurrogateOffset(loadedText, clampedEnd - sectionStart, true);
+  if (localEnd <= localStart) return null;
+
+  const text = loadedText.slice(localStart, localEnd);
+  if (text.trim().length === 0) return null;
+
+  return {
+    range: {
+      start: sectionStart + localStart,
+      end: sectionStart + localEnd,
+    },
+    text,
+  };
+}
+
 export interface BookContentsDialogProps {
   open: boolean;
   material: DistillMaterial | null;
   initialFocusSection?: number | null;
+  initialReaderRange?: DistillTextRange | null;
   busyEdit?: boolean;
   onOpenChange: (open: boolean) => void;
   onSelectSections: (materialId: string, selectedIndexes: number[]) => void;
@@ -268,18 +395,40 @@ export interface BookContentsDialogProps {
     materialId: string,
     sectionIndex: number,
   ) => Promise<DistillMaterial | null>;
+  onAddSampleRange?: (
+    materialId: string,
+    range: DistillTextRange,
+  ) => Promise<DistillMaterial | null>;
+  onExcludeRange?: (
+    materialId: string,
+    range: DistillTextRange,
+  ) => Promise<DistillMaterial | null>;
+  onRemoveExcludedRange?: (
+    materialId: string,
+    range: DistillTextRange,
+  ) => Promise<DistillMaterial | null>;
+  onConfirmRangesReviewed?: (materialId: string) => Promise<DistillMaterial | null>;
+  onOpenPdfProofread?: (material: DistillMaterial, initialPage?: number | null) => void;
+  onOpenMarkdownRefine?: (material: DistillMaterial, mode: DistillMarkdownRefineMode) => void;
 }
 
 export function BookContentsDialog({
   open,
   material,
   initialFocusSection = null,
+  initialReaderRange = null,
   busyEdit = false,
   onOpenChange,
   onSelectSections,
   onRenameSection,
   onSplitSection,
   onMergeUpSection,
+  onAddSampleRange,
+  onExcludeRange,
+  onRemoveExcludedRange,
+  onConfirmRangesReviewed,
+  onOpenPdfProofread,
+  onOpenMarkdownRefine,
 }: BookContentsDialogProps) {
   const { t, i18n } = useTranslation("distill");
   const isZh = i18n.language.startsWith("zh");
@@ -292,6 +441,11 @@ export function BookContentsDialog({
   const [readerSectionIndex, setReaderSectionIndex] = React.useState<number | null>(null);
   const [highlightRange, setHighlightRange] = React.useState<DistillTextRange | null>(null);
   const [focusedTocSection, setFocusedTocSection] = React.useState<number | null>(null);
+  const [excludedExpanded, setExcludedExpanded] = React.useState(false);
+  const [readerSelection, setReaderSelection] = React.useState<{
+    range: DistillTextRange;
+    text: string;
+  } | null>(null);
 
   const [loadedText, setLoadedText] = React.useState("");
   const [loadedEnd, setLoadedEnd] = React.useState(0);
@@ -313,6 +467,17 @@ export function BookContentsDialog({
   const materialId = material?.id ?? null;
   const textAvailable = material?.textAvailable ?? false;
   const materialCharset = material?.charset ?? null;
+  const isPdf = (material?.format ?? "").toLowerCase() === "pdf";
+  const excludedRanges = React.useMemo(
+    () => normalizeRanges(material?.excluded ?? []),
+    [material?.excluded],
+  );
+  const samplingRanges = React.useMemo(() => {
+    if (!material) return [];
+    const sampling = getMaterialSampling(material);
+    if (sampling.mode === "full") return [];
+    return intersectRanges(sampling.ranges, computeAllowedRanges(material));
+  }, [material]);
   const stats = React.useMemo(() => getSelectedMaterialStats(sections), [sections]);
 
   const minLevel = React.useMemo(() => {
@@ -324,7 +489,10 @@ export function BookContentsDialog({
     return min;
   }, [sections]);
 
-  // Reset transient state when dialog opens/closes or material switches.
+  const latestSectionsRef = React.useRef(sections);
+  latestSectionsRef.current = sections;
+
+  // Reset transient state when dialog opens/closes or caller passes a new jump target.
   React.useEffect(() => {
     if (!open) {
       setReaderSectionIndex(null);
@@ -332,15 +500,28 @@ export function BookContentsDialog({
       setActiveSplitOffset(null);
       setRenameSectionOpen(false);
       setFocusedTocSection(null);
+      setReaderSelection(null);
+      setExcludedExpanded(false);
+      return;
+    }
+    const currentSections = latestSectionsRef.current;
+    if (initialReaderRange && currentSections.length > 0) {
+      const targetIdx = findSectionIndexForOffset(currentSections, initialReaderRange.start);
+      setSearchQuery("");
+      setFocusedTocSection(null);
+      setHighlightRange(initialReaderRange);
+      setReaderSectionIndex(targetIdx);
+      setReaderSelection(null);
       return;
     }
     if (initialFocusSection != null) {
       setSearchQuery("");
       setReaderSectionIndex(null);
       setHighlightRange(null);
+      setReaderSelection(null);
       setFocusedTocSection(initialFocusSection);
     }
-  }, [initialFocusSection, open]);
+  }, [initialFocusSection, initialReaderRange, open]);
 
   // Keep reader index valid after structural edits (split / merge / conflict refresh).
   React.useEffect(() => {
@@ -570,7 +751,66 @@ export function BookContentsDialog({
   const openSectionReader = (index: number, highlight: DistillTextRange | null = null) => {
     setHighlightRange(highlight);
     setActiveSplitOffset(null);
+    setReaderSelection(null);
     setReaderSectionIndex(index);
+  };
+
+  const syncReaderSelection = React.useCallback(() => {
+    if (!open || readerSectionIndex === null || !activeSection) {
+      setReaderSelection(null);
+      return;
+    }
+    const resolved = resolveReaderSelectionRange(
+      readerScrollRef.current,
+      loadedText,
+      activeSection.start,
+      loadedEnd,
+    );
+    setReaderSelection(resolved);
+  }, [activeSection, loadedEnd, loadedText, open, readerSectionIndex]);
+
+  React.useEffect(() => {
+    if (!open || readerSectionIndex === null || typeof document === "undefined") return;
+    const handleSelectionChange = () => {
+      syncReaderSelection();
+    };
+    document.addEventListener("selectionchange", handleSelectionChange);
+    return () => document.removeEventListener("selectionchange", handleSelectionChange);
+  }, [open, readerSectionIndex, syncReaderSelection]);
+
+  const clearDomSelection = () => {
+    setReaderSelection(null);
+    if (typeof window !== "undefined") {
+      window.getSelection()?.removeAllRanges();
+    }
+  };
+
+  const handleAddSelectionToSamples = async () => {
+    if (!material || !readerSelection || !onAddSampleRange || busyEdit) return;
+    const updated = await onAddSampleRange(material.id, readerSelection.range);
+    if (updated) {
+      clearDomSelection();
+      toast.success(t("sampling.addedSampleToast"));
+    }
+  };
+
+  const handleExcludeSelection = async () => {
+    if (!material || !readerSelection || !onExcludeRange || busyEdit) return;
+    const updated = await onExcludeRange(material.id, readerSelection.range);
+    if (updated) {
+      clearDomSelection();
+      toast.success(t("sampling.excludedToast"));
+    }
+  };
+
+  const handleCopyReaderSelection = async () => {
+    if (!readerSelection) return;
+    try {
+      await copyTextToClipboard(readerSelection.text);
+      toast.success(t("common.copied"));
+    } catch {
+      toast.error(t("library.copyFailed"));
+    }
   };
 
   const handleSelectAll = () => {
@@ -663,28 +903,78 @@ export function BookContentsDialog({
   };
 
   const renderParagraphText = (para: TextParagraph) => {
-    if (
-      !highlightRange ||
-      highlightRange.end <= para.globalStart ||
-      highlightRange.start >= para.globalEnd
-    ) {
-      return para.text;
+    const pStart = para.globalStart;
+    const pEnd = para.globalEnd;
+    const points = new Set<number>([pStart, pEnd]);
+
+    const addClipped = (range: DistillTextRange) => {
+      if (range.end <= pStart || range.start >= pEnd) return;
+      points.add(Math.max(pStart, range.start));
+      points.add(Math.min(pEnd, range.end));
+    };
+
+    if (highlightRange) addClipped(highlightRange);
+    for (const r of excludedRanges) addClipped(r);
+    for (const r of samplingRanges) addClipped(r);
+
+    if (points.size <= 2) {
+      const isHighlight =
+        highlightRange != null && highlightRange.start <= pStart && highlightRange.end >= pEnd;
+      const isExcluded = excludedRanges.some((r) => r.start <= pStart && r.end >= pEnd);
+      const isSampled = samplingRanges.some((r) => r.start <= pStart && r.end >= pEnd);
+      if (!isHighlight && !isExcluded && !isSampled) return para.text;
     }
-    const localStart = Math.max(0, highlightRange.start - para.globalStart);
-    const localEnd = Math.min(para.text.length, highlightRange.end - para.globalStart);
-    if (localEnd <= localStart) return para.text;
-    return (
-      <>
-        {para.text.slice(0, localStart)}
-        <mark
-          ref={highlightMarkRef}
-          className="rounded-xs bg-amber-300/80 px-0.5 text-foreground dark:bg-amber-500/45"
-        >
-          {para.text.slice(localStart, localEnd)}
-        </mark>
-        {para.text.slice(localEnd)}
-      </>
-    );
+
+    const sorted = Array.from(points).sort((a, b) => a - b);
+    let assignedMarkRef = false;
+
+    return sorted.slice(0, -1).map((segStart, idx) => {
+      const segEnd = sorted[idx + 1];
+      const text = para.text.slice(segStart - pStart, segEnd - pStart);
+      if (!text) return null;
+
+      const isHighlight =
+        highlightRange != null && highlightRange.start <= segStart && highlightRange.end >= segEnd;
+      const isExcluded = excludedRanges.some((r) => r.start <= segStart && r.end >= segEnd);
+      const isSampled = samplingRanges.some((r) => r.start <= segStart && r.end >= segEnd);
+
+      if (isHighlight) {
+        const refProp = !assignedMarkRef ? highlightMarkRef : undefined;
+        assignedMarkRef = true;
+        return (
+          <mark
+            key={segStart}
+            ref={refProp}
+            className="rounded-xs bg-amber-300/80 text-foreground dark:bg-amber-500/45"
+          >
+            {text}
+          </mark>
+        );
+      }
+      if (isExcluded) {
+        return (
+          <span
+            key={segStart}
+            title={t("sampling.excludedSegmentTitle")}
+            className="rounded-xs bg-destructive/15 text-muted-foreground line-through decoration-destructive/70"
+          >
+            {text}
+          </span>
+        );
+      }
+      if (isSampled) {
+        return (
+          <span
+            key={segStart}
+            title={t("sampling.sampledSegmentTitle")}
+            className="rounded-xs bg-primary/15 text-foreground"
+          >
+            {text}
+          </span>
+        );
+      }
+      return <React.Fragment key={segStart}>{text}</React.Fragment>;
+    });
   };
 
   const currentReaderTitle =
@@ -702,6 +992,11 @@ export function BookContentsDialog({
           className="flex h-[88dvh] max-h-[88dvh] w-full max-w-[calc(100%-1rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl"
           onEscapeKeyDown={(event) => {
             if (renameSectionOpen) return;
+            if (readerSelection) {
+              event.preventDefault();
+              clearDomSelection();
+              return;
+            }
             if (readerSectionIndex !== null) {
               event.preventDefault();
               setReaderSectionIndex(null);
@@ -714,19 +1009,66 @@ export function BookContentsDialog({
             /* ---- TOC View ---- */
             <>
               <DialogHeader className="shrink-0 border-b px-4 py-3 pr-10 text-left">
-                <DialogTitle className="truncate text-base">
-                  {material?.title || material?.fileName || t("book.contentsTitle")}
-                </DialogTitle>
-                <DialogDescription className="flex flex-wrap items-center gap-x-2 text-xs">
-                  {material?.author && <span className="truncate">{material.author}</span>}
-                  <span>
-                    {t("book.bookStats", {
-                      selected: stats.selectedCount,
-                      total: stats.totalCount,
-                      chars: formatCharCount(stats.selectedChars, isZh),
-                    })}
-                  </span>
-                </DialogDescription>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <DialogTitle className="truncate text-base">
+                      {material?.title || material?.fileName || t("book.contentsTitle")}
+                    </DialogTitle>
+                    <DialogDescription className="flex flex-wrap items-center gap-x-2 text-xs">
+                      {material?.author && <span className="truncate">{material.author}</span>}
+                      <span>
+                        {t("book.bookStats", {
+                          selected: stats.selectedCount,
+                          total: stats.totalCount,
+                          chars: formatCharCount(stats.selectedChars, isZh),
+                        })}
+                      </span>
+                      {excludedRanges.length > 0 && (
+                        <span>
+                          · {t("sampling.excludedCountBadge", { count: excludedRanges.length })}
+                        </span>
+                      )}
+                    </DialogDescription>
+                  </div>
+
+                  {material && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isPdf && onOpenPdfProofread && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => onOpenPdfProofread(material, null)}
+                        >
+                          <FileScan className="size-3.5" />
+                          <span>{t("book.pdfProofreadAction")}</span>
+                        </Button>
+                      )}
+                      {onOpenMarkdownRefine && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => onOpenMarkdownRefine(material, "export")}
+                          >
+                            <FileDown className="size-3.5" />
+                            <span>{t("book.exportMarkdownAction")}</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => onOpenMarkdownRefine(material, "refine")}
+                          >
+                            <Sparkles className="size-3.5" />
+                            <span>{t("book.aiRefineAction")}</span>
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
               </DialogHeader>
 
               {/* Search bar */}
@@ -769,6 +1111,25 @@ export function BookContentsDialog({
                     <Button type="button" variant="outline" size="xs" onClick={handleSelectNone}>
                       {t("book.selectNone")}
                     </Button>
+                    {excludedRanges.length > 0 && (
+                      <Button
+                        type="button"
+                        variant={excludedExpanded ? "secondary" : "outline"}
+                        size="xs"
+                        aria-expanded={excludedExpanded}
+                        onClick={() => setExcludedExpanded((prev) => !prev)}
+                      >
+                        <Ban className="size-3" />
+                        <span>
+                          {t("sampling.excludedCountBadge", { count: excludedRanges.length })}
+                        </span>
+                        {excludedExpanded ? (
+                          <ChevronUp className="size-3" />
+                        ) : (
+                          <ChevronDown className="size-3" />
+                        )}
+                      </Button>
+                    )}
                   </div>
                   <span className="text-xs tabular-nums text-muted-foreground">
                     {t("book.selectedSummary", {
@@ -777,6 +1138,72 @@ export function BookContentsDialog({
                     })}
                   </span>
                 </div>
+
+                {material?.rangesNeedReview && onConfirmRangesReviewed && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-200"
+                  >
+                    <span className="min-w-0 flex-1">
+                      {t("sampling.reviewMaterialSummary", {
+                        samples: samplingRanges.length,
+                        sampleChars: formatCharCount(sumRangeChars(samplingRanges), isZh),
+                        excluded: excludedRanges.length,
+                        excludedChars: formatCharCount(sumRangeChars(excludedRanges), isZh),
+                      })}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      disabled={busyEdit}
+                      onClick={() => void onConfirmRangesReviewed(material.id)}
+                    >
+                      {t("sampling.confirmRangesReviewed")}
+                    </Button>
+                  </div>
+                )}
+
+                {excludedExpanded && excludedRanges.length > 0 && material && (
+                  <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border bg-muted/25 p-2 text-xs">
+                    {excludedRanges.map((range) => {
+                      const secIdx = findSectionIndexForOffset(sections, range.start);
+                      const sec = sections[secIdx];
+                      const secTitle = sec
+                        ? sectionDisplayTitle(sec, secIdx, t)
+                        : t("book.untitledPart", { index: secIdx + 1 });
+                      return (
+                        <div
+                          key={`${range.start}-${range.end}`}
+                          className="flex items-center justify-between gap-2 rounded bg-background/80 px-2 py-1"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openSectionReader(secIdx, range)}
+                            className="min-w-0 flex-1 truncate text-left hover:text-primary"
+                          >
+                            <span className="font-medium text-foreground">{secTitle}</span>
+                            <span className="ml-1.5 tabular-nums text-muted-foreground">
+                              ({formatCharCount(range.end - range.start, isZh)})
+                            </span>
+                          </button>
+                          {onRemoveExcludedRange && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={busyEdit}
+                              onClick={() => void onRemoveExcludedRange(material.id, range)}
+                            >
+                              <Trash2 className="size-3" />
+                              <span>{t("sampling.restoreExcluded")}</span>
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* TOC list + optional full-text search results below */}
@@ -992,6 +1419,39 @@ export function BookContentsDialog({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {material && isPdf && onOpenPdfProofread && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => onOpenPdfProofread(material, null)}
+                      >
+                        <FileScan className="size-3" />
+                        <span>{t("book.pdfProofreadAction")}</span>
+                      </Button>
+                    )}
+                    {material && onOpenMarkdownRefine && (
+                      <>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => onOpenMarkdownRefine(material, "export")}
+                        >
+                          <FileDown className="size-3" />
+                          <span>{t("book.exportMarkdownAction")}</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => onOpenMarkdownRefine(material, "refine")}
+                        >
+                          <Sparkles className="size-3" />
+                          <span>{t("book.aiRefineAction")}</span>
+                        </Button>
+                      </>
+                    )}
                     <Button
                       type="button"
                       variant="outline"
@@ -1014,11 +1474,70 @@ export function BookContentsDialog({
                     </Button>
                   </div>
                 </div>
+
+                {readerSelection && (
+                  <div
+                    role="region"
+                    aria-label={t("sampling.readerSelectionBar")}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/40 bg-primary/5 px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="font-medium text-foreground tabular-nums">
+                      {t("sampling.readerSelectedSummary", {
+                        count: readerSelection.range.end - readerSelection.range.start,
+                      })}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {onAddSampleRange && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          disabled={busyEdit}
+                          onClick={() => void handleAddSelectionToSamples()}
+                        >
+                          <Highlighter className="size-3" />
+                          <span>{t("sampling.addToSample")}</span>
+                        </Button>
+                      )}
+                      {onExcludeRange && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={busyEdit}
+                          onClick={() => void handleExcludeSelection()}
+                        >
+                          <Ban className="size-3" />
+                          <span>{t("sampling.excludeSelection")}</span>
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => void handleCopyReaderSelection()}
+                      >
+                        <Copy className="size-3" />
+                        <span>{t("common.copy")}</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={t("common.cancel")}
+                        onClick={clearDomSelection}
+                      >
+                        <X className="size-3" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </DialogHeader>
 
               <div
                 ref={readerScrollRef}
                 onScroll={handleReaderScroll}
+                onMouseUp={syncReaderSelection}
+                onKeyUp={syncReaderSelection}
                 className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
               >
                 {!material?.textAvailable ? (
@@ -1053,7 +1572,7 @@ export function BookContentsDialog({
                 ) : (
                   <div className="space-y-2.5 pb-6">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                      <span>{t("book.paragraphSplitHint")}</span>
+                      <span>{t("book.paragraphSelectionAndSplitHint")}</span>
                       {activeSection?.supplement && (
                         <Badge variant="outline" className="text-[11px] font-normal">
                           {t("book.supplementHint")}
@@ -1092,6 +1611,8 @@ export function BookContentsDialog({
                             </div>
                           )}
                           <p
+                            data-para-start={para.globalStart}
+                            data-para-end={para.globalEnd}
                             onClick={() => {
                               if (!canSplitHere || hasActiveTextSelection()) return;
                               setActiveSplitOffset((prev) =>

@@ -12,13 +12,17 @@ import me.rerere.rikkihub.data.distill.DistillCreateStyleRequest
 import me.rerere.rikkihub.data.distill.DistillFieldConflict
 import me.rerere.rikkihub.data.distill.DistillJobBrief
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
+import me.rerere.rikkihub.data.distill.DistillMaterial
+import me.rerere.rikkihub.data.distill.DistillMaterialRef
 import me.rerere.rikkihub.data.distill.DistillMergeSourceSpec
 import me.rerere.rikkihub.data.distill.DistillMergeVersionMode
 import me.rerere.rikkihub.data.distill.DistillSourceAttribution
 import me.rerere.rikkihub.data.distill.DistillSourceConflict
+import me.rerere.rikkihub.data.distill.DistillStartJobParams
 import me.rerere.rikkihub.data.distill.DistillStyleDetail
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
 import me.rerere.rikkihub.data.distill.DistillTemplate
+import me.rerere.rikkihub.data.distill.DistillTemplateBlock
 import kotlin.uuid.Uuid
 
 /** Active workspace sub-tab inside a single style editing page. */
@@ -326,3 +330,64 @@ internal fun parseDistillTagsInput(raw: String): List<String> =
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .distinct()
+
+/** 转为 Markdown 与 AI 精修弹窗的初始功能区。 */
+enum class DistillMarkdownRefineMode {
+    EXPORT,
+    REFINE,
+}
+
+/** 启用多份材料时的处理方式。 */
+enum class DistillMultiMaterialMode(val wireValue: String) {
+    COMBINED("combined"),
+    SEPARATE("separate"),
+    ASSIGNED("assigned"),
+}
+
+/**
+ * AI 选材启动前，宿主刷盘确认后的冻结上下文。
+ * 由 `onFlushBeforeStart()` 返回；若校验失败或存在未解冲突返回 null，选材界面不启动任务。
+ */
+data class DistillAiSelectionStartContext(
+    val styleId: String,
+    val styleRevision: Long,
+    val materials: List<DistillMaterial>,
+    val materialRefs: List<DistillMaterialRef>,
+    val materialMode: String,
+    val targetBlocks: List<DistillTemplateBlock>,
+    val startJobParams: DistillStartJobParams,
+)
+
+internal data class DistillPdfProofreadRequest(
+    val materialId: String,
+    val initialPage: Int? = null,
+)
+
+internal data class DistillMarkdownRefineRequest(
+    val materialId: String,
+    val initialMode: DistillMarkdownRefineMode = DistillMarkdownRefineMode.EXPORT,
+)
+
+internal data class DistillAiSelectionRequest(
+    val initialWorkId: String? = null,
+)
+
+internal data class DistillSeparateRunItem(
+    val materialId: String,
+    val materialRevision: Long,
+    val title: String,
+    val createdStyleId: String? = null,
+    val jobId: String? = null,
+    val errorCode: String? = null,
+) {
+    val succeeded: Boolean get() = createdStyleId != null && jobId != null && errorCode == null
+}
+
+internal data class DistillSeparateRunSummary(
+    val parentOperationId: String,
+    val selectionWorkId: String? = null,
+    val items: List<DistillSeparateRunItem>,
+) {
+    val succeededCount: Int get() = items.count { it.succeeded }
+    val failedItems: List<DistillSeparateRunItem> get() = items.filterNot { it.succeeded }
+}

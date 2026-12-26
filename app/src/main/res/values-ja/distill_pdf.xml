@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="distill_pdf_title">PDF 文字認識と校正</string>
+    <string name="distill_pdf_close">閉じる</string>
+    <string name="distill_pdf_back">ページ一覧へ</string>
+    <string name="distill_pdf_refresh">更新</string>
+    <string name="distill_pdf_loading">PDF の状態を読み込み中…</string>
+    <string name="distill_pdf_not_available">この資料の PDF 状態を取得できません。</string>
+    <string name="distill_pdf_page_title">%1$d ページ</string>
+    <string name="distill_pdf_page_title_of">%1$d / %2$d ページ</string>
+    <string name="distill_pdf_prev_page">前のページ</string>
+    <string name="distill_pdf_next_page">次のページ</string>
+    <string name="distill_pdf_copy_text">本文をコピー</string>
+    <string name="distill_pdf_copied_toast">ページの本文をコピーしました</string>
+    <string name="distill_pdf_cancel">キャンセル</string>
+
+    <string name="distill_pdf_summary_scan_pages">スキャン対象 %1$d ページ</string>
+    <string name="distill_pdf_summary_total_pages">PDF 全 %1$d ページ</string>
+    <string name="distill_pdf_summary_counts">認識済 %1$d · 校正済 %2$d · 未認識 %3$d</string>
+    <string name="distill_pdf_summary_failed_skipped">失敗 %1$d · スキップ %2$d</string>
+    <string name="distill_pdf_summary_low_conf_pages">%1$d ページに低確信度行あり</string>
+    <string name="distill_pdf_missing_pages_hint">未認識のページ: %1$s</string>
+    <string name="distill_pdf_no_scan_pages_title">認識が必要なスキャンページはありません</string>
+    <string name="distill_pdf_no_scan_pages_desc">この PDF には抽出可能なテキスト層がすでに含まれています。</string>
+
+    <string name="distill_pdf_ranges_need_review_title">サンプルと除外範囲の再確認</string>
+    <string name="distill_pdf_ranges_need_review_desc">文字認識または校正で本文が再構築され、一部の手動サンプルや除外範囲を自動で再配置できませんでした。除外領域は保護されたままです。資料画面で確認してください。</string>
+
+    <string name="distill_pdf_unsynced_title">本文へ未反映の認識ページが %1$d 件あります</string>
+    <string name="distill_pdf_unsynced_desc">保存済みの認識結果を本文ファイルへ統合すると、抽出や書き出しに反映されます。</string>
+    <string name="distill_pdf_unsynced_action">本文へ統合</string>
+    <string name="distill_pdf_unsynced_merging">統合中…</string>
+    <string name="distill_pdf_unsynced_merged_toast">%1$d ページを本文へ統合しました</string>
+    <string name="distill_pdf_unsynced_no_changes">本文はすでに最新です</string>
+
+    <string name="distill_pdf_original_missing_title">元の PDF ファイルが見つかりません</string>
+    <string name="distill_pdf_original_missing_desc">既存の本文は引き続き閲覧・校正できます。再認識や元ページ画像の比較を行うには元の PDF を再添付してください。</string>
+    <string name="distill_pdf_attach_original">元 PDF を添付</string>
+    <string name="distill_pdf_attaching_original">検証・添付中…</string>
+    <string name="distill_pdf_attach_original_success">元の PDF を添付しました</string>
+    <string name="distill_pdf_attach_original_read_failed">選択したファイルを読み込めませんでした</string>
+    <string name="distill_pdf_attach_original_conflict">資料が別の場所で更新されました。最新版を読み込みましたので、もう一度ファイルを選択してください。</string>
+
+    <string name="distill_pdf_model_title">端末内 OCR モデル</string>
+    <string name="distill_pdf_model_local_note">すべてこの端末内のみで文字認識します。ページ画像がクラウドへ送信されることはありません。</string>
+    <string name="distill_pdf_model_not_installed">未ダウンロード · 約 %1$s が必要</string>
+    <string name="distill_pdf_model_downloading">ダウンロード中 (%1$d/%2$d) · %3$s / %4$s (%5$d%%)</string>
+    <string name="distill_pdf_model_verifying">モデルを検証中…</string>
+    <string name="distill_pdf_model_ready">端末内で利用可能 (%1$s)</string>
+    <string name="distill_pdf_model_error_network">ネットワークエラーでダウンロードに失敗しました。いつでも再試行できます。</string>
+    <string name="distill_pdf_model_error_checksum">ダウンロードファイルの検証に失敗しました。再試行してください。</string>
+    <string name="distill_pdf_model_error_storage">空き容量が不足しているため OCR モデルを保存できません。</string>
+    <string name="distill_pdf_model_error_cancelled">ダウンロードをキャンセルしました · 約 %1$s が必要</string>
+    <string name="distill_pdf_model_download_btn">モデルをダウンロード (%1$s)</string>
+    <string name="distill_pdf_model_retry_btn">再ダウンロード (%1$s)</string>
+    <string name="distill_pdf_model_cancel_btn">ダウンロード中止</string>
+    <string name="distill_pdf_model_confirm_title">オフライン OCR モデルをダウンロードしますか？</string>
+    <string name="distill_pdf_model_confirm_body">スキャンページのローカル文字認識にはオフライン OCR モデル（約 %1$s）の初回ダウンロードが必要です。処理は端末内のみで行われ、開始を押すまで自動実行されません。</string>
+    <string name="distill_pdf_model_confirm_action">ダウンロード (%1$s)</string>
+
+    <string name="distill_pdf_run_start">ローカル認識を開始</string>
+    <string name="distill_pdf_run_resume">認識を再開</string>
+    <string name="distill_pdf_run_retry_failed">失敗ページを再試行 (%1$d)</string>
+    <string name="distill_pdf_run_pause">一時停止</string>
+    <string name="distill_pdf_run_stop">停止</string>
+    <string name="distill_pdf_run_jump_review">次の要確認ページへ</string>
+    <string name="distill_pdf_run_status_running">%1$d ページを認識中 · %2$d / %3$d</string>
+    <string name="distill_pdf_run_status_running_generic">認識中… %1$d / %2$d</string>
+    <string name="distill_pdf_run_status_pausing">現在のページ完了後に一時停止して保存します…</string>
+    <string name="distill_pdf_run_status_paused">一時停止中 · 残りのページをいつでも再開できます</string>
+    <string name="distill_pdf_run_status_stopping">停止して完了済みページを保存中…</string>
+    <string name="distill_pdf_run_status_stopped">停止しました · 完了済みページは保存されました</string>
+    <string name="distill_pdf_run_status_completed">ローカル認識が完了しました</string>
+    <string name="distill_pdf_run_status_failed">エラーにより認識が中断されました</string>
+    <string name="distill_pdf_run_bg_note">この画面を閉じてもバックグラウンドで認識を継続します。</string>
+    <string name="distill_pdf_run_nothing_pending">認識待ちのページはありません</string>
+
+    <string name="distill_pdf_filter_all">すべて (%1$d)</string>
+    <string name="distill_pdf_filter_low_conf">低確信度 (%1$d)</string>
+    <string name="distill_pdf_filter_pending">未認識・失敗 (%1$d)</string>
+    <string name="distill_pdf_filter_corrected">校正済み (%1$d)</string>
+    <string name="distill_pdf_filter_empty">条件に一致するページがありません。</string>
+    <string name="distill_pdf_status_pending">未認識</string>
+    <string name="distill_pdf_status_recognizing">認識中</string>
+    <string name="distill_pdf_status_recognized">認識済み</string>
+    <string name="distill_pdf_status_corrected">校正済み</string>
+    <string name="distill_pdf_status_failed">失敗</string>
+    <string name="distill_pdf_status_skipped">スキップ</string>
+    <string name="distill_pdf_low_conf_badge">低確信度 %1$d 行</string>
+    <string name="distill_pdf_unsynced_badge">未統合</string>
+    <string name="distill_pdf_empty_preview">テキストなし</string>
+    <string name="distill_pdf_chars_count">%1$d 文字</string>
+
+    <string name="distill_pdf_view_split">比較</string>
+    <string name="distill_pdf_view_image">元画像</string>
+    <string name="distill_pdf_view_text">本文のみ</string>
+    <string name="distill_pdf_image_loading">ページ画像を描画中…</string>
+    <string name="distill_pdf_image_failed">ページ画像を描画できませんでした</string>
+    <string name="distill_pdf_image_retry">再試行</string>
+    <string name="distill_pdf_image_fullscreen">全画面表示</string>
+    <string name="distill_pdf_image_zoom_in">拡大</string>
+    <string name="distill_pdf_image_zoom_out">縮小</string>
+    <string name="distill_pdf_image_zoom_reset">倍率リセット</string>
+    <string name="distill_pdf_image_boxes_toggle">低確信度枠</string>
+    <string name="distill_pdf_low_conf_header">低確信度行 (%1$d 件) — タップで強調表示</string>
+    <string name="distill_pdf_low_conf_line_chip">%1$d 行目</string>
+    <string name="distill_pdf_low_conf_line_chip_pct">%1$d 行目 (%2$d%%)</string>
+    <string name="distill_pdf_low_conf_focused_label">%1$d 行目:</string>
+    <string name="distill_pdf_manual_protected_badge">手動校正を保護中</string>
+    <string name="distill_pdf_external_update_notice">別の場所で更新されました。保存時に競合を確認します。</string>
+    <string name="distill_pdf_editor_label">ページの本文</string>
+    <string name="distill_pdf_editor_placeholder">このページの本文を校正・入力…</string>
+    <string name="distill_pdf_save_proofread">校正を保存</string>
+    <string name="distill_pdf_saving">保存中…</string>
+    <string name="distill_pdf_saved_toast">%1$d ページの校正を保存しました</string>
+    <string name="distill_pdf_mark_skipped">スキップ</string>
+    <string name="distill_pdf_skipped_toast">%1$d ページをスキップに設定しました</string>
+    <string name="distill_pdf_ocr_this_page">このページを認識</string>
+    <string name="distill_pdf_reocr_this_page">再認識</string>
+    <string name="distill_pdf_page_not_tracked">%1$d ページはスキャン対象一覧にありません。すでにテキスト層が含まれている可能性があります。</string>
+    <string name="distill_pdf_force_ocr_page">%1$d ページをローカル認識</string>
+
+    <string name="distill_pdf_unsaved_title">未保存の校正があります</string>
+    <string name="distill_pdf_unsaved_body">移動する前に %1$d ページの編集を保存しますか？</string>
+    <string name="distill_pdf_unsaved_save">保存して続行</string>
+    <string name="distill_pdf_unsaved_discard">破棄</string>
+    <string name="distill_pdf_unsaved_stay">編集を続ける</string>
+
+    <string name="distill_pdf_reocr_corrected_title">手動校正を上書きしますか？</string>
+    <string name="distill_pdf_reocr_corrected_body">%1$d ページには手動校正が保存されています。再認識を実行すると新しい認識結果で置き換えられます。</string>
+    <string name="distill_pdf_reocr_corrected_confirm">再認識して上書き</string>
+
+    <string name="distill_pdf_skip_confirm_title">%1$d ページをスキップにしますか？</string>
+    <string name="distill_pdf_skip_confirm_body">スキップすると、このページの認識テキストが本文から除外されます（白紙や挿絵のみのページに有効です）。</string>
+    <string name="distill_pdf_skip_confirm_action">スキップする</string>
+
+    <string name="distill_pdf_conflict_title">保存の競合が発生しました</string>
+    <string name="distill_pdf_conflict_material_desc">この資料は別の場所（バックグラウンド認識や Web UI など）で更新されました。あなたの編集内容は下に保持されています。</string>
+    <string name="distill_pdf_conflict_page_desc">編集中に %1$d ページが別の場所で更新されました。あなたの編集内容は下に保持されています。</string>
+    <string name="distill_pdf_conflict_latest_label">保存済みの最新テキスト</string>
+    <string name="distill_pdf_conflict_mine_label">あなたの未保存の編集</string>
+    <string name="distill_pdf_conflict_use_latest">最新版を採用</string>
+    <string name="distill_pdf_conflict_keep_mine">自分の編集を保存</string>
+    <string name="distill_pdf_conflict_copy_latest">最新版をコピー</string>
+
+    <string name="distill_pdf_err_material_not_found">資料が見つかりません。</string>
+    <string name="distill_pdf_err_not_pdf">この資料は PDF ではありません。</string>
+    <string name="distill_pdf_err_page_not_found">指定されたページが見つかりません。</string>
+    <string name="distill_pdf_err_original_missing">元の PDF がありません。先に元の PDF を添付してください。</string>
+    <string name="distill_pdf_err_original_invalid">選択したファイルは有効な PDF ではないかページ数が一致しません。</string>
+    <string name="distill_pdf_err_encrypted">この PDF はパスワード保護されているため読み込めません。</string>
+    <string name="distill_pdf_err_damaged">この PDF ファイルは破損しているため開けません。</string>
+    <string name="distill_pdf_err_model_not_installed">開始前にオフライン OCR モデルをダウンロードしてください。</string>
+    <string name="distill_pdf_err_model_downloading">オフライン OCR モデルのダウンロードまたは検証中です。</string>
+    <string name="distill_pdf_err_already_running">この PDF の認識タスクはすでに実行中です。</string>
+    <string name="distill_pdf_err_not_running">実行中の認識タスクはありません。</string>
+    <string name="distill_pdf_err_protected_manual">このページは手動校正により保護されています。</string>
+    <string name="distill_pdf_err_text_unavailable">この端末に本文ファイルがないため再統合できません。</string>
+    <string name="distill_pdf_err_generic">操作に失敗しました。もう一度お試しください。</string>
+</resources>

@@ -10,6 +10,7 @@ import io.ktor.server.request.receiveMultipart
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
@@ -21,7 +22,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import me.rerere.document.book.BookReadException
 import me.rerere.document.book.BookReadFailure
 import me.rerere.rikkihub.data.distill.DistillAdoptCandidateRequest
@@ -41,6 +45,10 @@ import me.rerere.rikkihub.data.distill.DistillJobService
 import me.rerere.rikkihub.data.distill.DistillJobStartResult
 import me.rerere.rikkihub.data.distill.DistillLibraryQuery
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
+import me.rerere.rikkihub.data.distill.DistillMarkdownPrepareResult
+import me.rerere.rikkihub.data.distill.DistillMarkdownScope
+import me.rerere.rikkihub.data.distill.DistillMarkdownService
+import me.rerere.rikkihub.data.distill.DistillMaterialRef
 import me.rerere.rikkihub.data.distill.DistillMaterialResult
 import me.rerere.rikkihub.data.distill.DistillMaterialService
 import me.rerere.rikkihub.data.distill.DistillMergeApplyRequest
@@ -49,12 +57,46 @@ import me.rerere.rikkihub.data.distill.DistillMergePreviewResult
 import me.rerere.rikkihub.data.distill.DistillMergeService
 import me.rerere.rikkihub.data.distill.DistillMergeUndoRequest
 import me.rerere.rikkihub.data.distill.DistillModelSelection
+import me.rerere.rikkihub.data.distill.DistillPdfAttachOriginalResult
+import me.rerere.rikkihub.data.distill.DistillPdfControlParams
+import me.rerere.rikkihub.data.distill.DistillPdfControlResult
+import me.rerere.rikkihub.data.distill.DistillPdfErrorCodes
+import me.rerere.rikkihub.data.distill.DistillPdfImageFormat
+import me.rerere.rikkihub.data.distill.DistillPdfImageResult
+import me.rerere.rikkihub.data.distill.DistillPdfProofreadParams
+import me.rerere.rikkihub.data.distill.DistillPdfProofreadResult
+import me.rerere.rikkihub.data.distill.DistillPdfRebuildParams
+import me.rerere.rikkihub.data.distill.DistillPdfRebuildResult
+import me.rerere.rikkihub.data.distill.DistillPdfService
+import me.rerere.rikkihub.data.distill.DistillPdfStartOcrParams
+import me.rerere.rikkihub.data.distill.DistillPdfStartResult
 import me.rerere.rikkihub.data.distill.DistillPrompt
 import me.rerere.rikkihub.data.distill.DistillPromptRequest
+import me.rerere.rikkihub.data.distill.DistillRefineActionResult
+import me.rerere.rikkihub.data.distill.DistillRefineBulkActionParams
+import me.rerere.rikkihub.data.distill.DistillRefineControlParams
+import me.rerere.rikkihub.data.distill.DistillRefineErrorCodes
+import me.rerere.rikkihub.data.distill.DistillRefineEstimateParams
+import me.rerere.rikkihub.data.distill.DistillRefineItemActionParams
+import me.rerere.rikkihub.data.distill.DistillRefineRestoreParams
+import me.rerere.rikkihub.data.distill.DistillRefineResumeParams
+import me.rerere.rikkihub.data.distill.DistillRefineService
+import me.rerere.rikkihub.data.distill.DistillRefineStartParams
+import me.rerere.rikkihub.data.distill.DistillRefineStartResult
 import me.rerere.rikkihub.data.distill.DistillRepository
 import me.rerere.rikkihub.data.distill.DistillRestoreResult
 import me.rerere.rikkihub.data.distill.DistillRetryJobParams
 import me.rerere.rikkihub.data.distill.DistillRevisionConflictException
+import me.rerere.rikkihub.data.distill.DistillSelectionActionResult
+import me.rerere.rikkihub.data.distill.DistillSelectionErrorCodes
+import me.rerere.rikkihub.data.distill.DistillSelectionProceedRequest
+import me.rerere.rikkihub.data.distill.DistillSelectionResumeRequest
+import me.rerere.rikkihub.data.distill.DistillSelectionReuseRequest
+import me.rerere.rikkihub.data.distill.DistillSelectionReviewAction
+import me.rerere.rikkihub.data.distill.DistillSelectionService
+import me.rerere.rikkihub.data.distill.DistillSelectionStartRequest
+import me.rerere.rikkihub.data.distill.DistillSelectionStartResult
+import me.rerere.rikkihub.data.distill.DistillSelectionUpdateQueryRequest
 import me.rerere.rikkihub.data.distill.DistillStartJobParams
 import me.rerere.rikkihub.data.distill.DistillStyleAlreadyExistsException
 import me.rerere.rikkihub.data.distill.DistillStyleUpdateRequest
@@ -82,6 +124,10 @@ class WebDistillServices(
     val mergeService: DistillMergeService,
     val appScope: CoroutineScope,
     val canSweepCovers: () -> Boolean,
+    val selectionService: DistillSelectionService? = null,
+    val refineService: DistillRefineService? = null,
+    val markdownService: DistillMarkdownService? = null,
+    val pdfService: DistillPdfService? = null,
 )
 
 /**
@@ -112,6 +158,10 @@ fun Route.distillRoutes(services: WebDistillServices) {
         }
 
         distillMaterialRoutes(services)
+        services.markdownService?.let { distillMarkdownRoutes(it) }
+        services.pdfService?.let { distillPdfRoutes(it) }
+        services.selectionService?.let { distillSelectionRoutes(it) }
+        services.refineService?.let { distillRefineRoutes(it) }
 
         // ---- Styles & Library ----
 
@@ -674,6 +724,7 @@ fun Route.distillRoutes(services: WebDistillServices) {
                             sourceTitle = request.sourceTitle
                                 ?: styleDetail?.source?.title?.takeIf { it.isNotBlank() },
                             isSelectionScope = isSelection || request.isExcerpt,
+                            isSampledScope = request.isSampled,
                             selectedBlockIds = selectedIds,
                             generalPromptOverride = request.generalPromptOverride,
                             outputFormatOverride = request.outputFormatOverride ?: styleDetail?.outputFormat,
@@ -735,36 +786,44 @@ fun Route.distillRoutes(services: WebDistillServices) {
                     ),
                 )
             } else {
-                if (request.styleId.isBlank()) throw BadRequestException("Missing styleId")
-                val batch = request.batchOptions
-                val limits = listOfNotNull(batch.tokensPerBatch, batch.chaptersPerBatch)
-                if (batch.mode == DistillBatchMode.MANUAL && (limits.isEmpty() || limits.any { it <= 0 })) {
-                    throw BadRequestException("Manual batching needs a positive limit")
-                }
-                services.jobService.start(
-                    DistillStartJobParams(
-                        operationId = request.operationId,
-                        styleId = request.styleId,
-                        scopeMode = request.extractScopeMode,
-                        selectionOverride = request.selection,
-                        targetMode = request.extractTargetMode,
-                        selectedBlockIds = request.selectedBlockIds,
-                        templateIdOverride = request.templateId,
-                        templateOverride = request.templateSnapshot,
-                        outputFormatOverride = request.outputFormatOverride,
-                        blockOverrides = request.blockOverrides,
-                        supplementOverride = request.supplementText,
-                        modelOverride = request.modelConfig,
-                        retryOfJobId = null,
-                        baseRevision = request.baseRevision,
-                        sourceId = request.sourceId,
-                        sourceVersion = request.sourceVersion,
-                        sourceText = request.sourceText,
-                        batchOptions = request.batchOptions,
-                    ),
-                )
+                services.jobService.start(toStartJobParams(request))
             }
             respondJobStartResult(call, result)
+        }
+
+        post("/jobs/separate") {
+            val request = call.receive<DistillStartJobWebRequest>()
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            if (request.retryOfJobId != null) {
+                throw BadRequestException("retryOfJobId is not supported on /jobs/separate")
+            }
+            val materials = request.materials?.takeIf { it.isNotEmpty() }
+                ?: throw BadRequestException("Missing materials")
+            val params = toStartJobParams(request)
+            val results = services.jobService.startSeparate(params)
+            val items = results.mapIndexed { index, itemResult ->
+                val materialId = if (results.size == materials.size) materials[index].id else null
+                when (itemResult) {
+                    is DistillJobStartResult.Accepted -> DistillSeparateJobItemWebResponse(
+                        materialId = materialId,
+                        accepted = true,
+                        reusedExisting = itemResult.reusedExisting,
+                        snapshot = itemResult.snapshot.forWeb(),
+                    )
+                    is DistillJobStartResult.Rejected -> DistillSeparateJobItemWebResponse(
+                        materialId = materialId,
+                        accepted = false,
+                        rejection = toRejectedWebResponse(itemResult),
+                    )
+                }
+            }
+            call.respond(
+                HttpStatusCode.OK,
+                DistillSeparateJobsWebResponse(
+                    operationId = request.operationId,
+                    items = items,
+                ),
+            )
         }
 
         post("/jobs/{id}/retry") {
@@ -867,14 +926,32 @@ private fun Route.distillMaterialRoutes(services: WebDistillServices) {
         val styleId = requirePathParam(call, "id", "style id")
         val materialId = call.request.queryParameters["materialId"]?.let(Uuid::parseOrNull)
             ?: throw BadRequestException("Invalid materialId")
+        val append = when (call.request.queryParameters["append"]?.trim()?.lowercase()) {
+            null, "", "false" -> false
+            "true" -> true
+            else -> throw BadRequestException("Invalid append")
+        }
         val multipart = call.receiveMultipart(formFieldLimit = Long.MAX_VALUE)
         while (true) {
             val part = multipart.readPart() ?: throw BadRequestException("Missing book file")
             try {
                 if (part !is PartData.FileItem) continue
+                val safeFileName = part.originalFileName.orEmpty()
+                    .substringAfterLast('/')
+                    .substringAfterLast('\\')
                 val material = bookReading {
-                    part.provider().toInputStream().use { input ->
-                        materials.import(styleId, materialId.toString(), part.originalFileName.orEmpty(), input)
+                    try {
+                        part.provider().toInputStream().use { input ->
+                            materials.import(
+                                styleId = styleId,
+                                materialId = materialId.toString(),
+                                fileName = safeFileName,
+                                input = input,
+                                append = append,
+                            )
+                        }
+                    } catch (_: IllegalArgumentException) {
+                        throw BadRequestException("Invalid material import")
                     }
                 } ?: throw NotFoundException("Distill style not found")
                 call.respond(HttpStatusCode.Created, material)
@@ -883,6 +960,34 @@ private fun Route.distillMaterialRoutes(services: WebDistillServices) {
                 part.dispose()
             }
         }
+    }
+
+    post("/styles/{id}/materials/paste") {
+        val styleId = requirePathParam(call, "id", "style id")
+        val request = call.receive<DistillPasteMaterialWebRequest>()
+        val materialId = request.materialId.let(Uuid::parseOrNull)
+            ?: throw BadRequestException("Invalid materialId")
+        if (request.text.isBlank()) {
+            throw CodedApiException(
+                status = HttpStatusCode.UnprocessableEntity,
+                errorCode = "book_empty",
+                message = "Pasted material text is empty",
+            )
+        }
+        val material = bookReading {
+            try {
+                materials.paste(
+                    styleId = styleId,
+                    materialId = materialId.toString(),
+                    title = request.title,
+                    text = request.text,
+                    append = request.append,
+                )
+            } catch (_: IllegalArgumentException) {
+                throw BadRequestException("Invalid pasted material")
+            }
+        } ?: throw NotFoundException("Distill style not found")
+        call.respond(HttpStatusCode.Created, material)
     }
 
     post("/styles/{id}/materials/activate") {
@@ -894,7 +999,13 @@ private fun Route.distillMaterialRoutes(services: WebDistillServices) {
     get("/styles/{id}/capacity") {
         val styleId = requirePathParam(call, "id", "style id")
         val modelId = call.request.queryParameters["modelId"]?.takeIf { it.isNotBlank() }
-        val capacity = services.jobService.capacity(styleId, modelId?.let { DistillModelSelection(modelId = it) })
+        val providerId = call.request.queryParameters["providerId"]?.takeIf { it.isNotBlank() }
+        val selection = if (modelId != null || providerId != null) {
+            DistillModelSelection(providerId = providerId, modelId = modelId)
+        } else {
+            null
+        }
+        val capacity = services.jobService.capacity(styleId, selection)
             ?: throw NotFoundException("Distill style not found")
         call.respond(capacity)
     }
@@ -942,11 +1053,839 @@ private fun Route.distillMaterialRoutes(services: WebDistillServices) {
     }
 
     post("/materials/{id}/restore") {
-        val material = materials.restore(requirePathParam(call, "id", "material id"))
-            ?: throw NotFoundException("Distill material not found")
+        val materialId = requirePathParam(call, "id", "material id")
+        val queryKeepOtherActive = call.request.queryParameters["keepOtherActive"]?.let {
+            parseOptionalBooleanParam(call, "keepOtherActive", default = false)
+        }
+        val body = receiveOptionalJson(call) { JsonObject(emptyMap()) }
+        val bodyKeepOtherActive = body["keepOtherActive"]?.takeUnless { it is JsonNull }?.let { raw ->
+            (raw as? JsonPrimitive)
+                ?.takeIf { !it.isString }
+                ?.booleanOrNull
+                ?: throw BadRequestException("Invalid keepOtherActive")
+        }
+        val keepOtherActive = bodyKeepOtherActive ?: queryKeepOtherActive ?: false
+        val material = materials.restore(
+            materialId = materialId,
+            keepOtherActive = keepOtherActive,
+        ) ?: throw NotFoundException("Distill material not found")
         call.respond(material)
     }
 }
+
+private fun Route.distillMarkdownRoutes(markdown: DistillMarkdownService) {
+    get("/materials/{id}/markdown") {
+        val materialId = requirePathParam(call, "id", "material id")
+        val scope = DistillMarkdownScope.fromWire(call.request.queryParameters["scope"])
+            ?: throw BadRequestException("Invalid scope")
+        when (val prepared = markdown.prepare(materialId, scope)) {
+            is DistillMarkdownPrepareResult.NotFound -> throw NotFoundException("Distill material not found")
+            is DistillMarkdownPrepareResult.TextUnavailable -> throw CodedApiException(
+                status = HttpStatusCode.Conflict,
+                errorCode = DistillErrorCodes.SOURCE_UNAVAILABLE,
+                message = "Distill material text is unavailable",
+            )
+            is DistillMarkdownPrepareResult.EmptySelection -> throw CodedApiException(
+                status = HttpStatusCode.BadRequest,
+                errorCode = DistillErrorCodes.EMPTY_SELECTION,
+                message = "No sections selected for markdown export",
+            )
+            is DistillMarkdownPrepareResult.Ready -> {
+                call.response.header(HttpHeaders.CacheControl, "private, no-store")
+                call.response.header("X-Content-Type-Options", "nosniff")
+                call.response.header(HttpHeaders.ContentDisposition, prepared.plan.contentDisposition())
+                call.respondOutputStream(
+                    contentType = ContentType.parse(DistillMarkdownService.CONTENT_TYPE_UTF8),
+                ) {
+                    markdown.writeTo(prepared.plan, this)
+                }
+            }
+        }
+    }
+}
+
+private fun Route.distillPdfRoutes(pdf: DistillPdfService) {
+    get("/ocr/model") {
+        call.respond(HttpStatusCode.OK, pdf.getModelStatus())
+    }
+
+    post("/ocr/model/download") {
+        call.respond(HttpStatusCode.OK, pdf.startModelDownload())
+    }
+
+    post("/ocr/model/cancel") {
+        call.respond(HttpStatusCode.OK, pdf.cancelModelDownload())
+    }
+
+    route("/materials/{id}/pdf") {
+        get {
+            val materialId = requirePathParam(call, "id", "material id")
+            val state = pdf.getState(materialId)
+                ?: throw NotFoundException("Distill PDF material not found")
+            call.respond(HttpStatusCode.OK, state)
+        }
+
+        get("/pages/{page}") {
+            val materialId = requirePathParam(call, "id", "material id")
+            val pageNumber = requirePositiveIntParam(call, "page", "page number")
+            val detail = pdf.getPage(materialId, pageNumber)
+                ?: throw NotFoundException("Distill PDF page not found")
+            call.respond(HttpStatusCode.OK, detail)
+        }
+
+        get("/pages/{page}/image") {
+            val materialId = requirePathParam(call, "id", "material id")
+            val pageNumber = requirePositiveIntParam(call, "page", "page number")
+            val maxWidth = call.request.queryParameters["maxWidth"]?.let { raw ->
+                raw.toIntOrNull()?.takeIf { it in 64..2048 }
+                    ?: throw BadRequestException("Invalid maxWidth")
+            } ?: 720
+            val maxHeight = call.request.queryParameters["maxHeight"]?.let { raw ->
+                raw.toIntOrNull()?.takeIf { it in 64..2048 }
+                    ?: throw BadRequestException("Invalid maxHeight")
+            } ?: 1024
+            val format = when (call.request.queryParameters["format"]?.trim()?.lowercase()) {
+                null, "", "jpeg", "jpg" -> DistillPdfImageFormat.JPEG
+                "webp" -> DistillPdfImageFormat.WEBP
+                "png" -> DistillPdfImageFormat.PNG
+                else -> throw BadRequestException("Invalid format")
+            }
+            val quality = call.request.queryParameters["quality"]?.let { raw ->
+                raw.toIntOrNull()?.takeIf { it in 1..100 }
+                    ?: throw BadRequestException("Invalid quality")
+            } ?: 82
+
+            when (val result = pdf.renderPageImage(materialId, pageNumber, maxWidth, maxHeight, format, quality)) {
+                is DistillPdfImageResult.Ready -> {
+                    call.response.header(HttpHeaders.CacheControl, "private, no-store")
+                    call.response.header("X-Content-Type-Options", "nosniff")
+                    call.respondBytes(
+                        bytes = result.image.bytes,
+                        contentType = ContentType.parse(result.image.mimeType),
+                        status = HttpStatusCode.OK,
+                    )
+                }
+                is DistillPdfImageResult.OriginalMissing -> throw CodedApiException(
+                    status = HttpStatusCode.Conflict,
+                    errorCode = DistillPdfErrorCodes.ORIGINAL_MISSING,
+                    message = "Original PDF file is unavailable",
+                )
+                is DistillPdfImageResult.InvalidPage -> throw CodedApiException(
+                    status = HttpStatusCode.NotFound,
+                    errorCode = DistillPdfErrorCodes.PAGE_NOT_FOUND,
+                    message = "PDF page not found",
+                )
+                is DistillPdfImageResult.Failed -> {
+                    val (status, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+                    throw CodedApiException(status = status, errorCode = result.errorCode, message = message)
+                }
+                is DistillPdfImageResult.NotFound -> throw NotFoundException("Distill PDF material not found")
+            }
+        }
+
+        post("/ocr/start") {
+            val materialId = requirePathParam(call, "id", "material id")
+            val params = receiveOptionalJson(call) { DistillPdfStartOcrParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            when (val result = pdf.startRecognition(materialId, params)) {
+                is DistillPdfStartResult.Accepted -> {
+                    val status = if (result.started && !result.reusedExisting) {
+                        HttpStatusCode.Accepted
+                    } else {
+                        HttpStatusCode.OK
+                    }
+                    call.respond(
+                        status,
+                        DistillPdfStartOcrWebResponse(
+                            state = result.state,
+                            started = result.started,
+                            reusedExisting = result.reusedExisting,
+                        ),
+                    )
+                }
+                is DistillPdfStartResult.Rejected -> {
+                    val (status, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+                    call.respond(
+                        status,
+                        DistillPdfErrorWebResponse(
+                            error = message,
+                            code = status.value,
+                            errorCode = result.errorCode,
+                            state = result.state,
+                            model = result.model,
+                        ),
+                    )
+                }
+            }
+        }
+
+        post("/ocr/pause") {
+            val materialId = requirePathParam(call, "id", "material id")
+            val params = receiveOptionalJson(call) { DistillPdfControlParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondPdfControlResult(call, pdf.pauseRecognition(materialId, params))
+        }
+
+        post("/ocr/stop") {
+            val materialId = requirePathParam(call, "id", "material id")
+            val params = receiveOptionalJson(call) { DistillPdfControlParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondPdfControlResult(call, pdf.stopRecognition(materialId, params))
+        }
+
+        post("/pages/{page}/proofread") {
+            val materialId = requirePathParam(call, "id", "material id")
+            val pageNumber = requirePositiveIntParam(call, "page", "page number")
+            val params = call.receive<DistillPdfProofreadParams>()
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            when (val result = pdf.savePageProofread(materialId, pageNumber, params)) {
+                is DistillPdfProofreadResult.Updated -> call.respond(
+                    HttpStatusCode.OK,
+                    DistillPdfProofreadWebResponse(
+                        material = result.material,
+                        page = result.page,
+                        state = result.state,
+                        reusedExisting = result.reusedExisting,
+                    ),
+                )
+                is DistillPdfProofreadResult.Conflict -> {
+                    val (_, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+                    call.respond(
+                        HttpStatusCode.Conflict,
+                        DistillPdfErrorWebResponse(
+                            error = message,
+                            code = HttpStatusCode.Conflict.value,
+                            errorCode = result.errorCode,
+                            state = result.state,
+                            currentMaterial = result.currentMaterial,
+                            currentPage = result.currentPage,
+                        ),
+                    )
+                }
+                is DistillPdfProofreadResult.Rejected -> {
+                    val (status, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+                    call.respond(
+                        status,
+                        DistillPdfErrorWebResponse(
+                            error = message,
+                            code = status.value,
+                            errorCode = result.errorCode,
+                        ),
+                    )
+                }
+                is DistillPdfProofreadResult.NotFound -> throw NotFoundException("Distill PDF material not found")
+            }
+        }
+
+        post("/rebuild") {
+            val materialId = requirePathParam(call, "id", "material id")
+            val params = receiveOptionalJson(call) { DistillPdfRebuildParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            when (val result = pdf.rebuildMaterialText(materialId, params)) {
+                is DistillPdfRebuildResult.Updated -> call.respond(
+                    HttpStatusCode.OK,
+                    DistillPdfRebuildWebResponse(
+                        material = result.material,
+                        state = result.state,
+                        appliedPages = result.appliedPages,
+                        changed = true,
+                    ),
+                )
+                is DistillPdfRebuildResult.NoChanges -> call.respond(
+                    HttpStatusCode.OK,
+                    DistillPdfRebuildWebResponse(
+                        material = result.material,
+                        state = result.state,
+                        appliedPages = 0,
+                        changed = false,
+                    ),
+                )
+                is DistillPdfRebuildResult.Conflict -> {
+                    val (_, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+                    call.respond(
+                        HttpStatusCode.Conflict,
+                        DistillPdfErrorWebResponse(
+                            error = message,
+                            code = HttpStatusCode.Conflict.value,
+                            errorCode = result.errorCode,
+                            state = result.state,
+                            currentMaterial = result.currentMaterial,
+                        ),
+                    )
+                }
+                is DistillPdfRebuildResult.Rejected -> {
+                    val (status, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+                    call.respond(
+                        status,
+                        DistillPdfErrorWebResponse(
+                            error = message,
+                            code = status.value,
+                            errorCode = result.errorCode,
+                        ),
+                    )
+                }
+                is DistillPdfRebuildResult.NotFound -> throw NotFoundException("Distill PDF material not found")
+            }
+        }
+
+        post("/original") {
+            val materialId = requirePathParam(call, "id", "material id")
+            var baseRevision = call.request.queryParameters["baseRevision"]?.trim()?.toLongOrNull()
+            val multipart = call.receiveMultipart(formFieldLimit = Long.MAX_VALUE)
+            while (true) {
+                val part = multipart.readPart() ?: throw BadRequestException("Missing PDF file")
+                try {
+                    when (part) {
+                        is PartData.FormItem -> if (part.name == "baseRevision") {
+                            baseRevision = part.value.trim().toLongOrNull()
+                                ?: throw BadRequestException("Invalid baseRevision")
+                        }
+                        is PartData.FileItem -> {
+                            val expectedRevision = baseRevision
+                                ?: throw BadRequestException("Missing baseRevision")
+                            val result = part.provider().toInputStream().use { input ->
+                                pdf.attachOriginal(materialId, expectedRevision, input)
+                            }
+                            when (result) {
+                                is DistillPdfAttachOriginalResult.Updated -> call.respond(
+                                    HttpStatusCode.OK,
+                                    DistillPdfAttachOriginalWebResponse(
+                                        material = result.material,
+                                        state = result.state,
+                                    ),
+                                )
+                                is DistillPdfAttachOriginalResult.Conflict -> call.respond(
+                                    HttpStatusCode.Conflict,
+                                    DistillPdfErrorWebResponse(
+                                        error = "Distill material changed",
+                                        code = HttpStatusCode.Conflict.value,
+                                        errorCode = DistillPdfErrorCodes.REVISION_CONFLICT,
+                                        currentMaterial = result.currentMaterial,
+                                    ),
+                                )
+                                is DistillPdfAttachOriginalResult.Rejected -> {
+                                    val (status, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+                                    call.respond(
+                                        status,
+                                        DistillPdfErrorWebResponse(
+                                            error = message,
+                                            code = status.value,
+                                            errorCode = result.errorCode,
+                                        ),
+                                    )
+                                }
+                                is DistillPdfAttachOriginalResult.NotFound ->
+                                    throw NotFoundException("Distill PDF material not found")
+                            }
+                            return@post
+                        }
+                        else -> Unit
+                    }
+                } finally {
+                    part.dispose()
+                }
+            }
+        }
+    }
+}
+
+private fun requirePositiveIntParam(call: ApplicationCall, name: String, label: String): Int =
+    call.parameters[name]?.toIntOrNull()?.takeIf { it >= 1 }
+        ?: throw BadRequestException("Invalid $label")
+
+private suspend fun respondPdfControlResult(
+    call: ApplicationCall,
+    result: DistillPdfControlResult,
+) {
+    when (result) {
+        is DistillPdfControlResult.Updated -> call.respond(HttpStatusCode.OK, result.state)
+        is DistillPdfControlResult.Conflict -> {
+            val (_, message) = distillPdfErrorStatusAndMessage(result.errorCode)
+            call.respond(
+                HttpStatusCode.Conflict,
+                DistillPdfErrorWebResponse(
+                    error = message,
+                    code = HttpStatusCode.Conflict.value,
+                    errorCode = result.errorCode,
+                    state = result.state,
+                ),
+            )
+        }
+        is DistillPdfControlResult.NotFound -> throw NotFoundException("Distill PDF material not found")
+    }
+}
+
+private fun distillPdfErrorStatusAndMessage(errorCode: String): Pair<HttpStatusCode, String> =
+    when (errorCode) {
+        DistillPdfErrorCodes.MATERIAL_NOT_FOUND,
+        DistillPdfErrorCodes.PAGE_NOT_FOUND,
+            -> HttpStatusCode.NotFound to "Distill PDF target not found"
+        DistillPdfErrorCodes.NOT_PDF_MATERIAL,
+        DistillPdfErrorCodes.INVALID_STATUS,
+            -> HttpStatusCode.BadRequest to "Invalid PDF material request"
+        DistillPdfErrorCodes.ORIGINAL_INVALID,
+        DistillPdfErrorCodes.PDF_ENCRYPTED,
+        DistillPdfErrorCodes.PDF_DAMAGED,
+            -> HttpStatusCode.UnprocessableEntity to "Cannot read this PDF file"
+        DistillPdfErrorCodes.ORIGINAL_MISSING,
+        DistillPdfErrorCodes.OCR_MODEL_NOT_INSTALLED,
+        DistillPdfErrorCodes.OCR_MODEL_DOWNLOADING,
+        DistillPdfErrorCodes.OCR_ALREADY_RUNNING,
+        DistillPdfErrorCodes.OCR_NOT_RUNNING,
+        DistillPdfErrorCodes.REVISION_CONFLICT,
+        DistillPdfErrorCodes.PAGE_REVISION_CONFLICT,
+        DistillPdfErrorCodes.PROTECTED_BY_MANUAL_CORRECTION,
+        DistillPdfErrorCodes.TEXT_UNAVAILABLE,
+            -> HttpStatusCode.Conflict to "Distill PDF state conflict"
+        DistillPdfErrorCodes.PAGE_RENDER_FAILED,
+        DistillPdfErrorCodes.OCR_FAILED,
+            -> HttpStatusCode.InternalServerError to "PDF OCR or rendering failed"
+        else -> HttpStatusCode.BadRequest to "Distill PDF request rejected"
+    }
+
+private fun Route.distillSelectionRoutes(selection: DistillSelectionService) {
+    get("/styles/{id}/selection") {
+        val styleId = requirePathParam(call, "id", "style id")
+        call.respond(HttpStatusCode.OK, DistillSelectionWorksWebResponse(selection.listWorksForStyle(styleId)))
+    }
+
+    post("/styles/{id}/selection/preview") {
+        val styleId = requirePathParam(call, "id", "style id")
+        val request = normalizeSelectionStartRequest(call.receive<DistillSelectionStartRequest>(), styleId)
+        call.respond(HttpStatusCode.OK, selection.preview(request))
+    }
+
+    post("/styles/{id}/selection") {
+        val styleId = requirePathParam(call, "id", "style id")
+        val request = normalizeSelectionStartRequest(call.receive<DistillSelectionStartRequest>(), styleId)
+        if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+        respondSelectionStartResult(call, selection.start(request))
+    }
+
+    route("/selection") {
+        post("/preview") {
+            val request = normalizeSelectionStartRequest(call.receive<DistillSelectionStartRequest>(), null)
+            call.respond(HttpStatusCode.OK, selection.preview(request))
+        }
+
+        post {
+            val request = normalizeSelectionStartRequest(call.receive<DistillSelectionStartRequest>(), null)
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondSelectionStartResult(call, selection.start(request))
+        }
+
+        get("/{id}") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val state = selection.getWork(workId)
+                ?: throw NotFoundException("Distill selection work not found")
+            call.respond(HttpStatusCode.OK, state)
+        }
+
+        post("/{id}/review") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val action = call.receive<DistillSelectionReviewAction>()
+            if (action.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondSelectionActionResult(call, selection.review(workId, action))
+        }
+
+        post("/{id}/pause") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val request = receiveOptionalJson(call) { DistillSelectionControlWebRequest() }
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondSelectionActionResult(call, selection.pause(workId, request.expectedSeq, request.operationId))
+        }
+
+        post("/{id}/stop") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val request = receiveOptionalJson(call) { DistillSelectionControlWebRequest() }
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondSelectionActionResult(call, selection.stop(workId, request.expectedSeq, request.operationId))
+        }
+
+        post("/{id}/resume") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val request = receiveOptionalJson(call) { DistillSelectionResumeRequest() }
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondSelectionActionResult(call, selection.resume(workId, request))
+        }
+
+        post("/{id}/search") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val request = call.receive<DistillSelectionUpdateQueryRequest>()
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondSelectionActionResult(call, selection.updateQueryAndSearch(workId, request))
+        }
+
+        post("/{id}/proceed") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val request = receiveOptionalJson(call) { DistillSelectionProceedRequest() }
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondSelectionActionResult(call, selection.proceedWithCurrent(workId, request))
+        }
+
+        get("/{id}/reuse") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val report = selection.inspectReuse(workId)
+                ?: throw NotFoundException("Distill selection work not found")
+            call.respond(HttpStatusCode.OK, report)
+        }
+
+        post("/{id}/reuse") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val request = call.receive<DistillSelectionReuseRequest>()
+            if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            if (request.sourceWorkId.isNotBlank() && request.sourceWorkId != workId) {
+                throw BadRequestException("sourceWorkId mismatch")
+            }
+            validateMaterialRefs(request.materials)
+            val normalized = if (request.sourceWorkId.isBlank()) request.copy(sourceWorkId = workId) else request
+            respondSelectionStartResult(call, selection.reuse(normalized))
+        }
+
+        get("/{id}/candidates/{candidateId}/text") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val candidateId = requirePathParam(call, "candidateId", "candidate id")
+            val contextChars = call.request.queryParameters["contextChars"]?.let { raw ->
+                raw.toIntOrNull()?.takeIf { it in 0..MAX_SELECTION_CONTEXT_CHARS }
+                    ?: throw BadRequestException("Invalid contextChars")
+            } ?: 0
+            val slice = selection.readCandidateText(workId, candidateId, contextChars)
+                ?: throw NotFoundException("Distill selection candidate text not found")
+            call.respond(HttpStatusCode.OK, slice)
+        }
+
+        get("/{id}/materials/{materialId}/text") {
+            val workId = requirePathParam(call, "id", "selection work id")
+            val materialId = requirePathParam(call, "materialId", "material id")
+            val start = call.request.queryParameters["start"]?.toIntOrNull()?.takeIf { it >= 0 }
+                ?: throw BadRequestException("Invalid start")
+            val end = call.request.queryParameters["end"]?.toIntOrNull()
+                ?.takeIf { it >= start && it - start <= MAX_MATERIAL_TEXT_CHARS }
+                ?: throw BadRequestException("Invalid end")
+            val slice = selection.readAllowedText(workId, materialId, start, end)
+                ?: throw NotFoundException("Distill selection material text not found")
+            call.respond(HttpStatusCode.OK, slice)
+        }
+    }
+}
+
+private const val MAX_SELECTION_CONTEXT_CHARS = 20_000
+
+private fun normalizeSelectionStartRequest(
+    request: DistillSelectionStartRequest,
+    pathStyleId: String?,
+): DistillSelectionStartRequest {
+    val styleId = when {
+        pathStyleId == null -> request.styleId.takeIf { it.isNotBlank() }
+            ?: throw BadRequestException("Missing styleId")
+        request.styleId.isBlank() -> pathStyleId
+        request.styleId == pathStyleId -> pathStyleId
+        else -> throw BadRequestException("styleId mismatch")
+    }
+    val materialMode = request.materialMode.trim().lowercase()
+    if (materialMode != "combined" && materialMode != "separate" && materialMode != "assigned") {
+        throw BadRequestException("Unsupported materialMode")
+    }
+    validateMaterialRefs(request.materials)
+    return request.copy(styleId = styleId, materialMode = materialMode)
+}
+
+private fun validateMaterialRefs(materials: List<DistillMaterialRef>) {
+    val seen = HashSet<String>(materials.size)
+    for (ref in materials) {
+        if (ref.id.isBlank()) throw BadRequestException("Invalid material id")
+        if (ref.revision < 1L) throw BadRequestException("Invalid material revision")
+        if (!seen.add(ref.id)) throw BadRequestException("Duplicate material id")
+    }
+}
+
+private suspend fun respondSelectionStartResult(
+    call: ApplicationCall,
+    result: DistillSelectionStartResult,
+) {
+    when (result) {
+        is DistillSelectionStartResult.Accepted -> {
+            val status = if (result.reusedExisting) HttpStatusCode.OK else HttpStatusCode.Created
+            call.respond(status, result.state)
+        }
+        is DistillSelectionStartResult.Rejected -> {
+            val (status, message) = distillSelectionErrorStatusAndMessage(result.errorCode)
+            call.respond(
+                status,
+                DistillSelectionRejectedWebResponse(
+                    error = message,
+                    code = status.value,
+                    errorCode = result.errorCode,
+                    selectorModel = result.selectorModel,
+                    distillModel = result.distillModel,
+                    activeWorkId = result.activeWorkId,
+                    currentStyleRevision = result.currentStyleRevision,
+                    currentMaterials = result.currentMaterials,
+                ),
+            )
+        }
+    }
+}
+
+private suspend fun respondSelectionActionResult(
+    call: ApplicationCall,
+    result: DistillSelectionActionResult,
+) {
+    when (result) {
+        is DistillSelectionActionResult.Updated -> call.respond(
+            HttpStatusCode.OK,
+            DistillSelectionActionWebResponse(
+                state = result.state,
+                reusedExisting = result.reusedExisting,
+            ),
+        )
+        is DistillSelectionActionResult.Conflict -> {
+            val (_, message) = distillSelectionErrorStatusAndMessage(result.errorCode)
+            call.respond(
+                HttpStatusCode.Conflict,
+                DistillSelectionRejectedWebResponse(
+                    error = message,
+                    code = HttpStatusCode.Conflict.value,
+                    errorCode = result.errorCode,
+                    current = result.current,
+                ),
+            )
+        }
+        is DistillSelectionActionResult.Rejected -> {
+            val (status, message) = distillSelectionErrorStatusAndMessage(result.errorCode)
+            call.respond(
+                status,
+                DistillSelectionRejectedWebResponse(
+                    error = message,
+                    code = status.value,
+                    errorCode = result.errorCode,
+                    current = result.current,
+                ),
+            )
+        }
+        is DistillSelectionActionResult.NotFound -> throw NotFoundException("Distill selection work not found")
+    }
+}
+
+private fun distillSelectionErrorStatusAndMessage(errorCode: String): Pair<HttpStatusCode, String> =
+    when (errorCode) {
+        DistillSelectionErrorCodes.WORK_NOT_FOUND,
+        DistillSelectionErrorCodes.CANDIDATE_NOT_FOUND,
+        DistillErrorCodes.STYLE_NOT_FOUND,
+            -> HttpStatusCode.NotFound to "Distill selection target not found"
+        DistillSelectionErrorCodes.SELECTION_ALREADY_ACTIVE,
+        DistillSelectionErrorCodes.SEQ_CONFLICT,
+        DistillSelectionErrorCodes.INVALID_STATE,
+        DistillSelectionErrorCodes.UNCONFIRMED_STEP_PENDING,
+        DistillErrorCodes.STYLE_REVISION_CONFLICT,
+        DistillErrorCodes.SOURCE_MISMATCH,
+        DistillErrorCodes.OPERATION_CONFLICT,
+        DistillErrorCodes.RESTORE_GENERATION_CHANGED,
+        DistillErrorCodes.SOURCE_UNAVAILABLE,
+        DistillErrorCodes.RANGES_NEED_REVIEW,
+            -> HttpStatusCode.Conflict to "Distill selection state conflict"
+        DistillErrorCodes.SIWC_PHONE_CHAT_ONLY ->
+            HttpStatusCode.Forbidden to "Selected model is limited to phone chat"
+        DistillErrorCodes.SPEND_LIMIT_REACHED ->
+            HttpStatusCode.TooManyRequests to "Provider spend limit reached"
+        DistillSelectionErrorCodes.EMPTY_QUERY,
+        DistillSelectionErrorCodes.INVALID_MATERIAL_MODE,
+        DistillSelectionErrorCodes.RANGE_OUTSIDE_ALLOWED,
+        DistillSelectionErrorCodes.NO_USABLE_TEXT,
+        DistillErrorCodes.EMPTY_SOURCE,
+        DistillErrorCodes.EMPTY_SELECTION,
+        DistillErrorCodes.NO_TARGET_BLOCKS,
+        DistillErrorCodes.NO_MODEL,
+        DistillErrorCodes.MODEL_UNAVAILABLE,
+        DistillErrorCodes.PROVIDER_DISABLED,
+            -> HttpStatusCode.BadRequest to "Distill selection request cannot proceed"
+        else -> HttpStatusCode.BadRequest to "Distill selection request rejected"
+    }
+
+private fun Route.distillRefineRoutes(refine: DistillRefineService) {
+    route("/refine") {
+        post("/estimate") {
+            val params = call.receive<DistillRefineEstimateParams>()
+            if (params.styleId.isBlank()) throw BadRequestException("Missing styleId")
+            if (params.materialId.isBlank()) throw BadRequestException("Missing materialId")
+            val estimate = refine.estimate(params)
+                ?: throw NotFoundException("Distill material not found")
+            call.respond(HttpStatusCode.OK, estimate)
+        }
+
+        post {
+            val params = call.receive<DistillRefineStartParams>()
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            if (params.styleId.isBlank()) throw BadRequestException("Missing styleId")
+            if (params.materialId.isBlank()) throw BadRequestException("Missing materialId")
+            when (val result = refine.start(params)) {
+                is DistillRefineStartResult.Accepted -> {
+                    val status = if (result.reusedExisting) HttpStatusCode.OK else HttpStatusCode.Created
+                    call.respond(status, result.work)
+                }
+                is DistillRefineStartResult.Rejected -> {
+                    val (status, message) = distillRefineErrorStatusAndMessage(result.errorCode)
+                    call.respond(
+                        status,
+                        DistillRefineRejectedWebResponse(
+                            error = message,
+                            code = status.value,
+                            errorCode = result.errorCode,
+                            selectionSnapshot = result.selectionSnapshot,
+                            activeWork = result.activeWork,
+                            currentMaterialRevision = result.currentMaterialRevision,
+                        ),
+                    )
+                }
+            }
+        }
+
+        get {
+            val styleId = call.request.queryParameters["styleId"]?.takeIf { it.isNotBlank() }
+                ?: throw BadRequestException("Missing styleId")
+            val materialId = call.request.queryParameters["materialId"]?.takeIf { it.isNotBlank() }
+            val includeItems = parseOptionalBooleanParam(call, "includeItems", default = false)
+            call.respond(
+                HttpStatusCode.OK,
+                DistillRefineWorksWebResponse(refine.list(styleId, materialId, includeItems)),
+            )
+        }
+
+        get("/{id}") {
+            val workId = requirePathParam(call, "id", "refine work id")
+            val includeItems = parseOptionalBooleanParam(call, "includeItems", default = true)
+            val work = refine.get(workId, includeItems)
+                ?: throw NotFoundException("Distill refine work not found")
+            call.respond(HttpStatusCode.OK, work)
+        }
+
+        post("/{id}/pause") {
+            val workId = requirePathParam(call, "id", "refine work id")
+            val params = receiveOptionalJson(call) { DistillRefineControlParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondRefineActionResult(call, refine.pause(workId, params))
+        }
+
+        post("/{id}/stop") {
+            val workId = requirePathParam(call, "id", "refine work id")
+            val params = receiveOptionalJson(call) { DistillRefineControlParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondRefineActionResult(call, refine.stop(workId, params))
+        }
+
+        post("/{id}/resume") {
+            val workId = requirePathParam(call, "id", "refine work id")
+            val params = receiveOptionalJson(call) { DistillRefineResumeParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondRefineActionResult(call, refine.resume(workId, params))
+        }
+
+        post("/{id}/item") {
+            val workId = requirePathParam(call, "id", "refine work id")
+            val params = call.receive<DistillRefineItemActionParams>()
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            if (params.itemId.isBlank()) throw BadRequestException("Missing itemId")
+            respondRefineActionResult(call, refine.applyItem(workId, params))
+        }
+
+        post("/{id}/bulk") {
+            val workId = requirePathParam(call, "id", "refine work id")
+            val params = call.receive<DistillRefineBulkActionParams>()
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondRefineActionResult(call, refine.applyAll(workId, params))
+        }
+
+        post("/{id}/restore") {
+            val workId = requirePathParam(call, "id", "refine work id")
+            val params = receiveOptionalJson(call) { DistillRefineRestoreParams() }
+            if (params.operationId.isBlank()) throw BadRequestException("Missing operationId")
+            respondRefineActionResult(call, refine.restoreOriginal(workId, params))
+        }
+    }
+}
+
+private fun parseOptionalBooleanParam(call: ApplicationCall, name: String, default: Boolean): Boolean =
+    when (call.request.queryParameters[name]?.trim()?.lowercase()) {
+        null, "" -> default
+        "true" -> true
+        "false" -> false
+        else -> throw BadRequestException("Invalid $name")
+    }
+
+private suspend fun respondRefineActionResult(
+    call: ApplicationCall,
+    result: DistillRefineActionResult,
+) {
+    when (result) {
+        is DistillRefineActionResult.Updated -> call.respond(
+            HttpStatusCode.OK,
+            DistillRefineActionWebResponse(
+                work = result.work,
+                material = result.material,
+                reusedExisting = result.reusedExisting,
+            ),
+        )
+        is DistillRefineActionResult.Conflict -> {
+            val (_, message) = distillRefineErrorStatusAndMessage(result.errorCode)
+            call.respond(
+                HttpStatusCode.Conflict,
+                DistillRefineRejectedWebResponse(
+                    error = message,
+                    code = HttpStatusCode.Conflict.value,
+                    errorCode = result.errorCode,
+                    work = result.work,
+                    currentMaterial = result.currentMaterial,
+                    currentMaterialRevision = result.currentMaterial?.revision,
+                    hasSubsequentEdits = result.hasSubsequentEdits,
+                ),
+            )
+        }
+        is DistillRefineActionResult.Rejected -> {
+            val (status, message) = distillRefineErrorStatusAndMessage(result.errorCode)
+            call.respond(
+                status,
+                DistillRefineRejectedWebResponse(
+                    error = message,
+                    code = status.value,
+                    errorCode = result.errorCode,
+                    selectionSnapshot = result.selectionSnapshot,
+                    work = result.work,
+                ),
+            )
+        }
+        is DistillRefineActionResult.NotFound -> throw NotFoundException("Distill refine work not found")
+    }
+}
+
+private fun distillRefineErrorStatusAndMessage(errorCode: String): Pair<HttpStatusCode, String> =
+    when (errorCode) {
+        DistillRefineErrorCodes.MATERIAL_NOT_FOUND,
+        DistillRefineErrorCodes.WORK_NOT_FOUND,
+        DistillRefineErrorCodes.ITEM_NOT_FOUND,
+        DistillErrorCodes.STYLE_NOT_FOUND,
+            -> HttpStatusCode.NotFound to "Distill refine target not found"
+        DistillRefineErrorCodes.SEQ_CONFLICT,
+        DistillRefineErrorCodes.MATERIAL_REVISION_CONFLICT,
+        DistillRefineErrorCodes.SUBSEQUENT_EDITS_CONFLICT,
+        DistillRefineErrorCodes.WORK_ALREADY_COMPLETED,
+        DistillRefineErrorCodes.WORK_ACTIVE,
+        DistillErrorCodes.OPERATION_CONFLICT,
+        DistillErrorCodes.RESTORE_GENERATION_CHANGED,
+        DistillErrorCodes.BATCH_UNCONFIRMED,
+        DistillErrorCodes.SOURCE_UNAVAILABLE,
+            -> HttpStatusCode.Conflict to "Distill refine state conflict"
+        DistillErrorCodes.SIWC_PHONE_CHAT_ONLY ->
+            HttpStatusCode.Forbidden to "Selected model is limited to phone chat"
+        DistillErrorCodes.SPEND_LIMIT_REACHED ->
+            HttpStatusCode.TooManyRequests to "Provider spend limit reached"
+        DistillRefineErrorCodes.NOTHING_TO_REFINE,
+        DistillRefineErrorCodes.NOTHING_TO_RESTORE,
+        DistillErrorCodes.NO_MODEL,
+        DistillErrorCodes.MODEL_UNAVAILABLE,
+        DistillErrorCodes.PROVIDER_DISABLED,
+            -> HttpStatusCode.BadRequest to "Distill refine request cannot proceed"
+        else -> HttpStatusCode.BadRequest to "Distill refine request rejected"
+    }
 
 private const val MAX_MATERIAL_TEXT_CHARS = 200_000
 
@@ -1104,6 +2043,66 @@ private suspend fun respondRevisionConflict(
     )
 }
 
+private fun toStartJobParams(request: DistillStartJobWebRequest): DistillStartJobParams {
+    if (request.styleId.isBlank()) throw BadRequestException("Missing styleId")
+    val batch = request.batchOptions
+    val limits = listOfNotNull(batch.tokensPerBatch, batch.chaptersPerBatch)
+    if (batch.mode == DistillBatchMode.MANUAL && (limits.isEmpty() || limits.any { it <= 0 })) {
+        throw BadRequestException("Manual batching needs a positive limit")
+    }
+    val materialMode = request.materialMode.trim().lowercase().ifEmpty { "combined" }
+    if (materialMode != "combined" && materialMode != "assigned") {
+        throw CodedApiException(
+            status = HttpStatusCode.BadRequest,
+            errorCode = DistillErrorCodes.INVALID_MATERIAL_MODE,
+            message = "Unsupported materialMode",
+        )
+    }
+    val materials = request.materials
+    if (materials != null) {
+        validateMaterialRefs(materials)
+    }
+    return DistillStartJobParams(
+        operationId = request.operationId,
+        styleId = request.styleId,
+        scopeMode = request.extractScopeMode,
+        selectionOverride = request.selection,
+        targetMode = request.extractTargetMode,
+        selectedBlockIds = request.selectedBlockIds,
+        templateIdOverride = request.templateId,
+        templateOverride = request.templateSnapshot,
+        outputFormatOverride = request.outputFormatOverride,
+        blockOverrides = request.blockOverrides,
+        supplementOverride = request.supplementText,
+        modelOverride = request.modelConfig,
+        retryOfJobId = null,
+        baseRevision = request.baseRevision,
+        sourceId = request.sourceId,
+        sourceVersion = request.sourceVersion,
+        sourceText = request.sourceText,
+        batchOptions = request.batchOptions,
+        materials = materials,
+        materialMode = materialMode,
+        selectionWorkId = request.selectionWorkId?.takeIf { it.isNotBlank() },
+    )
+}
+
+private fun toRejectedWebResponse(
+    result: DistillJobStartResult.Rejected,
+): DistillJobRejectedWebResponse {
+    val (status, message) = distillJobRejectedStatusAndMessage(result.errorCode)
+    return DistillJobRejectedWebResponse(
+        error = message,
+        code = status.value,
+        errorCode = result.errorCode,
+        selectionSnapshot = result.selectionSnapshot,
+        activeJob = result.activeJob,
+        currentStyleRevision = result.currentStyleRevision,
+        currentSourceId = result.currentSourceId,
+        currentSourceVersion = result.currentSourceVersion,
+    )
+}
+
 private suspend fun respondJobStartResult(
     call: ApplicationCall,
     result: DistillJobStartResult,
@@ -1114,20 +2113,8 @@ private suspend fun respondJobStartResult(
             call.respond(status, result.snapshot.forWeb())
         }
         is DistillJobStartResult.Rejected -> {
-            val (status, message) = distillJobRejectedStatusAndMessage(result.errorCode)
-            call.respond(
-                status,
-                DistillJobRejectedWebResponse(
-                    error = message,
-                    code = status.value,
-                    errorCode = result.errorCode,
-                    selectionSnapshot = result.selectionSnapshot,
-                    activeJob = result.activeJob,
-                    currentStyleRevision = result.currentStyleRevision,
-                    currentSourceId = result.currentSourceId,
-                    currentSourceVersion = result.currentSourceVersion,
-                ),
-            )
+            val payload = toRejectedWebResponse(result)
+            call.respond(HttpStatusCode.fromValue(payload.code), payload)
         }
     }
 }
@@ -1158,6 +2145,12 @@ private fun distillJobRejectedStatusAndMessage(errorCode: String): Pair<HttpStat
             HttpStatusCode.Conflict to "Some batches may already have been processed"
         DistillErrorCodes.SOURCE_UNAVAILABLE ->
             HttpStatusCode.Conflict to "Distill source text is no longer on this device"
+        DistillErrorCodes.RANGES_NEED_REVIEW ->
+            HttpStatusCode.Conflict to "Material sample or excluded ranges need review before starting"
+        DistillErrorCodes.SELECTION_WORK_INVALID ->
+            HttpStatusCode.Conflict to "Selection work is missing, belongs to another style, or is not confirmed"
+        DistillErrorCodes.INVALID_MATERIAL_MODE ->
+            HttpStatusCode.BadRequest to "Unsupported materialMode"
         DistillErrorCodes.EMPTY_SOURCE,
         DistillErrorCodes.EMPTY_SELECTION,
         DistillErrorCodes.NO_TARGET_BLOCKS,

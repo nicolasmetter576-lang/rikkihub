@@ -195,10 +195,38 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 Log.w(TAG, "Distill material cleanup failed", it)
             }
             runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillMarkdownService>().cleanUpExports()
+                val stalePdfTempCutoff = System.currentTimeMillis() - 60L * 60 * 1000
+                File(cacheDir, "distill-pdf").listFiles().orEmpty()
+                    .filter { it.lastModified() < stalePdfTempCutoff }
+                    .forEach { it.deleteRecursively() }
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill export/temp cache cleanup failed", it)
+            }
+            runCatching {
                 get<me.rerere.rikkihub.data.distill.DistillJobService>().reconcileOrphanedJobs()
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
                 Log.w(TAG, "Distill job startup reconciliation failed", it)
+            }
+            runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillSelectionService>().reconcileOrphanedWorks()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill selection startup reconciliation failed", it)
+            }
+            runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillRefineService>().reconcileOrphanedWork()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill refine startup reconciliation failed", it)
+            }
+            runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillPdfService>().reconcileInterruptedPages()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill PDF startup reconciliation failed", it)
             }
         }
 

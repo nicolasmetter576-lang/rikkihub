@@ -1,9 +1,13 @@
 package me.rerere.rikkihub.ui.pages.distill
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +27,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -55,6 +60,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -63,10 +69,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.Alert02
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.Clipboard
 import me.rerere.hugeicons.stroke.Eye
 import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.PencilEdit01
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkihub.R
@@ -91,6 +102,11 @@ import me.rerere.rikkihub.data.distill.DistillJob
 import me.rerere.rikkihub.data.distill.DistillJobControlResult
 import me.rerere.rikkihub.data.distill.DistillJobService
 import me.rerere.rikkihub.data.distill.DistillJobStartResult
+import me.rerere.rikkihub.data.distill.DistillJobStatus
+import me.rerere.rikkihub.data.distill.DistillMarkdownPlan
+import me.rerere.rikkihub.data.distill.DistillMarkdownService
+import me.rerere.rikkihub.data.distill.DistillMaterial
+import me.rerere.rikkihub.data.distill.DistillMaterialRef
 import me.rerere.rikkihub.data.distill.DistillMaterialService
 import me.rerere.rikkihub.data.distill.DistillMetadataPatch
 import me.rerere.rikkihub.data.distill.DistillModelResolution
@@ -98,6 +114,7 @@ import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillOutputFormat
 import me.rerere.rikkihub.data.distill.DistillPrompt
 import me.rerere.rikkihub.data.distill.DistillRetryJobParams
+import me.rerere.rikkihub.data.distill.DistillSampling
 import me.rerere.rikkihub.data.distill.DistillSourceConflict
 import me.rerere.rikkihub.data.distill.DistillSourcePatch
 import me.rerere.rikkihub.data.distill.DistillStartJobParams
@@ -126,6 +143,8 @@ import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.JsonInstant
+import org.koin.compose.koinInject
+import java.io.OutputStream
 import kotlin.uuid.Uuid
 
 internal const val DISTILL_MOBILE_SOURCE_CLIENT_KEY = "mobile_source"
@@ -1384,6 +1403,7 @@ internal fun SourcePaneContent(
     onOpenSettings: () -> Unit,
     onOpenProviders: () -> Unit,
     onSwitchToStyle: () -> Unit,
+    onOpenStyle: (styleId: String, tab: DistillWorkspaceTab, jobId: String?) -> Unit = { _, _, _ -> },
     onDraftCreated: (String) -> Unit,
     modifier: Modifier = Modifier,
     onLoadDraftRecovery: (suspend (styleId: String) -> DistillDraftRecovery?)? = null,
@@ -1958,6 +1978,38 @@ internal fun SourcePaneContent(
     }
 
     var bookAutoName by remember(draftId) { mutableStateOf<String?>(null) }
+
+    suspend fun ensureStyleReadyForMaterial(suggestedName: String): Pair<String, Boolean>? {
+        val wasNameBlank = session.name.isBlank() || session.name == bookAutoName
+        if (wasNameBlank) {
+            session.name = suggestedName.substringBeforeLast('.').ifBlank { suggestedName }
+            bookAutoName = session.name
+            session.markDirty()
+        }
+        val existingId = session.styleId ?: observedStyleId
+        if (existingId != null) {
+            return existingId to wasNameBlank
+        }
+        val created = flushSession(
+            targetSession = session,
+            resolvedTemplateProvider = { latestSelectedRawTemplate },
+            forceOverwriteFields = emptySet(),
+        )
+        val readyId = created?.id ?: session.styleId
+        return if (readyId != null) readyId to wasNameBlank else null
+    }
+
+    fun onMaterialImportedOrPasted(imported: DistillMaterial, autoNamed: Boolean) {
+        bookTabSelected = true
+        lastActivatedMaterialId = imported.id
+        if (autoNamed && session.name == bookAutoName && imported.title.isNotBlank()) {
+            session.name = imported.title
+            bookAutoName = null
+            session.markDirty()
+        }
+    }
+
+    // Page-level ActivityResult launchers (never registered inside modal sheets).
     val bookPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -1965,38 +2017,160 @@ internal fun SourcePaneContent(
         bookTabSelected = true
         bookController.startImport(
             uri = uri,
-            ensureStyleReady = { fileName ->
-                // A name taken from an earlier file that failed to import is still ours to replace.
-                val wasNameBlank = session.name.isBlank() || session.name == bookAutoName
-                if (wasNameBlank) {
-                    session.name = fileName.substringBeforeLast('.')
-                    bookAutoName = session.name
-                    session.markDirty()
-                }
-                val existingId = session.styleId ?: observedStyleId
-                if (existingId != null) {
-                    existingId to wasNameBlank
-                } else {
-                    val created = flushSession(
-                        targetSession = session,
-                        resolvedTemplateProvider = { latestSelectedRawTemplate },
-                        forceOverwriteFields = emptySet(),
-                    )
-                    val readyId = created?.id ?: session.styleId
-                    if (readyId != null) readyId to wasNameBlank else null
-                }
-            },
-            onImportSucceeded = { imported, autoNamed ->
-                bookTabSelected = true
-                lastActivatedMaterialId = imported.id
-                if (autoNamed && session.name == bookAutoName && imported.title.isNotBlank()) {
-                    session.name = imported.title
-                    bookAutoName = null
-                    session.markDirty()
-                }
-            },
+            append = false,
+            ensureStyleReady = ::ensureStyleReadyForMaterial,
+            onImportSucceeded = ::onMaterialImportedOrPasted,
         )
     }
+
+    val multiBookPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        bookTabSelected = true
+        bookController.startMultiImport(
+            uris = uris,
+            append = bookController.materials.isNotEmpty(),
+            ensureStyleReady = ::ensureStyleReadyForMaterial,
+            onImportSucceeded = ::onMaterialImportedOrPasted,
+        )
+    }
+
+    var pendingPdfOriginalCallback by remember(draftId) { mutableStateOf<((Uri) -> Unit)?>(null) }
+    val pdfOriginalPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val cb = pendingPdfOriginalCallback
+        pendingPdfOriginalCallback = null
+        if (uri != null) cb?.invoke(uri)
+    }
+
+    val markdownService: DistillMarkdownService = koinInject()
+    var pendingMarkdownSave by remember(draftId) { mutableStateOf<PendingMarkdownSave?>(null) }
+    val markdownCreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(DistillMarkdownService.MIME_TYPE),
+    ) { uri ->
+        val pending = pendingMarkdownSave
+        pendingMarkdownSave = null
+        if (pending == null) return@rememberLauncherForActivityResult
+        if (uri == null) {
+            pending.onResult(false)
+            return@rememberLauncherForActivityResult
+        }
+        flushScope.launch(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                val ok = runCatching {
+                    val out = context.contentResolver.openOutputStream(uri, "wt")
+                        ?: return@runCatching false
+                    val counter = CountingOutputStream(out)
+                    counter.use { stream ->
+                        markdownService.writeTo(pending.plan, stream)
+                        stream.flush()
+                    }
+                    if (counter.bytesWritten <= 0L) return@runCatching false
+                    // Verify the saved document actually contains the streamed UTF-8 bytes.
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        afd.length < 0 || afd.length == counter.bytesWritten
+                    } ?: true
+                }.getOrDefault(false)
+                withContext(Dispatchers.Main) {
+                    pending.onResult(ok)
+                    if (ok) {
+                        latestOnShowMessage(
+                            context.getString(R.string.distill_mat_export_saved_toast, pending.plan.fileName),
+                            false,
+                            null,
+                            null,
+                        )
+                    } else {
+                        latestOnShowMessage(
+                            context.getString(R.string.distill_mat_export_failed_toast),
+                            true,
+                            null,
+                            null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun launchSaveMarkdownDocument(
+        plan: DistillMarkdownPlan,
+        onResult: (Boolean) -> Unit,
+    ) {
+        pendingMarkdownSave = PendingMarkdownSave(plan, onResult)
+        runCatching {
+            markdownCreateLauncher.launch(plan.fileName)
+        }.onFailure {
+            pendingMarkdownSave = null
+            onResult(false)
+            latestOnShowMessage(
+                context.getString(R.string.distill_mat_export_failed_toast),
+                true,
+                null,
+                null,
+            )
+        }
+    }
+
+    fun launchShareMarkdownDocument(
+        plan: DistillMarkdownPlan,
+        onResult: (Boolean) -> Unit,
+    ) {
+        flushScope.launch(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                val sharedUri = runCatching {
+                    val file = markdownService.exportToShareFile(plan)
+                    if (!file.isFile || file.length() <= 0L) return@runCatching null
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }.getOrNull()
+                withContext(Dispatchers.Main) {
+                    if (sharedUri == null) {
+                        onResult(false)
+                        latestOnShowMessage(
+                            context.getString(R.string.distill_mat_share_failed_toast),
+                            true,
+                            null,
+                            null,
+                        )
+                    } else {
+                        val started = runCatching {
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = plan.mimeType
+                                putExtra(Intent.EXTRA_STREAM, sharedUri)
+                                putExtra(Intent.EXTRA_SUBJECT, plan.fileName)
+                                clipData = ClipData.newRawUri(plan.fileName, sharedUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            val chooser = Intent.createChooser(sendIntent, plan.fileName).apply {
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(chooser)
+                            true
+                        }.getOrDefault(false)
+                        onResult(started)
+                        if (!started) {
+                            latestOnShowMessage(
+                                context.getString(R.string.distill_mat_share_failed_toast),
+                                true,
+                                null,
+                                null,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var openSamplingSheetTab by remember(draftId) { mutableStateOf<DistillSamplingSheetTab?>(null) }
+    var pdfProofreadRequest by remember(draftId) { mutableStateOf<DistillPdfProofreadRequest?>(null) }
+    var markdownRefineRequest by remember(draftId) { mutableStateOf<DistillMarkdownRefineRequest?>(null) }
+    var aiSelectionRequest by remember(draftId) { mutableStateOf<DistillAiSelectionRequest?>(null) }
+    var separateRunSummary by remember(draftId) { mutableStateOf<DistillSeparateRunSummary?>(null) }
+    var startConflictMessage by remember(draftId) { mutableStateOf<String?>(null) }
+    var pendingSeparateOperationId by remember(draftId) { mutableStateOf<String?>(null) }
 
     val modelResolution = remember(settings, session.modelConfig, state.config.defaultModel) {
         DistillGeneration.resolveTarget(
@@ -2014,17 +2188,82 @@ internal fun SourcePaneContent(
             null
         }
     }
-    val activeMaterialSelected = activeMaterial?.let { bookController.selectedSetFor(it) }.orEmpty()
-    val activeMaterialSelectedChars = remember(activeMaterial, activeMaterialSelected) {
-        activeMaterial?.sections?.withIndex()?.sumOf { (idx, sec) ->
-            if (idx in activeMaterialSelected) (sec.end - sec.start).coerceAtLeast(0) else 0
-        } ?: 0
+    val effectiveTargetBlocks = remember(session.targetMode, effectiveSelectedBlockIds, boundTemplate.blocks) {
+        if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
+            val idSet = effectiveSelectedBlockIds.orEmpty().toSet()
+            boundTemplate.blocks.filter { it.id in idSet }
+        } else {
+            boundTemplate.blocks
+        }
     }
-    val usingBook = activeMaterial != null
+    val activeMaterials = bookController.activeMaterials
+    val usingBook = activeMaterials.isNotEmpty()
+    val isSeparateMode = activeMaterials.size >= 2 &&
+        bookController.multiMaterialMode == DistillMultiMaterialMode.SEPARATE
+    val isAssignedMode = activeMaterials.size >= 2 &&
+        bookController.multiMaterialMode == DistillMultiMaterialMode.ASSIGNED
+
+    val allActiveMaterialsTextAvailable = remember(activeMaterials) {
+        activeMaterials.all { it.textAvailable }
+    }
+    val anyActiveMaterialTextAvailable = remember(activeMaterials) {
+        activeMaterials.any { it.textAvailable }
+    }
+    val anyActiveSamplingMode = remember(activeMaterials) {
+        isTaskSamplingActive(activeMaterials)
+    }
+    val anyActiveRangesNeedReview = remember(activeMaterials) {
+        activeMaterials.any { it.rangesNeedReview }
+    }
+    val allActiveRangesNeedReview = remember(activeMaterials) {
+        activeMaterials.isNotEmpty() && activeMaterials.all { it.rangesNeedReview }
+    }
+    val participatingMaterials = remember(
+        activeMaterials,
+        isAssignedMode,
+        effectiveTargetBlocks,
+        bookController.selectionRevisionToken,
+    ) {
+        if (isAssignedMode) {
+            activeMaterials.filter { mat ->
+                isMaterialAssignedToTargetBlocks(
+                    bookController.effectiveBlockIdsFor(mat),
+                    effectiveTargetBlocks,
+                )
+            }
+        } else {
+            activeMaterials
+        }
+    }
+    val activeMaterialEffectiveChars = remember(
+        participatingMaterials,
+        anyActiveSamplingMode,
+        bookController.selectionRevisionToken,
+    ) {
+        participatingMaterials.sumOf { mat ->
+            effectiveRangesForMaterial(
+                mat,
+                bookController.selectedSetFor(mat),
+                taskSamplingActive = anyActiveSamplingMode,
+            ).sumOf { it.length }
+        }
+    }
+    val assignedCoveredBlockIds = remember(activeMaterials, bookController.selectionRevisionToken) {
+        activeMaterials.flatMapTo(HashSet()) { bookController.effectiveBlockIdsFor(it) }
+    }
+    val hasValidAssignedBlocks = !isAssignedMode ||
+        effectiveTargetBlocks.any { it.id in assignedCoveredBlockIds }
+
     val hasValidSource = if (usingBook) {
-        activeMaterial!!.textAvailable && activeMaterialSelectedChars > 0
+        val textOk = if (isSeparateMode) anyActiveMaterialTextAvailable else allActiveMaterialsTextAvailable
+        textOk && activeMaterialEffectiveChars > 0
     } else {
         !bookTabSelected && session.sourceField.text.isNotBlank()
+    }
+    val blockedByRangeReview = usingBook && if (isSeparateMode) {
+        allActiveRangesNeedReview
+    } else {
+        anyActiveRangesNeedReview
     }
     val hasValidScope = if (usingBook) {
         true
@@ -2035,19 +2274,267 @@ internal fun SourcePaneContent(
     val hasValidTargetBlocks = session.targetMode == DistillExtractTargetMode.FULL ||
         !effectiveSelectedBlockIds.isNullOrEmpty()
     val hasValidBatchOptions = !usingBook || bookController.hasValidBatchOptions()
+    val hasMaterialConflicts = bookController.hasUnresolvedMaterialConflicts()
 
     val isJobActive = activeJob?.status?.isActive == true
-    val canStart = modelReady && hasValidSource && hasValidScope && hasValidTargetBlocks && hasValidBatchOptions && !isJobActive && !jobActionBusy
+    val canStart = modelReady &&
+        hasValidSource &&
+        hasValidScope &&
+        hasValidTargetBlocks &&
+        hasValidBatchOptions &&
+        hasValidAssignedBlocks &&
+        !blockedByRangeReview &&
+        !hasMaterialConflicts &&
+        !isJobActive &&
+        !jobActionBusy
 
     val baselineFormat = matchedStyleDetail?.outputFormat ?: selectedRawTemplate.outputFormat
     val writingStyleChangedOnExisting = matchedStyleDetail != null &&
         matchedStyleDetail.blocks.any { it.content.isNotBlank() } &&
         session.outputFormat.requiresReExtractionComparedTo(baselineFormat)
 
-    fun startNewExtraction(forceNonStream: Boolean = false) {
+    suspend fun buildConfirmedStartContext(
+        opId: String,
+        forceNonStream: Boolean,
+        selectionWorkId: String?,
+        overrideMaterials: List<DistillMaterial>? = null,
+        forAiSelection: Boolean = false,
+        allowPartialBookIssues: Boolean = false,
+    ): DistillAiSelectionStartContext? {
+        val confirmedMaterials = if (overrideMaterials != null) {
+            overrideMaterials
+        } else if (bookController.activeMaterials.isNotEmpty()) {
+            val flushed = bookController.flushAllActiveMaterials()
+            if (flushed == null) {
+                startConflictMessage = context.getString(R.string.distill_mat_conflict_start_blocked)
+                return null
+            }
+            if (!allowPartialBookIssues && flushed.any { !it.textAvailable }) {
+                onShowMessage(context.getString(R.string.distill_book_text_unavailable), true, null, null)
+                return null
+            }
+            if (!forAiSelection && !allowPartialBookIssues && selectionWorkId == null && flushed.any { it.rangesNeedReview }) {
+                onShowMessage(context.getString(R.string.distill_mat_sample_range_needs_check), true, null, null)
+                return null
+            }
+            flushed
+        } else {
+            emptyList()
+        }
+
+        val persisted = flushForAction()
+        if (persisted == null) {
+            val message = if (session.conflictedFields.isNotEmpty()) conflictToast else saveFailedToast
+            onShowMessage(message, true, null, null)
+            return null
+        }
+
+        val persistedSource = persisted.source
+        if (confirmedMaterials.isEmpty()) {
+            if (persistedSource == null ||
+                persistedSource.content.isBlank() ||
+                persistedSource.content != session.sourceField.text
+            ) {
+                onShowMessage(saveFailedToast, true, null, null)
+                return null
+            }
+        }
+        val confirmedSelection = if (confirmedMaterials.isEmpty() && session.scopeMode == DistillExtractScopeMode.SELECTION) {
+            val candidateSel = session.pinnedSelection?.takeUnless { it.isEmpty }
+                ?.takeIf { it.sourceId == persistedSource!!.id && it.sourceVersion == persistedSource.version }
+                ?: persisted.selection?.takeUnless { it.isEmpty }
+                    ?.takeIf { it.sourceId == persistedSource!!.id && it.sourceVersion == persistedSource.version }
+            if (candidateSel == null) {
+                onShowMessage(saveFailedToast, true, null, null)
+                return null
+            }
+            candidateSel
+        } else {
+            null
+        }
+
+        val persistedTemplateBase = if (!session.explicitTemplateChanged &&
+            persisted.templateSnapshot != null &&
+            persisted.templateSnapshot.id == session.templateId
+        ) {
+            persisted.templateSnapshot
+        } else {
+            val raw = latestSelectedRawTemplate
+            val validIds = persisted.blocks.mapTo(HashSet(persisted.blocks.size)) { it.id }
+            if (session.templateBlockIdMap.isNotEmpty()) {
+                raw.copy(
+                    blocks = raw.blocks.map { tb ->
+                        val mapped = session.templateBlockIdMap[tb.id]
+                        if (mapped != null && mapped in validIds) tb.copy(id = mapped) else tb
+                    },
+                )
+            } else {
+                raw
+            }
+        }
+        val confirmedBoundTemplate = DistillPrompt.bindTemplateToStyle(
+            template = persistedTemplateBase,
+            styleBlocks = persisted.blocks,
+        )
+        val confirmedSelectedBlockIds = if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
+            val ids = confirmedBoundTemplate.blocks
+                .filter { it.id in session.selectedBlockIds }
+                .map { it.id }
+            if (ids.isEmpty()) {
+                onShowMessage(
+                    context.getString(R.string.distill_job_error_no_target_blocks),
+                    true,
+                    null,
+                    null,
+                )
+                return null
+            }
+            ids
+        } else {
+            null
+        }
+        val confirmedTargetBlocks = if (confirmedSelectedBlockIds != null) {
+            val idSet = confirmedSelectedBlockIds.toSet()
+            confirmedBoundTemplate.blocks.filter { it.id in idSet }
+        } else {
+            confirmedBoundTemplate.blocks
+        }
+        val wireMaterialMode = when {
+            confirmedMaterials.size >= 2 && bookController.multiMaterialMode == DistillMultiMaterialMode.ASSIGNED -> "assigned"
+            else -> "combined"
+        }
+        if (wireMaterialMode == "assigned") {
+            val covered = confirmedMaterials.flatMapTo(HashSet()) { it.blockIds }
+            if (confirmedTargetBlocks.none { it.id in covered }) {
+                onShowMessage(context.getString(R.string.distill_mat_assigned_empty_hint), true, null, null)
+                return null
+            }
+        }
+        if (confirmedMaterials.isNotEmpty() && selectionWorkId == null && !allowPartialBookIssues) {
+            if (confirmedMaterials.any { !it.textAvailable }) {
+                onShowMessage(context.getString(R.string.distill_book_text_unavailable), true, null, null)
+                return null
+            }
+            if (!forAiSelection && confirmedMaterials.any { it.rangesNeedReview }) {
+                onShowMessage(context.getString(R.string.distill_mat_sample_range_needs_check), true, null, null)
+                return null
+            }
+            val participatingConfirmed = if (wireMaterialMode == "assigned") {
+                confirmedMaterials.filter { mat ->
+                    isMaterialAssignedToTargetBlocks(mat.blockIds, confirmedTargetBlocks)
+                }
+            } else {
+                confirmedMaterials
+            }
+            if (forAiSelection) {
+                val allowedChars = participatingConfirmed.sumOf { mat ->
+                    allowedRangesForMaterial(mat, bookController.selectedSetFor(mat)).sumOf { it.length }
+                }
+                if (allowedChars <= 0) {
+                    onShowMessage(context.getString(R.string.distill_book_no_chapters_selected_hint), true, null, null)
+                    return null
+                }
+            } else {
+                val allActiveTaskSampling = isTaskSamplingActive(
+                    bookController.activeMaterials.ifEmpty { confirmedMaterials },
+                )
+                val totalChars = participatingConfirmed.sumOf { mat ->
+                    effectiveRangesForMaterial(
+                        mat,
+                        bookController.selectedSetFor(mat),
+                        taskSamplingActive = allActiveTaskSampling,
+                    ).sumOf { it.length }
+                }
+                if (totalChars <= 0) {
+                    val hintRes = if (allActiveTaskSampling) {
+                        R.string.distill_mat_sample_empty_start_hint
+                    } else {
+                        R.string.distill_book_no_chapters_selected_hint
+                    }
+                    onShowMessage(context.getString(hintRes), true, null, null)
+                    return null
+                }
+            }
+        }
+
+        val confirmedBlockIdsSet = confirmedBoundTemplate.blocks.mapTo(HashSet()) { it.id }
+        val confirmedBlockOverrides = session.blockRunOverrides.filterKeys { it in confirmedBlockIdsSet }
+        val effectiveModelOverride = if (forceNonStream) {
+            (session.modelConfig
+                ?: (modelResolution as? DistillModelResolution.Ready)?.target?.selectionSnapshot
+                ?: DistillModelSelection()).copy(streamOverride = false)
+        } else {
+            session.modelConfig
+        }
+
+        val materialRefs = confirmedMaterials.map { DistillMaterialRef(it.id, it.revision) }
+        val startParams = if (confirmedMaterials.isNotEmpty()) {
+            val firstMat = confirmedMaterials.first()
+            DistillStartJobParams(
+                operationId = opId,
+                styleId = persisted.id,
+                scopeMode = DistillExtractScopeMode.FULL,
+                selectionOverride = null,
+                targetMode = session.targetMode,
+                selectedBlockIds = confirmedSelectedBlockIds,
+                templateIdOverride = persistedTemplateBase.id,
+                templateOverride = confirmedBoundTemplate,
+                outputFormatOverride = session.outputFormat,
+                blockOverrides = confirmedBlockOverrides,
+                supplementOverride = session.supplementText,
+                modelOverride = effectiveModelOverride,
+                defaultConfig = state.config,
+                baseRevision = persisted.revision,
+                sourceId = firstMat.id,
+                sourceVersion = firstMat.revision,
+                sourceText = null,
+                batchOptions = bookController.effectiveBatchOptions(),
+                materials = materialRefs,
+                materialMode = wireMaterialMode,
+                selectionWorkId = selectionWorkId,
+            )
+        } else {
+            DistillStartJobParams(
+                operationId = opId,
+                styleId = persisted.id,
+                scopeMode = session.scopeMode,
+                selectionOverride = confirmedSelection,
+                targetMode = session.targetMode,
+                selectedBlockIds = confirmedSelectedBlockIds,
+                templateIdOverride = persistedTemplateBase.id,
+                templateOverride = confirmedBoundTemplate,
+                outputFormatOverride = session.outputFormat,
+                blockOverrides = confirmedBlockOverrides,
+                supplementOverride = session.supplementText,
+                modelOverride = effectiveModelOverride,
+                defaultConfig = state.config,
+                baseRevision = persisted.revision,
+                sourceId = persistedSource!!.id,
+                sourceVersion = persistedSource.version,
+                sourceText = persistedSource.content,
+            )
+        }
+
+        val hostMode = if (confirmedMaterials.size >= 2) {
+            bookController.multiMaterialMode.wireValue
+        } else {
+            "combined"
+        }
+        return DistillAiSelectionStartContext(
+            styleId = persisted.id,
+            styleRevision = persisted.revision,
+            materials = confirmedMaterials,
+            materialRefs = materialRefs,
+            materialMode = hostMode,
+            targetBlocks = confirmedTargetBlocks,
+            startJobParams = startParams,
+        )
+    }
+
+    fun startNewExtraction(forceNonStream: Boolean = false, selectionWorkId: String? = null) {
         if (jobActionBusy || isJobActive) return
-        if (!hasValidSource || !hasValidScope || !hasValidTargetBlocks || !hasValidBatchOptions || !modelReady) return
-        val opId = if (forceNonStream) {
+        if (selectionWorkId == null && (!hasValidSource || !hasValidScope || !hasValidTargetBlocks || !hasValidBatchOptions || !hasValidAssignedBlocks || blockedByRangeReview || !modelReady)) return
+        val opId = if (forceNonStream || selectionWorkId != null) {
             Uuid.random().toString()
         } else {
             session.pendingStartOperationId ?: Uuid.random().toString().also {
@@ -2055,165 +2542,16 @@ internal fun SourcePaneContent(
             }
         }
         jobActionBusy = true
+        startConflictMessage = null
         scope.launch {
             try {
-                val activeBookBeforeFlush = bookController.activeMaterial
-                val confirmedMaterial = if (activeBookBeforeFlush != null) {
-                    val flushed = bookController.flushSelection(activeBookBeforeFlush.id)
-                        ?: return@launch
-                    if (!flushed.textAvailable) {
-                        onShowMessage(
-                            context.getString(R.string.distill_book_text_unavailable),
-                            true,
-                            null,
-                            null,
-                        )
-                        return@launch
-                    }
-                    val selectedChars = flushed.sections.sumOf { sec ->
-                        if (sec.selected) (sec.end - sec.start).coerceAtLeast(0) else 0
-                    }
-                    if (selectedChars <= 0) {
-                        onShowMessage(
-                            context.getString(R.string.distill_book_no_chapters_selected_hint),
-                            true,
-                            null,
-                            null,
-                        )
-                        return@launch
-                    }
-                    flushed
-                } else {
-                    null
-                }
+                val startCtx = buildConfirmedStartContext(
+                    opId = opId,
+                    forceNonStream = forceNonStream,
+                    selectionWorkId = selectionWorkId,
+                ) ?: return@launch
 
-                val persisted = flushForAction()
-                if (persisted == null) {
-                    val message = if (session.conflictedFields.isNotEmpty()) conflictToast else saveFailedToast
-                    onShowMessage(message, true, null, null)
-                    return@launch
-                }
-
-                val persistedSource = persisted.source
-                if (confirmedMaterial == null) {
-                    if (persistedSource == null ||
-                        persistedSource.content.isBlank() ||
-                        persistedSource.content != session.sourceField.text
-                    ) {
-                        onShowMessage(saveFailedToast, true, null, null)
-                        return@launch
-                    }
-                }
-                val confirmedSelection = if (confirmedMaterial == null && session.scopeMode == DistillExtractScopeMode.SELECTION) {
-                    val candidateSel = session.pinnedSelection?.takeUnless { it.isEmpty }
-                        ?.takeIf { it.sourceId == persistedSource!!.id && it.sourceVersion == persistedSource.version }
-                        ?: persisted.selection?.takeUnless { it.isEmpty }
-                            ?.takeIf { it.sourceId == persistedSource!!.id && it.sourceVersion == persistedSource.version }
-                    if (candidateSel == null) {
-                        onShowMessage(saveFailedToast, true, null, null)
-                        return@launch
-                    }
-                    candidateSel
-                } else {
-                    null
-                }
-
-                val persistedTemplateBase = if (!session.explicitTemplateChanged &&
-                    persisted.templateSnapshot != null &&
-                    persisted.templateSnapshot.id == session.templateId
-                ) {
-                    persisted.templateSnapshot
-                } else {
-                    val raw = latestSelectedRawTemplate
-                    val validIds = persisted.blocks.mapTo(HashSet(persisted.blocks.size)) { it.id }
-                    if (session.templateBlockIdMap.isNotEmpty()) {
-                        raw.copy(
-                            blocks = raw.blocks.map { tb ->
-                                val mapped = session.templateBlockIdMap[tb.id]
-                                if (mapped != null && mapped in validIds) tb.copy(id = mapped) else tb
-                            },
-                        )
-                    } else {
-                        raw
-                    }
-                }
-                val confirmedBoundTemplate = DistillPrompt.bindTemplateToStyle(
-                    template = persistedTemplateBase,
-                    styleBlocks = persisted.blocks,
-                )
-                val confirmedSelectedBlockIds = if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
-                    val ids = confirmedBoundTemplate.blocks
-                        .filter { it.id in session.selectedBlockIds }
-                        .map { it.id }
-                    if (ids.isEmpty()) {
-                        onShowMessage(
-                            context.getString(R.string.distill_job_error_no_target_blocks),
-                            true,
-                            null,
-                            null,
-                        )
-                        return@launch
-                    }
-                    ids
-                } else {
-                    null
-                }
-                val confirmedBlockIdsSet = confirmedBoundTemplate.blocks.mapTo(HashSet()) { it.id }
-                val confirmedBlockOverrides = session.blockRunOverrides.filterKeys { it in confirmedBlockIdsSet }
-                val effectiveModelOverride = if (forceNonStream) {
-                    (session.modelConfig
-                        ?: (modelResolution as? DistillModelResolution.Ready)?.target?.selectionSnapshot
-                        ?: DistillModelSelection()).copy(streamOverride = false)
-                } else {
-                    session.modelConfig
-                }
-
-                val startParams = if (confirmedMaterial != null) {
-                    DistillStartJobParams(
-                        operationId = opId,
-                        styleId = persisted.id,
-                        scopeMode = DistillExtractScopeMode.FULL,
-                        selectionOverride = null,
-                        targetMode = session.targetMode,
-                        selectedBlockIds = confirmedSelectedBlockIds,
-                        templateIdOverride = persistedTemplateBase.id,
-                        templateOverride = confirmedBoundTemplate,
-                        outputFormatOverride = session.outputFormat,
-                        blockOverrides = confirmedBlockOverrides,
-                        supplementOverride = session.supplementText,
-                        modelOverride = effectiveModelOverride,
-                        defaultConfig = state.config,
-                        baseRevision = persisted.revision,
-                        sourceId = confirmedMaterial.id,
-                        sourceVersion = confirmedMaterial.revision,
-                        sourceText = null,
-                        batchOptions = bookController.effectiveBatchOptions(),
-                    )
-                } else {
-                    DistillStartJobParams(
-                        operationId = opId,
-                        styleId = persisted.id,
-                        scopeMode = session.scopeMode,
-                        selectionOverride = confirmedSelection,
-                        targetMode = session.targetMode,
-                        selectedBlockIds = confirmedSelectedBlockIds,
-                        templateIdOverride = persistedTemplateBase.id,
-                        templateOverride = confirmedBoundTemplate,
-                        outputFormatOverride = session.outputFormat,
-                        blockOverrides = confirmedBlockOverrides,
-                        supplementOverride = session.supplementText,
-                        modelOverride = effectiveModelOverride,
-                        defaultConfig = state.config,
-                        baseRevision = persisted.revision,
-                        sourceId = persistedSource!!.id,
-                        sourceVersion = persistedSource.version,
-                        sourceText = persistedSource.content,
-                    )
-                }
-
-                val result = jobService.start(startParams)
-
-                when (result) {
+                when (val result = jobService.start(startCtx.startJobParams)) {
                     is DistillJobStartResult.Accepted -> {
                         trackedJobId = result.job.id
                         dismissedJobKey = null
@@ -2221,14 +2559,123 @@ internal fun SourcePaneContent(
                     }
                     is DistillJobStartResult.Rejected -> {
                         session.pendingStartOperationId = null
-                        onShowMessage(
-                            context.getString(distillJobErrorLabelRes(result.errorCode)),
-                            true,
-                            null,
-                            null,
-                        )
+                        if (result.errorCode == DistillErrorCodes.SOURCE_MISMATCH ||
+                            result.errorCode == DistillErrorCodes.STYLE_REVISION_CONFLICT
+                        ) {
+                            startConflictMessage = context.getString(R.string.distill_mat_conflict_start_blocked)
+                            bookController.refreshMaterials(startCtx.styleId)
+                        } else {
+                            onShowMessage(
+                                context.getString(distillJobErrorLabelRes(result.errorCode)),
+                                true,
+                                null,
+                                null,
+                            )
+                        }
                     }
                 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                onShowMessage(saveFailedToast, true, null, null)
+            } finally {
+                jobActionBusy = false
+            }
+        }
+    }
+
+    fun startSeparateExtraction(
+        retryOnlyFailed: DistillSeparateRunSummary? = null,
+        selectionWorkId: String? = null,
+    ) {
+        if (jobActionBusy) return
+        val targetMaterials = if (retryOnlyFailed != null) {
+            val failedIds = retryOnlyFailed.failedItems.mapTo(HashSet()) { it.materialId }
+            bookController.activeMaterials.filter { it.id in failedIds }
+        } else {
+            bookController.activeMaterials
+        }
+        if (targetMaterials.isEmpty()) return
+
+        val opId = if (retryOnlyFailed != null) {
+            Uuid.random().toString()
+        } else {
+            pendingSeparateOperationId ?: Uuid.random().toString().also { pendingSeparateOperationId = it }
+        }
+        val effectiveWorkId = selectionWorkId ?: retryOnlyFailed?.selectionWorkId
+        jobActionBusy = true
+        startConflictMessage = null
+        scope.launch {
+            try {
+                val flushedAll = bookController.flushAllActiveMaterials()
+                if (flushedAll == null) {
+                    startConflictMessage = context.getString(R.string.distill_mat_conflict_start_blocked)
+                    return@launch
+                }
+                val wantedIds = targetMaterials.mapTo(HashSet()) { it.id }
+                val confirmedTargets = flushedAll.filter { it.id in wantedIds }
+                if (confirmedTargets.isEmpty()) return@launch
+
+                val startCtx = buildConfirmedStartContext(
+                    opId = opId,
+                    forceNonStream = false,
+                    selectionWorkId = effectiveWorkId,
+                    overrideMaterials = confirmedTargets,
+                    allowPartialBookIssues = true,
+                ) ?: return@launch
+
+                val results = jobService.startSeparate(startCtx.startJobParams)
+                val newItemsByMaterialId = LinkedHashMap<String, DistillSeparateRunItem>()
+                var anyRevisionConflict = false
+                confirmedTargets.forEachIndexed { idx, mat ->
+                    val res = results.getOrNull(idx)
+                    val item = when (res) {
+                        is DistillJobStartResult.Accepted -> DistillSeparateRunItem(
+                            materialId = mat.id,
+                            materialRevision = mat.revision,
+                            title = mat.title.ifBlank { mat.fileName },
+                            createdStyleId = res.job.styleId,
+                            jobId = res.job.id,
+                        )
+                        is DistillJobStartResult.Rejected -> {
+                            if (res.errorCode == DistillErrorCodes.SOURCE_MISMATCH ||
+                                res.errorCode == DistillErrorCodes.STYLE_REVISION_CONFLICT
+                            ) {
+                                anyRevisionConflict = true
+                            }
+                            DistillSeparateRunItem(
+                                materialId = mat.id,
+                                materialRevision = mat.revision,
+                                title = mat.title.ifBlank { mat.fileName },
+                                errorCode = res.errorCode,
+                            )
+                        }
+                        null -> DistillSeparateRunItem(
+                            materialId = mat.id,
+                            materialRevision = mat.revision,
+                            title = mat.title.ifBlank { mat.fileName },
+                            errorCode = DistillErrorCodes.UNKNOWN_ERROR,
+                        )
+                    }
+                    newItemsByMaterialId[mat.id] = item
+                }
+
+                if (anyRevisionConflict) {
+                    startConflictMessage = context.getString(R.string.distill_mat_conflict_start_blocked)
+                    bookController.refreshMaterials(startCtx.styleId)
+                }
+
+                val mergedItems = if (retryOnlyFailed != null) {
+                    retryOnlyFailed.items.map { old -> newItemsByMaterialId[old.materialId] ?: old }
+                } else {
+                    confirmedTargets.mapNotNull { newItemsByMaterialId[it.id] }
+                }
+                separateRunSummary = DistillSeparateRunSummary(
+                    parentOperationId = retryOnlyFailed?.parentOperationId ?: opId,
+                    selectionWorkId = effectiveWorkId,
+                    items = mergedItems,
+                )
+                pendingSeparateOperationId = null
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
@@ -2362,7 +2809,16 @@ internal fun SourcePaneContent(
 
     fun retryPriorJob(priorJob: DistillJob, forceNonStream: Boolean) {
         if (jobActionBusy || isJobActive) return
-        val currentActiveBook = bookController.activeMaterial
+        val currentActives = bookController.activeMaterials
+        if (priorJob.status == DistillJobStatus.NEEDS_VERIFICATION ||
+            priorJob.sources.size > 1 ||
+            currentActives.size > 1
+        ) {
+            // Unconfirmed or multi-material retries strictly stay on the prior job's frozen snapshot.
+            launchRetryPriorJob(priorJob, forceNonStream)
+            return
+        }
+        val currentActiveBook = currentActives.singleOrNull()
         if (currentActiveBook != null) {
             jobActionBusy = true
             scope.launch {
@@ -2381,6 +2837,11 @@ internal fun SourcePaneContent(
                 val sourceChanged = confirmedBook.id != priorJob.sourceId ||
                     confirmedBook.revision != priorJob.sourceVersion
                 if (sourceChanged) {
+                    val effectiveChars = effectiveRangesForMaterial(
+                        confirmedBook,
+                        bookController.selectedSetFor(confirmedBook),
+                        taskSamplingActive = confirmedBook.sampling.mode != DistillSampling.MODE_FULL,
+                    ).sumOf { it.length }
                     when {
                         !confirmedBook.textAvailable -> onShowMessage(
                             context.getString(R.string.distill_book_text_unavailable),
@@ -2388,8 +2849,17 @@ internal fun SourcePaneContent(
                             null,
                             null,
                         )
-                        confirmedBook.sections.none { it.selected && it.end > it.start } -> onShowMessage(
-                            context.getString(R.string.distill_book_no_chapters_selected_hint),
+                        confirmedBook.rangesNeedReview -> onShowMessage(
+                            context.getString(R.string.distill_mat_sample_range_needs_check),
+                            true,
+                            null,
+                            null,
+                        )
+                        effectiveChars <= 0 -> onShowMessage(
+                            context.getString(
+                                if (confirmedBook.sampling.mode != DistillSampling.MODE_FULL) R.string.distill_mat_sample_empty_start_hint
+                                else R.string.distill_book_no_chapters_selected_hint,
+                            ),
                             true,
                             null,
                             null,
@@ -2484,10 +2954,14 @@ internal fun SourcePaneContent(
                 if (showJobPanel && activeJobSnapshot != null) {
                     val snapshotJob = activeJobSnapshot.job
                     val bookChaptersChangedForJob = activeMaterial != null &&
+                        snapshotJob.sources.size <= 1 &&
                         snapshotJob.batches.isNotEmpty() &&
                         activeMaterial.id == snapshotJob.sourceId &&
                         (activeMaterial.revision != snapshotJob.sourceVersion ||
                             bookController.hasPendingSelection(activeMaterial.id))
+                    val jobBlockTitles = remember(boundTemplate.blocks) {
+                        boundTemplate.blocks.associate { it.id to it.title }
+                    }
                     JobStatusSnapshotPanel(
                         snapshot = activeJobSnapshot,
                         actionBusy = jobActionBusy,
@@ -2527,6 +3001,8 @@ internal fun SourcePaneContent(
                             }
                         },
                         bookChaptersChangedForJob = bookChaptersChangedForJob,
+                        isFullTextEligible = snapshotJob.fullTextCompleted,
+                        blockTitles = jobBlockTitles,
                         onRetry = {
                             retryPriorJob(snapshotJob, forceNonStream = false)
                         },
@@ -2547,6 +3023,91 @@ internal fun SourcePaneContent(
                             { dismissedJobKey = currentJobKey }
                         } else null,
                     )
+                }
+
+                // AI selection live status & trace banner (direct host integration)
+                if (observedStyleId != null) {
+                    DistillAiSelectionStatusBanner(
+                        styleId = observedStyleId,
+                        onOpenSelection = { workId ->
+                            aiSelectionRequest = DistillAiSelectionRequest(initialWorkId = workId)
+                        },
+                        onStartExtractionWithWork = { workId ->
+                            if (isSeparateMode) {
+                                startSeparateExtraction(selectionWorkId = workId)
+                            } else {
+                                startNewExtraction(selectionWorkId = workId)
+                            }
+                        },
+                        onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
+                    )
+                }
+
+                // Separate extraction child results & partial retry panel
+                separateRunSummary?.let { summary ->
+                    SeparateExtractionResultsPanel(
+                        summary = summary,
+                        actionBusy = jobActionBusy,
+                        onOpenChildStyle = { childStyleId, childJobId ->
+                            onOpenStyle(childStyleId, DistillWorkspaceTab.SOURCE, childJobId)
+                        },
+                        onRetryFailed = {
+                            startSeparateExtraction(retryOnlyFailed = summary)
+                        },
+                        onDismiss = { separateRunSummary = null },
+                    )
+                }
+
+                // Stale page / cross-device start conflict banner (preserves edits, zero extra requests)
+                startConflictMessage?.let { msg ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth().testTag("distill_start_conflict_banner"),
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Alert02,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CliChoiceChip(
+                                    label = stringResource(R.string.distill_mat_refresh_check),
+                                    selected = false,
+                                    onClick = {
+                                        startConflictMessage = null
+                                        observedStyleId?.let { id ->
+                                            scope.launch { bookController.refreshMaterials(id) }
+                                        }
+                                    },
+                                )
+                                CliChoiceChip(
+                                    label = stringResource(R.string.distill_close),
+                                    selected = false,
+                                    onClick = { startConflictMessage = null },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Draft save error or conflict banner
@@ -2830,12 +3391,33 @@ internal fun SourcePaneContent(
                         if (bookTabSelected) {
                             BookSourceSection(
                                 controller = bookController,
-                                onPickFile = { bookPicker.launch(arrayOf("*/*")) },
-                                onActivateBook = { materialId ->
-                                    val id = observedStyleId ?: return@BookSourceSection
-                                    lastActivatedMaterialId = materialId
-                                    scope.launch {
-                                        bookController.activate(id, materialId)
+                                targetBlocks = effectiveTargetBlocks,
+                                hasLegacyPastedText = session.sourceField.text.isNotBlank(),
+                                onPickSingleReplaceFile = { bookPicker.launch(arrayOf("*/*")) },
+                                onPickMoreFiles = { multiBookPicker.launch(arrayOf("*/*")) },
+                                onPasteNewMaterial = { pasteTitle, pasteContent ->
+                                    bookController.pasteAsMaterial(
+                                        title = pasteTitle,
+                                        text = pasteContent,
+                                        ensureStyleReady = ::ensureStyleReadyForMaterial,
+                                        onPasted = ::onMaterialImportedOrPasted,
+                                    )
+                                },
+                                onAddLegacyPasteAsMaterial = {
+                                    val rawText = session.sourceField.text
+                                    if (rawText.isNotBlank()) {
+                                        val suggested = session.name.trim().ifBlank {
+                                            context.getString(
+                                                R.string.distill_mat_paste_default_name,
+                                                bookController.materials.size + 1,
+                                            )
+                                        }
+                                        bookController.pasteAsMaterial(
+                                            title = suggested,
+                                            text = rawText,
+                                            ensureStyleReady = ::ensureStyleReadyForMaterial,
+                                            onPasted = ::onMaterialImportedOrPasted,
+                                        )
                                     }
                                 },
                                 onOpenContents = { materialId, focusSection ->
@@ -2852,8 +3434,33 @@ internal fun SourcePaneContent(
                                         bookController.changeCharset(materialId, charset)
                                     }
                                 },
+                                onOpenPdfProofread = { materialId, initialPage ->
+                                    pdfProofreadRequest = DistillPdfProofreadRequest(materialId, initialPage)
+                                },
+                                onOpenMarkdownRefine = { materialId, mode ->
+                                    scope.launch {
+                                        bookController.flushSelection(materialId)
+                                        markdownRefineRequest = DistillMarkdownRefineRequest(materialId, mode)
+                                    }
+                                },
+                                onOpenSamplingSheet = { tab ->
+                                    openSamplingSheetTab = tab
+                                },
+                                onOpenAiSelection = {
+                                    scope.launch {
+                                        val readyId = observedStyleId ?: run {
+                                            val fallbackName = activeMaterial?.title?.ifBlank { activeMaterial.fileName }
+                                                ?: untitledLabel
+                                            ensureStyleReadyForMaterial(fallbackName)?.first
+                                        }
+                                        if (readyId != null) {
+                                            aiSelectionRequest = DistillAiSelectionRequest(initialWorkId = null)
+                                        }
+                                    }
+                                },
                                 onBatchOptionsChanged = {
                                     session.pendingStartOperationId = null
+                                    pendingSeparateOperationId = null
                                 },
                             )
                         } else {
@@ -2885,6 +3492,41 @@ internal fun SourcePaneContent(
                                         .fillMaxWidth()
                                         .testTag("distill_source_input"),
                                 )
+                            }
+
+                            // Explicit action to copy legacy pasted text into multi-material list while keeping the original draft
+                            if (session.sourceField.text.isNotBlank()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    TextButton(
+                                        onClick = {
+                                            val rawText = session.sourceField.text
+                                            val suggested = session.name.trim().ifBlank {
+                                                context.getString(
+                                                    R.string.distill_mat_paste_default_name,
+                                                    bookController.materials.size + 1,
+                                                )
+                                            }
+                                            bookController.pasteAsMaterial(
+                                                title = suggested,
+                                                text = rawText,
+                                                ensureStyleReady = ::ensureStyleReadyForMaterial,
+                                                onPasted = ::onMaterialImportedOrPasted,
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.testTag("distill_paste_to_material_btn"),
+                                    ) {
+                                        Icon(HugeIcons.Add01, null, modifier = Modifier.size(14.dp))
+                                        Text(
+                                            text = stringResource(R.string.distill_mat_add_legacy_paste),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(start = 3.dp),
+                                        )
+                                    }
+                                }
                             }
 
                             // Scope selector: Full text vs Continuous Selection (independent from block selection)
@@ -3336,9 +3978,17 @@ internal fun SourcePaneContent(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 val blockedHint = when {
-                    usingBook && !activeMaterial!!.textAvailable -> stringResource(R.string.distill_book_text_unavailable)
-                    usingBook && activeMaterialSelectedChars <= 0 -> stringResource(R.string.distill_book_no_chapters_selected_hint)
+                    hasMaterialConflicts -> stringResource(R.string.distill_mat_conflict_banner_title)
+                    usingBook && (if (isSeparateMode) !anyActiveMaterialTextAvailable else !allActiveMaterialsTextAvailable) ->
+                        stringResource(R.string.distill_book_text_unavailable)
+                    blockedByRangeReview -> stringResource(R.string.distill_mat_sample_range_needs_check)
+                    usingBook && !hasValidAssignedBlocks -> stringResource(R.string.distill_mat_assigned_empty_hint)
+                    usingBook && activeMaterialEffectiveChars <= 0 && anyActiveSamplingMode ->
+                        stringResource(R.string.distill_mat_sample_empty_start_hint)
+                    usingBook && activeMaterialEffectiveChars <= 0 -> stringResource(R.string.distill_book_no_chapters_selected_hint)
                     usingBook && !hasValidBatchOptions -> stringResource(R.string.distill_batch_manual_require_one)
+                    !usingBook && bookTabSelected && bookController.materials.isNotEmpty() ->
+                        stringResource(R.string.distill_mat_none_active_hint)
                     !usingBook && bookTabSelected -> stringResource(R.string.distill_book_choose_book_hint)
                     !hasValidSource -> stringResource(R.string.distill_source_empty_hint)
                     !hasValidScope -> stringResource(R.string.distill_source_selection_required_hint)
@@ -3384,7 +4034,13 @@ internal fun SourcePaneContent(
 
                     val isReExtract = matchedStyleDetail?.blocks?.any { it.content.isNotBlank() } == true
                     Button(
-                        onClick = { startNewExtraction() },
+                        onClick = {
+                            if (isSeparateMode) {
+                                startSeparateExtraction()
+                            } else {
+                                startNewExtraction()
+                            }
+                        },
                         enabled = canStart,
                         modifier = Modifier
                             .weight(1f)
@@ -3404,9 +4060,14 @@ internal fun SourcePaneContent(
                         } else {
                             Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
                             Text(
-                                text = stringResource(
-                                    if (isReExtract) R.string.distill_source_restart else R.string.distill_start,
-                                ),
+                                text = when {
+                                    isSeparateMode -> stringResource(
+                                        R.string.distill_mat_start_separate,
+                                        activeMaterials.size,
+                                    )
+                                    isReExtract -> stringResource(R.string.distill_source_restart)
+                                    else -> stringResource(R.string.distill_start)
+                                },
                                 modifier = Modifier.padding(start = 6.dp),
                                 maxLines = 1,
                             )
@@ -3419,43 +4080,64 @@ internal fun SourcePaneContent(
 
     var bookPreviewExcerpt by remember(draftId) { mutableStateOf<BookPreviewExcerpt?>(null) }
     var bookPreviewLoading by remember(draftId) { mutableStateOf(false) }
-    LaunchedEffect(showPreviewSheet, activeMaterial?.id, activeMaterial?.revision, activeMaterialSelected) {
-        val book = activeMaterial
-        if (!showPreviewSheet || book == null) {
+    LaunchedEffect(
+        showPreviewSheet,
+        participatingMaterials,
+        anyActiveSamplingMode,
+        bookController.selectionRevisionToken,
+    ) {
+        if (!showPreviewSheet || participatingMaterials.isEmpty()) {
             bookPreviewExcerpt = null
             bookPreviewLoading = false
             return@LaunchedEffect
         }
         bookPreviewLoading = true
         bookPreviewExcerpt = runCatching {
-            loadBookPreviewExcerpt(
+            loadMaterialsPreviewExcerpt(
                 materialService = materialService,
-                material = book,
-                selectedIndices = activeMaterialSelected,
+                activeMaterials = participatingMaterials,
+                selectedByMaterial = { bookController.selectedSetFor(it) },
+                taskSamplingActive = anyActiveSamplingMode,
             )
         }.getOrNull()
         bookPreviewLoading = false
     }
 
     if (showPreviewSheet) {
-        val previewBook = activeMaterial
-        val previewIsBookExcerpt = previewBook != null && previewBook.sections.withIndex().any { (idx, sec) ->
-            idx !in activeMaterialSelected && !sec.supplement && sec.end > sec.start
+        val previewEffectiveMaterials = participatingMaterials.filter { mat ->
+            effectiveRangesForMaterial(
+                mat,
+                bookController.selectedSetFor(mat),
+                taskSamplingActive = anyActiveSamplingMode,
+            ).isNotEmpty()
+        }
+        val previewIsBookExcerpt = activeMaterials.isNotEmpty() && (
+            anyActiveSamplingMode ||
+                participatingMaterials.any { mat ->
+                    val selSet = bookController.selectedSetFor(mat)
+                    mat.excluded.isNotEmpty() ||
+                        mat.sections.withIndex().any { (idx, sec) ->
+                            idx !in selSet && !sec.supplement && sec.end > sec.start
+                        }
+                }
+            )
+        val previewTitleSources = previewEffectiveMaterials.ifEmpty { participatingMaterials }
+        val previewBookTitle = when {
+            previewTitleSources.size == 1 -> previewTitleSources.first().title.takeIf { it.isNotBlank() }
+                ?: session.name.trim().takeIf { it.isNotEmpty() }
+            previewTitleSources.size > 1 -> previewTitleSources.joinToString(" / ") { it.title.ifBlank { it.fileName } }
+            else -> session.name.trim().takeIf { it.isNotEmpty() }
         }
         TemplateDualPreviewSheet(
             template = boundTemplate,
             builtIns = builtIns,
-            sourceText = if (previewBook != null) bookPreviewExcerpt?.text.orEmpty() else session.sourceField.text,
-            sourceTitle = if (previewBook != null) {
-                previewBook.title.takeIf { it.isNotBlank() } ?: session.name.trim().takeIf { it.isNotEmpty() }
-            } else {
-                session.name.trim().takeIf { it.isNotEmpty() }
-            },
-            selection = if (previewBook == null && session.scopeMode == DistillExtractScopeMode.SELECTION) session.pinnedSelection else null,
-            isSelectionScope = previewBook == null && session.scopeMode == DistillExtractScopeMode.SELECTION,
+            sourceText = if (activeMaterials.isNotEmpty()) bookPreviewExcerpt?.text.orEmpty() else session.sourceField.text,
+            sourceTitle = previewBookTitle,
+            selection = if (activeMaterials.isEmpty() && session.scopeMode == DistillExtractScopeMode.SELECTION) session.pinnedSelection else null,
+            isSelectionScope = activeMaterials.isEmpty() && session.scopeMode == DistillExtractScopeMode.SELECTION,
             isExcerpt = previewIsBookExcerpt,
-            sourceBeginningOnly = previewBook != null && bookPreviewExcerpt?.truncated == true,
-            sourceLoading = previewBook != null && bookPreviewLoading,
+            sourceBeginningOnly = activeMaterials.isNotEmpty() && bookPreviewExcerpt?.truncated == true,
+            sourceLoading = activeMaterials.isNotEmpty() && bookPreviewLoading,
             selectedBlockIds = effectiveSelectedBlockIds,
             outputFormatOverride = session.outputFormat,
             blockRunOverrides = session.blockRunOverrides,
@@ -3465,7 +4147,7 @@ internal fun SourcePaneContent(
             onTriggerReExtract = if (canStart) {
                 {
                     showPreviewSheet = false
-                    startNewExtraction()
+                    if (isSeparateMode) startSeparateExtraction() else startNewExtraction()
                 }
             } else null,
             onCopyText = onCopyText,
@@ -3480,11 +4162,139 @@ internal fun SourcePaneContent(
             material = contentsMaterial,
             controller = bookController,
             initialFocusSection = openContentsFocusSection,
+            onOpenPdfProofread = { matId, page ->
+                openContentsMaterialId = null
+                openContentsFocusSection = null
+                pdfProofreadRequest = DistillPdfProofreadRequest(matId, page)
+            },
+            onOpenMarkdownRefine = { matId, mode ->
+                openContentsMaterialId = null
+                openContentsFocusSection = null
+                scope.launch {
+                    bookController.flushSelection(matId)
+                    markdownRefineRequest = DistillMarkdownRefineRequest(matId, mode)
+                }
+            },
+            onOpenSamplingSheet = { tab ->
+                openContentsMaterialId = null
+                openContentsFocusSection = null
+                openSamplingSheetTab = tab
+            },
             onDismiss = {
                 openContentsMaterialId = null
                 openContentsFocusSection = null
             },
         )
+    }
+
+    openSamplingSheetTab?.let { tab ->
+        DistillSamplingSheet(
+            activeMaterials = activeMaterials,
+            controller = bookController,
+            initialTab = tab,
+            onOpenBookForManualPick = { matId ->
+                openSamplingSheetTab = null
+                openContentsMaterialId = matId
+                openContentsFocusSection = null
+            },
+            onDismiss = { openSamplingSheetTab = null },
+        )
+    }
+
+    // Direct host mounts for the three independent feature sheets (see docs/提炼-2026-12-26/手机接入.md)
+    pdfProofreadRequest?.let { req ->
+        val pdfMat = bookController.findMaterial(req.materialId)
+        if (pdfMat != null) {
+            DistillPdfProofreadSheet(
+                material = pdfMat,
+                initialPage = req.initialPage,
+                onMaterialUpdated = { updated -> bookController.recordExternalUpdate(updated) },
+                onPickOriginalFile = { onPicked ->
+                    pendingPdfOriginalCallback = onPicked
+                    pdfOriginalPicker.launch(arrayOf("application/pdf", "*/*"))
+                },
+                onCopyText = onCopyText,
+                onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
+                onDismiss = { pdfProofreadRequest = null },
+            )
+        } else {
+            pdfProofreadRequest = null
+        }
+    }
+
+    markdownRefineRequest?.let { req ->
+        val refineMat = bookController.findMaterial(req.materialId)
+        val styleIdForSheet = observedStyleId
+        if (refineMat != null && styleIdForSheet != null) {
+            DistillMarkdownRefineSheet(
+                styleId = styleIdForSheet,
+                material = refineMat,
+                selectedSectionIndices = bookController.selectedSetFor(refineMat),
+                initialMode = req.initialMode,
+                settings = settings,
+                defaultModel = session.modelConfig ?: state.config.defaultModel,
+                onSaveMarkdownDocument = ::launchSaveMarkdownDocument,
+                onShareMarkdownDocument = ::launchShareMarkdownDocument,
+                onMaterialUpdated = { updated -> bookController.recordExternalUpdate(updated) },
+                onOpenProviders = onOpenProviders,
+                onCopyText = onCopyText,
+                onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
+                onDismiss = { markdownRefineRequest = null },
+            )
+        } else {
+            markdownRefineRequest = null
+        }
+    }
+
+    aiSelectionRequest?.let { req ->
+        val styleIdForSheet = observedStyleId
+        if (styleIdForSheet != null) {
+            val hostMode = if (activeMaterials.size >= 2) {
+                bookController.multiMaterialMode.wireValue
+            } else {
+                "combined"
+            }
+            DistillAiSelectionSheet(
+                styleId = styleIdForSheet,
+                materials = activeMaterials,
+                materialMode = hostMode,
+                targetBlocks = effectiveTargetBlocks,
+                extractionModel = session.modelConfig ?: state.config.defaultModel,
+                settings = settings,
+                initialWorkId = req.initialWorkId,
+                onFlushBeforeStart = {
+                    buildConfirmedStartContext(
+                        opId = Uuid.random().toString(),
+                        forceNonStream = false,
+                        selectionWorkId = null,
+                        forAiSelection = true,
+                    )
+                },
+                onStartExtractionWithWork = { selectionWorkId ->
+                    aiSelectionRequest = null
+                    if (isSeparateMode) {
+                        startSeparateExtraction(selectionWorkId = selectionWorkId)
+                    } else {
+                        startNewExtraction(selectionWorkId = selectionWorkId)
+                    }
+                },
+                onDownstreamJobStarted = { startedJobId, targetStyleId ->
+                    aiSelectionRequest = null
+                    if (targetStyleId == draftId) {
+                        trackedJobId = startedJobId
+                        dismissedJobKey = null
+                    } else {
+                        onOpenStyle(targetStyleId, DistillWorkspaceTab.SOURCE, startedJobId)
+                    }
+                },
+                onOpenProviders = onOpenProviders,
+                onCopyText = onCopyText,
+                onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
+                onDismiss = { aiSelectionRequest = null },
+            )
+        } else {
+            aiSelectionRequest = null
+        }
     }
 
     if (showTemplateEditor) {
@@ -3637,16 +4447,41 @@ internal fun SourcePaneContent(
     }
 
     unconfirmedBatchPrompt?.let { prompt ->
-        val unconfirmedCount = prompt.job.batches
+        val isBatchJob = prompt.job.batches.isNotEmpty()
+        val unconfirmedBatchCount = prompt.job.batches
             .count { it.status == DistillBatchStatus.UNCONFIRMED || it.status == DistillBatchStatus.RUNNING }
-            .coerceAtLeast(1)
-        val hasFinishedBatch = prompt.job.batches.any { it.level == 0 && it.status == DistillBatchStatus.DONE }
+        val doneLevel0Count = prompt.job.batches.count { it.level == 0 && it.status == DistillBatchStatus.DONE }
+        val hasUnfinishedLevel0 = prompt.job.batches.any { it.level == 0 && it.status != DistillBatchStatus.DONE }
+        val isSynthesisUnconfirmed = isBatchJob && unconfirmedBatchCount == 0
+
+        val dialogTitle = when {
+            !isBatchJob -> stringResource(R.string.distill_mat_job_unconfirmed_single_title)
+            isSynthesisUnconfirmed -> stringResource(R.string.distill_mat_job_unconfirmed_synthesis_title)
+            else -> stringResource(R.string.distill_batch_unconfirmed_title)
+        }
+        val dialogMessage = when {
+            !isBatchJob -> stringResource(R.string.distill_mat_job_unconfirmed_single_message)
+            isSynthesisUnconfirmed -> stringResource(
+                R.string.distill_mat_job_unconfirmed_synthesis_message,
+                doneLevel0Count,
+            )
+            else -> stringResource(
+                R.string.distill_batch_unconfirmed_message,
+                unconfirmedBatchCount.coerceAtLeast(1),
+            )
+        }
+        val confirmButtonLabel = if (!isBatchJob || isSynthesisUnconfirmed) {
+            stringResource(R.string.distill_mat_job_unconfirmed_resend_btn)
+        } else {
+            stringResource(R.string.distill_batch_resend_and_continue)
+        }
+
         AlertDialog(
             onDismissRequest = { unconfirmedBatchPrompt = null },
-            title = { Text(stringResource(R.string.distill_batch_unconfirmed_title)) },
+            title = { Text(dialogTitle) },
             text = {
                 Text(
-                    text = stringResource(R.string.distill_batch_unconfirmed_message, unconfirmedCount),
+                    text = dialogMessage,
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
@@ -3668,9 +4503,9 @@ internal fun SourcePaneContent(
                         },
                         modifier = Modifier.testTag("distill_batch_unconfirmed_resend"),
                     ) {
-                        Text(stringResource(R.string.distill_batch_resend_and_continue))
+                        Text(confirmButtonLabel)
                     }
-                    if (hasFinishedBatch) {
+                    if (doneLevel0Count > 0 && hasUnfinishedLevel0) {
                         OutlinedButton(
                             onClick = {
                                 unconfirmedBatchPrompt = null
@@ -3827,6 +4662,161 @@ private data class UnconfirmedBatchPrompt(
     val job: DistillJob,
     val forceNonStream: Boolean,
 )
+
+private data class PendingMarkdownSave(
+    val plan: DistillMarkdownPlan,
+    val onResult: (Boolean) -> Unit,
+)
+
+private class CountingOutputStream(
+    private val delegate: OutputStream,
+) : OutputStream() {
+    var bytesWritten: Long = 0L
+        private set
+
+    override fun write(b: Int) {
+        delegate.write(b)
+        bytesWritten += 1L
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        delegate.write(b, off, len)
+        bytesWritten += len.toLong()
+    }
+
+    override fun flush() {
+        delegate.flush()
+    }
+
+    override fun close() {
+        delegate.close()
+    }
+}
+
+@Composable
+private fun SeparateExtractionResultsPanel(
+    summary: DistillSeparateRunSummary,
+    actionBusy: Boolean,
+    onOpenChildStyle: (styleId: String, jobId: String?) -> Unit,
+    onRetryFailed: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val failedCount = summary.failedItems.size
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("distill_separate_results_panel"),
+        border = if (failedCount > 0) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f))
+        } else {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+        },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = stringResource(
+                        R.string.distill_mat_separate_results_title,
+                        summary.succeededCount,
+                        summary.items.size,
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.Cancel01,
+                        contentDescription = stringResource(R.string.distill_close),
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                summary.items.forEach { item ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth().testTag("distill_separate_item_${item.materialId}"),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (item.succeeded) HugeIcons.CheckmarkCircle02 else HugeIcons.Alert02,
+                                contentDescription = null,
+                                tint = if (item.succeeded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (item.succeeded) {
+                                        stringResource(R.string.distill_mat_separate_started)
+                                    } else {
+                                        stringResource(distillJobErrorLabelRes(item.errorCode))
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (item.succeeded) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (item.succeeded && item.createdStyleId != null) {
+                                OutlinedButton(
+                                    onClick = { onOpenChildStyle(item.createdStyleId, item.jobId) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("distill_separate_open_${item.materialId}"),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.distill_mat_separate_open_style),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (failedCount > 0) {
+                OutlinedButton(
+                    onClick = onRetryFailed,
+                    enabled = !actionBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("distill_separate_retry_failed"),
+                ) {
+                    Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(15.dp))
+                    Text(
+                        text = stringResource(R.string.distill_mat_separate_retry_failed, failedCount),
+                        modifier = Modifier.padding(start = 5.dp),
+                    )
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun SaveSupplementAsTemplateDialog(

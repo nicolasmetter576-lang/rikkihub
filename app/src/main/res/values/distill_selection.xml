@@ -1,0 +1,235 @@
+<resources>
+    <string name="distill_selection_title">AI Material Selection</string>
+    <string name="distill_selection_subtitle_meta">%1$d sources · %2$s</string>
+    <string name="distill_selection_mode_combined">Combined</string>
+    <string name="distill_selection_mode_assigned">Assigned by block</string>
+    <string name="distill_selection_mode_separate">Separate styles</string>
+    <string name="distill_selection_new_task">New selection</string>
+    <string name="distill_selection_back_to_setup">Back to setup</string>
+    <string name="distill_selection_close">Close</string>
+    <string name="distill_selection_cancel">Cancel</string>
+    <string name="distill_selection_refresh">Refresh</string>
+
+    <string name="distill_selection_status_running">Running</string>
+    <string name="distill_selection_status_pausing">Pausing</string>
+    <string name="distill_selection_status_paused">Paused</string>
+    <string name="distill_selection_status_stopping">Stopping</string>
+    <string name="distill_selection_status_stopped">Stopped</string>
+    <string name="distill_selection_status_awaiting_review">Awaiting review</string>
+    <string name="distill_selection_status_needs_verification">Needs verification</string>
+    <string name="distill_selection_status_needs_input">Needs adjustment</string>
+    <string name="distill_selection_status_ready">Ready</string>
+    <string name="distill_selection_status_handing_off">Starting extraction</string>
+    <string name="distill_selection_status_handed_off">Extraction started</string>
+    <string name="distill_selection_status_failed">Failed</string>
+
+    <string name="distill_selection_phase_searching">Searching candidate passages</string>
+    <string name="distill_selection_phase_reviewing">Waiting for your review</string>
+    <string name="distill_selection_phase_reading">Reading selected passages</string>
+    <string name="distill_selection_phase_followup_search">Running follow-up search</string>
+    <string name="distill_selection_phase_finalizing">Freezing final ranges</string>
+    <string name="distill_selection_phase_done">Completed</string>
+
+    <string name="distill_selection_banner_pending_review">%1$d new passages awaiting review</string>
+    <string name="distill_selection_banner_summary">Searched %1$d/%2$d batches · %3$d candidates · %4$d read · %5$d excluded</string>
+    <string name="distill_selection_banner_read_chars">Verified read: %1$s</string>
+    <string name="distill_selection_banner_unverified_chars">Unverified read: %1$s</string>
+    <string name="distill_selection_banner_open_review">Review now</string>
+    <string name="distill_selection_banner_open_verify">Resolve now</string>
+    <string name="distill_selection_banner_open_input">Adjust query</string>
+    <string name="distill_selection_banner_open_detail">Open details</string>
+    <string name="distill_selection_banner_start_extract">Extract with result</string>
+    <string name="distill_selection_banner_expand_trace">Traceability</string>
+    <string name="distill_selection_banner_collapse_trace">Hide trace</string>
+    <string name="distill_selection_history_count">Selection history (%1$d)</string>
+
+    <string name="distill_selection_active_exists_title">An existing AI selection task needs attention (%1$s)</string>
+    <string name="distill_selection_active_exists_action">Open task</string>
+    <string name="distill_selection_query_section">Search requirements</string>
+    <string name="distill_selection_general_query_label">General search requirement</string>
+    <string name="distill_selection_general_query_hint">e.g. Find family conversations about everyday matters, keeping enough context to understand the subtext</string>
+    <string name="distill_selection_block_queries_toggle">Per-block requirements (%1$d)</string>
+    <string name="distill_selection_block_query_hint">Optional requirement for \"%1$s\"</string>
+    <string name="distill_selection_query_required_hint">Enter a general requirement or at least one per-block requirement.</string>
+
+    <string name="distill_selection_models_section">Models for both stages</string>
+    <string name="distill_selection_selector_model_label">Stage 1 · Selector model</string>
+    <string name="distill_selection_distill_model_label">Stage 2 · Reading &amp; extraction model</string>
+    <string name="distill_selection_model_follow_extract">Same as extraction model</string>
+    <string name="distill_selection_model_custom">Choose separately</string>
+    <string name="distill_selection_model_unresolved">No usable model configured</string>
+
+    <string name="distill_selection_review_section">Review policy</string>
+    <string name="distill_selection_review_switch">Review selection results first</string>
+    <string name="distill_selection_review_auto_desc">Runs search, reading, and handoff automatically without pausing.</string>
+    <string name="distill_selection_review_first_only">First round only</string>
+    <string name="distill_selection_review_first_only_desc">Pause once after the first search round, then continue and follow up automatically.</string>
+    <string name="distill_selection_review_every_time">Every round</string>
+    <string name="distill_selection_review_every_time_desc">Pause whenever new candidates or expanded ranges go beyond what you already reviewed.</string>
+
+    <string name="distill_selection_auto_handoff_switch">Start extraction automatically when done</string>
+    <string name="distill_selection_auto_handoff_desc">Freezes the final read ranges and launches extraction without tapping Start again.</string>
+
+    <string name="distill_selection_focus_switch">Include manual focus passages (%1$d ranges · %2$s)</string>
+    <string name="distill_selection_focus_desc">Manual focus passages are always delivered to the extraction model. Uniform or random samples never restrict AI search.</string>
+
+    <string name="distill_selection_preview_section">Pre-launch summary</string>
+    <string name="distill_selection_preview_loading">Checking models and material scope…</string>
+    <string name="distill_selection_preview_selector_to">Search sent to: %1$s</string>
+    <string name="distill_selection_preview_distill_to">Reading &amp; extraction sent to: %1$s</string>
+    <string name="distill_selection_preview_source_row">%1$s · searchable %2$s</string>
+    <string name="distill_selection_preview_source_excluded">%1$d excluded</string>
+    <string name="distill_selection_preview_source_focus">focus %1$s</string>
+    <string name="distill_selection_preview_source_missing_text">Text unavailable on device</string>
+    <string name="distill_selection_preview_uncovered_blocks">Blocks without assigned materials (kept unchanged): %1$s</string>
+    <string name="distill_selection_start_button">Start AI selection</string>
+    <string name="distill_selection_starting">Starting…</string>
+
+    <string name="distill_selection_tab_overview">Progress</string>
+    <string name="distill_selection_tab_candidates">Candidates (%1$d)</string>
+    <string name="distill_selection_tab_trace">Trace</string>
+    <string name="distill_selection_progress_chapters">Searched %1$d/%2$d chapters (%3$d/%4$d batches)</string>
+    <string name="distill_selection_progress_counts">Found %1$d · Approved %2$d · Read %3$d · Excluded %4$d</string>
+    <string name="distill_selection_progress_pending">%1$d awaiting review</string>
+    <string name="distill_selection_progress_final_chars">Frozen for extraction: %1$s</string>
+    <string name="distill_selection_pause">Pause</string>
+    <string name="distill_selection_pausing_note">Will pause after the current request finishes safely.</string>
+    <string name="distill_selection_stop">Stop</string>
+    <string name="distill_selection_stopping_note">Stopping and cancelling remaining requests.</string>
+    <string name="distill_selection_resume">Continue</string>
+    <string name="distill_selection_retry_manual">Retry manually</string>
+    <string name="distill_selection_retry_non_stream">Retry without streaming</string>
+    <string name="distill_selection_proceed_current">Extract with current passages</string>
+    <string name="distill_selection_change_model">Replace model</string>
+    <string name="distill_selection_apply_model_resume">Apply model &amp; continue</string>
+    <string name="distill_selection_edit_query">Refine query / search more</string>
+    <string name="distill_selection_run_followup_search">Search with updated query</string>
+    <string name="distill_selection_manual_add">Add passage manually</string>
+
+    <string name="distill_selection_unconfirmed_title">Unconfirmed request needs your decision</string>
+    <string name="distill_selection_unconfirmed_desc">This request was sent before an interruption or disconnect and may already have been processed or billed. Resending may incur duplicate charges, or you can skip this step and continue.</string>
+    <string name="distill_selection_unconfirmed_kind_search_batch">Search batch</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">Out-of-bounds clarification</string>
+    <string name="distill_selection_unconfirmed_kind_distill_turn">Distill reading turn</string>
+    <string name="distill_selection_unconfirmed_resend">Resend step (may double-bill)</string>
+    <string name="distill_selection_unconfirmed_skip">Skip step &amp; continue</string>
+    <string name="distill_selection_unconfirmed_dialog_title">Confirm resending unconfirmed request</string>
+    <string name="distill_selection_unconfirmed_dialog_body">The previous request (%1$s) did not return a confirmed result and may already have been billed. Resending will send it again and may incur duplicate charges. Continue?</string>
+    <string name="distill_selection_unconfirmed_dialog_confirm">Resend anyway</string>
+
+    <string name="distill_selection_review_banner_title">Awaiting review · %1$d new passages</string>
+    <string name="distill_selection_review_banner_desc">Tap any passage to read the original text, adjust boundaries, exclude, mark as focus, or add passages manually. Exiting and returning preserves pending review.</string>
+    <string name="distill_selection_review_switch_to_auto">Switch subsequent rounds to automatic (keeps all exclusions)</string>
+    <string name="distill_selection_review_save_draft">Save edits</string>
+    <string name="distill_selection_review_confirm_continue">Confirm &amp; continue</string>
+    <string name="distill_selection_review_saved_toast">Review edits saved</string>
+    <string name="distill_selection_review_staged_adds">Staged manual additions (%1$d)</string>
+
+    <string name="distill_selection_filter_pending">Pending (%1$d)</string>
+    <string name="distill_selection_filter_approved">Approved (%1$d)</string>
+    <string name="distill_selection_filter_excluded">Excluded (%1$d)</string>
+    <string name="distill_selection_filter_all">All (%1$d)</string>
+    <string name="distill_selection_candidates_empty">No candidates in this filter.</string>
+
+    <string name="distill_selection_candidate_status_pending">Pending</string>
+    <string name="distill_selection_candidate_status_approved">Approved</string>
+    <string name="distill_selection_candidate_status_excluded">Excluded</string>
+    <string name="distill_selection_origin_search">Search</string>
+    <string name="distill_selection_origin_followup">Follow-up</string>
+    <string name="distill_selection_origin_expand">Expanded</string>
+    <string name="distill_selection_origin_manual_focus">Focus</string>
+    <string name="distill_selection_origin_manual_added">Manual</string>
+    <string name="distill_selection_badge_focus">Focus</string>
+    <string name="distill_selection_badge_general_block">General</string>
+    <string name="distill_selection_read_verified">Read (verified)</string>
+    <string name="distill_selection_read_unverified">Read (unverified)</string>
+    <string name="distill_selection_candidate_pos">Chars %1$d–%2$d · %3$s</string>
+    <string name="distill_selection_candidate_reason_prefix">Reason: %1$s</string>
+    <string name="distill_selection_candidate_read_text">Read text</string>
+    <string name="distill_selection_candidate_adjust">Bounds</string>
+    <string name="distill_selection_candidate_approve">Approve</string>
+    <string name="distill_selection_candidate_exclude">Exclude</string>
+    <string name="distill_selection_candidate_mark_focus">Focus</string>
+    <string name="distill_selection_candidate_unmark_focus">Unfocus</string>
+    <string name="distill_selection_candidate_adjusted_badge">Bounds edited</string>
+
+    <string name="distill_selection_reader_title">Passage %1$s</string>
+    <string name="distill_selection_reader_loading">Loading original text…</string>
+    <string name="distill_selection_reader_empty">No readable text in this range (excluded or unavailable).</string>
+    <string name="distill_selection_reader_gap_marker">— Discontinuous (excluded or unselected text omitted) —</string>
+    <string name="distill_selection_reader_copy">Copy</string>
+    <string name="distill_selection_bounds_section">Adjust passage boundaries</string>
+    <string name="distill_selection_bounds_start">Start offset: %1$d</string>
+    <string name="distill_selection_bounds_end">End offset: %1$d</string>
+    <string name="distill_selection_bounds_shrink_note">Text trimmed off by shrinking is added to exclusions and will not reappear on later expansion.</string>
+    <string name="distill_selection_bounds_apply">Apply bounds</string>
+    <string name="distill_selection_bounds_reset">Reset</string>
+    <string name="distill_selection_bounds_preview_btn">Preview bounds</string>
+
+    <string name="distill_selection_manual_add_title">Add passage manually</string>
+    <string name="distill_selection_manual_add_source">Source material</string>
+    <string name="distill_selection_manual_add_chapter">Jump to chapter</string>
+    <string name="distill_selection_manual_add_block">Target block</string>
+    <string name="distill_selection_manual_add_note_hint">Optional note (why this passage matters)</string>
+    <string name="distill_selection_manual_add_focus">Mark as focus (always delivered)</string>
+    <string name="distill_selection_manual_add_confirm">Add passage</string>
+    <string name="distill_selection_manual_add_invalid_range">End offset must be greater than start offset.</string>
+
+    <string name="distill_selection_needs_input_title">No usable text matched yet</string>
+    <string name="distill_selection_needs_input_desc">Refine your search requirements or add passages manually before continuing. Empty styles will not be generated.</string>
+    <string name="distill_selection_insufficient_blocks">Blocks with insufficient material: %1$s</string>
+    <string name="distill_selection_handoff_section">Downstream extraction</string>
+    <string name="distill_selection_handoff_ready_desc">Final read ranges are frozen (%1$s). Start extraction directly with this result.</string>
+    <string name="distill_selection_handoff_started_item">Extraction started</string>
+    <string name="distill_selection_handoff_open_job">Open job</string>
+    <string name="distill_selection_handoff_retry_failed">Retry handoff</string>
+    <string name="distill_selection_handoff_reused_badge">Reused</string>
+
+    <string name="distill_selection_trace_rounds">Search rounds (%1$d)</string>
+    <string name="distill_selection_trace_round_item">Round %1$d · %2$s · %3$d/%4$d batches · %5$d hits (%6$d new)</string>
+    <string name="distill_selection_trace_sources">Per-source coverage (%1$d)</string>
+    <string name="distill_selection_trace_source_stats">Allowed %1$s · Excluded %2$s · Verified read %3$s · Final %4$s</string>
+    <string name="distill_selection_trace_source_unverified">Unverified read %1$s</string>
+    <string name="distill_selection_trace_exclusions">Exclusions (%1$d)</string>
+    <string name="distill_selection_exclusion_initial">Initial: %1$d</string>
+    <string name="distill_selection_exclusion_rejected">Rejected: %1$d</string>
+    <string name="distill_selection_exclusion_shrunk">Trimmed: %1$d</string>
+    <string name="distill_selection_exclusion_manual">Manual: %1$d</string>
+    <string name="distill_selection_trace_reads">Actual read records (%1$d)</string>
+    <string name="distill_selection_trace_read_turn">Turn %1$d · %2$s · %3$s</string>
+    <string name="distill_selection_trace_final_ranges">Frozen ranges for final style (%1$d)</string>
+    <string name="distill_selection_trace_usage">Token usage</string>
+    <string name="distill_selection_trace_usage_selector">Selector: %1$s</string>
+    <string name="distill_selection_trace_usage_distill">Reading: %1$s</string>
+    <string name="distill_selection_trace_usage_total">Total: %1$s</string>
+    <string name="distill_selection_trace_no_data">None yet</string>
+
+    <string name="distill_selection_reuse_check">Check reuse</string>
+    <string name="distill_selection_reuse_dialog_title">Reuse selection result</string>
+    <string name="distill_selection_reuse_valid_count">Reusable sources: %1$d</string>
+    <string name="distill_selection_reuse_stale_count">Sources needing re-selection: %1$d</string>
+    <string name="distill_selection_reuse_all_valid">All sources match. You can reuse this selection directly.</string>
+    <string name="distill_selection_reuse_not_reusable">No sources from this record can be reused.</string>
+    <string name="distill_selection_reuse_confirm">Reuse &amp; re-select changed</string>
+    <string name="distill_selection_stale_missing">Material removed</string>
+    <string name="distill_selection_stale_inactive">Material disabled</string>
+    <string name="distill_selection_stale_revision">Text or chapters updated</string>
+    <string name="distill_selection_stale_allowed">Selected chapters changed</string>
+    <string name="distill_selection_stale_excluded">Excluded ranges changed</string>
+    <string name="distill_selection_stale_purpose">Assigned blocks changed</string>
+    <string name="distill_selection_stale_text_unavailable">Text file unavailable</string>
+
+    <string name="distill_selection_error_work_not_found">Selection task not found.</string>
+    <string name="distill_selection_error_already_active">Another AI selection task is already active for this style.</string>
+    <string name="distill_selection_error_empty_query">Please enter at least one search requirement.</string>
+    <string name="distill_selection_error_invalid_mode">Unsupported material mode.</string>
+    <string name="distill_selection_error_seq_conflict">Updated from another device or view. Refreshed to the latest state; please review before trying again.</string>
+    <string name="distill_selection_error_invalid_state">This action is not available in the current state.</string>
+    <string name="distill_selection_error_candidate_not_found">Candidate passage not found.</string>
+    <string name="distill_selection_error_range_outside_allowed">Range falls outside allowed or non-excluded text.</string>
+    <string name="distill_selection_error_invalid_selector_response">Selector model returned an invalid structure.</string>
+    <string name="distill_selection_error_invalid_distill_response">Extraction model returned an invalid reading directive.</string>
+    <string name="distill_selection_error_no_usable_text">No usable passages were found.</string>
+    <string name="distill_selection_error_unconfirmed_pending">Resolve the unconfirmed request before continuing.</string>
+    <string name="distill_selection_error_handoff_failed">Failed to start downstream extraction. You can retry handoff below.</string>
+</resources>

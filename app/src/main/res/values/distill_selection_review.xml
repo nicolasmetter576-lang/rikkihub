@@ -1,0 +1,20 @@
+<resources>
+    <string name="distill_selection_review_hide_text">Hide text</string>
+    <string name="distill_selection_review_context_none">Exact</string>
+    <string name="distill_selection_review_context_chars">±%1$d chars</string>
+    <string name="distill_selection_review_all_sources">All sources</string>
+    <string name="distill_selection_review_start_offset_label">Start offset</string>
+    <string name="distill_selection_review_end_offset_label">End offset</string>
+    <string name="distill_selection_review_expand_before">-%1$d start</string>
+    <string name="distill_selection_review_shrink_before">+%1$d start</string>
+    <string name="distill_selection_review_shrink_after">-%1$d end</string>
+    <string name="distill_selection_review_expand_after">+%1$d end</string>
+    <string name="distill_selection_review_continued_toast">Review confirmed; continuing</string>
+    <string name="distill_selection_review_staged_summary">Pending: %1$d approved · %2$d excluded · %3$d resized · %4$d added</string>
+    <string name="distill_selection_review_confirm_remaining_hint">Remaining non-excluded pending passages will be approved.</string>
+    <string name="distill_selection_review_remove_staged">Remove</string>
+    <string name="distill_selection_review_round_badge">Round %1$d</string>
+    <string name="distill_selection_review_prev_window">Prev window</string>
+    <string name="distill_selection_review_next_window">Next window</string>
+    <string name="distill_selection_review_unassigned_source_hint">This source has no assigned blocks in assigned mode.</string>
+</resources>

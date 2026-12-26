@@ -22,9 +22,15 @@ import me.rerere.rikkihub.data.distill.DistillJobBrief
 import me.rerere.rikkihub.data.distill.DistillJobSnapshot
 import me.rerere.rikkihub.data.distill.DistillMaterial
 import me.rerere.rikkihub.data.distill.DistillMaterialEdit
+import me.rerere.rikkihub.data.distill.DistillMaterialPage
+import me.rerere.rikkihub.data.distill.DistillMaterialRef
 import me.rerere.rikkihub.data.distill.DistillModelPreview
 import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillOutputFormat
+import me.rerere.rikkihub.data.distill.DistillPdfOcrModelStatus
+import me.rerere.rikkihub.data.distill.DistillPdfState
+import me.rerere.rikkihub.data.distill.DistillRefineWork
+import me.rerere.rikkihub.data.distill.DistillSelectionState
 import me.rerere.rikkihub.data.distill.DistillStyleDetail
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
 import me.rerere.rikkihub.data.distill.DistillTemplate
@@ -161,6 +167,8 @@ data class DistillPreviewWebRequest(
     val allowSampleSource: Boolean = true,
     /** The source is part of an imported book. */
     val isExcerpt: Boolean = false,
+    /** The source was gathered via reading-scope sampling rather than continuous full text. */
+    val isSampled: Boolean = false,
 )
 
 @Serializable
@@ -173,6 +181,14 @@ data class DistillPreviewWebResponse(
 @Serializable
 data class DistillMaterialsWebResponse(
     val materials: List<DistillMaterial>,
+)
+
+@Serializable
+data class DistillPasteMaterialWebRequest(
+    val materialId: String,
+    val title: String = "",
+    val text: String,
+    val append: Boolean = true,
 )
 
 @Serializable
@@ -228,6 +244,119 @@ data class DistillStartJobWebRequest(
     val batchOptions: DistillBatchOptions = DistillBatchOptions(),
     val resendUnconfirmed: Boolean = false,
     val useFinishedBatches: Boolean = false,
+    val materials: List<DistillMaterialRef>? = null,
+    val materialMode: String = "combined",
+    val selectionWorkId: String? = null,
+)
+
+@Serializable
+data class DistillSeparateJobItemWebResponse(
+    val materialId: String? = null,
+    val accepted: Boolean,
+    val reusedExisting: Boolean = false,
+    val snapshot: DistillJobSnapshot? = null,
+    val rejection: DistillJobRejectedWebResponse? = null,
+)
+
+@Serializable
+data class DistillSeparateJobsWebResponse(
+    val operationId: String,
+    val items: List<DistillSeparateJobItemWebResponse>,
+)
+
+@Serializable
+data class DistillRefineWorksWebResponse(
+    val works: List<DistillRefineWork>,
+)
+
+@Serializable
+data class DistillRefineActionWebResponse(
+    val work: DistillRefineWork,
+    val material: DistillMaterial? = null,
+    val reusedExisting: Boolean = false,
+)
+
+@Serializable
+data class DistillRefineRejectedWebResponse(
+    val error: String,
+    val code: Int,
+    val errorCode: String,
+    val selectionSnapshot: DistillModelSelection? = null,
+    val activeWork: DistillRefineWork? = null,
+    val work: DistillRefineWork? = null,
+    val currentMaterialRevision: Long? = null,
+    val currentMaterial: DistillMaterial? = null,
+    val hasSubsequentEdits: Boolean = false,
+)
+
+@Serializable
+data class DistillSelectionWorksWebResponse(
+    val works: List<DistillSelectionState>,
+)
+
+@Serializable
+data class DistillSelectionControlWebRequest(
+    val operationId: String = Uuid.random().toString(),
+    val expectedSeq: Long? = null,
+)
+
+@Serializable
+data class DistillSelectionActionWebResponse(
+    val state: DistillSelectionState,
+    val reusedExisting: Boolean = false,
+)
+
+@Serializable
+data class DistillSelectionRejectedWebResponse(
+    val error: String,
+    val code: Int,
+    val errorCode: String,
+    val selectorModel: DistillModelSelection? = null,
+    val distillModel: DistillModelSelection? = null,
+    val activeWorkId: String? = null,
+    val currentStyleRevision: Long? = null,
+    val currentMaterials: List<DistillMaterialRef> = emptyList(),
+    val current: DistillSelectionState? = null,
+)
+
+@Serializable
+data class DistillPdfStartOcrWebResponse(
+    val state: DistillPdfState,
+    val started: Boolean,
+    val reusedExisting: Boolean = false,
+)
+
+@Serializable
+data class DistillPdfProofreadWebResponse(
+    val material: DistillMaterial,
+    val page: DistillMaterialPage,
+    val state: DistillPdfState,
+    val reusedExisting: Boolean = false,
+)
+
+@Serializable
+data class DistillPdfRebuildWebResponse(
+    val material: DistillMaterial,
+    val state: DistillPdfState,
+    val appliedPages: Int = 0,
+    val changed: Boolean = false,
+)
+
+@Serializable
+data class DistillPdfAttachOriginalWebResponse(
+    val material: DistillMaterial,
+    val state: DistillPdfState,
+)
+
+@Serializable
+data class DistillPdfErrorWebResponse(
+    val error: String,
+    val code: Int,
+    val errorCode: String,
+    val state: DistillPdfState? = null,
+    val model: DistillPdfOcrModelStatus? = null,
+    val currentMaterial: DistillMaterial? = null,
+    val currentPage: DistillMaterialPage? = null,
 )
 
 @Serializable

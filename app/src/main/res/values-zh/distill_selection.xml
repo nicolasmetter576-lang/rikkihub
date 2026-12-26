@@ -1,0 +1,235 @@
+<resources>
+    <string name="distill_selection_title">AI 选材</string>
+    <string name="distill_selection_subtitle_meta">%1$d 份材料 · %2$s</string>
+    <string name="distill_selection_mode_combined">综合</string>
+    <string name="distill_selection_mode_assigned">指定用途</string>
+    <string name="distill_selection_mode_separate">分别提炼</string>
+    <string name="distill_selection_new_task">新建选材</string>
+    <string name="distill_selection_back_to_setup">返回配置</string>
+    <string name="distill_selection_close">关闭</string>
+    <string name="distill_selection_cancel">取消</string>
+    <string name="distill_selection_refresh">刷新</string>
+
+    <string name="distill_selection_status_running">进行中</string>
+    <string name="distill_selection_status_pausing">正在暂停</string>
+    <string name="distill_selection_status_paused">已暂停</string>
+    <string name="distill_selection_status_stopping">正在停止</string>
+    <string name="distill_selection_status_stopped">已停止</string>
+    <string name="distill_selection_status_awaiting_review">待检查</string>
+    <string name="distill_selection_status_needs_verification">待核实</string>
+    <string name="distill_selection_status_needs_input">待补充</string>
+    <string name="distill_selection_status_ready">已就绪</string>
+    <string name="distill_selection_status_handing_off">正在接续提炼</string>
+    <string name="distill_selection_status_handed_off">已接续提炼</string>
+    <string name="distill_selection_status_failed">失败</string>
+
+    <string name="distill_selection_phase_searching">正在检索候选段落</string>
+    <string name="distill_selection_phase_reviewing">等待你核对候选</string>
+    <string name="distill_selection_phase_reading">提炼模型正在取阅原段</string>
+    <string name="distill_selection_phase_followup_search">正在按需补找</string>
+    <string name="distill_selection_phase_finalizing">正在固定最终取阅范围</string>
+    <string name="distill_selection_phase_done">已完成</string>
+
+    <string name="distill_selection_banner_pending_review">新增 %1$d 处，待检查</string>
+    <string name="distill_selection_banner_summary">检索 %1$d/%2$d 批 · 候选 %3$d 处 · 取阅 %4$d 处 · 排除 %5$d 处</string>
+    <string name="distill_selection_banner_read_chars">已核实取阅 %1$s</string>
+    <string name="distill_selection_banner_unverified_chars">未核实取阅 %1$s</string>
+    <string name="distill_selection_banner_open_review">去检查</string>
+    <string name="distill_selection_banner_open_verify">去核实</string>
+    <string name="distill_selection_banner_open_input">补充条件</string>
+    <string name="distill_selection_banner_open_detail">查看详情</string>
+    <string name="distill_selection_banner_start_extract">用此结果提炼</string>
+    <string name="distill_selection_banner_expand_trace">展开追溯</string>
+    <string name="distill_selection_banner_collapse_trace">收起追溯</string>
+    <string name="distill_selection_history_count">选材记录（%1$d）</string>
+
+    <string name="distill_selection_active_exists_title">当前已有未完成的 AI 选材任务（%1$s）</string>
+    <string name="distill_selection_active_exists_action">继续查看</string>
+    <string name="distill_selection_query_section">查找要求</string>
+    <string name="distill_selection_general_query_label">通用查找要求</string>
+    <string name="distill_selection_general_query_hint">例如：找家人之间商量小事的对白，保留理解话意所需的前后文</string>
+    <string name="distill_selection_block_queries_toggle">按类块补充要求（%1$d）</string>
+    <string name="distill_selection_block_query_hint">为「%1$s」补充查找要求（可选）</string>
+    <string name="distill_selection_query_required_hint">请填写通用查找要求，或至少为一个类块填写要求。</string>
+
+    <string name="distill_selection_models_section">两阶段模型</string>
+    <string name="distill_selection_selector_model_label">阶段一 · 选材模型</string>
+    <string name="distill_selection_distill_model_label">阶段二 · 取阅与提炼模型</string>
+    <string name="distill_selection_model_follow_extract">沿用提炼模型</string>
+    <string name="distill_selection_model_custom">单独指定</string>
+    <string name="distill_selection_model_unresolved">未配置可用模型</string>
+
+    <string name="distill_selection_review_section">检查方式</string>
+    <string name="distill_selection_review_switch">先检查选材结果</string>
+    <string name="distill_selection_review_auto_desc">默认自动完成查找、取阅并衔接提炼，不中途暂停。</string>
+    <string name="distill_selection_review_first_only">仅检查首次选材</string>
+    <string name="distill_selection_review_first_only_desc">首轮检索后集中暂停一次核对，确认后自动取阅与补找。</string>
+    <string name="distill_selection_review_every_time">每次检查</string>
+    <string name="distill_selection_review_every_time_desc">每次新增候选或扩读超出已审范围时暂停核对，已审与已排除不重复征询。</string>
+
+    <string name="distill_selection_auto_handoff_switch">选材完成后自动启动提炼</string>
+    <string name="distill_selection_auto_handoff_desc">冻结最终取阅范围后直接接续提炼，无需再次点击开始。</string>
+
+    <string name="distill_selection_focus_switch">带入手动重点范围（%1$d 段 · %2$s）</string>
+    <string name="distill_selection_focus_desc">手动重点范围将直接进入取阅队列并始终交付；普通均匀或随机样本不会限制查找边界。</string>
+
+    <string name="distill_selection_preview_section">开始前确认</string>
+    <string name="distill_selection_preview_loading">正在核对模型与材料范围…</string>
+    <string name="distill_selection_preview_selector_to">查找发给：%1$s</string>
+    <string name="distill_selection_preview_distill_to">取阅与提炼发给：%1$s</string>
+    <string name="distill_selection_preview_source_row">%1$s · 可查 %2$s</string>
+    <string name="distill_selection_preview_source_excluded">已排除 %1$d 处</string>
+    <string name="distill_selection_preview_source_focus">重点 %1$s</string>
+    <string name="distill_selection_preview_source_missing_text">本地正文不可用</string>
+    <string name="distill_selection_preview_uncovered_blocks">以下类块未分配材料（保持原样）：%1$s</string>
+    <string name="distill_selection_start_button">开始 AI 选材</string>
+    <string name="distill_selection_starting">正在启动…</string>
+
+    <string name="distill_selection_tab_overview">进度</string>
+    <string name="distill_selection_tab_candidates">候选（%1$d）</string>
+    <string name="distill_selection_tab_trace">追溯</string>
+    <string name="distill_selection_progress_chapters">检索 %1$d/%2$d 章（%3$d/%4$d 批）</string>
+    <string name="distill_selection_progress_counts">候选 %1$d 处 · 通过 %2$d 处 · 取阅 %3$d 处 · 排除 %4$d 处</string>
+    <string name="distill_selection_progress_pending">待检查 %1$d 处</string>
+    <string name="distill_selection_progress_final_chars">最终用于成品：%1$s</string>
+    <string name="distill_selection_pause">暂停</string>
+    <string name="distill_selection_pausing_note">将在当前请求安全结束后暂停。</string>
+    <string name="distill_selection_stop">停止</string>
+    <string name="distill_selection_stopping_note">正在停止并取消后续请求。</string>
+    <string name="distill_selection_resume">继续</string>
+    <string name="distill_selection_retry_manual">手动重试</string>
+    <string name="distill_selection_retry_non_stream">改用非流式重试</string>
+    <string name="distill_selection_proceed_current">用已有材料提炼</string>
+    <string name="distill_selection_change_model">更换模型</string>
+    <string name="distill_selection_apply_model_resume">应用模型并继续</string>
+    <string name="distill_selection_edit_query">改条件 / 补找</string>
+    <string name="distill_selection_run_followup_search">按新条件追加检索</string>
+    <string name="distill_selection_manual_add">手动补选</string>
+
+    <string name="distill_selection_unconfirmed_title">有未确认请求，需由你决定</string>
+    <string name="distill_selection_unconfirmed_desc">该请求在中断或断线前已发出，服务端可能已处理或已计费。选择重发可能产生重复费用，也可以跳过此步继续剩余任务。</string>
+    <string name="distill_selection_unconfirmed_kind_search_batch">检索批次</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">越界条目补问</string>
+    <string name="distill_selection_unconfirmed_kind_distill_turn">提炼取阅回合</string>
+    <string name="distill_selection_unconfirmed_resend">确认重发此步（可能重复计费）</string>
+    <string name="distill_selection_unconfirmed_skip">跳过此步继续</string>
+    <string name="distill_selection_unconfirmed_dialog_title">确认重发未确认请求</string>
+    <string name="distill_selection_unconfirmed_dialog_body">上一次请求（%1$s）未收到完整确认，可能已被计费。继续重发将再次发送该请求，可能产生重复费用。确定重发吗？</string>
+    <string name="distill_selection_unconfirmed_dialog_confirm">确认重发</string>
+
+    <string name="distill_selection_review_banner_title">待检查 · 新增 %1$d 处候选</string>
+    <string name="distill_selection_review_banner_desc">点开条目可读原文、缩扩边界、排除、标记重点或手动补选。离开后重进或换端仍保留待检查状态。</string>
+    <string name="distill_selection_review_switch_to_auto">后续改为自动继续（不逆转已有排除）</string>
+    <string name="distill_selection_review_save_draft">暂存修改</string>
+    <string name="distill_selection_review_confirm_continue">确认并继续</string>
+    <string name="distill_selection_review_saved_toast">已保存检查修改</string>
+    <string name="distill_selection_review_staged_adds">待提交的手动补选（%1$d）</string>
+
+    <string name="distill_selection_filter_pending">待检查（%1$d）</string>
+    <string name="distill_selection_filter_approved">已通过（%1$d）</string>
+    <string name="distill_selection_filter_excluded">已排除（%1$d）</string>
+    <string name="distill_selection_filter_all">全部（%1$d）</string>
+    <string name="distill_selection_candidates_empty">当前筛选下暂无候选段落。</string>
+
+    <string name="distill_selection_candidate_status_pending">待检查</string>
+    <string name="distill_selection_candidate_status_approved">已通过</string>
+    <string name="distill_selection_candidate_status_excluded">已排除</string>
+    <string name="distill_selection_origin_search">初轮查找</string>
+    <string name="distill_selection_origin_followup">追加补找</string>
+    <string name="distill_selection_origin_expand">扩读</string>
+    <string name="distill_selection_origin_manual_focus">手动重点</string>
+    <string name="distill_selection_origin_manual_added">手动补选</string>
+    <string name="distill_selection_badge_focus">重点</string>
+    <string name="distill_selection_badge_general_block">通用</string>
+    <string name="distill_selection_read_verified">已核实取阅</string>
+    <string name="distill_selection_read_unverified">取阅未核实</string>
+    <string name="distill_selection_candidate_pos">位置 %1$d–%2$d · %3$s</string>
+    <string name="distill_selection_candidate_reason_prefix">理由：%1$s</string>
+    <string name="distill_selection_candidate_read_text">读原文</string>
+    <string name="distill_selection_candidate_adjust">调边界</string>
+    <string name="distill_selection_candidate_approve">通过</string>
+    <string name="distill_selection_candidate_exclude">排除</string>
+    <string name="distill_selection_candidate_mark_focus">设重点</string>
+    <string name="distill_selection_candidate_unmark_focus">取消重点</string>
+    <string name="distill_selection_candidate_adjusted_badge">已调边界</string>
+
+    <string name="distill_selection_reader_title">候选原文 · %1$s</string>
+    <string name="distill_selection_reader_loading">正在读取原文…</string>
+    <string name="distill_selection_reader_empty">该范围内无可读正文（可能已被排除或原件不可用）。</string>
+    <string name="distill_selection_reader_gap_marker">— 前后不连续（中间含排除或未选正文）—</string>
+    <string name="distill_selection_reader_copy">复制</string>
+    <string name="distill_selection_bounds_section">调整段落边界</string>
+    <string name="distill_selection_bounds_start">起点：%1$d</string>
+    <string name="distill_selection_bounds_end">终点：%1$d</string>
+    <string name="distill_selection_bounds_shrink_note">缩小边界移出的部分将记入本任务排除区间，不会在后续扩读中重现。</string>
+    <string name="distill_selection_bounds_apply">应用边界</string>
+    <string name="distill_selection_bounds_reset">还原</string>
+    <string name="distill_selection_bounds_preview_btn">预览范围正文</string>
+
+    <string name="distill_selection_manual_add_title">手动补选段落</string>
+    <string name="distill_selection_manual_add_source">选择材料</string>
+    <string name="distill_selection_manual_add_chapter">按章节定位</string>
+    <string name="distill_selection_manual_add_block">对应类块</string>
+    <string name="distill_selection_manual_add_note_hint">备注（可选，如选入原因）</string>
+    <string name="distill_selection_manual_add_focus">设为重点（始终交付给提炼模型）</string>
+    <string name="distill_selection_manual_add_confirm">加入补选</string>
+    <string name="distill_selection_manual_add_invalid_range">终点偏移须大于起点偏移。</string>
+
+    <string name="distill_selection_needs_input_title">暂无可用正文</string>
+    <string name="distill_selection_needs_input_desc">可修改查找条件重新检索、手动补选段落，或使用已有范围继续，不会生成空泛成品。</string>
+    <string name="distill_selection_insufficient_blocks">有用材料不足的类块：%1$s</string>
+    <string name="distill_selection_handoff_section">下游提炼接续</string>
+    <string name="distill_selection_handoff_ready_desc">已冻结最终取阅范围（%1$s），可直接用于提炼。</string>
+    <string name="distill_selection_handoff_started_item">已启动提炼</string>
+    <string name="distill_selection_handoff_open_job">查看提炼</string>
+    <string name="distill_selection_handoff_retry_failed">重试接续</string>
+    <string name="distill_selection_handoff_reused_badge">已复用</string>
+
+    <string name="distill_selection_trace_rounds">查找轮次（%1$d）</string>
+    <string name="distill_selection_trace_round_item">第 %1$d 轮 · %2$s · %3$d/%4$d 批 · 命中 %5$d（新增 %6$d）</string>
+    <string name="distill_selection_trace_sources">各来源取阅范围（%1$d）</string>
+    <string name="distill_selection_trace_source_stats">可查 %1$s · 排除 %2$s · 已核实取阅 %3$s · 用于成品 %4$s</string>
+    <string name="distill_selection_trace_source_unverified">未核实取阅 %1$s</string>
+    <string name="distill_selection_trace_exclusions">排除记录（%1$d）</string>
+    <string name="distill_selection_exclusion_initial">初始排除 %1$d</string>
+    <string name="distill_selection_exclusion_rejected">检查拒绝 %1$d</string>
+    <string name="distill_selection_exclusion_shrunk">缩边移出 %1$d</string>
+    <string name="distill_selection_exclusion_manual">手动排除 %1$d</string>
+    <string name="distill_selection_trace_reads">实际取阅记录（%1$d）</string>
+    <string name="distill_selection_trace_read_turn">第 %1$d 轮 · %2$s · %3$s</string>
+    <string name="distill_selection_trace_final_ranges">用于成品的范围（%1$d）</string>
+    <string name="distill_selection_trace_usage">用量统计</string>
+    <string name="distill_selection_trace_usage_selector">选材阶段：%1$s</string>
+    <string name="distill_selection_trace_usage_distill">取阅阶段：%1$s</string>
+    <string name="distill_selection_trace_usage_total">合计：%1$s</string>
+    <string name="distill_selection_trace_no_data">暂无记录</string>
+
+    <string name="distill_selection_reuse_check">核对复用</string>
+    <string name="distill_selection_reuse_dialog_title">核对选材复用</string>
+    <string name="distill_selection_reuse_valid_count">可直接复用的来源：%1$d 份</string>
+    <string name="distill_selection_reuse_stale_count">需重新选材的来源：%1$d 份</string>
+    <string name="distill_selection_reuse_all_valid">所有来源均未变化，可直接复用。</string>
+    <string name="distill_selection_reuse_not_reusable">当前记录没有可直接复用的来源。</string>
+    <string name="distill_selection_reuse_confirm">复用有效项并重选变化项</string>
+    <string name="distill_selection_stale_missing">材料已移除</string>
+    <string name="distill_selection_stale_inactive">材料已停用</string>
+    <string name="distill_selection_stale_revision">正文或版本已变化</string>
+    <string name="distill_selection_stale_allowed">勾选章节范围已变化</string>
+    <string name="distill_selection_stale_excluded">排除区间已变化</string>
+    <string name="distill_selection_stale_purpose">指定用途已变化</string>
+    <string name="distill_selection_stale_text_unavailable">本地正文不可用</string>
+
+    <string name="distill_selection_error_work_not_found">未找到该选材任务。</string>
+    <string name="distill_selection_error_already_active">当前文风已有进行中或待处理的选材任务。</string>
+    <string name="distill_selection_error_empty_query">请先填写查找要求。</string>
+    <string name="distill_selection_error_invalid_mode">不支持当前多材料模式。</string>
+    <string name="distill_selection_error_seq_conflict">状态已由另一端更新，已刷新为最新版本，请核对后再操作。</string>
+    <string name="distill_selection_error_invalid_state">当前状态暂不支持此操作。</string>
+    <string name="distill_selection_error_candidate_not_found">未找到对应候选段落。</string>
+    <string name="distill_selection_error_range_outside_allowed">所选范围超出允许正文或落在排除区内。</string>
+    <string name="distill_selection_error_invalid_selector_response">选材模型返回格式无效。</string>
+    <string name="distill_selection_error_invalid_distill_response">提炼模型返回的取阅指令无效。</string>
+    <string name="distill_selection_error_no_usable_text">没有找到可用的正文段落。</string>
+    <string name="distill_selection_error_unconfirmed_pending">请先明确处理未确认请求再继续。</string>
+    <string name="distill_selection_error_handoff_failed">接续启动下游提炼失败，可在下方重试接续。</string>
+</resources>

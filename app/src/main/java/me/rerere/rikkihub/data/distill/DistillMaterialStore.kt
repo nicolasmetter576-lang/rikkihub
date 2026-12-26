@@ -20,6 +20,9 @@ object DistillMaterialFiles {
     private val NAME = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(text|orig)")
 
     fun isValidName(name: String): Boolean = NAME.matches(name)
+
+    /** Finds all valid material filenames embedded inside a serialized checkpoint payload. */
+    fun extractValidNames(text: String): Sequence<String> = NAME.findAll(text).map { it.value }
 }
 
 /**
@@ -76,6 +79,54 @@ class DistillMaterialStore internal constructor(private val directory: File) {
                 ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer().toString()
             }
         }
+    }
+
+    /**
+     * Adjusts [offset] so it never falls between a UTF-16 surrogate pair in [name], without loading
+     * the whole file into memory.
+     */
+    fun snapSurrogateOffset(name: String, offset: Int, biasForward: Boolean = false): Int {
+        val file = resolve(name) ?: return offset.coerceAtLeast(0)
+        return RandomAccessFile(file, "r").use { input ->
+            val length = (input.length() / Char.SIZE_BYTES).toInt()
+            snapSurrogateOffsetInFile(input, length, offset, biasForward)
+        }
+    }
+
+    /** Runs [block] against a single open handle so snapping many range boundaries avoids repeated opens. */
+    internal fun <T> withSurrogateSnapper(
+        name: String,
+        block: (snap: (offset: Int, biasForward: Boolean) -> Int) -> T,
+    ): T {
+        val file = resolve(name) ?: return block { offset, _ -> offset.coerceAtLeast(0) }
+        return RandomAccessFile(file, "r").use { input ->
+            val length = (input.length() / Char.SIZE_BYTES).toInt()
+            block { offset, biasForward -> snapSurrogateOffsetInFile(input, length, offset, biasForward) }
+        }
+    }
+
+    private fun snapSurrogateOffsetInFile(
+        input: RandomAccessFile,
+        length: Int,
+        offset: Int,
+        biasForward: Boolean,
+    ): Int {
+        val clamped = offset.coerceIn(0, length)
+        if (clamped <= 0 || clamped >= length) return clamped
+        val bytes = ByteArray(2 * Char.SIZE_BYTES)
+        input.seek((clamped - 1).toLong() * Char.SIZE_BYTES)
+        input.readFully(bytes)
+        val chars = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asCharBuffer()
+        return if (chars.get(0).isHighSurrogate() && chars.get(1).isLowSurrogate()) {
+            if (biasForward) clamped + 1 else clamped - 1
+        } else {
+            clamped
+        }
+    }
+
+    /** Deletes a freshly published file inside [exclusive] when its database transaction did not commit it. */
+    internal fun deleteUncommitted(name: String?) {
+        resolve(name)?.delete()
     }
 
     /** Keeps [names] on disk until closed, while an archive is being written outside [exclusive]. */

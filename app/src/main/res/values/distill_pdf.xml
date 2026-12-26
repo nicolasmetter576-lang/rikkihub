@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="distill_pdf_title">PDF OCR &amp; proofread</string>
+    <string name="distill_pdf_close">Close</string>
+    <string name="distill_pdf_back">Back to pages</string>
+    <string name="distill_pdf_refresh">Refresh</string>
+    <string name="distill_pdf_loading">Loading PDF status…</string>
+    <string name="distill_pdf_not_available">PDF status is unavailable for this material.</string>
+    <string name="distill_pdf_page_title">Page %1$d</string>
+    <string name="distill_pdf_page_title_of">Page %1$d / %2$d</string>
+    <string name="distill_pdf_prev_page">Previous page</string>
+    <string name="distill_pdf_next_page">Next page</string>
+    <string name="distill_pdf_copy_text">Copy text</string>
+    <string name="distill_pdf_copied_toast">Page text copied</string>
+    <string name="distill_pdf_cancel">Cancel</string>
+
+    <string name="distill_pdf_summary_scan_pages">%1$d scan pages</string>
+    <string name="distill_pdf_summary_total_pages">%1$d PDF pages total</string>
+    <string name="distill_pdf_summary_counts">Recognized %1$d · Proofread %2$d · Pending %3$d</string>
+    <string name="distill_pdf_summary_failed_skipped">Failed %1$d · Skipped %2$d</string>
+    <string name="distill_pdf_summary_low_conf_pages">%1$d pages have low-confidence lines</string>
+    <string name="distill_pdf_missing_pages_hint">Pages not yet recognized: %1$s</string>
+    <string name="distill_pdf_no_scan_pages_title">No scan pages need OCR</string>
+    <string name="distill_pdf_no_scan_pages_desc">This PDF already contains extractable text on its pages.</string>
+
+    <string name="distill_pdf_ranges_need_review_title">Review sample &amp; excluded ranges</string>
+    <string name="distill_pdf_ranges_need_review_desc">OCR or proofreading updated the book text, and some manual sample or excluded ranges could not be remapped automatically. Excluded sections stay protected—please check them on the material screen.</string>
+
+    <string name="distill_pdf_unsynced_title">%1$d recognized pages not yet merged into text</string>
+    <string name="distill_pdf_unsynced_desc">Merge saved page results into the material text file so distillation and export use them.</string>
+    <string name="distill_pdf_unsynced_action">Merge into text</string>
+    <string name="distill_pdf_unsynced_merging">Merging…</string>
+    <string name="distill_pdf_unsynced_merged_toast">Merged %1$d pages into book text</string>
+    <string name="distill_pdf_unsynced_no_changes">Book text is already up to date</string>
+
+    <string name="distill_pdf_original_missing_title">Original PDF file missing</string>
+    <string name="distill_pdf_original_missing_desc">You can still read and proofread existing text. Attach the original PDF to run local OCR or compare page images.</string>
+    <string name="distill_pdf_attach_original">Attach original PDF</string>
+    <string name="distill_pdf_attaching_original">Verifying &amp; attaching…</string>
+    <string name="distill_pdf_attach_original_success">Original PDF attached</string>
+    <string name="distill_pdf_attach_original_read_failed">Could not read the selected file</string>
+    <string name="distill_pdf_attach_original_conflict">Material changed elsewhere. Refreshed to the latest version—please pick the PDF again.</string>
+
+    <string name="distill_pdf_model_title">On-device OCR model</string>
+    <string name="distill_pdf_model_local_note">Runs locally on this phone. PDF pages are never uploaded to cloud models.</string>
+    <string name="distill_pdf_model_not_installed">Not downloaded · About %1$s required</string>
+    <string name="distill_pdf_model_downloading">Downloading (%1$d/%2$d) · %3$s / %4$s (%5$d%%)</string>
+    <string name="distill_pdf_model_verifying">Verifying downloaded model…</string>
+    <string name="distill_pdf_model_ready">Ready locally (%1$s)</string>
+    <string name="distill_pdf_model_error_network">Download failed due to a network error. You can retry anytime.</string>
+    <string name="distill_pdf_model_error_checksum">Downloaded file failed integrity check. Please retry.</string>
+    <string name="distill_pdf_model_error_storage">Not enough storage space to save the offline OCR model.</string>
+    <string name="distill_pdf_model_error_cancelled">Download cancelled · About %1$s required</string>
+    <string name="distill_pdf_model_download_btn">Download model (%1$s)</string>
+    <string name="distill_pdf_model_retry_btn">Retry download (%1$s)</string>
+    <string name="distill_pdf_model_cancel_btn">Cancel download</string>
+    <string name="distill_pdf_model_confirm_title">Download offline OCR model?</string>
+    <string name="distill_pdf_model_confirm_body">Local PDF recognition requires downloading the offline OCR model pack (about %1$s) once. Recognition runs strictly on this phone and will not start automatically until you tap Start.</string>
+    <string name="distill_pdf_model_confirm_action">Download (%1$s)</string>
+
+    <string name="distill_pdf_run_start">Start local OCR</string>
+    <string name="distill_pdf_run_resume">Resume OCR</string>
+    <string name="distill_pdf_run_retry_failed">Retry failed (%1$d)</string>
+    <string name="distill_pdf_run_pause">Pause</string>
+    <string name="distill_pdf_run_stop">Stop</string>
+    <string name="distill_pdf_run_jump_review">Review next issue</string>
+    <string name="distill_pdf_run_status_running">Recognizing page %1$d · %2$d / %3$d</string>
+    <string name="distill_pdf_run_status_running_generic">Recognizing… %1$d / %2$d</string>
+    <string name="distill_pdf_run_status_pausing">Pausing after current page finishes…</string>
+    <string name="distill_pdf_run_status_paused">Paused · Resume remaining pages anytime</string>
+    <string name="distill_pdf_run_status_stopping">Stopping and saving completed pages…</string>
+    <string name="distill_pdf_run_status_stopped">Stopped · Completed pages were saved</string>
+    <string name="distill_pdf_run_status_completed">Local recognition completed</string>
+    <string name="distill_pdf_run_status_failed">Recognition stopped with an error</string>
+    <string name="distill_pdf_run_bg_note">Closing this sheet keeps local OCR running in the background.</string>
+    <string name="distill_pdf_run_nothing_pending">All targeted pages are already recognized</string>
+
+    <string name="distill_pdf_filter_all">All (%1$d)</string>
+    <string name="distill_pdf_filter_low_conf">Low conf (%1$d)</string>
+    <string name="distill_pdf_filter_pending">Pending / failed (%1$d)</string>
+    <string name="distill_pdf_filter_corrected">Proofread (%1$d)</string>
+    <string name="distill_pdf_filter_empty">No pages match this filter.</string>
+    <string name="distill_pdf_status_pending">Pending</string>
+    <string name="distill_pdf_status_recognizing">Recognizing</string>
+    <string name="distill_pdf_status_recognized">Recognized</string>
+    <string name="distill_pdf_status_corrected">Proofread</string>
+    <string name="distill_pdf_status_failed">Failed</string>
+    <string name="distill_pdf_status_skipped">Skipped</string>
+    <string name="distill_pdf_low_conf_badge">%1$d low conf</string>
+    <string name="distill_pdf_unsynced_badge">Unsynced</string>
+    <string name="distill_pdf_empty_preview">No text yet</string>
+    <string name="distill_pdf_chars_count">%1$d chars</string>
+
+    <string name="distill_pdf_view_split">Compare</string>
+    <string name="distill_pdf_view_image">Image</string>
+    <string name="distill_pdf_view_text">Text</string>
+    <string name="distill_pdf_image_loading">Rendering page image…</string>
+    <string name="distill_pdf_image_failed">Could not render this page image</string>
+    <string name="distill_pdf_image_retry">Retry</string>
+    <string name="distill_pdf_image_fullscreen">Fullscreen image</string>
+    <string name="distill_pdf_image_zoom_in">Zoom in</string>
+    <string name="distill_pdf_image_zoom_out">Zoom out</string>
+    <string name="distill_pdf_image_zoom_reset">Reset zoom</string>
+    <string name="distill_pdf_image_boxes_toggle">Low-conf boxes</string>
+    <string name="distill_pdf_low_conf_header">Low-confidence lines (%1$d) — tap to highlight</string>
+    <string name="distill_pdf_low_conf_line_chip">L%1$d</string>
+    <string name="distill_pdf_low_conf_line_chip_pct">L%1$d (%2$d%%)</string>
+    <string name="distill_pdf_low_conf_focused_label">Line %1$d:</string>
+    <string name="distill_pdf_manual_protected_badge">Manual edit protected</string>
+    <string name="distill_pdf_external_update_notice">Updated elsewhere; conflict check will run when saving.</string>
+    <string name="distill_pdf_editor_label">Page text</string>
+    <string name="distill_pdf_editor_placeholder">Edit or type the text for this page…</string>
+    <string name="distill_pdf_save_proofread">Save proofread</string>
+    <string name="distill_pdf_saving">Saving…</string>
+    <string name="distill_pdf_saved_toast">Saved page %1$d</string>
+    <string name="distill_pdf_mark_skipped">Skip page</string>
+    <string name="distill_pdf_skipped_toast">Marked page %1$d as skipped</string>
+    <string name="distill_pdf_ocr_this_page">OCR page</string>
+    <string name="distill_pdf_reocr_this_page">Re-run OCR</string>
+    <string name="distill_pdf_page_not_tracked">Page %1$d is not in the tracked scan list. It may already have an embedded text layer.</string>
+    <string name="distill_pdf_force_ocr_page">Recognize page %1$d locally</string>
+
+    <string name="distill_pdf_unsaved_title">Unsaved proofread changes</string>
+    <string name="distill_pdf_unsaved_body">Save your edits to page %1$d before leaving?</string>
+    <string name="distill_pdf_unsaved_save">Save &amp; continue</string>
+    <string name="distill_pdf_unsaved_discard">Discard</string>
+    <string name="distill_pdf_unsaved_stay">Keep editing</string>
+
+    <string name="distill_pdf_reocr_corrected_title">Overwrite manual proofreading?</string>
+    <string name="distill_pdf_reocr_corrected_body">Page %1$d already has manual proofreading. Re-running OCR will replace your manual text with a new recognition result.</string>
+    <string name="distill_pdf_reocr_corrected_confirm">Re-run &amp; overwrite</string>
+
+    <string name="distill_pdf_skip_confirm_title">Mark page %1$d as skipped?</string>
+    <string name="distill_pdf_skip_confirm_body">Skipping removes this page\'s recognized text from the book text (useful for blank or image-only pages).</string>
+    <string name="distill_pdf_skip_confirm_action">Mark skipped</string>
+
+    <string name="distill_pdf_conflict_title">Save conflict detected</string>
+    <string name="distill_pdf_conflict_material_desc">This material changed elsewhere (for example, background OCR or Web UI). Your edits are kept below.</string>
+    <string name="distill_pdf_conflict_page_desc">Page %1$d changed elsewhere while you were editing. Your edits are kept below.</string>
+    <string name="distill_pdf_conflict_latest_label">Latest saved text</string>
+    <string name="distill_pdf_conflict_mine_label">Your unsaved edits</string>
+    <string name="distill_pdf_conflict_use_latest">Use latest</string>
+    <string name="distill_pdf_conflict_keep_mine">Keep mine &amp; save</string>
+    <string name="distill_pdf_conflict_copy_latest">Copy latest</string>
+
+    <string name="distill_pdf_err_material_not_found">Material no longer exists.</string>
+    <string name="distill_pdf_err_not_pdf">This material is not a PDF file.</string>
+    <string name="distill_pdf_err_page_not_found">Requested page was not found.</string>
+    <string name="distill_pdf_err_original_missing">Original PDF is missing. Attach the original PDF first.</string>
+    <string name="distill_pdf_err_original_invalid">The selected file is not a valid matching PDF.</string>
+    <string name="distill_pdf_err_encrypted">This PDF is password-protected and cannot be read.</string>
+    <string name="distill_pdf_err_damaged">This PDF file is damaged and cannot be opened.</string>
+    <string name="distill_pdf_err_model_not_installed">Download the offline OCR model before starting.</string>
+    <string name="distill_pdf_err_model_downloading">Offline OCR model is still downloading or verifying.</string>
+    <string name="distill_pdf_err_already_running">Recognition is already running for this PDF.</string>
+    <string name="distill_pdf_err_not_running">No recognition task is currently running.</string>
+    <string name="distill_pdf_err_protected_manual">This page is protected by manual proofreading.</string>
+    <string name="distill_pdf_err_text_unavailable">Book text file is unavailable on this device.</string>
+    <string name="distill_pdf_err_generic">Operation failed. Please try again.</string>
+</resources>

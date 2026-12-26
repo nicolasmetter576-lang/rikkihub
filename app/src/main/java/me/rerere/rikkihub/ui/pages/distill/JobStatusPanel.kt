@@ -60,14 +60,17 @@ import me.rerere.hugeicons.stroke.Stop
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillAgyNotices
 import me.rerere.rikkihub.data.distill.DistillBatch
+import me.rerere.rikkihub.data.distill.DistillBatchExecutor
 import me.rerere.rikkihub.data.distill.DistillBatchStatus
 import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillJob
 import me.rerere.rikkihub.data.distill.DistillJobService
 import me.rerere.rikkihub.data.distill.DistillJobSnapshot
+import me.rerere.rikkihub.data.distill.DistillJobSourceCoverage
 import me.rerere.rikkihub.data.distill.DistillJobStatus
 import me.rerere.rikkihub.data.distill.DistillJobUsage
 import me.rerere.rikkihub.data.distill.DistillReceiptStatus
+import me.rerere.rikkihub.data.distill.DistillSampling
 import me.rerere.rikkihub.data.distill.DistillUsageState
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
@@ -103,6 +106,9 @@ internal fun distillJobErrorLabelRes(errorCode: String?): Int = when (errorCode)
     DistillErrorCodes.SOURCE_UNAVAILABLE -> R.string.distill_book_text_unavailable
     DistillErrorCodes.BATCH_UNCONFIRMED -> R.string.distill_batch_unconfirmed_title
     DistillErrorCodes.EMPTY_SELECTION -> R.string.distill_job_error_empty_selection
+    DistillErrorCodes.RANGES_NEED_REVIEW -> R.string.distill_mat_sample_range_needs_check
+    DistillErrorCodes.SELECTION_WORK_INVALID -> R.string.distill_mat_error_selection_work_invalid
+    DistillErrorCodes.INVALID_MATERIAL_MODE -> R.string.distill_mat_error_invalid_material_mode
     DistillErrorCodes.NO_TARGET_BLOCKS -> R.string.distill_job_error_no_target_blocks
     DistillErrorCodes.STYLE_REVISION_CONFLICT,
     DistillErrorCodes.SOURCE_MISMATCH,
@@ -214,6 +220,8 @@ internal fun JobStatusSnapshotPanel(
     onStop: () -> Unit,
     onPause: () -> Unit,
     bookChaptersChangedForJob: Boolean = false,
+    isFullTextEligible: Boolean = true,
+    blockTitles: Map<String, String> = emptyMap(),
     onRetry: (() -> Unit)? = null,
     onRetryNonStream: (() -> Unit)? = null,
     onUseFinishedBatches: (() -> Unit)? = null,
@@ -230,6 +238,8 @@ internal fun JobStatusSnapshotPanel(
         agyNotices = snapshot.notices,
         canSuggestNonStreamRetry = snapshot.canRetryNonStream,
         bookChaptersChangedForJob = bookChaptersChangedForJob,
+        isFullTextEligible = isFullTextEligible,
+        blockTitles = blockTitles,
         onRetry = onRetry,
         onRetryNonStream = onRetryNonStream,
         onUseFinishedBatches = onUseFinishedBatches,
@@ -263,6 +273,8 @@ internal fun JobStatusPanel(
     agyNotices: DistillAgyNotices = DistillAgyNotices(),
     canSuggestNonStreamRetry: Boolean = false,
     bookChaptersChangedForJob: Boolean = false,
+    isFullTextEligible: Boolean = true,
+    blockTitles: Map<String, String> = emptyMap(),
     onRetry: (() -> Unit)? = null,
     onRetryNonStream: (() -> Unit)? = null,
     onUseFinishedBatches: (() -> Unit)? = null,
@@ -277,15 +289,36 @@ internal fun JobStatusPanel(
     val totalLevel0 = level0Batches.size
     val doneLevel0 = remember(level0Batches) { level0Batches.count { it.status == DistillBatchStatus.DONE } }
     val runningLevel0Index = remember(level0Batches) { level0Batches.indexOfFirst { it.status == DistillBatchStatus.RUNNING } }
-    val anyCondenseRunning = remember(job.batches) { job.batches.any { it.level > 0 && it.status == DistillBatchStatus.RUNNING } }
+    val anyCondenseRunning = remember(job.batches) {
+        job.batches.any {
+            it.level in 1 until DistillBatchExecutor.SYNTHESIS_LEVEL &&
+                it.status == DistillBatchStatus.RUNNING
+        }
+    }
+    val anySynthesisRunning = remember(job.batches) {
+        job.batches.any {
+            it.level >= DistillBatchExecutor.SYNTHESIS_LEVEL &&
+                it.status == DistillBatchStatus.RUNNING
+        }
+    }
     val anyBatchRunning = remember(job.batches) { job.batches.any { it.status == DistillBatchStatus.RUNNING } }
+    val unconfirmedBatchCount = remember(job.batches) {
+        job.batches.count {
+            it.status == DistillBatchStatus.UNCONFIRMED || it.status == DistillBatchStatus.RUNNING
+        }
+    }
     val allLevel0Done = totalLevel0 > 0 && doneLevel0 == totalLevel0
-    val receiptNormal = job.inputReceiptStatus == DistillReceiptStatus.NOT_APPLICABLE ||
-        job.inputReceiptStatus == DistillReceiptStatus.VERIFIED_FULL
-    val fullTextCompleted = isBatchJob &&
-        job.status == DistillJobStatus.COMPLETED &&
-        allLevel0Done &&
-        receiptNormal
+    val fullTextCompleted = isFullTextEligible && job.fullTextCompleted
+    val resolvedBlockTitles = remember(job.templateSnapshot, job.expectedBlocks, blockTitles) {
+        buildMap {
+            putAll(blockTitles)
+            job.templateSnapshot?.blocks?.forEach { put(it.id, it.title) }
+            job.expectedBlocks.forEach { put(it.blockId, it.title) }
+        }
+    }
+    val showBatchMaterialTitle = remember(job.sources, job.batches) {
+        job.sources.size > 1 || job.batches.mapNotNull { it.materialId }.distinct().size > 1
+    }
     var batchesExpanded by remember(job.id) { mutableStateOf(false) }
     val isWarning = job.status == DistillJobStatus.TRUNCATED ||
         job.status == DistillJobStatus.PARTIAL ||
@@ -383,8 +416,9 @@ internal fun JobStatusPanel(
                     Column(modifier = Modifier.weight(1f)) {
                         val batchRunningStage = if (isBatchJob && totalLevel0 > 0) {
                             when {
+                                anySynthesisRunning || ((allLevel0Done || job.hasStreamingPreview) && !anyBatchRunning) ->
+                                    stringResource(R.string.distill_batch_stage_writing)
                                 anyCondenseRunning -> stringResource(R.string.distill_batch_stage_condensing)
-                                (allLevel0Done || job.hasStreamingPreview) && !anyBatchRunning -> stringResource(R.string.distill_batch_stage_writing)
                                 else -> {
                                     val currentBatchNo = if (runningLevel0Index >= 0) {
                                         runningLevel0Index + 1
@@ -398,12 +432,13 @@ internal fun JobStatusPanel(
                             null
                         }
                         val statusHeadline = when {
-                            !isBatchJob -> stringResource(distillJobStatusLabelRes(job.status))
-                            job.status == DistillJobStatus.RUNNING && batchRunningStage != null -> batchRunningStage
-                            job.status == DistillJobStatus.PAUSED && totalLevel0 > 0 ->
+                            isBatchJob && job.status == DistillJobStatus.RUNNING && batchRunningStage != null ->
+                                batchRunningStage
+                            isBatchJob && job.status == DistillJobStatus.PAUSED && totalLevel0 > 0 ->
                                 stringResource(R.string.distill_batch_paused_progress, doneLevel0, totalLevel0)
-                            fullTextCompleted -> stringResource(R.string.distill_batch_full_completed)
-                            job.status == DistillJobStatus.PARTIAL && totalLevel0 > 0 ->
+                            fullTextCompleted && (isBatchJob || job.sources.isNotEmpty()) ->
+                                stringResource(R.string.distill_batch_full_completed)
+                            isBatchJob && job.status == DistillJobStatus.PARTIAL && totalLevel0 > 0 ->
                                 stringResource(R.string.distill_batch_partial_summary, doneLevel0, totalLevel0)
                             else -> stringResource(distillJobStatusLabelRes(job.status))
                         }
@@ -511,6 +546,48 @@ internal fun JobStatusPanel(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.testTag("distill_job_needs_verification_desc"),
                     )
+                    val unconfirmedHint = when {
+                        isBatchJob && unconfirmedBatchCount > 0 -> stringResource(
+                            R.string.distill_mat_job_unconfirmed_batch_hint,
+                            unconfirmedBatchCount,
+                            doneLevel0,
+                        )
+                        isBatchJob -> stringResource(
+                            R.string.distill_mat_job_unconfirmed_synthesis_hint,
+                            doneLevel0,
+                        )
+                        else -> stringResource(R.string.distill_mat_job_unconfirmed_single_hint)
+                    }
+                    JobNoticeRow(
+                        label = unconfirmedHint,
+                        isError = false,
+                        isWarning = true,
+                        tag = "distill_job_unconfirmed_hint",
+                    )
+                }
+
+                // Uncovered target blocks left untouched (assigned mode or AI selection gaps)
+                if (job.uncoveredBlockIds.isNotEmpty()) {
+                    val uncoveredNames = remember(job.uncoveredBlockIds, resolvedBlockTitles) {
+                        job.uncoveredBlockIds.joinToString("、") { id ->
+                            resolvedBlockTitles[id]?.takeIf { it.isNotBlank() } ?: id
+                        }
+                    }
+                    JobNoticeRow(
+                        label = stringResource(R.string.distill_mat_job_uncovered_blocks, uncoveredNames),
+                        isError = false,
+                        isWarning = true,
+                        tag = "distill_job_uncovered_blocks",
+                    )
+                }
+
+                // Per-book actual coverage & gaps from frozen job sources
+                if (job.sources.isNotEmpty()) {
+                    JobSourcesCoverageCard(
+                        job = job,
+                        fullTextCompleted = fullTextCompleted,
+                        blockTitles = resolvedBlockTitles,
+                    )
                 }
 
                 // Independent finish-reason / truncation / unconfirmed-end row
@@ -607,6 +684,8 @@ internal fun JobStatusPanel(
                     if (batchesExpanded) {
                         BatchProgressList(
                             batches = job.batches,
+                            blockTitles = resolvedBlockTitles,
+                            showMaterialTitle = showBatchMaterialTitle,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -989,9 +1068,154 @@ private fun buildJobMetaLine(job: DistillJob): String {
     return parts.joinToString(" · ")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun JobSourcesCoverageCard(
+    job: DistillJob,
+    fullTextCompleted: Boolean,
+    blockTitles: Map<String, String>,
+) {
+    val context = LocalContext.current
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth().testTag("distill_job_sources_coverage"),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_mat_job_coverage_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (job.status == DistillJobStatus.COMPLETED) {
+                    Text(
+                        text = stringResource(
+                            if (fullTextCompleted) R.string.distill_batch_full_completed
+                            else R.string.distill_mat_job_partial_coverage,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = if (fullTextCompleted) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.tertiary
+                        },
+                        modifier = Modifier.testTag("distill_job_coverage_badge"),
+                    )
+                }
+            }
+            job.sources.forEachIndexed { idx, source ->
+                if (idx > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
+                JobSourceCoverageRow(
+                    source = source,
+                    isAssignedMode = job.materialMode == "assigned",
+                    isAiSelected = job.selectionWorkId != null,
+                    blockTitles = blockTitles,
+                    context = context,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun JobSourceCoverageRow(
+    source: DistillJobSourceCoverage,
+    isAssignedMode: Boolean,
+    isAiSelected: Boolean,
+    blockTitles: Map<String, String>,
+    context: Context,
+) {
+    val statsLine = when {
+        source.plannedChars <= 0 -> stringResource(R.string.distill_mat_job_source_not_sent)
+        source.plannedChars == source.totalBodyChars && source.totalBodyChars > 0 -> stringResource(
+            R.string.distill_mat_job_source_read_full_plan,
+            formatBookChars(context, source.readChars),
+            formatBookChars(context, source.totalBodyChars),
+        )
+        else -> stringResource(
+            R.string.distill_mat_job_source_read_plan,
+            formatBookChars(context, source.readChars),
+            formatBookChars(context, source.plannedChars),
+            formatBookChars(context, source.totalBodyChars),
+        )
+    }
+    val assignedNames = if (isAssignedMode && source.blockIds.isNotEmpty()) {
+        source.blockIds.joinToString("、") { id -> blockTitles[id]?.takeIf { it.isNotBlank() } ?: id }
+    } else {
+        null
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth().testTag("distill_job_source_${source.materialId}"),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = source.title.ifBlank { source.materialId },
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = if (assignedNames != null) "$statsLine · $assignedNames" else statsLine,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val badges = buildList {
+            if (source.fullBookCovered) {
+                add(stringResource(R.string.distill_mat_job_source_full_covered) to false)
+            } else if (source.plannedChars > 0 && (isAiSelected || source.isExcerpt || source.samplingMode != DistillSampling.MODE_FULL)) {
+                val label = stringResource(
+                    if (isAiSelected) R.string.distill_mat_sample_ai
+                    else R.string.distill_mat_job_source_excerpt,
+                )
+                add(label to false)
+            }
+            if (source.hasParseGaps) {
+                add(stringResource(R.string.distill_mat_job_source_parse_gaps) to true)
+            }
+            if (source.pendingScanPages > 0) {
+                add(stringResource(R.string.distill_mat_job_source_pending_ocr, source.pendingScanPages) to true)
+            }
+        }
+        if (badges.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                badges.forEach { (label, isWarn) ->
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isWarn) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun BatchProgressList(
     batches: List<DistillBatch>,
+    blockTitles: Map<String, String>,
+    showMaterialTitle: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1019,6 +1243,8 @@ private fun BatchProgressList(
                 BatchProgressRow(
                     batch = batch,
                     displayIndex = index + 1,
+                    blockTitles = blockTitles,
+                    showMaterialTitle = showMaterialTitle,
                     context = context,
                     formatter = formatter,
                 )
@@ -1031,6 +1257,8 @@ private fun BatchProgressList(
 private fun BatchProgressRow(
     batch: DistillBatch,
     displayIndex: Int,
+    blockTitles: Map<String, String>,
+    showMaterialTitle: Boolean,
     context: Context,
     formatter: NumberFormat,
 ) {
@@ -1043,10 +1271,15 @@ private fun BatchProgressRow(
         last.isNotEmpty() -> last
         else -> stringResource(R.string.distill_batch_item_fallback, displayIndex)
     }
-    val rowTitle = if (batch.level > 0) {
-        stringResource(R.string.distill_batch_condense_item, baseTitle)
-    } else {
-        baseTitle
+    val materialPrefix = batch.materialTitle?.trim()?.takeIf {
+        showMaterialTitle && batch.level == 0 && it.isNotEmpty() && it != baseTitle
+    }
+    val rowTitle = when {
+        batch.level >= DistillBatchExecutor.SYNTHESIS_LEVEL ->
+            stringResource(R.string.distill_mat_batch_synthesis_item, baseTitle)
+        batch.level > 0 -> stringResource(R.string.distill_batch_condense_item, baseTitle)
+        materialPrefix != null -> "$materialPrefix · $baseTitle"
+        else -> baseTitle
     }
     val statusColor = when (batch.status) {
         DistillBatchStatus.DONE, DistillBatchStatus.RUNNING -> MaterialTheme.colorScheme.primary
@@ -1056,7 +1289,14 @@ private fun BatchProgressRow(
     }
     val charsText = formatBookChars(context, batch.charLength)
     val usageText = formatCompactBatchUsage(context, batch.usage, formatter)
-    val metaLine = if (usageText.isNotEmpty()) "$charsText · $usageText" else charsText
+    val blockScopeText = if (batch.blockIds.isNotEmpty()) {
+        batch.blockIds.joinToString("、") { id -> blockTitles[id]?.takeIf { it.isNotBlank() } ?: id }
+    } else {
+        ""
+    }
+    val metaLine = listOf(blockScopeText, charsText, usageText)
+        .filter { it.isNotEmpty() }
+        .joinToString(" · ")
 
     Column(
         modifier = Modifier
