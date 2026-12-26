@@ -1,5 +1,6 @@
 package me.rerere.document.book
 
+import me.rerere.document.LegacyOfficeFormat
 import java.io.File
 import java.io.InputStream
 import java.nio.charset.Charset
@@ -7,7 +8,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
 
-enum class BookFormat { EPUB, TEXT, MARKDOWN, HTML, DOCX }
+enum class BookFormat { EPUB, TEXT, MARKDOWN, HTML, DOCX, DOC, PDF }
 
 /** [SUPPLEMENT] marks covers, copyright pages, contents pages and the like, never prefaces or side stories. */
 enum class BookSectionKind { BODY, SUPPLEMENT }
@@ -16,8 +17,14 @@ enum class BookIssueKind { MISSING_FILE, UNREADABLE, EMPTY_SECTION, GARBLED }
 
 enum class BookReadFailure { UNSUPPORTED, ENCRYPTED, TOO_LARGE, DAMAGED, EMPTY }
 
-class BookReadException(val failure: BookReadFailure, cause: Throwable? = null) :
-    Exception("Cannot read book: $failure", cause)
+class BookReadException(
+    val failure: BookReadFailure,
+    cause: Throwable? = null,
+    val detail: String = "",
+) : Exception(
+    if (detail.isNotEmpty()) "Cannot read book: $failure ($detail)" else "Cannot read book: $failure",
+    cause,
+)
 
 /**
  * One contents entry. Sections are contiguous, ordered and cover the whole text, so a volume holds
@@ -29,6 +36,8 @@ data class BookSection(
     val start: Int,
     val end: Int,
     val kind: BookSectionKind = BookSectionKind.BODY,
+    /** 1-based starting page number for page-based formats (PDF); null for other formats. */
+    val startPage: Int? = null,
 )
 
 data class BookIssue(
@@ -48,7 +57,14 @@ data class BookText(
     val issues: List<BookIssue>,
     /** Set only for formats whose encoding can be guessed wrong and chosen again. */
     val charset: String? = null,
-)
+    /** 1-based page table for page-based formats (PDF); empty for other formats. */
+    val pages: List<BookPage> = emptyList(),
+    /** Document bookmarks mapped to 1-based page numbers (PDF); empty when absent. */
+    val outlines: List<BookOutline> = emptyList(),
+) {
+    /** Whether the importer should retain the original file in `.orig` storage. */
+    val keepOriginal: Boolean get() = charset != null || format == BookFormat.PDF
+}
 
 object BookReader {
     /** Encodings offered for manual correction. */
@@ -62,6 +78,8 @@ object BookReader {
             when (val format = detectFormat(file, fileName)) {
                 BookFormat.EPUB -> ZipFile(file).use { EpubBook(BookArchive(it)).read() }
                 BookFormat.DOCX -> ZipFile(file).use { readDocx(BookArchive(it)) }
+                BookFormat.DOC -> readDocBook(file)
+                BookFormat.PDF -> readPdfBook(file)
                 else -> {
                     if (file.length() > MAX_TEXT_FILE_BYTES) throw BookReadException(BookReadFailure.TOO_LARGE)
                     readPlain(file.readBytes(), format, charset)
@@ -70,7 +88,20 @@ object BookReader {
         } catch (error: ZipException) {
             throw BookReadException(BookReadFailure.DAMAGED, error)
         }
-        if (book.text.isBlank()) throw BookReadException(BookReadFailure.EMPTY)
+        val allowEmptyPdf = book.format == BookFormat.PDF && book.pages.any { it.needsOcr }
+        if (book.text.isBlank() && !allowEmptyPdf) throw BookReadException(BookReadFailure.EMPTY)
+        return if (book.title.isNotBlank()) book else book.copy(title = titleFromFileName(fileName))
+    }
+
+    /** Reads a PDF directly with optional 1-based page text overrides (for OCR/proofread rebuild). */
+    fun readPdf(file: File, fileName: String, pageOverrides: Map<Int, String> = emptyMap()): BookText {
+        val head = file.inputStream().use { it.readUpTo(1024) }
+        if (head.isEmpty()) throw BookReadException(BookReadFailure.EMPTY)
+        if (!containsPdfHeader(head)) throw BookReadException(BookReadFailure.DAMAGED)
+        if (!hasPdfDocumentStructure(file, head)) throw BookReadException(BookReadFailure.UNSUPPORTED)
+        val book = readPdfBook(file, pageOverrides)
+        val allowEmpty = book.pages.any { it.needsOcr }
+        if (book.text.isBlank() && !allowEmpty) throw BookReadException(BookReadFailure.EMPTY)
         return if (book.title.isNotBlank()) book else book.copy(title = titleFromFileName(fileName))
     }
 
@@ -86,11 +117,31 @@ object BookReader {
                 }
             }
         }
+        if (head.startsWith(0xD0, 0xCF, 0x11, 0xE0)) {
+            if (!LegacyOfficeFormat.hasCfbHeader(head)) throw BookReadException(BookReadFailure.UNSUPPORTED)
+            return BookFormat.DOC
+        }
         val extension = fileName.substringAfterLast('.', "").lowercase()
-        if (extension == "epub" || extension == "docx") throw BookReadException(BookReadFailure.DAMAGED)
-        if (head.startsWith(0xD0, 0xCF, 0x11, 0xE0) || head.startsWith(0x25, 0x50, 0x44, 0x46) ||
-            TextDecoding.looksBinary(head)
-        ) {
+        if (head.startsWith(0x25, 0x50, 0x44, 0x46, 0x2D) || (extension == "pdf" && containsPdfHeader(head))) {
+            if (!hasPdfDocumentStructure(file, head)) throw BookReadException(BookReadFailure.UNSUPPORTED)
+            return BookFormat.PDF
+        }
+        if (extension == "epub" || extension == "docx" || extension == "pdf") {
+            throw BookReadException(BookReadFailure.DAMAGED)
+        }
+        if (extension == "doc") {
+            val opening = String(head, Charsets.ISO_8859_1).trimStart('\u00EF', '\u00BB', '\u00BF', ' ', '\r', '\n')
+            if (opening.startsWith("{\\rtf", ignoreCase = true)) {
+                throw BookReadException(BookReadFailure.UNSUPPORTED, detail = "rtf_doc")
+            }
+            if (opening.startsWith("<!doctype html", ignoreCase = true) ||
+                opening.startsWith("<html", ignoreCase = true)
+            ) {
+                return BookFormat.HTML
+            }
+            throw BookReadException(BookReadFailure.DAMAGED)
+        }
+        if (TextDecoding.looksBinary(head)) {
             throw BookReadException(BookReadFailure.UNSUPPORTED)
         }
         return when (extension) {
@@ -113,6 +164,9 @@ object BookReader {
         }
         val decoded = TextDecoding.decode(bytes, charset)
         if (format == BookFormat.HTML) return readHtml(decoded, charset.name())
+        if (format == BookFormat.MARKDOWN) {
+            BookMarkdown.readOrNull(decoded, charset.name())?.let { return it }
+        }
         val marks = if (format == BookFormat.MARKDOWN) markdownMarks(decoded) else emptyList()
         return finishBook(
             format = format,
@@ -195,3 +249,17 @@ private fun InputStream.readUpTo(limit: Int): ByteArray {
 
 private fun ByteArray.startsWith(vararg magic: Int): Boolean =
     size >= magic.size && magic.indices.all { this[it] == magic[it].toByte() }
+
+private fun containsPdfHeader(head: ByteArray): Boolean {
+    for (i in 0..head.size - 5) {
+        if (head[i] == 0x25.toByte() &&
+            head[i + 1] == 0x50.toByte() &&
+            head[i + 2] == 0x44.toByte() &&
+            head[i + 3] == 0x46.toByte() &&
+            head[i + 4] == 0x2D.toByte()
+        ) {
+            return true
+        }
+    }
+    return false
+}

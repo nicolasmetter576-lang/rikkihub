@@ -1409,6 +1409,9 @@ class DistillRepository(
                 dao.listSourcesForStyle(style.id).forEach { s ->
                     s.contentBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                 }
+                dao.listMaterialPreRefineBlobsForStyle(style.id).forEach { blobId ->
+                    blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                }
                 dao.listVersions(style.id).forEach { v ->
                     v.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                 }
@@ -1417,7 +1420,15 @@ class DistillRepository(
                     j.templateSnapshotBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                     j.streamingPreviewBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                     j.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                    dao.listBatches(j.id).forEach { b -> b.outputBlobId?.let(blobsToCheck::add) }
+                    dao.listBatches(j.id).forEach { b ->
+                        b.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                    }
+                }
+                dao.listJobSourceSectionBlobsForStyle(style.id).forEach { blobId ->
+                    blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                }
+                dao.listWork(style.id).forEach { w ->
+                    w.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                 }
                 dao.listCandidates(style.id).forEach { c ->
                     c.rawTextBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
@@ -1478,6 +1489,15 @@ class DistillRepository(
                     updatedAt = now,
                 )
             }
+            val templateBlockMap = source.templateSnapshot?.let { snap ->
+                DistillEntityCodec.resolveTemplateToStyleBlockMap(snap, source.blocks)
+            }.orEmpty()
+            val materialBlockIdMap = LinkedHashMap<String, String>(blockIdMap.size + templateBlockMap.size).apply {
+                for ((tplId, oldBlockId) in templateBlockMap) {
+                    blockIdMap[oldBlockId]?.let { put(tplId, it) }
+                }
+                putAll(blockIdMap)
+            }
             val reboundSnapshot = source.templateSnapshot?.let {
                 DistillEntityCodec.rebindTemplateBlockIds(it, blockIdMap)
             }
@@ -1506,17 +1526,85 @@ class DistillRepository(
                 opDomain = DISTILL_OP_STYLE_DUPLICATE,
                 gen = gen,
                 now = now,
-            ).also { copyMaterialsInTx(fromStyleId = styleId, toStyleId = it.id, now = now) }
+            ).also { created ->
+                copyMaterialsInTx(
+                    fromStyleId = styleId,
+                    toStyleId = created.id,
+                    blockIdMap = materialBlockIdMap,
+                    copiedBlocks = created.blocks,
+                    now = now,
+                )
+            }
         }
     }
 
-    /** Material files never change once published, so both styles can point at the same ones. */
-    private suspend fun copyMaterialsInTx(fromStyleId: String, toStyleId: String, now: Long) {
+    /**
+     * Copies active/inactive materials to a duplicated style inside the creation transaction.
+     *
+     * Immutable `.text` and `.orig` files are shared by reference (subsequent edits publish new
+     * immutable files), while pre-refine undo pointers are cleared so the fresh revision-1 copy
+     * retains the current text and proofreading state without attaching to the source refine
+     * session. Assigned block IDs are remapped through [blockIdMap] while preserving unknown IDs.
+     */
+    private suspend fun copyMaterialsInTx(
+        fromStyleId: String,
+        toStyleId: String,
+        blockIdMap: Map<String, String>,
+        copiedBlocks: List<DistillBlock>,
+        now: Long,
+    ) {
         for (material in dao.listMaterials(fromStyleId)) {
             val copyId = Uuid.random().toString()
-            dao.insertMaterial(material.copy(id = copyId, styleId = toStyleId, revision = 1L, createdAt = now, updatedAt = now))
-            dao.insertMaterialSections(dao.listMaterialSections(material.id).map { it.copy(materialId = copyId) })
+            dao.insertMaterial(
+                material.copy(
+                    id = copyId,
+                    styleId = toStyleId,
+                    revision = 1L,
+                    deletedAt = null,
+                    createdAt = now,
+                    updatedAt = now,
+                    blockIdsJson = remapMaterialBlockIdsJson(material.blockIdsJson, blockIdMap, copiedBlocks),
+                    preRefineTextFile = null,
+                    preRefineBlobId = null,
+                )
+            )
+            val sections = dao.listMaterialSections(material.id)
+            if (sections.isNotEmpty()) {
+                dao.insertMaterialSections(sections.map { it.copy(materialId = copyId) })
+            }
+            val pages = dao.listMaterialPages(material.id)
+            if (pages.isNotEmpty()) {
+                dao.upsertMaterialPages(
+                    pages.map { page ->
+                        val isRecognizing = page.status == DistillMaterialPageStatus.RECOGNIZING
+                        page.copy(
+                            materialId = copyId,
+                            status = if (isRecognizing) DistillMaterialPageStatus.PENDING else page.status,
+                            errorMessage = if (isRecognizing) null else page.errorMessage,
+                            revision = 1L,
+                            updatedAt = now,
+                        )
+                    }
+                )
+            }
         }
+    }
+
+    private fun remapMaterialBlockIdsJson(
+        rawBlockIdsJson: String,
+        blockIdMap: Map<String, String>,
+        copiedBlocks: List<DistillBlock>,
+    ): String {
+        if (rawBlockIdsJson.isBlank()) return "[]"
+        val decoded = DistillEntityCodec.decodeNullableStringList(rawBlockIdsJson)
+            ?: return rawBlockIdsJson
+        if (decoded.isEmpty()) return "[]"
+        val remapped = DistillEntityCodec.remapSelectedBlockIds(
+            selectedBlockIds = decoded,
+            idMap = blockIdMap,
+            blocks = copiedBlocks,
+        ).orEmpty()
+        return JsonInstant.encodeToString(remapped)
     }
 
     suspend fun combineStyles(

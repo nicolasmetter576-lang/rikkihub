@@ -1,0 +1,235 @@
+<resources>
+    <string name="distill_selection_title">KI-Materialauswahl</string>
+    <string name="distill_selection_subtitle_meta">%1$d Quellen · %2$s</string>
+    <string name="distill_selection_mode_combined">Kombiniert</string>
+    <string name="distill_selection_mode_assigned">Nach Block zugewiesen</string>
+    <string name="distill_selection_mode_separate">Getrennte Stile</string>
+    <string name="distill_selection_new_task">Neue Auswahl</string>
+    <string name="distill_selection_back_to_setup">Zur Konfiguration</string>
+    <string name="distill_selection_close">Schließen</string>
+    <string name="distill_selection_cancel">Abbrechen</string>
+    <string name="distill_selection_refresh">Aktualisieren</string>
+
+    <string name="distill_selection_status_running">Läuft</string>
+    <string name="distill_selection_status_pausing">Wird pausiert</string>
+    <string name="distill_selection_status_paused">Pausiert</string>
+    <string name="distill_selection_status_stopping">Wird gestoppt</string>
+    <string name="distill_selection_status_stopped">Gestoppt</string>
+    <string name="distill_selection_status_awaiting_review">Prüfung ausstehend</string>
+    <string name="distill_selection_status_needs_verification">Bestätigung erforderlich</string>
+    <string name="distill_selection_status_needs_input">Anpassung nötig</string>
+    <string name="distill_selection_status_ready">Bereit</string>
+    <string name="distill_selection_status_handing_off">Extraktion startet</string>
+    <string name="distill_selection_status_handed_off">Extraktion gestartet</string>
+    <string name="distill_selection_status_failed">Fehlgeschlagen</string>
+
+    <string name="distill_selection_phase_searching">Suche nach Kandidatenstellen</string>
+    <string name="distill_selection_phase_reviewing">Warte auf deine Prüfung</string>
+    <string name="distill_selection_phase_reading">Extraktionsmodell liest Stellen</string>
+    <string name="distill_selection_phase_followup_search">Nachsuche läuft</string>
+    <string name="distill_selection_phase_finalizing">Endgültige Bereiche werden fixiert</string>
+    <string name="distill_selection_phase_done">Abgeschlossen</string>
+
+    <string name="distill_selection_banner_pending_review">%1$d neue Stellen warten auf Prüfung</string>
+    <string name="distill_selection_banner_summary">%1$d/%2$d Batches durchsucht · %3$d Kandidaten · %4$d gelesen · %5$d ausgeschlossen</string>
+    <string name="distill_selection_banner_read_chars">Bestätigt gelesen: %1$s</string>
+    <string name="distill_selection_banner_unverified_chars">Unbestätigt gelesen: %1$s</string>
+    <string name="distill_selection_banner_open_review">Jetzt prüfen</string>
+    <string name="distill_selection_banner_open_verify">Jetzt klären</string>
+    <string name="distill_selection_banner_open_input">Suche anpassen</string>
+    <string name="distill_selection_banner_open_detail">Details öffnen</string>
+    <string name="distill_selection_banner_start_extract">Mit Ergebnis extrahieren</string>
+    <string name="distill_selection_banner_expand_trace">Verlauf anzeigen</string>
+    <string name="distill_selection_banner_collapse_trace">Verlauf ausblenden</string>
+    <string name="distill_selection_history_count">Auswahlverlauf (%1$d)</string>
+
+    <string name="distill_selection_active_exists_title">Eine KI-Auswahlaufgabe erfordert Aufmerksamkeit (%1$s)</string>
+    <string name="distill_selection_active_exists_action">Aufgabe öffnen</string>
+    <string name="distill_selection_query_section">Suchanforderungen</string>
+    <string name="distill_selection_general_query_label">Allgemeine Suchanforderung</string>
+    <string name="distill_selection_general_query_hint">z. B. Familiengespräche über Alltagsdinge mit genügend Kontext für Zwischentöne finden</string>
+    <string name="distill_selection_block_queries_toggle">Anforderungen pro Block (%1$d)</string>
+    <string name="distill_selection_block_query_hint">Optionale Anforderung für \"%1$s\"</string>
+    <string name="distill_selection_query_required_hint">Gib eine allgemeine Anforderung oder mindestens eine Block-Anforderung ein.</string>
+
+    <string name="distill_selection_models_section">Modelle für beide Phasen</string>
+    <string name="distill_selection_selector_model_label">Phase 1 · Auswahlmodell</string>
+    <string name="distill_selection_distill_model_label">Phase 2 · Lese- &amp; Extraktionsmodell</string>
+    <string name="distill_selection_model_follow_extract">Wie Extraktionsmodell</string>
+    <string name="distill_selection_model_custom">Separat wählen</string>
+    <string name="distill_selection_model_unresolved">Kein nutzbares Modell konfiguriert</string>
+
+    <string name="distill_selection_review_section">Prüfregel</string>
+    <string name="distill_selection_review_switch">Auswahlergebnisse zuerst prüfen</string>
+    <string name="distill_selection_review_auto_desc">Führt Suche, Lesen und Übergabe ohne Pause automatisch aus.</string>
+    <string name="distill_selection_review_first_only">Nur erste Runde</string>
+    <string name="distill_selection_review_first_only_desc">Nach der ersten Suchrunde einmal pausieren, danach automatisch fortfahren und nachsuchen.</string>
+    <string name="distill_selection_review_every_time">Jede Runde</string>
+    <string name="distill_selection_review_every_time_desc">Pausiert bei neuen Kandidaten oder Erweiterungen über bereits Geprüftes hinaus. Geprüftes und Ausgeschlossenes wird nicht erneut abgefragt.</string>
+
+    <string name="distill_selection_auto_handoff_switch">Extraktion nach Abschluss automatisch starten</string>
+    <string name="distill_selection_auto_handoff_desc">Fixiert die gelesenen Bereiche und startet die Extraktion direkt ohne erneuten Klick.</string>
+
+    <string name="distill_selection_focus_switch">Manuelle Fokusstellen einbeziehen (%1$d Bereiche · %2$s)</string>
+    <string name="distill_selection_focus_desc">Manuelle Fokusstellen werden immer an das Extraktionsmodell übergeben. Gleichmäßige oder zufällige Stichproben schränken die KI-Suche nicht ein.</string>
+
+    <string name="distill_selection_preview_section">Übersicht vor dem Start</string>
+    <string name="distill_selection_preview_loading">Modelle und Materialumfang werden geprüft…</string>
+    <string name="distill_selection_preview_selector_to">Suche geht an: %1$s</string>
+    <string name="distill_selection_preview_distill_to">Lesen &amp; Extraktion geht an: %1$s</string>
+    <string name="distill_selection_preview_source_row">%1$s · durchsuchbar %2$s</string>
+    <string name="distill_selection_preview_source_excluded">%1$d ausgeschlossen</string>
+    <string name="distill_selection_preview_source_focus">Fokus %1$s</string>
+    <string name="distill_selection_preview_source_missing_text">Text auf dem Gerät nicht verfügbar</string>
+    <string name="distill_selection_preview_uncovered_blocks">Blöcke ohne zugewiesenes Material (bleiben unverändert): %1$s</string>
+    <string name="distill_selection_start_button">KI-Auswahl starten</string>
+    <string name="distill_selection_starting">Wird gestartet…</string>
+
+    <string name="distill_selection_tab_overview">Fortschritt</string>
+    <string name="distill_selection_tab_candidates">Kandidaten (%1$d)</string>
+    <string name="distill_selection_tab_trace">Verlauf</string>
+    <string name="distill_selection_progress_chapters">%1$d/%2$d Kapitel durchsucht (%3$d/%4$d Batches)</string>
+    <string name="distill_selection_progress_counts">Gefunden %1$d · Bestätigt %2$d · Gelesen %3$d · Ausgeschlossen %4$d</string>
+    <string name="distill_selection_progress_pending">%1$d warten auf Prüfung</string>
+    <string name="distill_selection_progress_final_chars">Für Extraktion fixiert: %1$s</string>
+    <string name="distill_selection_pause">Pausieren</string>
+    <string name="distill_selection_pausing_note">Pausiert sicher nach Abschluss der aktuellen Anfrage.</string>
+    <string name="distill_selection_stop">Stoppen</string>
+    <string name="distill_selection_stopping_note">Wird gestoppt, weitere Anfragen werden abgebrochen.</string>
+    <string name="distill_selection_resume">Fortsetzen</string>
+    <string name="distill_selection_retry_manual">Manuell wiederholen</string>
+    <string name="distill_selection_retry_non_stream">Ohne Streaming wiederholen</string>
+    <string name="distill_selection_proceed_current">Mit bisherigen Stellen extrahieren</string>
+    <string name="distill_selection_change_model">Modell ersetzen</string>
+    <string name="distill_selection_apply_model_resume">Modell übernehmen &amp; fortsetzen</string>
+    <string name="distill_selection_edit_query">Suche ändern / erweitern</string>
+    <string name="distill_selection_run_followup_search">Mit neuer Suche nachsuchen</string>
+    <string name="distill_selection_manual_add">Stelle manuell hinzufügen</string>
+
+    <string name="distill_selection_unconfirmed_title">Unbestätigte Anfrage erfordert Entscheidung</string>
+    <string name="distill_selection_unconfirmed_desc">Diese Anfrage wurde vor einer Unterbrechung gesendet und wurde möglicherweise bereits verarbeitet oder berechnet. Ein erneutes Senden kann doppelte Kosten verursachen; alternativ kannst du diesen Schritt überspringen.</string>
+    <string name="distill_selection_unconfirmed_kind_search_batch">Such-Batch</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">Rückfrage zu ungültiger Stelle</string>
+    <string name="distill_selection_unconfirmed_kind_distill_turn">Lese-Runde der Extraktion</string>
+    <string name="distill_selection_unconfirmed_resend">Schritt erneut senden (ggf. doppelte Kosten)</string>
+    <string name="distill_selection_unconfirmed_skip">Schritt überspringen &amp; fortsetzen</string>
+    <string name="distill_selection_unconfirmed_dialog_title">Erneutes Senden bestätigen</string>
+    <string name="distill_selection_unconfirmed_dialog_body">Die vorherige Anfrage (%1$s) lieferte keine bestätigte Antwort und wurde eventuell schon berechnet. Ein erneutes Senden kann doppelte Gebühren auslösen. Fortfahren?</string>
+    <string name="distill_selection_unconfirmed_dialog_confirm">Trotzdem senden</string>
+
+    <string name="distill_selection_review_banner_title">Prüfung ausstehend · %1$d neue Stellen</string>
+    <string name="distill_selection_review_banner_desc">Tippe auf eine Stelle, um den Originaltext zu lesen, Grenzen anzupassen, auszuschließen, als Fokus zu markieren oder manuell zu ergänzen. Beim Schließen bleibt der Prüfstand erhalten.</string>
+    <string name="distill_selection_review_switch_to_auto">Weitere Runden automatisch fortsetzen (Ausschlüsse bleiben)</string>
+    <string name="distill_selection_review_save_draft">Änderungen sichern</string>
+    <string name="distill_selection_review_confirm_continue">Bestätigen &amp; fortsetzen</string>
+    <string name="distill_selection_review_saved_toast">Prüfänderungen gespeichert</string>
+    <string name="distill_selection_review_staged_adds">Vorgemerkte manuelle Stellen (%1$d)</string>
+
+    <string name="distill_selection_filter_pending">Ausstehend (%1$d)</string>
+    <string name="distill_selection_filter_approved">Bestätigt (%1$d)</string>
+    <string name="distill_selection_filter_excluded">Ausgeschlossen (%1$d)</string>
+    <string name="distill_selection_filter_all">Alle (%1$d)</string>
+    <string name="distill_selection_candidates_empty">Keine Kandidaten in diesem Filter.</string>
+
+    <string name="distill_selection_candidate_status_pending">Ausstehend</string>
+    <string name="distill_selection_candidate_status_approved">Bestätigt</string>
+    <string name="distill_selection_candidate_status_excluded">Ausgeschlossen</string>
+    <string name="distill_selection_origin_search">Suche</string>
+    <string name="distill_selection_origin_followup">Nachsuche</string>
+    <string name="distill_selection_origin_expand">Erweitert</string>
+    <string name="distill_selection_origin_manual_focus">Fokus</string>
+    <string name="distill_selection_origin_manual_added">Manuell</string>
+    <string name="distill_selection_badge_focus">Fokus</string>
+    <string name="distill_selection_badge_general_block">Allgemein</string>
+    <string name="distill_selection_read_verified">Gelesen (bestätigt)</string>
+    <string name="distill_selection_read_unverified">Gelesen (unbestätigt)</string>
+    <string name="distill_selection_candidate_pos">Zeichen %1$d–%2$d · %3$s</string>
+    <string name="distill_selection_candidate_reason_prefix">Grund: %1$s</string>
+    <string name="distill_selection_candidate_read_text">Text lesen</string>
+    <string name="distill_selection_candidate_adjust">Grenzen</string>
+    <string name="distill_selection_candidate_approve">Freigeben</string>
+    <string name="distill_selection_candidate_exclude">Ausschließen</string>
+    <string name="distill_selection_candidate_mark_focus">Fokus</string>
+    <string name="distill_selection_candidate_unmark_focus">Fokus lösen</string>
+    <string name="distill_selection_candidate_adjusted_badge">Grenzen angepasst</string>
+
+    <string name="distill_selection_reader_title">Stelle %1$s</string>
+    <string name="distill_selection_reader_loading">Originaltext wird geladen…</string>
+    <string name="distill_selection_reader_empty">Kein lesbarer Text in diesem Bereich (ausgeschlossen oder nicht verfügbar).</string>
+    <string name="distill_selection_reader_gap_marker">— Nicht fortlaufend (ausgeschlossener oder nicht gewählter Text ausgelassen) —</string>
+    <string name="distill_selection_reader_copy">Kopieren</string>
+    <string name="distill_selection_bounds_section">Stellengrenzen anpassen</string>
+    <string name="distill_selection_bounds_start">Startposition: %1$d</string>
+    <string name="distill_selection_bounds_end">Endposition: %1$d</string>
+    <string name="distill_selection_bounds_shrink_note">Durch Verkleinern entfernte Bereiche werden ausgeschlossen und erscheinen beim späteren Erweitern nicht wieder.</string>
+    <string name="distill_selection_bounds_apply">Grenzen anwenden</string>
+    <string name="distill_selection_bounds_reset">Zurücksetzen</string>
+    <string name="distill_selection_bounds_preview_btn">Bereich anzeigen</string>
+
+    <string name="distill_selection_manual_add_title">Stelle manuell hinzufügen</string>
+    <string name="distill_selection_manual_add_source">Quelle</string>
+    <string name="distill_selection_manual_add_chapter">Zum Kapitel springen</string>
+    <string name="distill_selection_manual_add_block">Zielblock</string>
+    <string name="distill_selection_manual_add_note_hint">Optionale Notiz (Warum diese Stelle wichtig ist)</string>
+    <string name="distill_selection_manual_add_focus">Als Fokus markieren (immer übergeben)</string>
+    <string name="distill_selection_manual_add_confirm">Hinzufügen</string>
+    <string name="distill_selection_manual_add_invalid_range">Die Endposition muss größer als die Startposition sein.</string>
+
+    <string name="distill_selection_needs_input_title">Noch kein nutzbarer Text gefunden</string>
+    <string name="distill_selection_needs_input_desc">Passe die Suchanforderungen an oder füge Stellen manuell hinzu. Leere Stile werden nicht erzeugt.</string>
+    <string name="distill_selection_insufficient_blocks">Blöcke mit zu wenig Material: %1$s</string>
+    <string name="distill_selection_handoff_section">Nachgelagerte Extraktion</string>
+    <string name="distill_selection_handoff_ready_desc">Die endgültigen Bereiche sind fixiert (%1$s). Du kannst die Extraktion direkt starten.</string>
+    <string name="distill_selection_handoff_started_item">Extraktion gestartet</string>
+    <string name="distill_selection_handoff_open_job">Auftrag öffnen</string>
+    <string name="distill_selection_handoff_retry_failed">Übergabe wiederholen</string>
+    <string name="distill_selection_handoff_reused_badge">Wiederverwendet</string>
+
+    <string name="distill_selection_trace_rounds">Suchrunden (%1$d)</string>
+    <string name="distill_selection_trace_round_item">Runde %1$d · %2$s · %3$d/%4$d Batches · %5$d Treffer (%6$d neu)</string>
+    <string name="distill_selection_trace_sources">Abdeckung je Quelle (%1$d)</string>
+    <string name="distill_selection_trace_source_stats">Erlaubt %1$s · Ausgeschlossen %2$s · Bestätigt gelesen %3$s · Final %4$s</string>
+    <string name="distill_selection_trace_source_unverified">Unbestätigt gelesen %1$s</string>
+    <string name="distill_selection_trace_exclusions">Ausschlüsse (%1$d)</string>
+    <string name="distill_selection_exclusion_initial">Anfangs: %1$d</string>
+    <string name="distill_selection_exclusion_rejected">Abgelehnt: %1$d</string>
+    <string name="distill_selection_exclusion_shrunk">Beschnitten: %1$d</string>
+    <string name="distill_selection_exclusion_manual">Manuell: %1$d</string>
+    <string name="distill_selection_trace_reads">Tatsächliche Leseprotokolle (%1$d)</string>
+    <string name="distill_selection_trace_read_turn">Runde %1$d · %2$s · %3$s</string>
+    <string name="distill_selection_trace_final_ranges">Fixierte Bereiche für Endergebnis (%1$d)</string>
+    <string name="distill_selection_trace_usage">Token-Verbrauch</string>
+    <string name="distill_selection_trace_usage_selector">Auswahl: %1$s</string>
+    <string name="distill_selection_trace_usage_distill">Lesen: %1$s</string>
+    <string name="distill_selection_trace_usage_total">Gesamt: %1$s</string>
+    <string name="distill_selection_trace_no_data">Noch keine Daten</string>
+
+    <string name="distill_selection_reuse_check">Wiederverwendung prüfen</string>
+    <string name="distill_selection_reuse_dialog_title">Auswahl wiederverwenden</string>
+    <string name="distill_selection_reuse_valid_count">Wiederverwendbare Quellen: %1$d</string>
+    <string name="distill_selection_reuse_stale_count">Neu auszuwählende Quellen: %1$d</string>
+    <string name="distill_selection_reuse_all_valid">Alle Quellen stimmen überein und können direkt wiederverwendet werden.</string>
+    <string name="distill_selection_reuse_not_reusable">Keine Quelle aus diesem Verlauf ist wiederverwendbar.</string>
+    <string name="distill_selection_reuse_confirm">Gültige übernehmen &amp; geänderte neu wählen</string>
+    <string name="distill_selection_stale_missing">Material entfernt</string>
+    <string name="distill_selection_stale_inactive">Material deaktiviert</string>
+    <string name="distill_selection_stale_revision">Text oder Kapitel geändert</string>
+    <string name="distill_selection_stale_allowed">Kapitelauswahl geändert</string>
+    <string name="distill_selection_stale_excluded">Ausschlüsse geändert</string>
+    <string name="distill_selection_stale_purpose">Zugewiesene Blöcke geändert</string>
+    <string name="distill_selection_stale_text_unavailable">Textdatei nicht verfügbar</string>
+
+    <string name="distill_selection_error_work_not_found">Auswahlaufgabe nicht gefunden.</string>
+    <string name="distill_selection_error_already_active">Für diesen Stil läuft oder wartet bereits eine andere KI-Auswahl.</string>
+    <string name="distill_selection_error_empty_query">Bitte mindestens eine Suchanforderung eingeben.</string>
+    <string name="distill_selection_error_invalid_mode">Nicht unterstützter Mehrmaterial-Modus.</string>
+    <string name="distill_selection_error_seq_conflict">Von einem anderen Gerät oder Fenster aktualisiert. Aktueller Stand wurde geladen; bitte prüfen und erneut ausführen.</string>
+    <string name="distill_selection_error_invalid_state">Diese Aktion ist im aktuellen Status nicht verfügbar.</string>
+    <string name="distill_selection_error_candidate_not_found">Kandidatenstelle nicht gefunden.</string>
+    <string name="distill_selection_error_range_outside_allowed">Der Bereich liegt außerhalb des erlaubten Textes oder im Ausschlussbereich.</string>
+    <string name="distill_selection_error_invalid_selector_response">Das Auswahlmodell hat ein ungültiges Format zurückgegeben.</string>
+    <string name="distill_selection_error_invalid_distill_response">Das Extraktionsmodell hat eine ungültige Leseanweisung zurückgegeben.</string>
+    <string name="distill_selection_error_no_usable_text">Es wurden keine nutzbaren Textstellen gefunden.</string>
+    <string name="distill_selection_error_unconfirmed_pending">Bitte zuerst über die unbestätigte Anfrage entscheiden.</string>
+    <string name="distill_selection_error_handoff_failed">Start der Extraktion fehlgeschlagen. Du kannst die Übergabe unten wiederholen.</string>
+</resources>

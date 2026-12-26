@@ -21,6 +21,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -44,13 +47,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
@@ -64,15 +71,21 @@ import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Eye
+import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillBatchMode
+import me.rerere.rikkihub.data.distill.DistillEditing
 import me.rerere.rikkihub.data.distill.DistillMaterial
 import me.rerere.rikkihub.data.distill.DistillMaterialMatch
 import me.rerere.rikkihub.data.distill.DistillMaterialMatches
 import me.rerere.rikkihub.data.distill.DistillMaterialSection
+import me.rerere.rikkihub.data.distill.DistillSampling
+import me.rerere.rikkihub.data.distill.DistillTextRange
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
@@ -103,6 +116,9 @@ internal fun BookContentsSheet(
     material: DistillMaterial,
     controller: BookSourceController,
     initialFocusSection: Int?,
+    onOpenPdfProofread: ((materialId: String, initialPage: Int?) -> Unit)? = null,
+    onOpenMarkdownRefine: ((materialId: String, mode: DistillMarkdownRefineMode) -> Unit)? = null,
+    onOpenSamplingSheet: ((DistillSamplingSheetTab) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -181,6 +197,9 @@ internal fun BookContentsSheet(
                         sectionIndex = activeReaderIndex,
                         highlight = readingHighlight,
                         controller = controller,
+                        onOpenPdfProofread = onOpenPdfProofread,
+                        onOpenMarkdownRefine = onOpenMarkdownRefine,
+                        onOpenSamplingSheet = onOpenSamplingSheet,
                         onBackToContents = {
                             readingSectionIndex = null
                             readingHighlight = null
@@ -205,6 +224,9 @@ internal fun BookContentsSheet(
                         },
                         searchMatches = searchMatches,
                         searching = searching,
+                        onOpenPdfProofread = onOpenPdfProofread,
+                        onOpenMarkdownRefine = onOpenMarkdownRefine,
+                        onOpenSamplingSheet = onOpenSamplingSheet,
                         onOpenSection = { idx, highlight ->
                             highlightedTocIndex = null
                             readingSectionIndex = idx
@@ -229,6 +251,9 @@ private fun BookTocView(
     onSearchQueryChange: (String) -> Unit,
     searchMatches: DistillMaterialMatches?,
     searching: Boolean,
+    onOpenPdfProofread: ((materialId: String, initialPage: Int?) -> Unit)?,
+    onOpenMarkdownRefine: ((materialId: String, mode: DistillMarkdownRefineMode) -> Unit)?,
+    onOpenSamplingSheet: ((DistillSamplingSheetTab) -> Unit)?,
     onOpenSection: (index: Int, highlight: ReaderHighlight?) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -242,15 +267,23 @@ private fun BookTocView(
         computeSectionToggleStates(sections, subtreeEnds, selectedSet)
     }
 
-    val selectedChars = remember(sections, selectedSet) {
-        sections.withIndex().sumOf { (idx, sec) ->
-            if (idx in selectedSet) (sec.end - sec.start).coerceAtLeast(0) else 0
-        }
+    val taskSamplingActive = if (material.active) {
+        isTaskSamplingActive(controller.activeMaterials)
+    } else {
+        material.sampling.mode != DistillSampling.MODE_FULL
     }
-    val selectedTokens = remember(sections, selectedSet) {
-        sections.withIndex().sumOf { (idx, sec) ->
-            if (idx in selectedSet) sec.tokens else 0
-        }
+    val effectiveRanges = remember(material, selectedSet, taskSamplingActive, controller.selectionRevisionToken) {
+        effectiveRangesForMaterial(
+            material,
+            selectedSet,
+            taskSamplingActive = taskSamplingActive,
+        )
+    }
+    val selectedChars = remember(effectiveRanges) {
+        effectiveRanges.sumOf { it.length }
+    }
+    val selectedTokens = remember(material, effectiveRanges) {
+        estimateTokensForRanges(material, effectiveRanges)
     }
 
     val trimmedQuery = searchQuery.trim()
@@ -265,6 +298,9 @@ private fun BookTocView(
             }
         }
     }
+
+    var tocMenuExpanded by remember { mutableStateOf(false) }
+    val isPdf = material.format.equals("pdf", ignoreCase = true)
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Header
@@ -294,6 +330,67 @@ private fun BookTocView(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (onOpenMarkdownRefine != null || (isPdf && onOpenPdfProofread != null) || onOpenSamplingSheet != null) {
+                Box {
+                    IconButton(
+                        onClick = { tocMenuExpanded = true },
+                        modifier = Modifier.size(36.dp).testTag("distill_book_toc_menu"),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.MoreVertical,
+                            contentDescription = stringResource(R.string.more_options),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = tocMenuExpanded,
+                        onDismissRequest = { tocMenuExpanded = false },
+                    ) {
+                        if (isPdf && onOpenPdfProofread != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_mat_pdf_proofread_menu)) },
+                                leadingIcon = { Icon(HugeIcons.Eye, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    tocMenuExpanded = false
+                                    onDismiss()
+                                    onOpenPdfProofread(material.id, null)
+                                },
+                            )
+                        }
+                        if (onOpenMarkdownRefine != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_mat_export_markdown)) },
+                                leadingIcon = { Icon(HugeIcons.FloppyDisk, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    tocMenuExpanded = false
+                                    onDismiss()
+                                    onOpenMarkdownRefine(material.id, DistillMarkdownRefineMode.EXPORT)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_mat_ai_refine)) },
+                                leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    tocMenuExpanded = false
+                                    onDismiss()
+                                    onOpenMarkdownRefine(material.id, DistillMarkdownRefineMode.REFINE)
+                                },
+                            )
+                        }
+                        if (onOpenSamplingSheet != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_mat_sample_sheet_title)) },
+                                leadingIcon = { Icon(HugeIcons.Eye, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    tocMenuExpanded = false
+                                    onDismiss()
+                                    onOpenSamplingSheet(DistillSamplingSheetTab.SAMPLES)
+                                },
+                            )
+                        }
+                    }
+                }
             }
             IconButton(
                 onClick = onDismiss,
@@ -368,13 +465,14 @@ private fun BookTocView(
             }
             if (material.active) {
                 val batchOptions = controller.effectiveBatchOptions()
-                val estimatedManualBatches = remember(sections, selectedSet, batchOptions) {
+                val estimatedManualBatches = remember(sections, selectedSet, effectiveRanges, batchOptions) {
                     if (batchOptions.mode == DistillBatchMode.MANUAL) {
                         estimateManualBatchCount(
                             sections = sections,
                             selectedIndices = selectedSet,
                             maxTokens = batchOptions.tokensPerBatch,
                             maxChapters = batchOptions.chaptersPerBatch,
+                            effectiveRanges = effectiveRanges,
                         )
                     } else {
                         null
@@ -635,12 +733,16 @@ private fun BookSearchMatchRow(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BookSectionReaderView(
     material: DistillMaterial,
     sectionIndex: Int,
     highlight: ReaderHighlight?,
     controller: BookSourceController,
+    onOpenPdfProofread: ((materialId: String, initialPage: Int?) -> Unit)?,
+    onOpenMarkdownRefine: ((materialId: String, mode: DistillMarkdownRefineMode) -> Unit)?,
+    onOpenSamplingSheet: ((DistillSamplingSheetTab) -> Unit)?,
     onBackToContents: () -> Unit,
     onNavigateSection: (Int) -> Unit,
 ) {
@@ -653,6 +755,7 @@ private fun BookSectionReaderView(
         computeSectionToggleStates(material.sections, subtreeEnds, selectedSet)
     }
     val currentToggleState = toggleStates[sectionIndex]
+    val isPdf = material.format.equals("pdf", ignoreCase = true)
 
     val displayTitle = remember(material.sections, sectionIndex) {
         sectionDisplayName(context, material.sections, sectionIndex)
@@ -676,8 +779,12 @@ private fun BookSectionReaderView(
         mutableStateOf(false)
     }
 
+    var exactSelectMode by remember(material.id, sectionIndex) { mutableStateOf(false) }
+    var exactFieldValue by remember(material.id, sectionIndex) { mutableStateOf(TextFieldValue("")) }
+
     var menuExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var actionTarget by remember { mutableStateOf<ReaderParagraph?>(null) }
     var splitTarget by remember { mutableStateOf<ReaderParagraph?>(null) }
 
     suspend fun loadMoreTo(targetEnd: Int) {
@@ -695,6 +802,13 @@ private fun BookSectionReaderView(
                 loadedText = nextText
                 loadedEndOffset = clampedTarget
                 paragraphs = parsed
+                exactFieldValue = TextFieldValue(
+                    text = nextText,
+                    selection = TextRange(
+                        exactFieldValue.selection.start.coerceIn(0, nextText.length),
+                        exactFieldValue.selection.end.coerceIn(0, nextText.length),
+                    ),
+                )
             }
         } finally {
             loadingChunk = false
@@ -705,6 +819,7 @@ private fun BookSectionReaderView(
         loadedText = ""
         loadedEndOffset = section.start
         paragraphs = emptyList()
+        exactFieldValue = TextFieldValue("")
         if (!material.textAvailable || section.start >= section.end) return@LaunchedEffect
         val initialTarget = if (highlight != null && highlight.start >= section.start && highlight.start < section.end) {
             minOf(section.end, maxOf(section.start + READER_CHUNK_CHARS, highlight.end + 2_000))
@@ -727,6 +842,25 @@ private fun BookSectionReaderView(
 
     val isBusy = controller.busyMaterialId == material.id
     val remainingChars = (section.end - loadedEndOffset).coerceAtLeast(0)
+    val sectionSampleRanges = remember(material.sampling, section.start, section.end) {
+        if (material.sampling.mode == "full") {
+            emptyList()
+        } else {
+            material.sampling.ranges.filter { it.start < section.end && it.end > section.start }
+        }
+    }
+    val sectionExcludedRanges = remember(material.excluded, section.start, section.end) {
+        material.excluded.filter { it.start < section.end && it.end > section.start }
+    }
+
+    fun resolveExactSelectedGlobalRange(): DistillTextRange? {
+        val sel = exactFieldValue.selection
+        if (sel.collapsed || loadedText.isEmpty()) return null
+        val localStart = DistillEditing.snapSurrogateOffset(loadedText, sel.min, biasForward = false)
+        val localEnd = DistillEditing.snapSurrogateOffset(loadedText, sel.max, biasForward = true)
+        if (localEnd <= localStart) return null
+        return DistillTextRange(section.start + localStart, section.start + localEnd)
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Reader top bar
@@ -761,6 +895,23 @@ private fun BookSectionReaderView(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (material.textAvailable && loadedText.isNotEmpty()) {
+                CliChoiceChip(
+                    label = stringResource(
+                        if (exactSelectMode) R.string.distill_mat_reader_exit_select
+                        else R.string.distill_mat_reader_exact_select,
+                    ),
+                    selected = exactSelectMode,
+                    enabled = !isBusy,
+                    onClick = {
+                        exactSelectMode = !exactSelectMode
+                        if (exactSelectMode) {
+                            exactFieldValue = TextFieldValue(loadedText, TextRange.Zero)
+                        }
+                    },
+                    modifier = Modifier.testTag("distill_book_reader_exact_select_toggle"),
                 )
             }
             Box {
@@ -802,13 +953,51 @@ private fun BookSectionReaderView(
                             },
                         )
                     }
+                    if (isPdf && onOpenPdfProofread != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_mat_pdf_proofread_menu)) },
+                            leadingIcon = { Icon(HugeIcons.Eye, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenPdfProofread(material.id, null)
+                            },
+                        )
+                    }
+                    if (onOpenMarkdownRefine != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_mat_export_markdown)) },
+                            leadingIcon = { Icon(HugeIcons.FloppyDisk, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenMarkdownRefine(material.id, DistillMarkdownRefineMode.EXPORT)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_mat_ai_refine)) },
+                            leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenMarkdownRefine(material.id, DistillMarkdownRefineMode.REFINE)
+                            },
+                        )
+                    }
+                    if (onOpenSamplingSheet != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_mat_sample_sheet_title)) },
+                            leadingIcon = { Icon(HugeIcons.Eye, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenSamplingSheet(DistillSamplingSheetTab.SAMPLES)
+                            },
+                        )
+                    }
                 }
             }
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-        // Body paragraphs
+        // Body paragraphs or exact UTF-16 selection buffer
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
                 !material.textAvailable -> {
@@ -832,62 +1021,124 @@ private fun BookSectionReaderView(
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                     }
                 }
+                exactSelectMode -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_mat_reader_exact_hint),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        // Read-only BasicTextField preserves exact UTF-16 selection handles across paragraphs without IME.
+                        BasicTextField(
+                            value = exactFieldValue,
+                            onValueChange = { next ->
+                                exactFieldValue = exactFieldValue.copy(selection = next.selection)
+                            },
+                            readOnly = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("distill_book_reader_exact_field"),
+                        )
+                        if (remainingChars > 0) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            loadMoreTo(loadedEndOffset + READER_CHUNK_CHARS)
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.distill_book_load_more,
+                                            formatBookChars(context, remainingChars),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 else -> {
                     val highlightBg = MaterialTheme.colorScheme.primaryContainer
                     val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
+                    val sampleBg = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                    val sampleFg = MaterialTheme.colorScheme.onSecondaryContainer
+                    val excludedBg = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                    val excludedFg = MaterialTheme.colorScheme.onSurfaceVariant
+
                     LazyColumn(
                         state = readerListState,
                         contentPadding = PaddingValues(horizontal = AppSpacing.md, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize().testTag("distill_book_reader_body"),
                     ) {
-                        if (paragraphs.size > 1) {
-                            item(key = "split_hint") {
-                                Text(
-                                    text = stringResource(R.string.distill_book_tap_paragraph_hint),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        item(key = "reader_tap_hint") {
+                            Text(
+                                text = stringResource(R.string.distill_mat_reader_tap_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                         itemsIndexed(
                             items = paragraphs,
                             key = { _, p -> p.globalStart },
                         ) { _, paragraph ->
-                            val canSplit = paragraph.globalStart > section.start && paragraph.globalStart < section.end
-                            val annotated = remember(paragraph, highlight, highlightBg, highlightFg) {
-                                if (highlight == null ||
-                                    paragraph.globalEnd <= highlight.start ||
-                                    paragraph.globalStart >= highlight.end
-                                ) {
-                                    null
-                                } else {
-                                    val localStart = (highlight.start - paragraph.globalStart).coerceIn(0, paragraph.text.length)
-                                    val localEnd = (highlight.end - paragraph.globalStart).coerceIn(localStart, paragraph.text.length)
-                                    buildAnnotatedString {
-                                        append(paragraph.text, 0, localStart)
-                                        withStyle(
-                                            SpanStyle(
-                                                background = highlightBg,
-                                                color = highlightFg,
-                                                fontWeight = FontWeight.SemiBold,
-                                            ),
-                                        ) {
-                                            append(paragraph.text, localStart, localEnd)
-                                        }
-                                        append(paragraph.text, localEnd, paragraph.text.length)
-                                    }
-                                }
+                            val annotated = remember(
+                                paragraph,
+                                highlight,
+                                sectionSampleRanges,
+                                sectionExcludedRanges,
+                                highlightBg,
+                                highlightFg,
+                                sampleBg,
+                                sampleFg,
+                                excludedBg,
+                                excludedFg,
+                            ) {
+                                buildParagraphAnnotatedText(
+                                    paragraph = paragraph,
+                                    highlight = highlight,
+                                    sampleRanges = sectionSampleRanges,
+                                    excludedRanges = sectionExcludedRanges,
+                                    highlightStyle = SpanStyle(
+                                        background = highlightBg,
+                                        color = highlightFg,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    sampleStyle = SpanStyle(
+                                        background = sampleBg,
+                                        color = sampleFg,
+                                    ),
+                                    excludedStyle = SpanStyle(
+                                        background = excludedBg,
+                                        color = excludedFg,
+                                        textDecoration = TextDecoration.LineThrough,
+                                    ),
+                                )
                             }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.extraSmall)
                                     .then(
-                                        if (canSplit && !isBusy) {
+                                        if (!isBusy) {
                                             Modifier.clickable(
-                                                onClickLabel = stringResource(R.string.distill_book_split_here),
-                                                onClick = { splitTarget = paragraph },
+                                                onClickLabel = stringResource(R.string.distill_mat_reader_para_actions_title),
+                                                onClick = { actionTarget = paragraph },
                                             )
                                         } else Modifier,
                                     )
@@ -944,61 +1195,117 @@ private fun BookSectionReaderView(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-        // Bottom bar: Prev / Checkbox / Next (fits 360dp cleanly)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            TextButton(
-                onClick = { onNavigateSection(sectionIndex - 1) },
-                enabled = sectionIndex > 0,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                modifier = Modifier.testTag("distill_book_reader_prev"),
-            ) {
-                Icon(HugeIcons.ArrowLeft01, null, modifier = Modifier.size(15.dp))
-                Text(
-                    text = stringResource(R.string.distill_book_prev_section),
-                    maxLines = 1,
-                    modifier = Modifier.padding(start = 2.dp),
-                )
-            }
-
+        if (exactSelectMode) {
+            val selLen = if (exactFieldValue.selection.collapsed) 0 else (exactFieldValue.selection.max - exactFieldValue.selection.min)
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
-                    .clip(MaterialTheme.shapes.small)
-                    .clickable { controller.toggleSection(material, sectionIndex) }
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                BookTriStateCheckbox(
-                    state = currentToggleState,
-                    onClick = { controller.toggleSection(material, sectionIndex) },
-                    contentDescriptionLabel = stringResource(R.string.distill_book_toggle_section_cd, displayTitle),
-                    modifier = Modifier.testTag("distill_book_reader_check"),
-                )
-                Text(
-                    text = stringResource(R.string.distill_book_select_section),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                )
+                Button(
+                    onClick = {
+                        val range = resolveExactSelectedGlobalRange() ?: return@Button
+                        scope.launch {
+                            controller.addManualSampleRange(material.id, range)
+                            exactFieldValue = exactFieldValue.copy(selection = TextRange.Zero)
+                        }
+                    },
+                    enabled = selLen > 0 && !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f).testTag("distill_book_reader_add_sample"),
+                ) {
+                    Text(
+                        text = if (selLen > 0) {
+                            stringResource(R.string.distill_mat_reader_add_sample_count, selLen)
+                        } else {
+                            stringResource(R.string.distill_mat_reader_add_sample)
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        val range = resolveExactSelectedGlobalRange() ?: return@OutlinedButton
+                        scope.launch {
+                            controller.addExcludedRange(material.id, range)
+                            exactFieldValue = exactFieldValue.copy(selection = TextRange.Zero)
+                        }
+                    },
+                    enabled = selLen > 0 && !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f).testTag("distill_book_reader_exclude_sel"),
+                ) {
+                    Text(
+                        text = if (selLen > 0) {
+                            stringResource(R.string.distill_mat_reader_exclude_sel_count, selLen)
+                        } else {
+                            stringResource(R.string.distill_mat_reader_exclude_sel)
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-
-            TextButton(
-                onClick = { onNavigateSection(sectionIndex + 1) },
-                enabled = sectionIndex < material.sections.lastIndex,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                modifier = Modifier.testTag("distill_book_reader_next"),
+        } else {
+            // Bottom bar: Prev / Checkbox / Next (fits 360dp cleanly)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = stringResource(R.string.distill_book_next_section),
-                    maxLines = 1,
-                    modifier = Modifier.padding(end = 2.dp),
-                )
-                Icon(HugeIcons.ArrowRight01, null, modifier = Modifier.size(15.dp))
+                TextButton(
+                    onClick = { onNavigateSection(sectionIndex - 1) },
+                    enabled = sectionIndex > 0,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("distill_book_reader_prev"),
+                ) {
+                    Icon(HugeIcons.ArrowLeft01, null, modifier = Modifier.size(15.dp))
+                    Text(
+                        text = stringResource(R.string.distill_book_prev_section),
+                        maxLines = 1,
+                        modifier = Modifier.padding(start = 2.dp),
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable { controller.toggleSection(material, sectionIndex) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    BookTriStateCheckbox(
+                        state = currentToggleState,
+                        onClick = { controller.toggleSection(material, sectionIndex) },
+                        contentDescriptionLabel = stringResource(R.string.distill_book_toggle_section_cd, displayTitle),
+                        modifier = Modifier.testTag("distill_book_reader_check"),
+                    )
+                    Text(
+                        text = stringResource(R.string.distill_book_select_section),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                }
+
+                TextButton(
+                    onClick = { onNavigateSection(sectionIndex + 1) },
+                    enabled = sectionIndex < material.sections.lastIndex,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("distill_book_reader_next"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_book_next_section),
+                        maxLines = 1,
+                        modifier = Modifier.padding(end = 2.dp),
+                    )
+                    Icon(HugeIcons.ArrowRight01, null, modifier = Modifier.size(15.dp))
+                }
             }
         }
     }
@@ -1019,6 +1326,91 @@ private fun BookSectionReaderView(
         )
     }
 
+    actionTarget?.let { target ->
+        val canSplit = target.globalStart > section.start && target.globalStart < section.end
+        AlertDialog(
+            onDismissRequest = { actionTarget = null },
+            title = { Text(stringResource(R.string.distill_mat_reader_para_actions_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = target.text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTarget = null
+                            val localStart = (target.globalStart - section.start).coerceIn(0, loadedText.length)
+                            val localEnd = (target.globalEnd - section.start).coerceIn(localStart, loadedText.length)
+                            exactFieldValue = TextFieldValue(
+                                text = loadedText,
+                                selection = TextRange(localStart, localEnd),
+                            )
+                            exactSelectMode = true
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("distill_para_action_exact"),
+                    ) {
+                        Text(stringResource(R.string.distill_mat_reader_para_exact_select))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTarget = null
+                            scope.launch {
+                                controller.addManualSampleRange(
+                                    material.id,
+                                    DistillTextRange(target.globalStart, target.globalEnd),
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("distill_para_action_sample"),
+                    ) {
+                        Text(stringResource(R.string.distill_mat_reader_para_add_sample))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            actionTarget = null
+                            scope.launch {
+                                controller.addExcludedRange(
+                                    material.id,
+                                    DistillTextRange(target.globalStart, target.globalEnd),
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("distill_para_action_exclude"),
+                    ) {
+                        Text(stringResource(R.string.distill_mat_reader_para_exclude))
+                    }
+                    if (canSplit) {
+                        OutlinedButton(
+                            onClick = {
+                                actionTarget = null
+                                splitTarget = target
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("distill_para_action_split"),
+                        ) {
+                            Text(stringResource(R.string.distill_book_split_here))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionTarget = null }) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+            },
+        )
+    }
+
     splitTarget?.let { target ->
         BookSplitChapterDialog(
             paragraphPreview = target.text,
@@ -1033,6 +1425,40 @@ private fun BookSectionReaderView(
             },
             onDismiss = { splitTarget = null },
         )
+    }
+}
+
+private fun buildParagraphAnnotatedText(
+    paragraph: ReaderParagraph,
+    highlight: ReaderHighlight?,
+    sampleRanges: List<DistillTextRange>,
+    excludedRanges: List<DistillTextRange>,
+    highlightStyle: SpanStyle,
+    sampleStyle: SpanStyle,
+    excludedStyle: SpanStyle,
+): androidx.compose.ui.text.AnnotatedString? {
+    val hasHighlight = highlight != null && paragraph.globalEnd > highlight.start && paragraph.globalStart < highlight.end
+    val hasSample = sampleRanges.any { paragraph.globalEnd > it.start && paragraph.globalStart < it.end }
+    val hasExcluded = excludedRanges.any { paragraph.globalEnd > it.start && paragraph.globalStart < it.end }
+    if (!hasHighlight && !hasSample && !hasExcluded) return null
+
+    return buildAnnotatedString {
+        append(paragraph.text)
+        for (r in sampleRanges) {
+            val s = (r.start - paragraph.globalStart).coerceIn(0, paragraph.text.length)
+            val e = (r.end - paragraph.globalStart).coerceIn(s, paragraph.text.length)
+            if (e > s) addStyle(sampleStyle, s, e)
+        }
+        for (r in excludedRanges) {
+            val s = (r.start - paragraph.globalStart).coerceIn(0, paragraph.text.length)
+            val e = (r.end - paragraph.globalStart).coerceIn(s, paragraph.text.length)
+            if (e > s) addStyle(excludedStyle, s, e)
+        }
+        if (highlight != null) {
+            val s = (highlight.start - paragraph.globalStart).coerceIn(0, paragraph.text.length)
+            val e = (highlight.end - paragraph.globalStart).coerceIn(s, paragraph.text.length)
+            if (e > s) addStyle(highlightStyle, s, e)
+        }
     }
 }
 

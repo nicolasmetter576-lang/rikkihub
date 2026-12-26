@@ -1,0 +1,20 @@
+<resources>
+    <string name="distill_selection_review_hide_text">Скрыть текст</string>
+    <string name="distill_selection_review_context_none">Точно</string>
+    <string name="distill_selection_review_context_chars">±%1$d симв.</string>
+    <string name="distill_selection_review_all_sources">Все источники</string>
+    <string name="distill_selection_review_start_offset_label">Начало</string>
+    <string name="distill_selection_review_end_offset_label">Конец</string>
+    <string name="distill_selection_review_expand_before">-%1$d начало</string>
+    <string name="distill_selection_review_shrink_before">+%1$d начало</string>
+    <string name="distill_selection_review_shrink_after">-%1$d конец</string>
+    <string name="distill_selection_review_expand_after">+%1$d конец</string>
+    <string name="distill_selection_review_continued_toast">Проверка подтверждена, продолжаем</string>
+    <string name="distill_selection_review_staged_summary">К отправке: одобрено %1$d · исключено %2$d · границы %3$d · добавлено %4$d</string>
+    <string name="distill_selection_review_confirm_remaining_hint">Остальные неисключённые кандидаты будут одобрены.</string>
+    <string name="distill_selection_review_remove_staged">Удалить</string>
+    <string name="distill_selection_review_round_badge">Раунд %1$d</string>
+    <string name="distill_selection_review_prev_window">Пред. фрагмент</string>
+    <string name="distill_selection_review_next_window">След. фрагмент</string>
+    <string name="distill_selection_review_unassigned_source_hint">В режиме назначения этому источнику не назначены блоки.</string>
+</resources>

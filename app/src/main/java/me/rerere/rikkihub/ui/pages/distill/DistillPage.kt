@@ -469,6 +469,9 @@ fun DistillPage(
                                             onOpenSettings = { navController.navigate(Screen.SettingDistill) },
                                             onOpenProviders = { navController.navigate(Screen.SettingProvider) },
                                             onSwitchToStyle = { vm.switchWorkspaceTab(DistillWorkspaceTab.STYLE) },
+                                            onOpenStyle = { targetId, targetTab, targetJobId ->
+                                                vm.openStyle(targetId, targetTab, jobId = targetJobId)
+                                            },
                                             onDraftCreated = vm::onDraftCreated,
                                             onLoadDraftRecovery = { id ->
                                                 vm.loadDraftRecovery(id, DISTILL_MOBILE_SOURCE_CLIENT_KEY)

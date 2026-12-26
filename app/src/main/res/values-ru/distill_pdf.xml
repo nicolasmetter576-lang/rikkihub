@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="distill_pdf_title">Распознавание и правка PDF</string>
+    <string name="distill_pdf_close">Закрыть</string>
+    <string name="distill_pdf_back">К списку страниц</string>
+    <string name="distill_pdf_refresh">Обновить</string>
+    <string name="distill_pdf_loading">Загрузка состояния PDF…</string>
+    <string name="distill_pdf_not_available">Состояние PDF недоступно для этого материала.</string>
+    <string name="distill_pdf_page_title">Стр. %1$d</string>
+    <string name="distill_pdf_page_title_of">Стр. %1$d / %2$d</string>
+    <string name="distill_pdf_prev_page">Предыдущая</string>
+    <string name="distill_pdf_next_page">Следующая</string>
+    <string name="distill_pdf_copy_text">Копировать текст</string>
+    <string name="distill_pdf_copied_toast">Текст страницы скопирован</string>
+    <string name="distill_pdf_cancel">Отмена</string>
+
+    <string name="distill_pdf_summary_scan_pages">Скан-страниц: %1$d</string>
+    <string name="distill_pdf_summary_total_pages">Всего страниц в PDF: %1$d</string>
+    <string name="distill_pdf_summary_counts">Распознано %1$d · Выверено %2$d · Ожидает %3$d</string>
+    <string name="distill_pdf_summary_failed_skipped">Ошибки %1$d · Пропущено %2$d</string>
+    <string name="distill_pdf_summary_low_conf_pages">Страниц с сомнительными строками: %1$d</string>
+    <string name="distill_pdf_missing_pages_hint">Нераспознанные страницы: %1$s</string>
+    <string name="distill_pdf_no_scan_pages_title">Нет скан-страниц для OCR</string>
+    <string name="distill_pdf_no_scan_pages_desc">Этот PDF уже содержит текстовый слой на страницах.</string>
+
+    <string name="distill_pdf_ranges_need_review_title">Проверьте выборку и исключения</string>
+    <string name="distill_pdf_ranges_need_review_desc">После распознавания или правки текст книги был пересобран, и часть ручных фрагментов или исключений не удалось сопоставить точно. Исключённые области остаются защищены — проверьте их на экране материала.</string>
+
+    <string name="distill_pdf_unsynced_title">Не добавлено в текст: %1$d стр.</string>
+    <string name="distill_pdf_unsynced_desc">Объедините сохранённые результаты страниц с текстом материала для извлечения и экспорта.</string>
+    <string name="distill_pdf_unsynced_action">Объединить в текст</string>
+    <string name="distill_pdf_unsynced_merging">Объединение…</string>
+    <string name="distill_pdf_unsynced_merged_toast">Объединено страниц в текст: %1$d</string>
+    <string name="distill_pdf_unsynced_no_changes">Текст книги уже актуален</string>
+
+    <string name="distill_pdf_original_missing_title">Отсутствует оригинал PDF</string>
+    <string name="distill_pdf_original_missing_desc">Вы всё ещё можете читать и править имеющийся текст. Прикрепите оригинальный PDF для локального OCR и сверки с изображением страницы.</string>
+    <string name="distill_pdf_attach_original">Прикрепить PDF</string>
+    <string name="distill_pdf_attaching_original">Проверка и прикрепление…</string>
+    <string name="distill_pdf_attach_original_success">Оригинал PDF прикреплён</string>
+    <string name="distill_pdf_attach_original_read_failed">Не удалось прочитать выбранный файл</string>
+    <string name="distill_pdf_attach_original_conflict">Материал обновился в другом месте. Версия обновлена — выберите PDF ещё раз.</string>
+
+    <string name="distill_pdf_model_title">Локальная OCR-модель</string>
+    <string name="distill_pdf_model_local_note">Распознавание выполняется только на этом телефоне. Страницы PDF не отправляются в облако.</string>
+    <string name="distill_pdf_model_not_installed">Не загружена · требуется около %1$s</string>
+    <string name="distill_pdf_model_downloading">Загрузка (%1$d/%2$d) · %3$s / %4$s (%5$d%%)</string>
+    <string name="distill_pdf_model_verifying">Проверка загруженной модели…</string>
+    <string name="distill_pdf_model_ready">Готова локально (%1$s)</string>
+    <string name="distill_pdf_model_error_network">Ошибка сети при загрузке. Можно повторить в любое время.</string>
+    <string name="distill_pdf_model_error_checksum">Ошибка проверки целостности файла. Повторите загрузку.</string>
+    <string name="distill_pdf_model_error_storage">Недостаточно места для сохранения OCR-модели.</string>
+    <string name="distill_pdf_model_error_cancelled">Загрузка отменена · требуется около %1$s</string>
+    <string name="distill_pdf_model_download_btn">Загрузить модель (%1$s)</string>
+    <string name="distill_pdf_model_retry_btn">Повторить (%1$s)</string>
+    <string name="distill_pdf_model_cancel_btn">Отменить загрузку</string>
+    <string name="distill_pdf_model_confirm_title">Загрузить офлайн OCR-модель?</string>
+    <string name="distill_pdf_model_confirm_body">Для локального распознавания PDF нужно один раз загрузить пакет OCR-модели (около %1$s). Распознавание работает только на телефоне и начнётся только после нажатия «Начать».</string>
+    <string name="distill_pdf_model_confirm_action">Загрузить (%1$s)</string>
+
+    <string name="distill_pdf_run_start">Начать локальный OCR</string>
+    <string name="distill_pdf_run_resume">Продолжить OCR</string>
+    <string name="distill_pdf_run_retry_failed">Повторить ошибки (%1$d)</string>
+    <string name="distill_pdf_run_pause">Пауза</string>
+    <string name="distill_pdf_run_stop">Остановить</string>
+    <string name="distill_pdf_run_jump_review">К следующей правке</string>
+    <string name="distill_pdf_run_status_running">Распознавание стр. %1$d · %2$d / %3$d</string>
+    <string name="distill_pdf_run_status_running_generic">Распознавание… %1$d / %2$d</string>
+    <string name="distill_pdf_run_status_pausing">Пауза после завершения текущей страницы…</string>
+    <string name="distill_pdf_run_status_paused">На паузе · Можно продолжить в любое время</string>
+    <string name="distill_pdf_run_status_stopping">Остановка и сохранение готовых страниц…</string>
+    <string name="distill_pdf_run_status_stopped">Остановлено · Готовые страницы сохранены</string>
+    <string name="distill_pdf_run_status_completed">Локальное распознавание завершено</string>
+    <string name="distill_pdf_run_status_failed">Распознавание прервано из-за ошибки</string>
+    <string name="distill_pdf_run_bg_note">Если закрыть это окно, локальный OCR продолжится в фоне.</string>
+    <string name="distill_pdf_run_nothing_pending">Нет страниц, ожидающих распознавания</string>
+
+    <string name="distill_pdf_filter_all">Все (%1$d)</string>
+    <string name="distill_pdf_filter_low_conf">Сомнит. (%1$d)</string>
+    <string name="distill_pdf_filter_pending">Ожидают / ошибки (%1$d)</string>
+    <string name="distill_pdf_filter_corrected">Выверено (%1$d)</string>
+    <string name="distill_pdf_filter_empty">Нет страниц по выбранному фильтру.</string>
+    <string name="distill_pdf_status_pending">Ожидает</string>
+    <string name="distill_pdf_status_recognizing">Идёт OCR</string>
+    <string name="distill_pdf_status_recognized">Распознана</string>
+    <string name="distill_pdf_status_corrected">Выверена</string>
+    <string name="distill_pdf_status_failed">Ошибка</string>
+    <string name="distill_pdf_status_skipped">Пропущена</string>
+    <string name="distill_pdf_low_conf_badge">Сомнит. строк: %1$d</string>
+    <string name="distill_pdf_unsynced_badge">Не в тексте</string>
+    <string name="distill_pdf_empty_preview">Пока нет текста</string>
+    <string name="distill_pdf_chars_count">%1$d симв.</string>
+
+    <string name="distill_pdf_view_split">Сверка</string>
+    <string name="distill_pdf_view_image">Скан</string>
+    <string name="distill_pdf_view_text">Текст</string>
+    <string name="distill_pdf_image_loading">Отрисовка страницы…</string>
+    <string name="distill_pdf_image_failed">Не удалось отрисовать страницу</string>
+    <string name="distill_pdf_image_retry">Повторить</string>
+    <string name="distill_pdf_image_fullscreen">На весь экран</string>
+    <string name="distill_pdf_image_zoom_in">Увеличить</string>
+    <string name="distill_pdf_image_zoom_out">Уменьшить</string>
+    <string name="distill_pdf_image_zoom_reset">Сбросить масштаб</string>
+    <string name="distill_pdf_image_boxes_toggle">Рамки</string>
+    <string name="distill_pdf_low_conf_header">Сомнительные строки (%1$d) — нажмите для подсветки</string>
+    <string name="distill_pdf_low_conf_line_chip">Стр.%1$d</string>
+    <string name="distill_pdf_low_conf_line_chip_pct">Стр.%1$d (%2$d%%)</string>
+    <string name="distill_pdf_low_conf_focused_label">Строка %1$d:</string>
+    <string name="distill_pdf_manual_protected_badge">Ручная правка защищена</string>
+    <string name="distill_pdf_external_update_notice">Обновлено извне; при сохранении будет проверка конфликта.</string>
+    <string name="distill_pdf_editor_label">Текст страницы</string>
+    <string name="distill_pdf_editor_placeholder">Отредактируйте или введите текст страницы…</string>
+    <string name="distill_pdf_save_proofread">Сохранить правку</string>
+    <string name="distill_pdf_saving">Сохранение…</string>
+    <string name="distill_pdf_saved_toast">Правка стр. %1$d сохранена</string>
+    <string name="distill_pdf_mark_skipped">Пропустить</string>
+    <string name="distill_pdf_skipped_toast">Стр. %1$d помечена как пропущенная</string>
+    <string name="distill_pdf_ocr_this_page">Распознать</string>
+    <string name="distill_pdf_reocr_this_page">Распознать заново</string>
+    <string name="distill_pdf_page_not_tracked">Страница %1$d отсутствует в списке сканов — возможно, в ней уже есть текстовый слой.</string>
+    <string name="distill_pdf_force_ocr_page">Распознать стр. %1$d локально</string>
+
+    <string name="distill_pdf_unsaved_title">Есть несохранённые правки</string>
+    <string name="distill_pdf_unsaved_body">Сохранить изменения на стр. %1$d перед выходом?</string>
+    <string name="distill_pdf_unsaved_save">Сохранить и продолжить</string>
+    <string name="distill_pdf_unsaved_discard">Не сохранять</string>
+    <string name="distill_pdf_unsaved_stay">Продолжить правку</string>
+
+    <string name="distill_pdf_reocr_corrected_title">Перезаписать ручную правку?</string>
+    <string name="distill_pdf_reocr_corrected_body">На стр. %1$d уже есть ручная правка. Повторное распознавание заменит ваш текст новым результатом OCR.</string>
+    <string name="distill_pdf_reocr_corrected_confirm">Распознать и заменить</string>
+
+    <string name="distill_pdf_skip_confirm_title">Пропустить страницу %1$d?</string>
+    <string name="distill_pdf_skip_confirm_body">Пропуск удалит распознанный текст этой страницы из текста книги (удобно для пустых страниц или иллюстраций).</string>
+    <string name="distill_pdf_skip_confirm_action">Пропустить</string>
+
+    <string name="distill_pdf_conflict_title">Обнаружен конфликт сохранения</string>
+    <string name="distill_pdf_conflict_material_desc">Материал изменился в другом месте (например, фоновый OCR или веб-интерфейс). Ваши правки сохранены ниже.</string>
+    <string name="distill_pdf_conflict_page_desc">Страница %1$d изменилась в другом месте во время редактирования. Ваши правки сохранены ниже.</string>
+    <string name="distill_pdf_conflict_latest_label">Последний сохранённый текст</string>
+    <string name="distill_pdf_conflict_mine_label">Ваши несохранённые правки</string>
+    <string name="distill_pdf_conflict_use_latest">Взять последнюю</string>
+    <string name="distill_pdf_conflict_keep_mine">Сохранить мои правки</string>
+    <string name="distill_pdf_conflict_copy_latest">Копировать последнюю</string>
+
+    <string name="distill_pdf_err_material_not_found">Материал больше не существует.</string>
+    <string name="distill_pdf_err_not_pdf">Этот материал не является PDF-файлом.</string>
+    <string name="distill_pdf_err_page_not_found">Запрошенная страница не найдена.</string>
+    <string name="distill_pdf_err_original_missing">Отсутствует оригинал PDF. Сначала прикрепите его.</string>
+    <string name="distill_pdf_err_original_invalid">Выбранный файл не является корректным подходящим PDF.</string>
+    <string name="distill_pdf_err_encrypted">Этот PDF защищён паролем и не может быть прочитан.</string>
+    <string name="distill_pdf_err_damaged">Файл PDF повреждён и не может быть открыт.</string>
+    <string name="distill_pdf_err_model_not_installed">Сначала загрузите офлайн OCR-модель.</string>
+    <string name="distill_pdf_err_model_downloading">Офлайн OCR-модель ещё загружается или проверяется.</string>
+    <string name="distill_pdf_err_already_running">Распознавание для этого PDF уже выполняется.</string>
+    <string name="distill_pdf_err_not_running">Сейчас нет активной задачи распознавания.</string>
+    <string name="distill_pdf_err_protected_manual">Эта страница защищена ручной правкой.</string>
+    <string name="distill_pdf_err_text_unavailable">Файл текста книги недоступен на этом устройстве.</string>
+    <string name="distill_pdf_err_generic">Операция не выполнена. Попробуйте снова.</string>
+</resources>

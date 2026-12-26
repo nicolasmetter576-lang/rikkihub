@@ -77,6 +77,9 @@ object DistillErrorCodes {
     /** A batch may already have been processed; continuing needs the user's consent to send it again. */
     const val BATCH_UNCONFIRMED = "batch_unconfirmed"
     const val EMPTY_SELECTION = "empty_selection"
+    const val RANGES_NEED_REVIEW = "ranges_need_review"
+    const val SELECTION_WORK_INVALID = "selection_work_invalid"
+    const val INVALID_MATERIAL_MODE = "invalid_material_mode"
     const val NO_TARGET_BLOCKS = "no_target_blocks"
     const val SPEND_LIMIT_REACHED = "spend_limit_reached"
     const val INPUT_TOO_LARGE = "input_too_large"
@@ -485,15 +488,26 @@ object DistillGeneration {
         callbacks: DistillStreamCallbacks = object : DistillStreamCallbacks {},
     ): DistillGenerationOutcome {
         currentCoroutineContext().ensureActive()
-        return executeTyped(
-            providerSetting = target.effectiveProvider,
-            target = target,
-            assembled = assembled,
-            providerManager = providerManager,
-            usageRecorder = usageRecorder,
-            capture = capture,
-            callbacks = callbacks,
-        )
+        val existingTrace = currentCoroutineContext()[GenerationTrace]
+        val trace = if (existingTrace?.sendOnce == true) {
+            existingTrace
+        } else {
+            GenerationTrace(
+                withoutPings = existingTrace?.withoutPings ?: true,
+                sendOnce = true,
+            )
+        }
+        return withContext(trace) {
+            executeTyped(
+                providerSetting = target.effectiveProvider,
+                target = target,
+                assembled = assembled,
+                providerManager = providerManager,
+                usageRecorder = usageRecorder,
+                capture = capture,
+                callbacks = callbacks,
+            )
+        }
     }
 
     private suspend fun <T : ProviderSetting> executeTyped(
@@ -547,6 +561,7 @@ object DistillGeneration {
         var receivedFinishChunk = false
         var terminalError: Throwable? = null
         var apiAttempted = false
+        capture.error = null
 
         fun refreshCapture() {
             capture.visibleText = visibleBuffer.toString()
@@ -696,6 +711,7 @@ object DistillGeneration {
             refreshCapture()
         }
 
+        val exchange = currentCoroutineContext()[GenerationTrace]?.exchange
         return classifyOutcome(
             visibleText = capture.visibleText,
             finishReasonRaw = capture.finishReasonRaw,
@@ -705,6 +721,7 @@ object DistillGeneration {
             notices = capture.notices,
             transport = target.transport,
             error = terminalError,
+            exchange = exchange,
         )
     }
 
@@ -868,6 +885,31 @@ object DistillGeneration {
     }
 
     /**
+     * Returns true when the request left the device (`sent == true`) and the connection or stream
+     * ended without a verifiable HTTP error response, so the upstream service may have processed
+     * and billed it. Never treats explicit 4xx/5xx or context-length refusals as answer-lost.
+     */
+    fun isAnswerLost(
+        error: Throwable,
+        errorCode: String?,
+        exchange: GenerationTrace.Exchange?,
+    ): Boolean {
+        if (generateSequence(error) { it.cause }.take(16).any { it is GenerationTrace.IncompleteStream }) return true
+        if (exchange == null || !exchange.sent) return false
+        return when (exchange.status) {
+            null -> exchange.failure != null || error is IOException
+            in 200..299 -> (exchange.failure != null || error is IOException) && (
+                errorCode == null ||
+                    errorCode == DistillErrorCodes.NETWORK_ERROR ||
+                    errorCode == DistillErrorCodes.NETWORK_TIMEOUT ||
+                    errorCode == DistillErrorCodes.UNCONFIRMED_RESULT ||
+                    errorCode == DistillErrorCodes.STREAM_INCOMPATIBLE
+                )
+            else -> false
+        }
+    }
+
+    /**
      * Classify every terminal branch of a single attempt.
      *
      * Uses [classifyProviderFinishReason] for both streaming and non-streaming finish reasons,
@@ -884,6 +926,7 @@ object DistillGeneration {
         notices: DistillAgyNotices,
         transport: DistillTransportMode,
         error: Throwable?,
+        exchange: GenerationTrace.Exchange? = null,
     ): DistillGenerationOutcome {
         val stopReason = classifyProviderFinishReason(finishReasonRaw)
 
@@ -894,6 +937,7 @@ object DistillGeneration {
                 transport = transport,
                 notices = notices,
                 hasPartialText = visibleText.isNotBlank(),
+                exchange = exchange,
             )
             val status = when {
                 classified.isTruncation -> DistillJobStatus.TRUNCATED
@@ -1070,6 +1114,7 @@ object DistillGeneration {
         transport: DistillTransportMode,
         notices: DistillAgyNotices = DistillAgyNotices(),
         hasPartialText: Boolean = false,
+        exchange: GenerationTrace.Exchange? = null,
     ): DistillClassifiedError {
         val chain = generateSequence(error) { it.cause }.take(8).toList()
 
@@ -1143,10 +1188,13 @@ object DistillGeneration {
         // Incomplete stream (ended without terminal finish event).
         if (chain.any { it is GenerationTrace.IncompleteStream }) {
             val suggestNonStream = transport == DistillTransportMode.API_STREAM
-            return if (!hasPartialText && suggestNonStream) {
+            val sentBeforeDrop = exchange?.sent == true
+            val wireFailed = exchange?.failure != null
+            return if (!hasPartialText && suggestNonStream && !wireFailed) {
                 DistillClassifiedError(
                     errorCode = DistillErrorCodes.STREAM_INCOMPATIBLE,
                     canRetryNonStream = true,
+                    isUnconfirmed = sentBeforeDrop,
                 )
             } else {
                 DistillClassifiedError(
@@ -1195,16 +1243,27 @@ object DistillGeneration {
         }
 
         // Network & timeout errors.
+        val lostAfterSend = exchange != null && exchange.sent &&
+            (exchange.status == null || exchange.status in 200..299)
         if (chain.any { it is SocketTimeoutException }) {
-            return DistillClassifiedError(errorCode = DistillErrorCodes.NETWORK_TIMEOUT)
+            return DistillClassifiedError(
+                errorCode = DistillErrorCodes.NETWORK_TIMEOUT,
+                canRetryNonStream = transport == DistillTransportMode.API_STREAM,
+                isUnconfirmed = lostAfterSend,
+            )
         }
         if (chain.any { it is IOException }) {
-            return DistillClassifiedError(errorCode = DistillErrorCodes.NETWORK_ERROR)
+            return DistillClassifiedError(
+                errorCode = DistillErrorCodes.NETWORK_ERROR,
+                canRetryNonStream = transport == DistillTransportMode.API_STREAM,
+                isUnconfirmed = lostAfterSend,
+            )
         }
 
         return DistillClassifiedError(
             errorCode = DistillErrorCodes.UNKNOWN_ERROR,
             canRetryNonStream = transport == DistillTransportMode.API_STREAM && !hasPartialText,
+            isUnconfirmed = lostAfterSend && exchange.failure != null,
         )
     }
 

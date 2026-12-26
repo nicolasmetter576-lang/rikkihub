@@ -213,6 +213,7 @@ class LocalSnapshotServiceConcurrencyTest {
             FakeSnapshotAppDatabase(onQuery = { sql ->
                 when {
                     sql.startsWith("SELECT id, cli_session") -> intCursor()
+                    sql.startsWith("SELECT id, style_id") && sql.contains("FROM distill_work") -> intCursor()
                     sql == "PRAGMA wal_checkpoint(TRUNCATE)" -> intCursor(0)
                     else -> error("Unexpected staged query: $sql")
                 }

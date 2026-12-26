@@ -1,0 +1,20 @@
+<resources>
+    <string name="distill_selection_review_hide_text">Text ausblenden</string>
+    <string name="distill_selection_review_context_none">Genau</string>
+    <string name="distill_selection_review_context_chars">±%1$d Zeichen</string>
+    <string name="distill_selection_review_all_sources">Alle Quellen</string>
+    <string name="distill_selection_review_start_offset_label">Startoffset</string>
+    <string name="distill_selection_review_end_offset_label">Endoffset</string>
+    <string name="distill_selection_review_expand_before">-%1$d Start</string>
+    <string name="distill_selection_review_shrink_before">+%1$d Start</string>
+    <string name="distill_selection_review_shrink_after">-%1$d Ende</string>
+    <string name="distill_selection_review_expand_after">+%1$d Ende</string>
+    <string name="distill_selection_review_continued_toast">Prüfung bestätigt, wird fortgesetzt</string>
+    <string name="distill_selection_review_staged_summary">Ausstehend: %1$d freigegeben · %2$d ausgeschlossen · %3$d angepasst · %4$d ergänzt</string>
+    <string name="distill_selection_review_confirm_remaining_hint">Übrige nicht ausgeschlossene Einträge werden freigegeben.</string>
+    <string name="distill_selection_review_remove_staged">Entfernen</string>
+    <string name="distill_selection_review_round_badge">Runde %1$d</string>
+    <string name="distill_selection_review_prev_window">Vorheriger Abschnitt</string>
+    <string name="distill_selection_review_next_window">Nächster Abschnitt</string>
+    <string name="distill_selection_review_unassigned_source_hint">Diese Quelle hat im Zuordnungsmodus keine zugewiesenen Blöcke.</string>
+</resources>

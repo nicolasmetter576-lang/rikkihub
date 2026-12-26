@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="distill_pdf_title">PDF-OCR &amp; Korrektur</string>
+    <string name="distill_pdf_close">Schließen</string>
+    <string name="distill_pdf_back">Zur Seitenliste</string>
+    <string name="distill_pdf_refresh">Aktualisieren</string>
+    <string name="distill_pdf_loading">PDF-Status wird geladen…</string>
+    <string name="distill_pdf_not_available">PDF-Status ist für dieses Material nicht verfügbar.</string>
+    <string name="distill_pdf_page_title">Seite %1$d</string>
+    <string name="distill_pdf_page_title_of">Seite %1$d / %2$d</string>
+    <string name="distill_pdf_prev_page">Vorherige Seite</string>
+    <string name="distill_pdf_next_page">Nächste Seite</string>
+    <string name="distill_pdf_copy_text">Text kopieren</string>
+    <string name="distill_pdf_copied_toast">Seitentext kopiert</string>
+    <string name="distill_pdf_cancel">Abbrechen</string>
+
+    <string name="distill_pdf_summary_scan_pages">%1$d Scan-Seiten</string>
+    <string name="distill_pdf_summary_total_pages">%1$d PDF-Seiten gesamt</string>
+    <string name="distill_pdf_summary_counts">Erkannt %1$d · Geprüft %2$d · Offen %3$d</string>
+    <string name="distill_pdf_summary_failed_skipped">Fehler %1$d · Übersprungen %2$d</string>
+    <string name="distill_pdf_summary_low_conf_pages">%1$d Seiten mit unsicheren Zeilen</string>
+    <string name="distill_pdf_missing_pages_hint">Noch nicht erkannte Seiten: %1$s</string>
+    <string name="distill_pdf_no_scan_pages_title">Keine Scan-Seiten für OCR</string>
+    <string name="distill_pdf_no_scan_pages_desc">Diese PDF enthält bereits auslesbaren Text auf ihren Seiten.</string>
+
+    <string name="distill_pdf_ranges_need_review_title">Stichproben &amp; Ausschlüsse prüfen</string>
+    <string name="distill_pdf_ranges_need_review_desc">OCR oder Korrektur hat den Buchtext neu zusammengesetzt; einige manuelle Stichproben oder Ausschlüsse konnten nicht exakt zugeordnet werden. Ausgeschlossene Bereiche bleiben geschützt – bitte im Materialbereich prüfen.</string>
+
+    <string name="distill_pdf_unsynced_title">%1$d erkannte Seiten noch nicht im Text</string>
+    <string name="distill_pdf_unsynced_desc">Füge gespeicherte Seitenergebnisse in den Materialtext ein, damit Destillation und Export sie nutzen.</string>
+    <string name="distill_pdf_unsynced_action">In Text übernehmen</string>
+    <string name="distill_pdf_unsynced_merging">Wird übernommen…</string>
+    <string name="distill_pdf_unsynced_merged_toast">%1$d Seiten in den Text übernommen</string>
+    <string name="distill_pdf_unsynced_no_changes">Der Text ist bereits aktuell</string>
+
+    <string name="distill_pdf_original_missing_title">Original-PDF fehlt</string>
+    <string name="distill_pdf_original_missing_desc">Vorhandener Text bleibt les- und korrigierbar. Füge die Original-PDF erneut hinzu, um lokal OCR auszuführen oder Seitenbilder zu vergleichen.</string>
+    <string name="distill_pdf_attach_original">Original-PDF anhängen</string>
+    <string name="distill_pdf_attaching_original">Prüfe &amp; hänge an…</string>
+    <string name="distill_pdf_attach_original_success">Original-PDF angehängt</string>
+    <string name="distill_pdf_attach_original_read_failed">Ausgewählte Datei konnte nicht gelesen werden</string>
+    <string name="distill_pdf_attach_original_conflict">Material wurde anderswo geändert und aktualisiert. Bitte wähle die PDF erneut aus.</string>
+
+    <string name="distill_pdf_model_title">Lokales OCR-Modell</string>
+    <string name="distill_pdf_model_local_note">Läuft ausschließlich lokal auf diesem Gerät. PDF-Seiten werden nie hochgeladen.</string>
+    <string name="distill_pdf_model_not_installed">Nicht heruntergeladen · ca. %1$s erforderlich</string>
+    <string name="distill_pdf_model_downloading">Lädt herunter (%1$d/%2$d) · %3$s / %4$s (%5$d%%)</string>
+    <string name="distill_pdf_model_verifying">Modell wird geprüft…</string>
+    <string name="distill_pdf_model_ready">Lokal bereit (%1$s)</string>
+    <string name="distill_pdf_model_error_network">Download wegen Netzwerkfehler fehlgeschlagen. Du kannst es jederzeit erneut versuchen.</string>
+    <string name="distill_pdf_model_error_checksum">Integritätsprüfung fehlgeschlagen. Bitte erneut herunterladen.</string>
+    <string name="distill_pdf_model_error_storage">Nicht genügend Speicherplatz für das Offline-OCR-Modell.</string>
+    <string name="distill_pdf_model_error_cancelled">Download abgebrochen · ca. %1$s erforderlich</string>
+    <string name="distill_pdf_model_download_btn">Modell laden (%1$s)</string>
+    <string name="distill_pdf_model_retry_btn">Erneut laden (%1$s)</string>
+    <string name="distill_pdf_model_cancel_btn">Download abbrechen</string>
+    <string name="distill_pdf_model_confirm_title">Offline-OCR-Modell herunterladen?</string>
+    <string name="distill_pdf_model_confirm_body">Für lokale PDF-Erkennung muss einmalig das Offline-OCR-Modellpaket (ca. %1$s) geladen werden. Die Erkennung läuft lokal auf diesem Gerät und startet erst, wenn du auf Start tippst.</string>
+    <string name="distill_pdf_model_confirm_action">Herunterladen (%1$s)</string>
+
+    <string name="distill_pdf_run_start">Lokale OCR starten</string>
+    <string name="distill_pdf_run_resume">OCR fortsetzen</string>
+    <string name="distill_pdf_run_retry_failed">Fehler wiederholen (%1$d)</string>
+    <string name="distill_pdf_run_pause">Pausieren</string>
+    <string name="distill_pdf_run_stop">Stoppen</string>
+    <string name="distill_pdf_run_jump_review">Nächste Problemseite</string>
+    <string name="distill_pdf_run_status_running">Erkenne Seite %1$d · %2$d / %3$d</string>
+    <string name="distill_pdf_run_status_running_generic">Erkennung läuft… %1$d / %2$d</string>
+    <string name="distill_pdf_run_status_pausing">Pausiert nach Abschluss der aktuellen Seite…</string>
+    <string name="distill_pdf_run_status_paused">Pausiert · Restliche Seiten jederzeit fortsetzbar</string>
+    <string name="distill_pdf_run_status_stopping">Stoppt und speichert fertige Seiten…</string>
+    <string name="distill_pdf_run_status_stopped">Gestoppt · Fertige Seiten wurden gespeichert</string>
+    <string name="distill_pdf_run_status_completed">Lokale Erkennung abgeschlossen</string>
+    <string name="distill_pdf_run_status_failed">Erkennung mit Fehler abgebrochen</string>
+    <string name="distill_pdf_run_bg_note">Beim Schließen dieses Fensters läuft die lokale OCR im Hintergrund weiter.</string>
+    <string name="distill_pdf_run_nothing_pending">Alle gewählten Seiten sind bereits erkannt</string>
+
+    <string name="distill_pdf_filter_all">Alle (%1$d)</string>
+    <string name="distill_pdf_filter_low_conf">Unsicher (%1$d)</string>
+    <string name="distill_pdf_filter_pending">Offen / Fehler (%1$d)</string>
+    <string name="distill_pdf_filter_corrected">Geprüft (%1$d)</string>
+    <string name="distill_pdf_filter_empty">Keine Seiten für diesen Filter.</string>
+    <string name="distill_pdf_status_pending">Offen</string>
+    <string name="distill_pdf_status_recognizing">Erkennt…</string>
+    <string name="distill_pdf_status_recognized">Erkannt</string>
+    <string name="distill_pdf_status_corrected">Geprüft</string>
+    <string name="distill_pdf_status_failed">Fehler</string>
+    <string name="distill_pdf_status_skipped">Übersprungen</string>
+    <string name="distill_pdf_low_conf_badge">%1$d unsicher</string>
+    <string name="distill_pdf_unsynced_badge">Nicht im Text</string>
+    <string name="distill_pdf_empty_preview">Noch kein Text</string>
+    <string name="distill_pdf_chars_count">%1$d Zeichen</string>
+
+    <string name="distill_pdf_view_split">Vergleich</string>
+    <string name="distill_pdf_view_image">Bild</string>
+    <string name="distill_pdf_view_text">Text</string>
+    <string name="distill_pdf_image_loading">Seitenbild wird gerendert…</string>
+    <string name="distill_pdf_image_failed">Seitenbild konnte nicht gerendert werden</string>
+    <string name="distill_pdf_image_retry">Erneut</string>
+    <string name="distill_pdf_image_fullscreen">Vollbild</string>
+    <string name="distill_pdf_image_zoom_in">Vergrößern</string>
+    <string name="distill_pdf_image_zoom_out">Verkleinern</string>
+    <string name="distill_pdf_image_zoom_reset">Zoom zurücksetzen</string>
+    <string name="distill_pdf_image_boxes_toggle">Markierungen</string>
+    <string name="distill_pdf_low_conf_header">Unsichere Zeilen (%1$d) – zum Hervorheben tippen</string>
+    <string name="distill_pdf_low_conf_line_chip">Z.%1$d</string>
+    <string name="distill_pdf_low_conf_line_chip_pct">Z.%1$d (%2$d%%)</string>
+    <string name="distill_pdf_low_conf_focused_label">Zeile %1$d:</string>
+    <string name="distill_pdf_manual_protected_badge">Manuelle Korrektur geschützt</string>
+    <string name="distill_pdf_external_update_notice">Anderswo aktualisiert; beim Speichern wird auf Konflikte geprüft.</string>
+    <string name="distill_pdf_editor_label">Seitentext</string>
+    <string name="distill_pdf_editor_placeholder">Text für diese Seite korrigieren oder eingeben…</string>
+    <string name="distill_pdf_save_proofread">Korrektur speichern</string>
+    <string name="distill_pdf_saving">Speichert…</string>
+    <string name="distill_pdf_saved_toast">Seite %1$d gespeichert</string>
+    <string name="distill_pdf_mark_skipped">Überspringen</string>
+    <string name="distill_pdf_skipped_toast">Seite %1$d als übersprungen markiert</string>
+    <string name="distill_pdf_ocr_this_page">Seite erkennen</string>
+    <string name="distill_pdf_reocr_this_page">Neu erkennen</string>
+    <string name="distill_pdf_page_not_tracked">Seite %1$d steht nicht in der Scan-Liste und besitzt vermutlich bereits eine Textschicht.</string>
+    <string name="distill_pdf_force_ocr_page">Seite %1$d lokal erkennen</string>
+
+    <string name="distill_pdf_unsaved_title">Ungespeicherte Korrekturen</string>
+    <string name="distill_pdf_unsaved_body">Änderungen auf Seite %1$d vor dem Verlassen speichern?</string>
+    <string name="distill_pdf_unsaved_save">Speichern &amp; weiter</string>
+    <string name="distill_pdf_unsaved_discard">Verwerfen</string>
+    <string name="distill_pdf_unsaved_stay">Weiter bearbeiten</string>
+
+    <string name="distill_pdf_reocr_corrected_title">Manuelle Korrektur überschreiben?</string>
+    <string name="distill_pdf_reocr_corrected_body">Seite %1$d wurde bereits manuell korrigiert. Erneutes OCR ersetzt deinen Text durch das neue Ergebnis.</string>
+    <string name="distill_pdf_reocr_corrected_confirm">Neu erkennen &amp; ersetzen</string>
+
+    <string name="distill_pdf_skip_confirm_title">Seite %1$d überspringen?</string>
+    <string name="distill_pdf_skip_confirm_body">Überspringen entfernt den erkannten Text dieser Seite aus dem Buchtext (z. B. für leere oder reine Bildseiten).</string>
+    <string name="distill_pdf_skip_confirm_action">Überspringen</string>
+
+    <string name="distill_pdf_conflict_title">Speicherkonflikt erkannt</string>
+    <string name="distill_pdf_conflict_material_desc">Dieses Material wurde anderswo aktualisiert (z. B. Hintergrund-OCR oder Web-UI). Deine Änderungen bleiben unten erhalten.</string>
+    <string name="distill_pdf_conflict_page_desc">Seite %1$d wurde während deiner Bearbeitung anderswo geändert. Deine Änderungen bleiben unten erhalten.</string>
+    <string name="distill_pdf_conflict_latest_label">Zuletzt gespeicherter Text</string>
+    <string name="distill_pdf_conflict_mine_label">Deine ungespeicherten Änderungen</string>
+    <string name="distill_pdf_conflict_use_latest">Neueste übernehmen</string>
+    <string name="distill_pdf_conflict_keep_mine">Meine behalten &amp; speichern</string>
+    <string name="distill_pdf_conflict_copy_latest">Neueste kopieren</string>
+
+    <string name="distill_pdf_err_material_not_found">Material existiert nicht mehr.</string>
+    <string name="distill_pdf_err_not_pdf">Dieses Material ist keine PDF-Datei.</string>
+    <string name="distill_pdf_err_page_not_found">Angeforderte Seite wurde nicht gefunden.</string>
+    <string name="distill_pdf_err_original_missing">Original-PDF fehlt. Bitte zuerst anhängen.</string>
+    <string name="distill_pdf_err_original_invalid">Ausgewählte Datei ist keine gültige passende PDF.</string>
+    <string name="distill_pdf_err_encrypted">Diese PDF ist passwortgeschützt und nicht lesbar.</string>
+    <string name="distill_pdf_err_damaged">Diese PDF-Datei ist beschädigt und kann nicht geöffnet werden.</string>
+    <string name="distill_pdf_err_model_not_installed">Bitte lade zuerst das Offline-OCR-Modell herunter.</string>
+    <string name="distill_pdf_err_model_downloading">Offline-OCR-Modell wird noch geladen oder geprüft.</string>
+    <string name="distill_pdf_err_already_running">Für diese PDF läuft bereits eine Erkennung.</string>
+    <string name="distill_pdf_err_not_running">Derzeit läuft keine Erkennung.</string>
+    <string name="distill_pdf_err_protected_manual">Diese Seite ist durch manuelle Korrektur geschützt.</string>
+    <string name="distill_pdf_err_text_unavailable">Buchtextdatei ist auf diesem Gerät nicht verfügbar.</string>
+    <string name="distill_pdf_err_generic">Vorgang fehlgeschlagen. Bitte erneut versuchen.</string>
+</resources>
