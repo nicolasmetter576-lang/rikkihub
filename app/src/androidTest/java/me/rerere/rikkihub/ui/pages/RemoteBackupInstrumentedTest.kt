@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Rect
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inspector.WindowInspector
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -308,7 +309,7 @@ class RemoteBackupInstrumentedTest {
         waitFor("the list again") { node(R.string.backup_page_remote_delete_title) == null && node("backup_first.zip") != null }
         click(R.string.backup_page_delete)
         waitFor("the confirmation") { node(R.string.backup_page_remote_delete_title) != null }
-        ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        pressBack()
         waitFor("the list again") { node(R.string.backup_page_remote_delete_title) == null && node("backup_first.zip") != null }
         assertEquals("cancelling must not delete", 0, placeA.requests("DELETE").size)
 
@@ -802,8 +803,21 @@ class RemoteBackupInstrumentedTest {
     }
 
     private fun closeSheet(kind: Kind) {
-        ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        waitFor("the file list on top") { node(kind.sheet) != null }
+        pressBack()
         waitFor("the page") { node(kind.sheet) == null && node(R.string.backup_page_test_connection) != null }
+    }
+
+    /** 弹层刚出现或刚关掉时，输入焦点还没换过来，这时按返回会丢。 */
+    private fun pressBack() {
+        waitFor("the top window to take input") {
+            var focused = false
+            instrumentation.runOnMainSync {
+                focused = WindowInspector.getGlobalWindowViews().last().hasWindowFocus()
+            }
+            focused
+        }
+        ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
     }
 
     /** 旧版没有确认框，出现了才点。 */

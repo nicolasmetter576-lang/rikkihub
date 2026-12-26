@@ -303,12 +303,6 @@ class BackupVM(
         _restoreFlow.value = RestoreFlowState.Idle
     }
 
-    fun dismissRestartDialog() {
-        if (_restoreFlow.value is RestoreFlowState.StagedNeedRestart) {
-            _restoreFlow.value = RestoreFlowState.Idle
-        }
-    }
-
     suspend fun startLocalRestoreFromUri(uri: Uri, displayName: String, items: List<WebDavConfig.BackupItem>) {
         ensureNoPendingRestore()
         val tempFile = withContext(Dispatchers.IO) {

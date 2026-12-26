@@ -498,7 +498,50 @@ class ChatCompletionsRequestMessageTest {
         assertEquals("thinking", assistant["reasoning_content"]?.jsonPrimitive?.content)
     }
 
+    @Test
+    fun `user text and images should keep their fields and order`() {
+        val message = UIMessage(role = MessageRole.USER, parts = mixedContentParts())
+
+        val result = invokeBuildMessages(listOf(message))
+
+        assertEquals("""[{"role":"user","content":$MIXED_CONTENT_JSON}]""", result.toString())
+    }
+
+    @Test
+    fun `assistant text and images should keep their fields and order`() {
+        val message = UIMessage(role = MessageRole.ASSISTANT, parts = mixedContentParts())
+
+        val result = invokeBuildMessages(listOf(message))
+
+        assertEquals("""[{"role":"assistant","content":$MIXED_CONTENT_JSON}]""", result.toString())
+    }
+
+    @Test
+    fun `image that fails to encode should become an empty text part`() {
+        val message = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Text("Describe this"),
+                UIMessagePart.Image("unsupported://photo.png"),
+            ),
+        )
+
+        val result = invokeBuildMessages(listOf(message))
+
+        assertEquals(
+            """[{"role":"user","content":[{"type":"text","text":"Describe this"},{"type":"text","text":""}]}]""",
+            result.toString(),
+        )
+    }
+
     // ==================== Helper Functions ====================
+
+    private fun mixedContentParts() = listOf(
+        UIMessagePart.Text("Before"),
+        UIMessagePart.Image("data:image/png;base64,AQID"),
+        UIMessagePart.Text("After"),
+        UIMessagePart.Image("data:image/jpeg;base64,BAUG"),
+    )
 
     private fun createExecutedTool(
         callId: String,
@@ -512,5 +555,12 @@ class ChatCompletionsRequestMessageTest {
             input = input,
             output = listOf(UIMessagePart.Text(output))
         )
+    }
+
+    private companion object {
+        const val MIXED_CONTENT_JSON = """[{"type":"text","text":"Before"},""" +
+            """{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}},""" +
+            """{"type":"text","text":"After"},""" +
+            """{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BAUG"}}]"""
     }
 }

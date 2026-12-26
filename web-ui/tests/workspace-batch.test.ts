@@ -7,6 +7,7 @@ import {
   archiveFilenameFromDisposition,
   buildArchiveRequest,
   buildBatchDeleteRequest,
+  downloadDeviceArchive,
   downloadWorkspaceArchive,
   inspectArchiveResponseHeaders,
   isSelectableWorkspaceEntry,
@@ -229,6 +230,43 @@ test("downloadWorkspaceArchive: 正常 zip 返回 blob+文件名", async () => {
     const { blob, fileName } = await downloadWorkspaceArchive("W1", "LINUX", ["etc/x"]);
     assert.equal(fileName, "demo.zip");
     assert.equal(blob.size, 7);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("downloadDeviceArchive: 请求契约、signal、缺文件名回退、HTTP 错误类别", async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const responses = [
+    new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+      status: 200,
+      headers: { "content-type": "application/zip" },
+    }),
+    new Response("denied", { status: 403 }),
+  ];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    return responses.shift()!;
+  }) as typeof fetch;
+  const { signal } = new AbortController();
+  const mount = { id: "sd card", viewToken: "v1" };
+  try {
+    const { blob, fileName } = await downloadDeviceArchive("W1", mount, ["DCIM/a.jpg"], { signal });
+    assert.equal(blob.size, 4);
+    assert.match(fileName, /^sdcard-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.zip$/);
+    assert.equal(calls[0].url, "/api/workspaces/W1/device/files/archive?mount=sd+card&view=v1");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.body, JSON.stringify({ paths: ["DCIM/a.jpg"] }));
+    assert.equal(calls[0].init.signal, signal);
+    await assert.rejects(
+      () => downloadDeviceArchive("W1", mount, ["a"]),
+      (e: unknown) =>
+        e instanceof WorkspaceArchiveError &&
+        e.code === "http" &&
+        e.status === 403 &&
+        e.message === "denied",
+    );
   } finally {
     globalThis.fetch = realFetch;
   }

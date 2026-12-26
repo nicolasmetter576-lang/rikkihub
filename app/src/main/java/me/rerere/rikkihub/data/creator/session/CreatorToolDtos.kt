@@ -205,31 +205,11 @@ data class CreatorReadSetEntry(
     val token: String,
 )
 
-/** `creator_preview_change` 输出：DRAFT 提案（落 Vault proposal 表）。 */
-@Serializable
-data class ProposalDraft(
-    val proposalId: String,
-    val canonicalDigest: String,
-    val operationCount: Int,
-    val riskSummary: String,
-    val expiresAtMillis: Long,
-    /** 结构化差异摘要（脱敏；原生 Diff 用同一 payload）。 */
-    val diffSummaryJson: JsonElement,
-)
-
-/** `creator_get_change_status` 输入/输出：本人合法提案的脱敏状态。 */
+/** `creator_get_change_status` 输入：查询本人合法提案的脱敏状态。 */
 @Serializable
 data class CreatorGetChangeStatusInput(
     /** null = list every proposal of this conversation. */
     val proposalId: String? = null,
-)
-
-@Serializable
-data class CreatorChangeStatusOutput(
-    val proposalId: String,
-    val state: String,
-    val resultSummary: String? = null,
-    val conflict: String? = null,
 )
 
 /** `creator_propose_undo` 输入/输出：根据审计/回收记录生成新的 inverse 提案。 */

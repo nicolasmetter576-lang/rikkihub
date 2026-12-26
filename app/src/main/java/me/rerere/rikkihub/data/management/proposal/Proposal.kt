@@ -181,38 +181,6 @@ data class ProposalStatusView(
     val readSetFingerprint: String,
 )
 
-@Serializable
-data class ProposalSummary(
-    val proposalId: String,
-    val status: ProposalStatus,
-    val domain: ManagementDomain,
-    val risk: RiskLevel,
-    val createdAtMillis: Long,
-    val canonicalDigest: String,
-    val diffLineCount: Int,
-)
-
-/** 恢复动作：重新预览实际剩余差异后取得新的有限批准。 */
-enum class RecoveryAction {
-    /** 仅核对事实；剩余步骤需要新的 RecoveryApproval 后按新差异续跑。 */
-    RESUME_VERIFY,
-
-    /** 补偿逆步：仅 when after-token 吻合（不覆盖崩溃后新改动）。 */
-    COMPENSATE,
-
-    /** 原生受限终结：标 FAILED，保留全部审计与参与记录。 */
-    TERMINATE,
-}
-
-@Serializable
-data class RecoveryApproval(
-    val proposalId: String,
-    /** 对当前实际剩余差异的 digest（原生重新预览时生成）。 */
-    val residualDigest: String,
-    val approvedAtMillis: Long,
-    val expiresAtMillis: Long,
-)
-
 /** Domains this proposal changes: one, or several for a combined Settings change (`SettingsBatchCommand`). */
 fun Proposal.commandDomains(): List<ManagementDomain> {
     val batch = runCatching {

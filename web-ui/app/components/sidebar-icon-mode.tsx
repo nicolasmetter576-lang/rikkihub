@@ -22,16 +22,13 @@ export function SidebarIconTooltip({
 }: SidebarIconTooltipProps) {
   const { state, isMobile } = useSidebar();
   const collapsed = state === "collapsed";
+  const hidden = isMobile || (collapsedOnly && !collapsed);
 
+  // 提示层只要挂着就会先吃掉一次 Esc，看不见时不挂载；这时鼠标离开也要由按钮自己负责关闭
   return (
-    <Tooltip>
+    <Tooltip disableHoverableContent={hidden}>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent
-        side={collapsed ? "right" : "top"}
-        hidden={isMobile || (collapsedOnly && !collapsed)}
-      >
-        {label}
-      </TooltipContent>
+      {!hidden && <TooltipContent side={collapsed ? "right" : "top"}>{label}</TooltipContent>}
     </Tooltip>
   );
 }

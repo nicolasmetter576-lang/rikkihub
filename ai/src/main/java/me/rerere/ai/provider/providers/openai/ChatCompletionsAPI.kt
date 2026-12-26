@@ -766,37 +766,7 @@ class ChatCompletionsAPI(
                 put("content", (contentParts[0] as UIMessagePart.Text).text)
             } else {
                 putJsonArray("content") {
-                    contentParts.forEach { part ->
-                        when (part) {
-                            is UIMessagePart.Text -> {
-                                add(buildJsonObject {
-                                    put("type", "text")
-                                    put("text", part.text)
-                                })
-                            }
-
-                            is UIMessagePart.Image -> {
-                                add(buildJsonObject {
-                                    part.encodeBase64().onSuccess { encodedImage ->
-                                        put("type", "image_url")
-                                        put("image_url", buildJsonObject {
-                                            put("url", encodedImage.base64)
-                                        })
-                                    }.onFailure {
-                                        if (sensitiveContent || part.url.startsWith("data:")) {
-                                            logger.warn("encode image failed (${it.javaClass.simpleName})")
-                                        } else {
-                                            logger.warn("encode image failed: ${part.url}", it)
-                                        }
-                                        put("type", "text")
-                                        put("text", "")
-                                    }
-                                })
-                            }
-
-                            else -> {}
-                        }
-                    }
+                    contentParts.forEach { addContentPart(it, sensitiveContent) }
                 }
             }
 
@@ -819,6 +789,38 @@ class ChatCompletionsAPI(
         }
     }
 
+    private fun JsonArrayBuilder.addContentPart(part: UIMessagePart, sensitiveContent: Boolean) {
+        when (part) {
+            is UIMessagePart.Text -> {
+                add(buildJsonObject {
+                    put("type", "text")
+                    put("text", part.text)
+                })
+            }
+
+            is UIMessagePart.Image -> {
+                add(buildJsonObject {
+                    part.encodeBase64().onSuccess { encodedImage ->
+                        put("type", "image_url")
+                        put("image_url", buildJsonObject {
+                            put("url", encodedImage.base64)
+                        })
+                    }.onFailure {
+                        if (sensitiveContent || part.url.startsWith("data:")) {
+                            logger.warn("encode image failed (${it.javaClass.simpleName})")
+                        } else {
+                            logger.warn("encode image failed: ${part.url}", it)
+                        }
+                        put("type", "text")
+                        put("text", "")
+                    }
+                })
+            }
+
+            else -> {}
+        }
+    }
+
     private fun JsonArrayBuilder.addNonAssistantMessage(message: UIMessage, sensitiveContent: Boolean) {
         add(buildJsonObject {
             put("role", JsonPrimitive(message.role.name.lowercase()))
@@ -827,37 +829,7 @@ class ChatCompletionsAPI(
                 put("content", message.parts.filterIsInstance<UIMessagePart.Text>().first().text)
             } else {
                 putJsonArray("content") {
-                    message.parts.forEach { part ->
-                        when (part) {
-                            is UIMessagePart.Text -> {
-                                add(buildJsonObject {
-                                    put("type", "text")
-                                    put("text", part.text)
-                                })
-                            }
-
-                            is UIMessagePart.Image -> {
-                                add(buildJsonObject {
-                                    part.encodeBase64().onSuccess { encodedImage ->
-                                        put("type", "image_url")
-                                        put("image_url", buildJsonObject {
-                                            put("url", encodedImage.base64)
-                                        })
-                                    }.onFailure {
-                                        if (sensitiveContent || part.url.startsWith("data:")) {
-                                            logger.warn("encode image failed (${it.javaClass.simpleName})")
-                                        } else {
-                                            logger.warn("encode image failed: ${part.url}", it)
-                                        }
-                                        put("type", "text")
-                                        put("text", "")
-                                    }
-                                })
-                            }
-
-                            else -> {}
-                        }
-                    }
+                    message.parts.forEach { addContentPart(it, sensitiveContent) }
                 }
             }
         })

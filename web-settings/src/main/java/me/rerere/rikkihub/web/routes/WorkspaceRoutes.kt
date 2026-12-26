@@ -19,6 +19,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
+import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.webSocket
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import io.ktor.websocket.CloseReason
@@ -394,41 +395,7 @@ fun Route.workspaceRoutes(
                 close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "Workspace mismatch"))
                 return@webSocket
             }
-            terminalManager.markAttached(sessionId)
-            try {
-                coroutineScope {
-                    val writer = launch {
-                        for (frame in incoming) {
-                            when (frame) {
-                                is Frame.Binary -> live.pty.write(frame.readBytes())
-                                is Frame.Text -> handleControlFrame(live, frame.readText())
-                                is Frame.Close -> break
-                                else -> Unit
-                            }
-                        }
-                    }
-                    val reader = launch(Dispatchers.IO) {
-                        val buffer = ByteArray(4096)
-                        while (isActive) {
-                            val read = live.pty.read(buffer)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            send(Frame.Binary(true, buffer.copyOf(read)))
-                        }
-                        runCatching { close(CloseReason(CloseReason.Codes.NORMAL, "Shell exited")) }
-                        writer.cancel()
-                    }
-                    writer.join()
-                    runCatching { live.pty.close() }
-                    reader.cancel()
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, error.message ?: "Terminal error"))
-            } finally {
-                terminalManager.close(sessionId)
-            }
+            relayTerminal(terminalManager, live)
         }
     }
 
@@ -1586,45 +1553,7 @@ fun Route.workspaceRoutes(
                 close(CloseReason(CloseReason.Codes.CANNOT_ACCEPT, "Workspace mismatch"))
                 return@webSocket
             }
-            terminalManager.markAttached(sessionId)
-
-            try {
-                coroutineScope {
-                    val writer = launch {
-                        for (frame in incoming) {
-                            when (frame) {
-                                is Frame.Binary -> live.pty.write(frame.readBytes())
-                                is Frame.Text -> handleControlFrame(live, frame.readText())
-                                is Frame.Close -> break
-                                else -> Unit
-                            }
-                        }
-                    }
-                    val reader = launch(Dispatchers.IO) {
-                        val buffer = ByteArray(4096)
-                        while (isActive) {
-                            val read = live.pty.read(buffer)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            send(Frame.Binary(true, buffer.copyOf(read)))
-                        }
-                        // PTY EOF: 主动正常关闭 WS, 并停掉 incoming 消费循环,
-                        // 否则客户端不关连接的话这条 WS 会一直挂着
-                        runCatching { close(CloseReason(CloseReason.Codes.NORMAL, "Shell exited")) }
-                        writer.cancel()
-                    }
-                    writer.join()
-                    // 先关 PTY 解除 reader 里的阻塞 read, 再 cancel, 否则 coroutineScope 永不返回
-                    runCatching { live.pty.close() }
-                    reader.cancel()
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, error.message ?: "Terminal error"))
-            } finally {
-                terminalManager.close(sessionId)
-            }
+            relayTerminal(terminalManager, live)
         }
     }
 
@@ -1714,6 +1643,54 @@ private fun guessContentType(fileName: String): String {
         }
         ext in TEXT_EXTENSIONS -> ContentType.Text.Plain.toString()
         else -> ContentType.Application.OctetStream.toString()
+    }
+}
+
+/** Relays one attached terminal over the socket until either side ends, then closes the session. */
+private suspend fun DefaultWebSocketServerSession.relayTerminal(
+    terminalManager: WebWorkspaceTerminalManager,
+    live: WebWorkspaceTerminalManager.LiveSession,
+) {
+    terminalManager.markAttached(live.id)
+    try {
+        coroutineScope {
+            val writer = launch {
+                for (frame in incoming) {
+                    when (frame) {
+                        is Frame.Binary -> live.pty.write(frame.readBytes())
+                        is Frame.Text -> handleControlFrame(live, frame.readText())
+                        is Frame.Close -> break
+                        else -> Unit
+                    }
+                }
+            }
+            val reader = launch(Dispatchers.IO) {
+                val buffer = ByteArray(4096)
+                while (isActive) {
+                    val read = live.pty.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    send(Frame.Binary(true, buffer.copyOf(read)))
+                }
+                // PTY EOF: 主动正常关闭 WS, 并停掉 incoming 消费循环,
+                // 否则客户端不关连接的话这条 WS 会一直挂着
+                runCatching { close(CloseReason(CloseReason.Codes.NORMAL, "Shell exited")) }
+                writer.cancel()
+            }
+            try {
+                writer.join()
+            } finally {
+                // 先关 PTY 解除 reader 里的阻塞 read, 再 cancel, 否则 coroutineScope 永不返回
+                runCatching { live.pty.close() }
+                reader.cancel()
+            }
+        }
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Throwable) {
+        close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, error.message ?: "Terminal error"))
+    } finally {
+        terminalManager.close(live.id)
     }
 }
 

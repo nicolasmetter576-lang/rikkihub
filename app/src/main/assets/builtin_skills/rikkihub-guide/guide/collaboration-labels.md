@@ -132,3 +132,15 @@
 | Asks before use | 使用前询问 | 使用前詢問 | 利用前に確認 | 사용 전 확인 | Vor Nutzung fragen | Запрос перед вызовом |
 | No confirmation required | 无需询问 | 無須詢問 | 確認不要 | 확인 필요 없음 | Keine Bestätigung nötig | Подтверждение не требуется |
 | Currently unavailable | 当前未提供 | 目前未提供 | 現在は利用不可 | 현재 사용할 수 없음 | Derzeit nicht verfügbar | Сейчас недоступно |
+
+## 找回草稿
+
+排队消息和旧草稿的按钮，用法见[找回上一稿](chat.md#找回上一稿)。网页只有中文和英文，英文网页的第一项是 Remove from queue，其余与下表相同。
+
+| English | 简体中文 | 繁體中文 | 日本語 | 한국어 | Deutsch | Русский |
+|---|---|---|---|---|---|---|
+| Remove | 撤出队列 | 移除 | 削除 | 삭제 | Entfernen | Удалить |
+| Recover previous draft | 找回上一稿 | 找回上一稿 | 前の下書きを復元 | 이전 초안 복구 | Vorherigen Entwurf wiederherstellen | Вернуть предыдущий черновик |
+| Restore to input | 放回输入框 | 放回輸入框 | 入力欄に戻す | 입력란에 복원 | In Eingabefeld übernehmen | Вернуть в поле ввода |
+| Insert into draft | 插入当前稿 | 插入目前草稿 | 今の下書きに挿入 | 현재 초안에 삽입 | In aktuellen Entwurf einfügen | Вставить в текущий черновик |
+| Delete draft | 删除草稿 | 刪除草稿 | 下書きを削除 | 초안 삭제 | Entwurf löschen | Удалить черновик |

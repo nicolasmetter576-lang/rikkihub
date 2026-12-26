@@ -172,18 +172,6 @@ class S3Sync(
             }
         }
 
-    suspend fun restoreFromS3(config: S3Config, item: S3BackupItem) = withContext(Dispatchers.IO) {
-        val backupFile = downloadBackupFile(config, item)
-        try {
-            restoreFromBackupFile(backupFile, config)
-        } finally {
-            if (backupFile.exists()) {
-                backupFile.delete()
-                Log.i(TAG, "restoreFromS3: Cleaned up temporary backup file")
-            }
-        }
-    }
-
     suspend fun deleteS3BackupFile(config: S3Config, item: S3BackupItem) = withContext(Dispatchers.IO) {
         val client = getS3Client(config)
         client.deleteObject(item.key).getOrThrow()
@@ -196,12 +184,6 @@ class S3Sync(
             includeFiles = S3Config.BackupItem.FILES in config.items,
             encryptPassword = encryptPassword,
         )
-
-    private suspend fun restoreFromBackupFile(backupFile: File, config: S3Config) = backupManager.stageRestore(
-        archive = backupFile,
-        includeDatabase = S3Config.BackupItem.DATABASE in config.items,
-        includeFiles = S3Config.BackupItem.FILES in config.items,
-    )
 
     private suspend fun deletePartialIfPresent(client: S3Client, key: String) {
         val result = client.deleteObject(key)

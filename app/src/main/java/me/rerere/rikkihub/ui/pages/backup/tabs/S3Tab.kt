@@ -50,8 +50,6 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.backup.BackupVM
 import me.rerere.rikkihub.ui.pages.backup.WorkspaceBackupNotice
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.utils.toLocalDateTime
-import java.time.Instant
 
 @Composable
 fun S3Tab(
@@ -74,19 +72,6 @@ fun S3Tab(
         vm.updateSettings { latest -> latest.copy(s3Config = transform(latest.s3Config)) }
     }
 
-    val lastBackupText = if (settings.backupReminderConfig.lastBackupTime == 0L) {
-        stringResource(R.string.backup_page_reminder_no_record)
-    } else {
-        stringResource(
-            R.string.backup_page_reminder_last_time,
-            Instant.ofEpochMilli(settings.backupReminderConfig.lastBackupTime).toLocalDateTime()
-        )
-    }
-    val encryptionSummary = stringResource(
-        if (deviceState.encryption.enabled) R.string.backup_enc_status_on
-        else R.string.backup_enc_status_off
-    )
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -101,9 +86,9 @@ fun S3Tab(
         ) {
             BackupStatusCard(
                 title = stringResource(R.string.backup_page_s3_backup),
-                lastBackupText = lastBackupText,
-                fileSummaryText = remoteFilesSummary(backupItemsState),
-                encryptionSummaryText = encryptionSummary,
+                lastBackupTime = settings.backupReminderConfig.lastBackupTime,
+                state = backupItemsState,
+                encryptionEnabled = deviceState.encryption.enabled,
             )
 
             CardGroup {
@@ -303,46 +288,6 @@ fun S3Tab(
                 if (deleteTarget != null) {
                     deleteTarget = null
                     vm.deleteS3BackupFile(source, item)
-                }
-            },
-        )
-    }
-}
-
-@Composable
-private fun BackupStatusCard(
-    title: String,
-    lastBackupText: String,
-    fileSummaryText: String,
-    encryptionSummaryText: String,
-) {
-    CardGroup {
-        item(
-            headlineContent = {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium
-                )
-            },
-            supportingContent = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = lastBackupText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = fileSummaryText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = encryptionSummaryText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             },
         )

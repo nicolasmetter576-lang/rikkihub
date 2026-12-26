@@ -12,7 +12,6 @@ import me.rerere.rikkihub.data.sync.BackupDeviceStateStore
 import me.rerere.rikkihub.data.sync.BackupEncryption
 import me.rerere.rikkihub.data.sync.BackupManager
 import me.rerere.rikkihub.data.sync.BackupPartials
-import me.rerere.rikkihub.data.sync.RestoreMetadata
 import me.rerere.rikkihub.data.sync.remoteLocation
 import me.rerere.rikkihub.utils.fileSizeToString
 import java.io.File
@@ -177,18 +176,6 @@ class WebDavSync(
             }
         }
 
-    suspend fun restore(config: WebDavConfig, item: WebDavBackupItem) = withContext(Dispatchers.IO) {
-        val backupFile = downloadBackupFile(config, item)
-        try {
-            restoreFromBackupFile(backupFile, config)
-        } finally {
-            if (backupFile.exists()) {
-                backupFile.delete()
-                Log.i(TAG, "restore: Cleaned up temporary backup file")
-            }
-        }
-    }
-
     suspend fun deleteBackupFile(config: WebDavConfig, item: WebDavBackupItem) = withContext(Dispatchers.IO) {
         val client = getClient(config)
         val status = client.delete(item.displayName).getOrThrow()
@@ -198,31 +185,12 @@ class WebDavSync(
         Log.i(TAG, "deleteBackupFile: Deleted ${item.displayName}")
     }
 
-    suspend fun restoreFromLocalFile(
-        file: File,
-        config: WebDavConfig,
-        metadata: RestoreMetadata? = null,
-    ) {
-        restoreFromBackupFile(file, config, metadata)
-    }
-
     suspend fun prepareBackupFile(config: WebDavConfig, encryptPassword: String? = null): File =
         backupManager.createBackup(
             includeDatabase = WebDavConfig.BackupItem.DATABASE in config.items,
             includeFiles = WebDavConfig.BackupItem.FILES in config.items,
             encryptPassword = encryptPassword,
         )
-
-    private suspend fun restoreFromBackupFile(
-        backupFile: File,
-        config: WebDavConfig,
-        metadata: RestoreMetadata? = null,
-    ) = backupManager.stageRestore(
-        archive = backupFile,
-        includeDatabase = WebDavConfig.BackupItem.DATABASE in config.items,
-        includeFiles = WebDavConfig.BackupItem.FILES in config.items,
-        metadata = metadata,
-    )
 
     private suspend fun deletePartialIfPresent(client: WebDavClient, name: String) {
         val result = client.delete(name)

@@ -28,6 +28,7 @@ class AssistantRegistryTest {
     @Test
     fun `ordinary id is not reserved`() {
         assertFalse(AssistantRegistry.isReservedAssistantId(Uuid.random()))
+        assertFalse(AssistantRegistry.isReservedAssistantId(Uuid.random().toString()))
     }
 
     @Test

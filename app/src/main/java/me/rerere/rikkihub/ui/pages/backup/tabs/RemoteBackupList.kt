@@ -51,8 +51,61 @@ import me.rerere.rikkihub.utils.fileSizeToString
 import me.rerere.rikkihub.utils.toLocalDateTime
 import java.time.Instant
 
+/** 页首的状态卡，WebDAV 和 S3 共用。 */
 @Composable
-internal fun remoteFilesSummary(state: UiState<RemoteBackups<*, *>>): String {
+internal fun BackupStatusCard(
+    title: String,
+    lastBackupTime: Long,
+    state: UiState<RemoteBackups<*, *>>,
+    encryptionEnabled: Boolean,
+) {
+    val lastBackupText = if (lastBackupTime == 0L) {
+        stringResource(R.string.backup_page_reminder_no_record)
+    } else {
+        stringResource(
+            R.string.backup_page_reminder_last_time,
+            Instant.ofEpochMilli(lastBackupTime).toLocalDateTime()
+        )
+    }
+    val encryptionSummary = stringResource(
+        if (encryptionEnabled) R.string.backup_enc_status_on
+        else R.string.backup_enc_status_off
+    )
+    CardGroup {
+        item(
+            headlineContent = {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium
+                )
+            },
+            supportingContent = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = lastBackupText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = remoteFilesSummary(state),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = encryptionSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun remoteFilesSummary(state: UiState<RemoteBackups<*, *>>): String {
     val value = when (state) {
         is UiState.Success -> state.data.items.size.toString()
         UiState.Loading -> "..."

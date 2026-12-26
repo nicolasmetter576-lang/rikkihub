@@ -71,7 +71,6 @@ import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferProgress
 import me.rerere.workspace.WorkspaceTransferResult
 import me.rerere.workspace.ssh.SshWorkspaceBackend
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -785,13 +784,6 @@ class WorkspaceRepository(
         it.copy(toolEnablement = WorkspaceToolEnablement.mergedJson(it.toolEnablement, mapOf(toolId to enabled)))
     } != null
 
-    /** 用户明确修复/重置才允许全量替换；发布仍经过同一个运行准入 gate。 */
-    suspend fun replaceToolEnablement(id: String, overrides: Map<String, Boolean>): Boolean {
-        return applyConfigPatch(id) {
-            it.copy(toolEnablement = WorkspaceToolEnablement.validatedJson(overrides, it.toolEnablement))
-        } != null
-    }
-
     suspend fun installRootfs(
         id: String,
         url: String,
@@ -1256,35 +1248,6 @@ class WorkspaceRepository(
         }
     }
 
-    /**
-     * 读取文本用于应用内预览/编辑, 支持两个存储区.
-     * FILES 区走 [WorkspaceManager.readText] (自带大小保护); LINUX 区通过 exportFile 读入内存,
-     * 因此这里对 LINUX 区显式做大小限制, 避免大文件撑爆内存.
-     */
-    suspend fun readTextForPreview(
-        id: String,
-        area: WorkspaceStorageArea,
-        path: String,
-    ): String = withContext(Dispatchers.IO) {
-        val workspace = dao.getById(id) ?: error("Workspace not found: $id")
-        requireFilesAvailable(workspace)
-        withLinuxAreaGuard(workspace, area, requireReady = false) {
-            when (area) {
-                WorkspaceStorageArea.FILES -> manager.readText(workspace.root, path)
-                WorkspaceStorageArea.LINUX -> {
-                    val size = manager.fileSize(workspace.root, path, area)
-                    require(size <= MAX_PREVIEW_BYTES) {
-                        "文件过大, 无法预览 (${size} bytes)"
-                    }
-                    ByteArrayOutputStream().use { out ->
-                        manager.exportFile(workspace.root, path, area, out)
-                        out.toString(Charsets.UTF_8.name())
-                    }
-                }
-            }
-        }
-    }
-
     suspend fun importFile(
         id: String,
         area: WorkspaceStorageArea,
@@ -1610,24 +1573,6 @@ class WorkspaceRepository(
     suspend fun listRootfs(id: String, path: String, filesScope: String? = null): List<WorkspaceFileEntry> = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
         manager.listRootfs(workspace.root, path, agentMounts(workspace, filesScope))
-    }
-
-    suspend fun readRootfsText(
-        id: String,
-        path: String,
-        maxBytes: Long,
-        filesScope: String? = null,
-    ): String = withContext(Dispatchers.IO) {
-        val workspace = requireWorkspace(id)
-        val mounts = agentMounts(workspace, filesScope)
-        val size = manager.rootfsFileSize(workspace.root, path, mounts)
-        require(size <= maxBytes) {
-            "File is too large to read: $path (${size / 1024 / 1024}MB, max ${maxBytes / 1024 / 1024}MB)."
-        }
-        ByteArrayOutputStream(size.toInt()).use { out ->
-            manager.exportRootfsFile(workspace.root, path, out, mounts)
-            out.toString(Charsets.UTF_8.name())
-        }
     }
 
     suspend fun writeRootfsText(
@@ -2514,7 +2459,6 @@ class WorkspaceRepository(
         // SFTP has no portable persistent object ID. Reopening a remote pin after restart needs reselection.
         private val editorProcess = Uuid.random().toString()
         private const val TAG = "WorkspaceRepository"
-        private const val MAX_PREVIEW_BYTES = 512L * 1024
         private const val UNSPECIFIED_RUNTIME_OVERRIDE = "__unspecified__"
 
         /** Global mounts still visible when confined to a working directory. */

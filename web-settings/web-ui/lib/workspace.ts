@@ -1184,18 +1184,11 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-/**
- * 下载所选文件为 zip（会话 cookie 随同源请求携带）。校验状态码与
- * Content-Type，实体超限即终止；文件名只取安全字符。不做自动保存——
- * 调用方拿到 blob 后自行触发下载，错误路径绝不会把 JSON 写成 .zip。
- */
-export async function downloadWorkspaceArchive(
-  workspaceId: string,
-  area: WorkspaceStorageArea,
-  paths: string[],
-  options: { signal?: AbortSignal } = {},
-): Promise<{ blob: Blob; fileName: string }> {
-  const req = buildArchiveRequest(workspaceId, area, paths);
+/** 两个下载入口共用：发请求，校验状态码、响应头与实体大小。文件名缺失时由入口各自回退。 */
+async function fetchArchive(
+  req: { path: string; body: string },
+  options: { signal?: AbortSignal },
+): Promise<{ blob: Blob; fileName?: string }> {
   const response = await fetch(req.path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/zip" },
@@ -1222,6 +1215,22 @@ export async function downloadWorkspaceArchive(
   if (blob.size > WORKSPACE_ARCHIVE_MAX_BYTES) {
     throw new WorkspaceArchiveError("archive exceeds client blob limit", "too_large");
   }
+  return { blob, fileName };
+}
+
+/**
+ * 下载所选文件为 zip（会话 cookie 随同源请求携带）。校验状态码与
+ * Content-Type，实体超限即终止；文件名只取安全字符。不做自动保存——
+ * 调用方拿到 blob 后自行触发下载，错误路径绝不会把 JSON 写成 .zip。
+ */
+export async function downloadWorkspaceArchive(
+  workspaceId: string,
+  area: WorkspaceStorageArea,
+  paths: string[],
+  options: { signal?: AbortSignal } = {},
+): Promise<{ blob: Blob; fileName: string }> {
+  const req = buildArchiveRequest(workspaceId, area, paths);
+  const { blob, fileName } = await fetchArchive(req, options);
   return { blob, fileName: fileName ?? archiveFallbackName(area) };
 }
 
@@ -1606,31 +1615,7 @@ export async function downloadDeviceArchive(
   options: { signal?: AbortSignal } = {},
 ): Promise<{ blob: Blob; fileName: string }> {
   const req = buildDeviceArchiveRequest(workspaceId, mountRef, paths);
-  const response = await fetch(req.path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/zip" },
-    body: req.body,
-    signal: options.signal ?? null,
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    let detail = "";
-    try {
-      detail = (await response.text()).slice(0, 200);
-    } catch {
-      /* ignore */
-    }
-    throw new WorkspaceArchiveError(
-      detail || `HTTP ${response.status}`,
-      "http",
-      response.status,
-    );
-  }
-  const { fileName } = inspectArchiveResponseHeaders(response.headers);
-  const blob = await response.blob();
-  if (blob.size > WORKSPACE_ARCHIVE_MAX_BYTES) {
-    throw new WorkspaceArchiveError("archive exceeds client blob limit", "too_large");
-  }
+  const { blob, fileName } = await fetchArchive(req, options);
   return { blob, fileName: fileName ?? deviceArchiveFallbackName(mountRef) };
 }
 
