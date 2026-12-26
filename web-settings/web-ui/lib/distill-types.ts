@@ -427,6 +427,28 @@ export interface DistillVersionDetail {
   snapshot: DistillVersionSnapshot;
 }
 
+export type DistillBatchMode = "auto" | "single" | "manual";
+
+export interface DistillBatchOptions {
+  mode: DistillBatchMode;
+  tokensPerBatch?: number | null;
+  chaptersPerBatch?: number | null;
+}
+
+export type DistillBatchStatus = "pending" | "running" | "done" | "failed" | "unconfirmed";
+
+export interface DistillBatch {
+  id: string;
+  level: number;
+  firstTitle: string;
+  lastTitle: string;
+  charLength: number;
+  tokens: number;
+  status: DistillBatchStatus;
+  usage: DistillJobUsage;
+  errorCode?: string | null;
+}
+
 export interface DistillJob {
   id: string;
   styleId: string;
@@ -469,6 +491,7 @@ export interface DistillJob {
   createdAt: number;
   updatedAt: number;
   finishedAt?: number | null;
+  batches?: DistillBatch[];
 }
 
 /** Enriched job snapshot aligned with C (`DistillJobService.kt#DistillJobSnapshot`). */
@@ -811,6 +834,7 @@ export interface DistillPreviewRequest {
   supplementText?: string;
   blocks?: DistillBlock[];
   allowSampleSource?: boolean;
+  isExcerpt?: boolean;
 }
 
 export interface DistillPreviewResponse {
@@ -837,6 +861,9 @@ export interface DistillStartJobRequest {
   supplementText?: string | null;
   modelConfig?: DistillModelSelection | null;
   retryOfJobId?: string | null;
+  batchOptions?: DistillBatchOptions;
+  resendUnconfirmed?: boolean;
+  useFinishedBatches?: boolean;
 }
 
 /** Explicit original-snapshot retry payload aligned with C (`DistillJobService.kt#DistillRetryJobParams`). */
@@ -848,6 +875,8 @@ export interface DistillRetryJobRequest {
   selectionOverride?: DistillTextSelection | null;
   selectedBlockIds?: string[] | null;
   supplementOverride?: string | null;
+  resendUnconfirmed?: boolean;
+  useFinishedBatches?: boolean;
 }
 
 // ---- D1: DistillMergeModels.kt ----
@@ -1188,15 +1217,29 @@ export interface DistillEditorPaneProps {
   onRefreshStyle: () => Promise<void>;
 }
 
+export interface DistillJobRetryActionOptions {
+  resendUnconfirmed?: boolean;
+  useFinishedBatches?: boolean;
+}
+
+export type DistillJobRetryOutcome = "started" | "batch_unconfirmed" | "failed" | "skipped";
+
 export interface DistillJobBannerProps {
   job: DistillJob | null;
   jobBrief: DistillJobBrief | null;
   isPolling: boolean;
   reconnecting: boolean;
+  bookChaptersChanged?: boolean;
+  sourceChanged?: boolean;
   onJobChanged: (job: DistillJob) => void;
   onOpenCandidate?: () => void;
-  onRetryNonStream?: () => void;
-  onRetryManual?: () => void;
+  onRetryNonStream?: (
+    options?: DistillJobRetryActionOptions,
+  ) => Promise<DistillJobRetryOutcome | void> | void;
+  onRetryManual?: (
+    options?: DistillJobRetryActionOptions,
+  ) => Promise<DistillJobRetryOutcome | void> | void;
+  onUseFinishedBatches?: () => Promise<DistillJobRetryOutcome | void> | void;
   onRefreshStyle: () => Promise<void>;
 }
 
@@ -1215,4 +1258,75 @@ export interface DistillSettingsPaneProps {
   onRetry: () => void;
   onConfigUpdated: (config: DistillConfig) => void;
   onTemplatesChanged: () => Promise<void>;
+}
+
+// ---- Phase 2 Step 1: DistillMaterial.kt ----
+
+export interface DistillMaterialSection {
+  title: string;
+  preview: string;
+  level: number;
+  start: number;
+  end: number;
+  tokens: number;
+  supplement: boolean;
+  selected: boolean;
+}
+
+export type DistillMaterialIssueKind =
+  | "missing_file"
+  | "unreadable"
+  | "empty_section"
+  | "garbled";
+
+export interface DistillMaterialIssue {
+  kind: DistillMaterialIssueKind;
+  offset: number;
+  detail: string;
+  count: number;
+}
+
+export interface DistillMaterial {
+  id: string;
+  styleId: string;
+  revision: number;
+  title: string;
+  author: string;
+  fileName: string;
+  format: string;
+  charset?: string | null;
+  charsetChoices: string[];
+  charLength: number;
+  active: boolean;
+  textAvailable: boolean;
+  sections: DistillMaterialSection[];
+  issues: DistillMaterialIssue[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type DistillMaterialEdit =
+  | { type: "select"; sections: number[] }
+  | { type: "rename"; title: string }
+  | { type: "rename_section"; section: number; title: string }
+  | { type: "split"; offset: number; title?: string }
+  | { type: "merge_up"; section: number };
+
+export interface DistillMaterialMatch {
+  section: number;
+  start: number;
+  end: number;
+  snippet: string;
+  snippetStart: number;
+}
+
+export interface DistillMaterialMatches {
+  matches: DistillMaterialMatch[];
+  truncated: boolean;
+}
+
+export interface DistillCapacity {
+  modelName?: string | null;
+  contextWindow?: number | null;
+  availableTokens?: number | null;
 }

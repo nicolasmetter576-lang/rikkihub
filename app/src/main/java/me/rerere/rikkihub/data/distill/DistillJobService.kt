@@ -3,6 +3,10 @@ package me.rerere.rikkihub.data.distill
 import android.content.Context
 import android.util.Log
 import androidx.room.withTransaction
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,11 +32,10 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.service.DistillForegroundService
+import me.rerere.rikkihub.service.compressionInputBudget
+import me.rerere.rikkihub.service.knownContextWindow
 import me.rerere.rikkihub.utils.JsonInstant
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import kotlin.uuid.Uuid
+import me.rerere.tavern.token.TokenCounter
 
 private const val TAG = "DistillJobService"
 
@@ -73,6 +76,8 @@ data class DistillStartJobParams(
     val sourceVersion: Long? = null,
     /** Optional exact full source text last seen by caller; rejected if it differs from persisted source text. */
     val sourceText: String? = null,
+    /** How to divide an imported book that may not fit into one request. */
+    val batchOptions: DistillBatchOptions = DistillBatchOptions(),
 )
 
 /** Explicit user-triggered retry parameters (never triggered automatically). */
@@ -90,6 +95,10 @@ data class DistillRetryJobParams(
     val selectedBlockIds: List<String>? = null,
     /** Optional replacement supplement instruction. */
     val supplementOverride: String? = null,
+    /** The user accepts that batches with an unknown result may be charged twice. */
+    val resendUnconfirmed: Boolean = false,
+    /** Skip unfinished batches and write the style from the finished ones. */
+    val useFinishedBatches: Boolean = false,
 )
 
 /**
@@ -162,6 +171,8 @@ class DistillJobService(
     private val settingsStore: SettingsStore,
     private val providerManager: ProviderManager,
     private val usageRecorder: UsageRecorder?,
+    private val materials: DistillMaterialService,
+    private val materialStore: DistillMaterialStore,
     private val templateLoader: DistillTemplateLoader = DistillTemplateLoader(context),
     private val restoreGenerationProvider: () -> String = { distillStorageRestoreGeneration(context) },
     private val clock: () -> Long = System::currentTimeMillis,
@@ -175,6 +186,7 @@ class DistillJobService(
 
     // Lock ordering: reconcileMutex -> runsMutex (never reversed).
     private val runsMutex = Mutex()
+    private val batchExecutor = DistillBatchExecutor(database, materialStore, providerManager, usageRecorder, clock)
     private val reconcileMutex = Mutex()
     @Volatile
     private var reconciledGeneration: String? = null
@@ -213,6 +225,28 @@ class DistillJobService(
         val targetBlockBaseContents: Map<String, String>,
         val assembled: DistillAssembledPrompt,
         val target: DistillResolvedTarget,
+        val batching: PreparedBatching? = null,
+    )
+
+    /** What a job needs to read a book in parts, or to start doing so when one request turns out too long. */
+    private data class PreparedBatching(
+        val request: DistillPromptRequest,
+        val builtIns: DistillBuiltInTemplates,
+        val slots: List<DistillPromptSlot>,
+        val promptKey: String,
+        /** The whole selection as one batch; null when the job may not be divided any further than it is. */
+        val whole: DistillBatchPlan? = null,
+        val textFile: String? = null,
+        val noteTokens: Int? = null,
+        val useFinishedOnly: Boolean = false,
+    ) {
+        val generalPrompt: String get() = request.generalPromptOverride ?: request.template.generalPrompt
+    }
+
+    /** Batches to store with a new job; empty when it starts as a single request. */
+    private data class AcceptedBatches(
+        val batching: PreparedBatching,
+        val rows: List<DistillBatchEntity>,
     )
 
     private sealed interface TxStartOutcome {
@@ -238,6 +272,7 @@ class DistillJobService(
 
         data object Missing : CurrentSourceLoad
         data object Inconsistent : CurrentSourceLoad
+        data object Unavailable : CurrentSourceLoad
     }
 
     private sealed interface SelectionCheck {
@@ -261,6 +296,7 @@ class DistillJobService(
         val sourceVersion: Long = 0L,
         val sourceTitle: String = "",
         val sourceSha256: String = "",
+        val isExcerpt: Boolean = false,
         val scopeMode: DistillExtractScopeMode = DistillExtractScopeMode.FULL,
         val selection: DistillTextSelection? = null,
         val targetMode: DistillExtractTargetMode = DistillExtractTargetMode.FULL,
@@ -302,6 +338,7 @@ class DistillJobService(
         val supplementOverride: String? = null,
         val modelOverride: DistillModelSelection? = null,
         val retryOfJobId: String? = null,
+        val batchOptions: DistillBatchOptions = DistillBatchOptions(),
     )
 
     @Serializable
@@ -313,6 +350,8 @@ class DistillJobService(
         val selectionOverride: DistillTextSelection? = null,
         val selectedBlockIds: List<String>? = null,
         val supplementOverride: String? = null,
+        val resendUnconfirmed: Boolean = false,
+        val useFinishedBatches: Boolean = false,
     )
 
     /**
@@ -329,6 +368,39 @@ class DistillJobService(
         styleSelection = styleSelection,
         configDefaultSelection = configDefaultSelection,
     )
+
+    /** How much source text fits next to the saved template and supplement; null when the style is gone. */
+    suspend fun capacity(styleId: String, modelOverride: DistillModelSelection?): DistillCapacity? =
+        withContext(Dispatchers.IO) {
+            val builtIns = templateLoader.loadBuiltIns()
+            database.withTransaction {
+                val styleRow = dao.getStyle(styleId)?.takeIf { it.deletedAt == null } ?: return@withTransaction null
+                val resolution = resolveModelPreview(
+                    requestSelection = modelOverride,
+                    styleSelection = DistillEntityCodec.decodeModelSelection(styleRow.modelConfigJson),
+                    configDefaultSelection = loadDefaultConfigInTx()?.defaultModel,
+                )
+                val target = (resolution as? DistillModelResolution.Ready)?.target
+                    ?: return@withTransaction DistillCapacity()
+                val template = decodeTemplateBlobInTx(styleRow.templateSnapshotBlobId)
+                    ?: templateLoader.resolveTemplate(styleRow.templateId, loadUserTemplatesInTx())
+                val prompt = DistillPrompt.assemble(
+                    request = DistillPromptRequest(
+                        template = DistillPrompt.bindTemplateToStyle(template, loadStyleBlocksInTx(styleId)),
+                        sourceText = "",
+                        outputFormatOverride = DistillEntityCodec.decodeOutputFormat(styleRow.outputFormatJson),
+                        customInstruction = DistillChunkCodec.readBlob(dao, styleRow.supplementBlobId),
+                    ),
+                    builtIns = builtIns,
+                )
+                DistillCapacity(
+                    modelName = target.model.displayName.ifBlank { target.model.modelId },
+                    contextWindow = target.model.knownContextWindow(),
+                    availableTokens = compressionInputBudget(target.model, target.params.maxTokens)
+                        ?.let { maxOf(0, it - TokenCounter.count(prompt.systemPrompt)) },
+                )
+            }
+        }
 
     /**
      * Reconcile any in-flight jobs left by a dead process or brought in by a backup restore,
@@ -475,10 +547,13 @@ class DistillJobService(
         val builtIns = templateLoader.loadBuiltIns()
         val settingsSnapshot = settingsStore.settingsFlow.value
         val callerFingerprint = computeStartRequestFingerprint(params)
+        // Read outside the transaction: the selected chapters can be millions of characters.
+        val material = materials.activeSource(params.styleId)
 
         acceptJobWhenReconciled { currentGen, now ->
             acceptStartInTx(
                 params = params,
+                material = material,
                 callerFingerprint = callerFingerprint,
                 builtIns = builtIns,
                 settingsSnapshot = settingsSnapshot,
@@ -890,6 +965,7 @@ class DistillJobService(
 
     private suspend fun acceptStartInTx(
         params: DistillStartJobParams,
+        material: DistillMaterialSource?,
         callerFingerprint: String,
         builtIns: DistillBuiltInTemplates,
         settingsSnapshot: Settings,
@@ -958,8 +1034,8 @@ class DistillJobService(
             )
         }
 
-        // 4. Load current source strictly via currentSourceId (never fall back to older source rows).
-        val sourceLoad = loadCurrentSourceInTx(styleRow)
+        // 4. Load the active material, or the pasted source strictly via currentSourceId (never older source rows).
+        val sourceLoad = loadCurrentSourceInTx(styleRow, material)
         val loadedSource = (sourceLoad as? CurrentSourceLoad.Present)?.source
         val reportedSourceId = loadedSource?.id ?: styleRow.currentSourceId
         val reportedSourceVersion = loadedSource?.version ?: styleRow.currentSourceVersion
@@ -985,6 +1061,16 @@ class DistillJobService(
                         currentStyleRevision = styleRow.revision,
                         currentSourceId = reportedSourceId,
                         currentSourceVersion = reportedSourceVersion,
+                    ),
+                )
+            }
+            CurrentSourceLoad.Unavailable -> {
+                return TxStartOutcome.Rejected(
+                    DistillJobStartResult.Rejected(
+                        errorCode = DistillErrorCodes.SOURCE_UNAVAILABLE,
+                        currentStyleRevision = styleRow.revision,
+                        currentSourceId = material?.materialId,
+                        currentSourceVersion = material?.revision,
                     ),
                 )
             }
@@ -1029,7 +1115,12 @@ class DistillJobService(
         }
 
         // 7. Validate scope & exact selection without ever rewriting sourceId/sourceVersion or clamping offsets.
-        val scopeMode = params.scopeMode ?: DistillEntityCodec.parseScopeMode(styleRow.extractScopeMode)
+        // The saved scope belongs to the pasted text; a material is already narrowed to its chosen sections.
+        val scopeMode = if (material != null) {
+            DistillExtractScopeMode.FULL
+        } else {
+            params.scopeMode ?: DistillEntityCodec.parseScopeMode(styleRow.extractScopeMode)
+        }
         val effectiveSelection: DistillTextSelection?
         val effectiveSourceText: String
         if (scopeMode == DistillExtractScopeMode.SELECTION) {
@@ -1146,20 +1237,18 @@ class DistillJobService(
             }
         }
 
-        val assembled = DistillPrompt.assemble(
-            request = DistillPromptRequest(
-                template = frozenTemplate,
-                sourceText = effectiveSourceText,
-                sourceTitle = source.title.takeIf { it.isNotBlank() },
-                isSelectionScope = scopeMode == DistillExtractScopeMode.SELECTION,
-                selectedBlockIds = mappedSelectedIds,
-                outputFormatOverride = effectiveOutputFormat,
-                blockOverrides = params.blockOverrides,
-                customInstruction = effectiveSupplement,
-                allowSampleSource = false,
-            ),
-            builtIns = builtIns,
+        val promptRequest = DistillPromptRequest(
+            template = frozenTemplate,
+            sourceText = effectiveSourceText,
+            sourceTitle = source.title.takeIf { it.isNotBlank() },
+            isSelectionScope = scopeMode == DistillExtractScopeMode.SELECTION || material?.isExcerpt == true,
+            selectedBlockIds = mappedSelectedIds,
+            outputFormatOverride = effectiveOutputFormat,
+            blockOverrides = params.blockOverrides,
+            customInstruction = effectiveSupplement,
+            allowSampleSource = false,
         )
+        val assembled = DistillPrompt.assemble(request = promptRequest, builtIns = builtIns)
         if (assembled.slots.isEmpty()) {
             return TxStartOutcome.Rejected(
                 DistillJobStartResult.Rejected(
@@ -1196,7 +1285,15 @@ class DistillJobService(
         // 11. Freeze target block original texts, job row, frozen basis, and activeJobId/attempt in ONE tx.
         val isFirstExtract = blocks.none { it.content.isNotBlank() }
         val targetBlockBaseContents = freezeTargetBlockBaseContents(blocks, assembled.slots)
-        val sourceBlobId = sourceContentBlobId.takeIf { it.isNotBlank() } ?: DistillChunkCodec.writeBlob(dao, source.content)
+        val batches = material?.let {
+            planBatchesInTx(styleRow.id, it, params.batchOptions, promptRequest, assembled, builtIns, target, now)
+        }
+        // A job that reads in batches takes its text from the material file instead of keeping a copy.
+        val sourceBlobId = if (!batches?.rows.isNullOrEmpty()) {
+            null
+        } else {
+            sourceContentBlobId.takeIf { it.isNotBlank() } ?: DistillChunkCodec.writeBlob(dao, source.content)
+        }
         val sourceSha256 = source.sha256.ifBlank { DistillEntityCodec.sha256Hex(source.content) }
 
         return persistAcceptedJobInTx(
@@ -1211,6 +1308,7 @@ class DistillJobService(
             sourceTitle = source.title,
             sourceSha256 = sourceSha256,
             sourceBlobId = sourceBlobId,
+            isExcerpt = material?.isExcerpt == true,
             scopeMode = scopeMode,
             selection = effectiveSelection,
             targetMode = effectiveTargetMode,
@@ -1224,6 +1322,7 @@ class DistillJobService(
             assembled = assembled,
             target = target,
             retryOfJobId = params.retryOfJobId,
+            batches = batches,
             now = now,
         )
     }
@@ -1296,8 +1395,19 @@ class DistillJobService(
         val priorSourceId = priorBasis?.sourceId ?: priorEntity.sourceId
         val priorSourceVersion = priorBasis?.sourceVersion ?: priorEntity.sourceVersion
         val priorSourceTitle = priorBasis?.sourceTitle.orEmpty()
-        val priorFullSourceText = DistillChunkCodec.readBlob(dao, priorEntity.sourceBlobId)
-        if (priorFullSourceText.isBlank()) {
+        val priorBatches = dao.listBatches(priorEntity.id)
+        if (!params.resendUnconfirmed && !params.useFinishedBatches && priorBatches.any { it.batchStatus in UNCERTAIN_BATCHES }) {
+            return TxStartOutcome.Rejected(
+                DistillJobStartResult.Rejected(
+                    errorCode = DistillErrorCodes.BATCH_UNCONFIRMED,
+                    currentStyleRevision = styleRow.revision,
+                    currentSourceId = priorSourceId,
+                    currentSourceVersion = priorSourceVersion,
+                ),
+            )
+        }
+        val priorFullSourceText = if (priorBatches.isEmpty()) DistillChunkCodec.readBlob(dao, priorEntity.sourceBlobId) else ""
+        if (priorBatches.isEmpty() && priorFullSourceText.isBlank()) {
             return TxStartOutcome.Rejected(
                 DistillJobStartResult.Rejected(
                     errorCode = DistillErrorCodes.EMPTY_SOURCE,
@@ -1307,7 +1417,8 @@ class DistillJobService(
                 ),
             )
         }
-        if (priorBasis != null &&
+        if (priorBatches.isEmpty() &&
+            priorBasis != null &&
             priorBasis.sourceSha256.isNotBlank() &&
             DistillEntityCodec.sha256Hex(priorFullSourceText) != priorBasis.sourceSha256
         ) {
@@ -1444,20 +1555,18 @@ class DistillJobService(
             else -> DistillExtractTargetMode.PARTIAL
         }
 
-        val assembled = DistillPrompt.assemble(
-            request = DistillPromptRequest(
-                template = frozenTemplate,
-                sourceText = effectiveSourceText,
-                sourceTitle = priorSourceTitle.takeIf { it.isNotBlank() },
-                isSelectionScope = effectiveScopeMode == DistillExtractScopeMode.SELECTION,
-                selectedBlockIds = mappedSelectedIds,
-                outputFormatOverride = effectiveOutputFormat,
-                blockOverrides = effectiveBlockOverrides,
-                customInstruction = effectiveSupplement,
-                allowSampleSource = false,
-            ),
-            builtIns = builtIns,
+        val promptRequest = DistillPromptRequest(
+            template = frozenTemplate,
+            sourceText = effectiveSourceText,
+            sourceTitle = priorSourceTitle.takeIf { it.isNotBlank() },
+            isSelectionScope = effectiveScopeMode == DistillExtractScopeMode.SELECTION || priorBasis?.isExcerpt == true,
+            selectedBlockIds = mappedSelectedIds,
+            outputFormatOverride = effectiveOutputFormat,
+            blockOverrides = effectiveBlockOverrides,
+            customInstruction = effectiveSupplement,
+            allowSampleSource = false,
         )
+        val assembled = DistillPrompt.assemble(request = promptRequest, builtIns = builtIns)
         if (assembled.slots.isEmpty()) {
             return TxStartOutcome.Rejected(
                 DistillJobStartResult.Rejected(
@@ -1515,8 +1624,13 @@ class DistillJobService(
         val isFirstExtract = liveBlocks.none { it.content.isNotBlank() }
         val targetBlockBaseContents = freezeTargetBlockBaseContents(liveBlocks, assembled.slots)
         val attempt = maxOf(priorEntity.attempt, styleRow.activeJobAttempt) + 1
+        val batches = if (priorBatches.isEmpty()) {
+            null
+        } else {
+            continueBatches(priorBatches, promptRequest, assembled, builtIns, target, params.useFinishedBatches, now)
+        }
         val sourceBlobId = priorEntity.sourceBlobId?.takeIf { it.isNotBlank() }
-            ?: DistillChunkCodec.writeBlob(dao, priorFullSourceText)
+            ?: priorFullSourceText.takeIf { it.isNotEmpty() }?.let { DistillChunkCodec.writeBlob(dao, it) }
         val sourceSha256 = priorBasis?.sourceSha256?.takeIf { it.isNotBlank() }
             ?: DistillEntityCodec.sha256Hex(priorFullSourceText)
 
@@ -1532,6 +1646,7 @@ class DistillJobService(
             sourceTitle = priorSourceTitle,
             sourceSha256 = sourceSha256,
             sourceBlobId = sourceBlobId,
+            isExcerpt = priorBasis?.isExcerpt == true,
             scopeMode = effectiveScopeMode,
             selection = effectiveSelection,
             targetMode = effectiveTargetMode,
@@ -1545,6 +1660,7 @@ class DistillJobService(
             assembled = assembled,
             target = target,
             retryOfJobId = priorEntity.id,
+            batches = batches,
             now = now,
         )
     }
@@ -1560,7 +1676,8 @@ class DistillJobService(
         sourceVersion: Long,
         sourceTitle: String,
         sourceSha256: String,
-        sourceBlobId: String,
+        sourceBlobId: String?,
+        isExcerpt: Boolean,
         scopeMode: DistillExtractScopeMode,
         selection: DistillTextSelection?,
         targetMode: DistillExtractTargetMode,
@@ -1574,6 +1691,7 @@ class DistillJobService(
         assembled: DistillAssembledPrompt,
         target: DistillResolvedTarget,
         retryOfJobId: String?,
+        batches: AcceptedBatches?,
         now: Long,
     ): TxStartOutcome.Created {
         val newJobId = Uuid.random().toString()
@@ -1592,6 +1710,7 @@ class DistillJobService(
             sourceVersion = sourceVersion,
             sourceTitle = sourceTitle,
             sourceSha256 = sourceSha256,
+            isExcerpt = isExcerpt,
             scopeMode = scopeMode,
             selection = selection,
             targetMode = targetMode,
@@ -1648,6 +1767,7 @@ class DistillJobService(
             finishedAt = null,
         )
         dao.insertJob(entity)
+        batches?.rows?.takeIf { it.isNotEmpty() }?.let { rows -> dao.insertBatches(rows.map { it.copy(jobId = newJobId) }) }
         dao.upsertOperation(
             DistillOperationEntity(
                 operationId = jobBasisOperationId(newJobId),
@@ -1678,8 +1798,136 @@ class DistillJobService(
             targetBlockBaseContents = targetBlockBaseContents,
             assembled = assembled,
             target = target,
+            batching = batches?.batching,
         )
         return TxStartOutcome.Created(hydrated, execution)
+    }
+
+    // ---------- Reading a Book in Batches ----------
+
+    private suspend fun planBatchesInTx(
+        styleId: String,
+        material: DistillMaterialSource,
+        options: DistillBatchOptions,
+        request: DistillPromptRequest,
+        assembled: DistillAssembledPrompt,
+        builtIns: DistillBuiltInTemplates,
+        target: DistillResolvedTarget,
+        now: Long,
+    ): AcceptedBatches? {
+        if (options.mode == DistillBatchMode.SINGLE) return null
+        val batching = prepareBatching(request, assembled, builtIns, target)
+        val chosen = material.sections.filter { it.selected && it.start < it.end }
+        if (chosen.isEmpty()) return null
+        val tokens = chosen.sumOf { it.tokens }
+        val whole = DistillBatchPlan(
+            ranges = DistillMaterialService.selectedRanges(chosen),
+            firstTitle = DistillBatching.label(chosen.first()),
+            lastTitle = DistillBatching.label(chosen.last()),
+            tokens = tokens,
+        )
+        val single = AcceptedBatches(batching.copy(whole = whole, textFile = material.textFile), emptyList())
+        val budget = compressionInputBudget(target.model, target.params.maxTokens)
+        val maxTokens = when (options.mode) {
+            DistillBatchMode.MANUAL -> options.tokensPerBatch
+            else -> {
+                if (budget == null || tokens <= budget - TokenCounter.count(assembled.systemPrompt)) return single
+                val instructions = DistillBatching.observationPrompt(assembled.slots, batching.generalPrompt, request.customInstruction)
+                maxOf(MIN_BATCH_TOKENS, budget - TokenCounter.count(instructions))
+            }
+        }
+        val readText: (DistillTextRange) -> String = { materialStore.readText(material.textFile, listOf(it))?.single().orEmpty() }
+        val maxChapters = options.chaptersPerBatch.takeIf { options.mode == DistillBatchMode.MANUAL }
+        fun plan(sections: List<DistillMaterialSection>) = DistillBatching.plan(sections, maxTokens, maxChapters, readText)
+
+        val fresh = plan(chosen)
+        if (fresh.size <= 1) return single
+        // Finished readings of text that is still chosen are kept; only the rest is read.
+        val kept = ArrayList<DistillBatchEntity>()
+        for (row in dao.listReusableBatches(styleId, material.textFile, batching.promptKey)) {
+            val ranges = row.toPlan().ranges
+            val overlaps = kept.any { other ->
+                other.toPlan().ranges.any { a -> ranges.any { b -> a.start < b.end && b.start < a.end } }
+            }
+            if (!overlaps && DistillBatching.covers(whole.ranges, ranges)) kept.add(row)
+        }
+        val missing = plan(DistillBatching.remaining(chosen, kept.flatMap { it.toPlan().ranges }))
+        val rows = missing.map { it.toEntity("", 0, material.textFile, batching.promptKey, now) } + kept.map(::carryOver)
+        val ordered = rows.sortedBy { it.toPlan().ranges.first().start }.mapIndexed { index, row -> row.copy(orderIndex = index) }
+        return AcceptedBatches(batching, ordered)
+    }
+
+    /** Finished batches move to the new attempt with their notes; all others are read again. */
+    private fun continueBatches(
+        prior: List<DistillBatchEntity>,
+        request: DistillPromptRequest,
+        assembled: DistillAssembledPrompt,
+        builtIns: DistillBuiltInTemplates,
+        target: DistillResolvedTarget,
+        useFinishedOnly: Boolean,
+        now: Long,
+    ): AcceptedBatches {
+        val batching = prepareBatching(request, assembled, builtIns, target).copy(useFinishedOnly = useFinishedOnly)
+        // Asking for a result from what is finished keeps those notes even when the instructions changed.
+        val notesFit = useFinishedOnly ||
+            prior.first().promptKey.substringBefore(':') == batching.promptKey.substringBefore(':')
+        val newIds = HashMap<String, String>()
+        val rows = ArrayList<DistillBatchEntity>()
+        for (row in prior) {
+            val keep = notesFit && row.batchStatus == DistillBatchStatus.DONE
+            if (row.level > 0) {
+                val inputs = JsonInstant.decodeFromString<List<String>>(row.inputIdsJson).map { newIds[it] }
+                if (!keep || inputs.any { it == null }) continue
+                rows.add(carryOver(row).copy(inputIdsJson = JsonInstant.encodeToString(inputs.filterNotNull())))
+            } else if (keep) {
+                rows.add(carryOver(row))
+            } else {
+                rows.add(
+                    row.copy(
+                        id = Uuid.random().toString(),
+                        promptKey = batching.promptKey,
+                        status = DistillBatchStatus.PENDING.name,
+                        outputBlobId = null,
+                        outputTokens = 0,
+                        usageJson = "{}",
+                        errorCode = null,
+                        errorHttpStatus = null,
+                        updatedAt = now,
+                    ),
+                )
+            }
+            newIds[row.id] = rows.last().id
+        }
+        return AcceptedBatches(batching, rows)
+    }
+
+    /** The usage stays with the attempt that paid for it. */
+    private fun carryOver(row: DistillBatchEntity): DistillBatchEntity =
+        row.copy(id = Uuid.random().toString(), usageJson = "{}")
+
+    private fun prepareBatching(
+        request: DistillPromptRequest,
+        assembled: DistillAssembledPrompt,
+        builtIns: DistillBuiltInTemplates,
+        target: DistillResolvedTarget,
+    ): PreparedBatching {
+        val batching = PreparedBatching(request, builtIns, assembled.slots, promptKey = "")
+        val instructions = DistillBatching.observationPrompt(assembled.slots, batching.generalPrompt, request.customInstruction)
+        return batching.copy(
+            promptKey = "${DistillEntityCodec.sha256Hex(instructions)}:${target.model.id}",
+            noteTokens = compressionInputBudget(target.model, target.params.maxTokens)
+                ?.let { maxOf(MIN_BATCH_TOKENS, it - TokenCounter.count(assembled.systemPrompt)) },
+        )
+    }
+
+    /** Divides a job that started as one request after the service refused its length. */
+    private suspend fun divideRefusedRequest(jobId: String, batching: PreparedBatching): Boolean {
+        val whole = batching.whole ?: return false
+        val textFile = batching.textFile ?: return false
+        val sections = dao.listSectionsOfText(textFile).map { it.section }
+        val halves = DistillBatching.split(whole, sections) { materialStore.readText(textFile, listOf(it))?.single().orEmpty() } ?: return false
+        dao.insertBatches(halves.mapIndexed { index, half -> half.toEntity(jobId, index, textFile, batching.promptKey, clock()) })
+        return true
     }
 
     // ---------- Core Execution Pipeline ----------
@@ -1837,14 +2085,108 @@ class DistillJobService(
                 }
             }
 
-            val outcome = DistillGeneration.executeSingleAttempt(
+            suspend fun attempt(assembled: DistillAssembledPrompt) = DistillGeneration.executeSingleAttempt(
                 target = prepared.target,
-                assembled = prepared.assembled,
+                assembled = assembled,
                 providerManager = providerManager,
                 usageRecorder = usageRecorder,
                 capture = run.capture,
                 callbacks = callbacks,
             )
+
+            val batching = prepared.batching
+            var complete = true
+            val single = if (batching != null && dao.listBatches(run.jobId).isNotEmpty()) {
+                null
+            } else {
+                val whole = runCatching { attempt(prepared.assembled) }
+                val error = whole.exceptionOrNull()
+                if (error is CancellationException) throw error
+                val refused = if (error != null) {
+                    DistillGeneration.classifyError(
+                        error = error,
+                        transport = prepared.target.transport,
+                        notices = run.capture.notices,
+                        hasPartialText = run.capture.visibleText.isNotBlank(),
+                    ).errorCode in DistillBatchExecutor.TOO_LARGE
+                } else {
+                    val result = whole.getOrThrow()
+                    result.errorCode in DistillBatchExecutor.TOO_LARGE || result.receipt.status == DistillReceiptStatus.PARTIAL
+                }
+                val divided = refused && batching != null && !run.stopRequested.get() &&
+                    readRestoreGenerationOrNull() == run.restoreGeneration && divideRefusedRequest(run.jobId, batching)
+                if (divided) null else whole.getOrThrow()
+            }
+            val outcome = single ?: run {
+                checkNotNull(batching)
+                val result = batchExecutor.run(
+                    jobId = run.jobId,
+                    target = prepared.target,
+                    slots = batching.slots,
+                    generalPrompt = batching.generalPrompt,
+                    supplement = batching.request.customInstruction,
+                    noteTokens = batching.noteTokens,
+                    useFinishedOnly = batching.useFinishedOnly,
+                    mayContinue = { !run.pauseRequested.get() && !run.stopRequested.get() },
+                    isCurrent = { readRestoreGenerationOrNull() == run.restoreGeneration },
+                    onProgress = {
+                        val entity = dao.getJob(run.jobId)
+                        if (entity != null) {
+                            latestJob = latestJob.copy(
+                                seq = run.seq.incrementAndGet(),
+                                status = when {
+                                    run.stopRequested.get() -> DistillJobStatus.STOPPING
+                                    run.pauseRequested.get() -> DistillJobStatus.PAUSING
+                                    else -> DistillJobStatus.RUNNING
+                                },
+                                pauseRequested = run.pauseRequested.get(),
+                                stopRequested = run.stopRequested.get(),
+                                batches = DistillEntityCodec.loadBatches(dao, entity),
+                                updatedAt = clock(),
+                            )
+                            publishSnapshot(
+                                DistillJobSnapshot(
+                                    job = latestJob,
+                                    notices = latestNotices,
+                                    transport = prepared.target.transport,
+                                    inCurrentProcess = true,
+                                ),
+                            )
+                        }
+                    },
+                )
+                if (result is DistillBatchResult.Ready && !run.pauseRequested.get()) {
+                    complete = result.complete
+                    val request = batching.request.copy(sourceText = result.notes, sourceIsNotes = true)
+                    attempt(DistillPrompt.assemble(request, batching.builtIns))
+                } else {
+                    val failure = result as? DistillBatchResult.Failed
+                    persistTerminalState(
+                        run = run,
+                        status = when {
+                            run.stopRequested.get() -> DistillJobStatus.STOPPED
+                            failure != null -> failure.status
+                            else -> DistillJobStatus.PAUSED
+                        },
+                        visibleText = "",
+                        finishReasonRaw = null,
+                        stopReason = null,
+                        outputConfirmed = false,
+                        usage = DistillJobUsage(),
+                        receipt = DistillInputReceipt(),
+                        notices = latestNotices,
+                        errorCode = failure?.errorCode,
+                        errorHttpStatus = failure?.errorHttpStatus,
+                        canRetryNonStream = false,
+                        canAutoApplyFirstExtract = false,
+                        prepared = prepared,
+                        pauseRequested = run.pauseRequested.get(),
+                        stopRequested = run.stopRequested.get(),
+                    )
+                    persistedTerminal = true
+                    return
+                }
+            }
 
             latestNotices = outcome.notices
             latestCanRetryNonStream = outcome.canRetryNonStream
@@ -1876,9 +2218,9 @@ class DistillJobService(
                     allowAutoApply = false
                 }
                 else -> {
-                    finalStatus = outcome.status
+                    finalStatus = if (complete || outcome.status != DistillJobStatus.COMPLETED) outcome.status else DistillJobStatus.PARTIAL
                     finalErrorCode = outcome.errorCode
-                    allowAutoApply = outcome.canAutoApplyFirstExtract && prepared.isFirstExtract
+                    allowAutoApply = complete && outcome.canAutoApplyFirstExtract && prepared.isFirstExtract
                 }
             }
 
@@ -2107,6 +2449,8 @@ class DistillJobService(
                 return@withTransaction hydrateJobInTx(entity)
             }
 
+            val totalUsage = dao.listBatches(run.jobId).filter { it.usageJson != "{}" }
+                .fold(usage) { sum, batch -> sum + DistillEntityCodec.decodeJobUsage(batch.usageJson) }
             val styleRow = dao.getStyle(entity.styleId)
             val styleAlive = styleRow != null && styleRow.deletedAt == null
 
@@ -2220,7 +2564,7 @@ class DistillJobService(
                 finishReasonRaw = finishReasonRaw,
                 stopReason = stopReason,
                 outputConfirmed = outputConfirmed,
-                usageJson = JsonInstant.encodeToString(usage),
+                usageJson = JsonInstant.encodeToString(totalUsage),
                 errorCode = errorCode,
                 errorHttpStatus = errorHttpStatus,
                 appliedToStyle = appliedToStyle,
@@ -2495,6 +2839,7 @@ class DistillJobService(
             supplementOverride = params.supplementOverride,
             modelOverride = params.modelOverride,
             retryOfJobId = params.retryOfJobId,
+            batchOptions = params.batchOptions,
         )
         return DistillEntityCodec.sha256Hex(JsonInstant.encodeToString(payload))
     }
@@ -2507,6 +2852,8 @@ class DistillJobService(
             selectionOverride = params.selectionOverride?.normalized(),
             selectedBlockIds = params.selectedBlockIds,
             supplementOverride = params.supplementOverride,
+            resendUnconfirmed = params.resendUnconfirmed,
+            useFinishedBatches = params.useFinishedBatches,
         )
         return DistillEntityCodec.sha256Hex(JsonInstant.encodeToString(payload))
     }
@@ -2708,7 +3055,28 @@ class DistillJobService(
             entity.restoreGeneration == run.restoreGeneration &&
             DistillEntityCodec.parseJobStatus(entity.status).isActive
 
-    private suspend fun loadCurrentSourceInTx(styleRow: DistillStyleEntity): CurrentSourceLoad {
+    private suspend fun loadCurrentSourceInTx(
+        styleRow: DistillStyleEntity,
+        material: DistillMaterialSource?,
+    ): CurrentSourceLoad {
+        val active = dao.getActiveMaterial(styleRow.id)
+        if (active?.id != material?.materialId || active?.revision != material?.revision) {
+            return CurrentSourceLoad.Inconsistent
+        }
+        if (material != null) {
+            val text = material.text ?: return CurrentSourceLoad.Unavailable
+            return CurrentSourceLoad.Present(
+                source = DistillSource(
+                    id = material.materialId,
+                    styleId = styleRow.id,
+                    version = material.revision,
+                    title = material.title,
+                    content = text,
+                    charLength = text.length,
+                ),
+                contentBlobId = "",
+            )
+        }
         val currentSourceId = styleRow.currentSourceId?.takeIf { it.isNotBlank() }
         if (currentSourceId == null) {
             return if (styleRow.hasSourceText) CurrentSourceLoad.Inconsistent else CurrentSourceLoad.Missing
@@ -2869,6 +3237,7 @@ class DistillJobService(
             createdAt = entity.createdAt,
             updatedAt = entity.updatedAt,
             finishedAt = entity.finishedAt,
+            batches = DistillEntityCodec.loadBatches(dao, entity),
         )
     }
 
@@ -2935,6 +3304,8 @@ class DistillJobService(
     private fun jobBasisOperationId(jobId: String): String = "$OPERATION_ID_PREFIX_JOB$jobId"
 
     private companion object {
+        private const val MIN_BATCH_TOKENS = 2_000
+        private val UNCERTAIN_BATCHES = setOf(DistillBatchStatus.UNCONFIRMED, DistillBatchStatus.RUNNING)
         const val PREVIEW_PERSIST_INTERVAL_MS = 350L
         const val MAX_LIVE_CACHE_SIZE = 128
         const val OPERATION_DOMAIN_JOB = "distill_job"

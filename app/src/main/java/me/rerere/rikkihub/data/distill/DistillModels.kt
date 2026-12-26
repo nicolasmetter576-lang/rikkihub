@@ -251,7 +251,17 @@ data class DistillJobUsage(
     val cachedTokens: Long? = null,
     val totalTokens: Long? = null,
     val state: DistillUsageState = DistillUsageState.UNKNOWN,
-)
+) {
+    operator fun plus(other: DistillJobUsage): DistillJobUsage = DistillJobUsage(
+        promptTokens = sum(promptTokens, other.promptTokens),
+        completionTokens = sum(completionTokens, other.completionTokens),
+        cachedTokens = sum(cachedTokens, other.cachedTokens),
+        totalTokens = sum(totalTokens, other.totalTokens),
+        state = if (state == other.state) state else DistillUsageState.PARTIAL,
+    )
+
+    private fun sum(a: Long?, b: Long?): Long? = if (a == null && b == null) null else (a ?: 0L) + (b ?: 0L)
+}
 
 @Serializable
 data class DistillExpectedBlock(
@@ -494,6 +504,8 @@ data class DistillJob(
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val finishedAt: Long? = null,
+    /** Empty when the source went out in one request. */
+    val batches: List<DistillBatch> = emptyList(),
 ) {
     fun toBrief(): DistillJobBrief = DistillJobBrief(
         jobId = id,
@@ -509,6 +521,21 @@ data class DistillJob(
         updatedAt = updatedAt,
     )
 }
+
+/** Progress of one request of a book that is read in parts. */
+@Serializable
+data class DistillBatch(
+    val id: String,
+    /** 0 reads the book; higher levels condense earlier notes. */
+    val level: Int,
+    val firstTitle: String,
+    val lastTitle: String,
+    val charLength: Int,
+    val tokens: Int,
+    val status: DistillBatchStatus,
+    val usage: DistillJobUsage = DistillJobUsage(),
+    val errorCode: String? = null,
+)
 
 @Serializable
 data class DistillCandidateBlockItem(

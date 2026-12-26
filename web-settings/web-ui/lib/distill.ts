@@ -5,7 +5,9 @@ import type {
   DistillAdoptCandidateRequest,
   DistillAdoptResult,
   DistillAgyNotices,
+  DistillBatch,
   DistillCandidate,
+  DistillCapacity,
   DistillCombineBlockSelection,
   DistillConfig,
   DistillConfigConflictInfo,
@@ -19,6 +21,9 @@ import type {
   DistillJobBrief,
   DistillJobSnapshot,
   DistillJobStatus,
+  DistillMaterial,
+  DistillMaterialEdit,
+  DistillMaterialMatches,
   DistillMergeApplyRequest,
   DistillMergeApplyResult,
   DistillMergePreview,
@@ -91,9 +96,41 @@ export function hasDistillAgyNotices(notices: DistillAgyNotices | null | undefin
   );
 }
 
+function summarizeBatchProgress(batches: readonly DistillBatch[] | undefined) {
+  if (!batches || batches.length === 0) {
+    return { count: 0, level0Done: 0, allDone: 0, maxLevel: -1 };
+  }
+  let level0Done = 0;
+  let allDone = 0;
+  let maxLevel = 0;
+  for (const batch of batches) {
+    if (batch.level > maxLevel) maxLevel = batch.level;
+    if (batch.status === "done") {
+      allDone += 1;
+      if (batch.level === 0) level0Done += 1;
+    }
+  }
+  return { count: batches.length, level0Done, allDone, maxLevel };
+}
+
+function hasBatchProgressRegressed(
+  currentBatches: readonly DistillBatch[] | undefined,
+  incomingBatches: readonly DistillBatch[] | undefined,
+): boolean {
+  const curr = summarizeBatchProgress(currentBatches);
+  if (curr.count === 0) return false;
+  const next = summarizeBatchProgress(incomingBatches);
+  if (next.count === 0) return true;
+  if (next.level0Done < curr.level0Done) return true;
+  if (next.allDone < curr.allDone) return true;
+  if (next.maxLevel < curr.maxLevel) return true;
+  return false;
+}
+
 /**
  * Monotonic snapshot merge for polling and reconnect recovery:
- * rejects stale responses with a lower `attempt` or a lower `seq` within the same `attempt`.
+ * rejects stale responses with a lower `attempt`, a lower `seq` within the same `attempt`,
+ * or regressed batch/lifecycle progress.
  */
 export function acceptMonotonicJobSnapshot(
   current: DistillJob | null | undefined,
@@ -101,15 +138,46 @@ export function acceptMonotonicJobSnapshot(
 ): DistillJob {
   if (!current || current.id !== incoming.id) return incoming;
   if (incoming.attempt < current.attempt) return current;
-  if (incoming.attempt === current.attempt && incoming.seq < current.seq) {
-    return current;
+  if (incoming.attempt === current.attempt) {
+    if (incoming.seq < current.seq) return current;
+    if (!isDistillJobActive(current.status) && isDistillJobActive(incoming.status)) {
+      return current;
+    }
   }
-  const normalized =
+
+  const batchesRegressed =
+    incoming.attempt === current.attempt &&
+    hasBatchProgressRegressed(current.batches, incoming.batches);
+
+  if (incoming.attempt === current.attempt && incoming.seq === current.seq) {
+    if (batchesRegressed || incoming.updatedAt < current.updatedAt) {
+      return current;
+    }
+  }
+
+  let normalized =
     incoming.attempt === current.attempt &&
     incoming.notices === undefined &&
     current.notices !== undefined
       ? { ...incoming, notices: current.notices }
       : incoming;
+
+  if (batchesRegressed && current.batches) {
+    normalized = { ...normalized, batches: current.batches };
+  }
+
+  if (incoming.attempt === current.attempt && isDistillJobActive(normalized.status)) {
+    if (current.stopRequested && !normalized.stopRequested) {
+      normalized = { ...normalized, stopRequested: true, status: "stopping" };
+    } else if (current.pauseRequested && !normalized.pauseRequested) {
+      normalized = {
+        ...normalized,
+        pauseRequested: true,
+        status: normalized.status === "running" ? "pausing" : normalized.status,
+      };
+    }
+  }
+
   if (
     normalized.attempt === current.attempt &&
     normalized.seq === current.seq &&
@@ -249,6 +317,16 @@ export function extractDistillConfigConflict(error: unknown): DistillConfigConfl
     conflicts,
     errorCode: error.errorCode ?? null,
   };
+}
+
+export function extractDistillMaterialConflict(error: unknown): DistillMaterial | null {
+  if (!(error instanceof ApiError) || error.code !== 409) return null;
+  if (error.errorCode !== "material_conflict") return null;
+  const current = error.details?.current;
+  if (!current || typeof current !== "object") return null;
+  const candidate = current as Record<string, unknown>;
+  if (typeof candidate.id !== "string" || typeof candidate.revision !== "number") return null;
+  return candidate as unknown as DistillMaterial;
 }
 
 /** Extract only localized errorCode + optional HTTP status and version/active-job metadata; never surface raw upstream payloads. */
@@ -708,6 +786,12 @@ export const distillApi = {
     if (request.supplementOverride !== undefined) {
       payload.supplementOverride = request.supplementOverride;
     }
+    if (request.resendUnconfirmed !== undefined) {
+      payload.resendUnconfirmed = request.resendUnconfirmed;
+    }
+    if (request.useFinishedBatches !== undefined) {
+      payload.useFinishedBatches = request.useFinishedBatches;
+    }
     const raw = await api.post<RawDistillJobPayload>(
       `distill/jobs/${encodeURIComponent(request.jobId)}/retry`,
       payload,
@@ -781,5 +865,125 @@ export const distillApi = {
       ...NO_RETRY,
       ...options,
     });
+  },
+
+  async listMaterials(styleId: string, options?: Options): Promise<DistillMaterial[]> {
+    const raw = await api.get<{ materials?: DistillMaterial[] }>(
+      `distill/styles/${encodeURIComponent(styleId)}/materials`,
+      { cache: "no-store", ...options },
+    );
+    return Array.isArray(raw?.materials) ? raw.materials : [];
+  },
+
+  importMaterial(
+    styleId: string,
+    materialId: string,
+    file: File,
+    options?: Options,
+  ): Promise<DistillMaterial> {
+    const formData = new FormData();
+    formData.append("file", file, file.name);
+    return api.postMultipart<DistillMaterial>(
+      `distill/styles/${encodeURIComponent(styleId)}/materials?materialId=${encodeURIComponent(materialId)}`,
+      formData,
+      { ...NO_RETRY, timeout: false, ...options },
+    );
+  },
+
+  async activateMaterial(
+    styleId: string,
+    materialId: string | null,
+    options?: Options,
+  ): Promise<DistillMaterial[]> {
+    const raw = await api.post<{ materials?: DistillMaterial[] }>(
+      `distill/styles/${encodeURIComponent(styleId)}/materials/activate`,
+      { materialId },
+      { ...NO_RETRY, ...options },
+    );
+    return Array.isArray(raw?.materials) ? raw.materials : [];
+  },
+
+  getCapacity(
+    styleId: string,
+    modelId?: string | null,
+    options?: Options,
+  ): Promise<DistillCapacity> {
+    const query = modelId ? `?modelId=${encodeURIComponent(modelId)}` : "";
+    return api.get<DistillCapacity>(
+      `distill/styles/${encodeURIComponent(styleId)}/capacity${query}`,
+      { cache: "no-store", ...options },
+    );
+  },
+
+  editMaterial(
+    materialId: string,
+    baseRevision: number,
+    edit: DistillMaterialEdit,
+    options?: Options,
+  ): Promise<DistillMaterial> {
+    return api.post<DistillMaterial>(
+      `distill/materials/${encodeURIComponent(materialId)}/edit`,
+      { baseRevision, edit },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  changeMaterialCharset(
+    materialId: string,
+    baseRevision: number,
+    charset: string,
+    options?: Options,
+  ): Promise<DistillMaterial> {
+    return api.post<DistillMaterial>(
+      `distill/materials/${encodeURIComponent(materialId)}/charset`,
+      { baseRevision, charset },
+      { ...NO_RETRY, timeout: false, ...options },
+    );
+  },
+
+  async readMaterialText(
+    materialId: string,
+    start: number,
+    end: number,
+    options?: Options,
+  ): Promise<string> {
+    const raw = await api.get<{ text?: string }>(
+      `distill/materials/${encodeURIComponent(materialId)}/text?start=${start}&end=${end}`,
+      { cache: "no-store", ...options },
+    );
+    return typeof raw?.text === "string" ? raw.text : "";
+  },
+
+  searchMaterial(
+    materialId: string,
+    query: string,
+    options?: Options,
+  ): Promise<DistillMaterialMatches> {
+    return api.get<DistillMaterialMatches>(
+      `distill/materials/${encodeURIComponent(materialId)}/search?q=${encodeURIComponent(query)}`,
+      { cache: "no-store", ...options },
+    );
+  },
+
+  deleteMaterial(
+    materialId: string,
+    options?: Options,
+  ): Promise<{ deleted: boolean }> {
+    return api.post<{ deleted: boolean }>(
+      `distill/materials/${encodeURIComponent(materialId)}/delete`,
+      {},
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  restoreMaterial(
+    materialId: string,
+    options?: Options,
+  ): Promise<DistillMaterial> {
+    return api.post<DistillMaterial>(
+      `distill/materials/${encodeURIComponent(materialId)}/restore`,
+      {},
+      { ...NO_RETRY, ...options },
+    );
   },
 };

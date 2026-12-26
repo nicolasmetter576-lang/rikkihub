@@ -88,7 +88,7 @@ jobs:
     timeout-minutes: 60
     env:
       JAVA_TOOL_OPTIONS: -Xss8m
-      CLASSES: me.rerere.rikkihub.data.ai.ImageSendInstrumentedTest,me.rerere.rikkihub.e2e.LocalMockEndToEndTest
+      CLASSES: me.rerere.rikkihub.data.ai.ImageSendInstrumentedTest,me.rerere.rikkihub.e2e.LocalMockEndToEndTest,me.rerere.rikkihub.data.distill.DistillMaterialInstrumentedTest,me.rerere.rikkihub.data.distill.DistillBookJobInstrumentedTest,me.rerere.rikkihub.data.distill.DistillBatchJobInstrumentedTest,me.rerere.rikkihub.data.db.dao.DistillMaterialMigrationInstrumentedTest,me.rerere.rikkihub.data.sync.BackupManagerTest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

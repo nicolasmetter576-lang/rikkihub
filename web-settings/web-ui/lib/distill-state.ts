@@ -14,6 +14,9 @@ export const DISTILL_QUERY_KEYS = {
   all: ["distill"] as const,
   styles: () => ["distill", "styles"] as const,
   style: (id: string) => ["distill", "style", id] as const,
+  materials: (id: string) => ["distill", "materials", id] as const,
+  capacity: (id: string, modelId: string | null, revision: number | null) =>
+    ["distill", "capacity", id, modelId ?? "", revision ?? 0] as const,
   versions: (id: string) => ["distill", "versions", id] as const,
   candidates: (id: string) => ["distill", "candidates", id] as const,
   templates: () => ["distill", "templates"] as const,

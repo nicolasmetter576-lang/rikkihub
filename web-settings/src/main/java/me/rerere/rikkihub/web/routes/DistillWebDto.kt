@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import me.rerere.rikkihub.data.distill.DistillAssistantPreview
+import me.rerere.rikkihub.data.distill.DistillBatchOptions
 import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillBlockRunOverride
 import me.rerere.rikkihub.data.distill.DistillCombineBlockSelection
@@ -19,6 +20,8 @@ import me.rerere.rikkihub.data.distill.DistillFieldConflict
 import me.rerere.rikkihub.data.distill.DistillJob
 import me.rerere.rikkihub.data.distill.DistillJobBrief
 import me.rerere.rikkihub.data.distill.DistillJobSnapshot
+import me.rerere.rikkihub.data.distill.DistillMaterial
+import me.rerere.rikkihub.data.distill.DistillMaterialEdit
 import me.rerere.rikkihub.data.distill.DistillModelPreview
 import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillOutputFormat
@@ -156,6 +159,8 @@ data class DistillPreviewWebRequest(
     val supplementText: String? = null,
     val blocks: List<DistillBlock>? = null,
     val allowSampleSource: Boolean = true,
+    /** The source is part of an imported book. */
+    val isExcerpt: Boolean = false,
 )
 
 @Serializable
@@ -163,6 +168,42 @@ data class DistillPreviewWebResponse(
     val target: String,
     val modelPreview: DistillModelPreview? = null,
     val assistantPreview: DistillAssistantPreview? = null,
+)
+
+@Serializable
+data class DistillMaterialsWebResponse(
+    val materials: List<DistillMaterial>,
+)
+
+@Serializable
+data class DistillActivateMaterialWebRequest(
+    /** Null returns the style to its pasted text. */
+    val materialId: String? = null,
+)
+
+@Serializable
+data class DistillEditMaterialWebRequest(
+    val baseRevision: Long,
+    val edit: DistillMaterialEdit,
+)
+
+@Serializable
+data class DistillMaterialCharsetWebRequest(
+    val baseRevision: Long,
+    val charset: String,
+)
+
+@Serializable
+data class DistillMaterialTextWebResponse(
+    val text: String,
+)
+
+@Serializable
+data class DistillMaterialConflictWebResponse(
+    val error: String,
+    val code: Int,
+    val errorCode: String,
+    val current: DistillMaterial,
 )
 
 @Serializable
@@ -184,6 +225,9 @@ data class DistillStartJobWebRequest(
     val supplementText: String? = null,
     val modelConfig: DistillModelSelection? = null,
     val retryOfJobId: String? = null,
+    val batchOptions: DistillBatchOptions = DistillBatchOptions(),
+    val resendUnconfirmed: Boolean = false,
+    val useFinishedBatches: Boolean = false,
 )
 
 @Serializable
@@ -195,6 +239,8 @@ data class DistillRetryJobWebRequest(
     val selectionOverride: DistillTextSelection? = null,
     val selectedBlockIds: List<String>? = null,
     val supplementOverride: String? = null,
+    val resendUnconfirmed: Boolean = false,
+    val useFinishedBatches: Boolean = false,
 )
 
 /**

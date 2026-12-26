@@ -65,6 +65,7 @@ import me.rerere.rikkihub.data.distill.DistillFormatRenderer
 import me.rerere.rikkihub.data.distill.DistillJobBrief
 import me.rerere.rikkihub.data.distill.DistillJobService
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
+import me.rerere.rikkihub.data.distill.DistillMaterialService
 import me.rerere.rikkihub.data.distill.DistillMergeApplyResult
 import me.rerere.rikkihub.data.distill.DistillMetadataPatch
 import me.rerere.rikkihub.data.distill.DistillRepository
@@ -109,6 +110,7 @@ class DistillVM(
     private val templateLoader: DistillTemplateLoader,
     private val coverStore: DistillCoverStore,
     val jobService: DistillJobService,
+    val materialService: DistillMaterialService,
     private val appScope: AppScope,
 ) : ViewModel() {
 

@@ -71,6 +71,7 @@ import me.rerere.rikkihub.data.sync.LocalSnapshotStore
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.distill.DistillCoverStore
+import me.rerere.rikkihub.data.distill.DistillMaterialStore
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.service.ChatService
@@ -583,6 +584,8 @@ val dataSourceModule = module {
 
     single { DistillCoverStore(context = get()) }
 
+    single { DistillMaterialStore(context = get()) }
+
     single {
         BackupManager(
             context = get(),
@@ -590,6 +593,7 @@ val dataSourceModule = module {
             settingsStore = get(),
             json = get(),
             distillCovers = get(),
+            distillMaterials = get(),
         )
     }
 

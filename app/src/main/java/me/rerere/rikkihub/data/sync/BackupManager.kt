@@ -35,6 +35,8 @@ import me.rerere.rikkihub.data.db.SQLiteConfiguration
 import me.rerere.rikkihub.data.distill.DistillCoverFiles
 import me.rerere.rikkihub.data.distill.DistillCoverPin
 import me.rerere.rikkihub.data.distill.DistillCoverStore
+import me.rerere.rikkihub.data.distill.DistillMaterialFiles
+import me.rerere.rikkihub.data.distill.DistillMaterialStore
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.files.ReadingFiles
@@ -85,6 +87,7 @@ class BackupManager(
     private val settingsStore: SettingsStore,
     private val json: Json,
     private val distillCovers: DistillCoverStore = DistillCoverStore(context),
+    private val distillMaterials: DistillMaterialStore = DistillMaterialStore(context),
     private val openStagedDatabase: (File) -> AppDatabase = { file ->
         AppDatabaseFactory.create(context, file.absolutePath, initFts = false)
     },
@@ -204,6 +207,8 @@ class BackupManager(
         var databaseBytes = 0L
         var attachmentFileCount = 0
         var distillCoverPin: DistillCoverPin? = null
+        var materialNames = emptySet<String>()
+        var materialPin: AutoCloseable? = null
 
         try {
             ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), IO_BUFFER_BYTES)).use { zip ->
@@ -230,6 +235,8 @@ class BackupManager(
                                     distillCoverPin = distillCovers.pinForBackup(
                                         copy.distillDao().allReferencedCoverIds().toSet()
                                     )
+                                    materialNames = copy.distillDao().allMaterialFiles().toSet()
+                                    materialPin = distillMaterials.pinForBackup(materialNames)
                                 }
                                 DatabaseBackup.checkpoint(copy.openHelper.writableDatabase)
                             } finally {
@@ -238,7 +245,7 @@ class BackupManager(
                             DatabaseBackup.removeSidecars(snapshot)
                         }
                         if (includeFiles) {
-                            distillCovers.withBackupSnapshotBarrier(captureSnapshot)
+                            distillCovers.withBackupSnapshotBarrier { distillMaterials.exclusive(captureSnapshot) }
                         } else {
                             captureSnapshot()
                         }
@@ -247,11 +254,19 @@ class BackupManager(
                     } finally {
                         snapshot.delete()
                     }
-                } else if (includeFiles && hasDistillCoversOnDisk()) {
-                    distillCovers.withBackupSnapshotBarrier {
-                        distillCoverPin = distillCovers.pinForBackup(
-                            database.distillDao().allReferencedCoverIds().toSet()
-                        )
+                } else if (includeFiles) {
+                    if (hasDistillCoversOnDisk()) {
+                        distillCovers.withBackupSnapshotBarrier {
+                            distillCoverPin = distillCovers.pinForBackup(
+                                database.distillDao().allReferencedCoverIds().toSet()
+                            )
+                        }
+                    }
+                    if (distillMaterials.directory().isDirectory) {
+                        distillMaterials.exclusive {
+                            materialNames = database.distillDao().allMaterialFiles().toSet()
+                            materialPin = distillMaterials.pinForBackup(materialNames)
+                        }
                     }
                 }
 
@@ -271,10 +286,10 @@ class BackupManager(
                     attachmentFileCount += backupVault(context.filesDir, zip)
                     for (folder in ATTACHMENT_FOLDERS) {
                         if (folder == WorkVault.DIRECTORY) continue
-                        val directory = if (folder == FileFolders.DISTILL_COVERS) {
-                            distillCovers.directory()
-                        } else {
-                            File(context.filesDir, folder)
+                        val directory = when (folder) {
+                            FileFolders.DISTILL_COVERS -> distillCovers.directory()
+                            FileFolders.DISTILL_MATERIALS -> distillMaterials.directory()
+                            else -> File(context.filesDir, folder)
                         }
                         val files = when (folder) {
                             "work-projects" -> sequenceOf(File(directory, "state.json"))
@@ -283,6 +298,8 @@ class BackupManager(
                                 .filter(ReadingFiles::matches)
                             FileFolders.DISTILL_COVERS -> distillCoverPin?.coverIds.orEmpty().asSequence()
                                 .mapNotNull { distillCovers.resolveCoverFile(it) }
+                            FileFolders.DISTILL_MATERIALS -> materialNames.asSequence()
+                                .mapNotNull { distillMaterials.resolve(it) }
                             in NESTED_ATTACHMENT_FOLDERS -> directory.walkTopDown().asSequence()
                             else -> directory.listFiles().orEmpty().asSequence()
                         }
@@ -331,6 +348,7 @@ class BackupManager(
             }
         } finally {
             distillCoverPin?.close()
+            materialPin?.close()
         }
     }
 
@@ -468,6 +486,9 @@ class BackupManager(
         }
         if (folder == FileFolders.DISTILL_COVERS) {
             require(DistillCoverFiles.isValidCoverId(relative)) { "Invalid distill cover name" }
+        }
+        if (folder == FileFolders.DISTILL_MATERIALS) {
+            require(DistillMaterialFiles.isValidName(relative)) { "Invalid distill material name" }
         }
         require(relative.isNotBlank()) { "Invalid backup attachment: $name" }
         require(folder in NESTED_ATTACHMENT_FOLDERS || '/' !in relative) { "Invalid backup attachment: $name" }
@@ -695,7 +716,7 @@ class BackupManager(
         private val ATTACHMENT_FOLDERS = listOf(
             FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.MEDIA_CREATION,
             FileFolders.CHARACTERS, FileFolders.LIBRARY, FileFolders.BOARDS, FileFolders.COMPANION_MATERIALS,
-            FileFolders.READING_BACKGROUNDS, FileFolders.DISTILL_COVERS, WorkVault.DIRECTORY, "work-projects",
+            FileFolders.READING_BACKGROUNDS, FileFolders.DISTILL_COVERS, FileFolders.DISTILL_MATERIALS, WorkVault.DIRECTORY, "work-projects",
         )
 
         /** 连同子目录一起备份；其余目录只有顶层文件。 */
@@ -763,6 +784,7 @@ class BackupManager(
             val relative = name.substringAfter('/')
             if (folder == FileFolders.READING_BACKGROUNDS) return ReadingFiles.assetName.matches(relative)
             if (folder == FileFolders.DISTILL_COVERS) return DistillCoverFiles.isValidCoverId(relative)
+            if (folder == FileFolders.DISTILL_MATERIALS) return DistillMaterialFiles.isValidName(relative)
             if (relative.isBlank() || relative.startsWith('/') || '\\' in relative) return false
             if (relative.split('/').any { it == ".." || it == "." || it.isBlank() }) return false
             return folder in NESTED_ATTACHMENT_FOLDERS || '/' !in relative

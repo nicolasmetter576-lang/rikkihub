@@ -82,12 +82,15 @@ import me.rerere.rikkihub.data.db.fts.FtsRebuildRuntime
 import me.rerere.rikkihub.data.db.migrations.Migration_16_17
 import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
+import me.rerere.rikkihub.data.distill.DistillBatchEntity
 import me.rerere.rikkihub.data.distill.DistillBlockEntity
 import me.rerere.rikkihub.data.distill.DistillCandidateEntity
 import me.rerere.rikkihub.data.distill.DistillConfigEntity
 import me.rerere.rikkihub.data.distill.DistillDao
 import me.rerere.rikkihub.data.distill.DistillDraftRecoveryEntity
 import me.rerere.rikkihub.data.distill.DistillJobEntity
+import me.rerere.rikkihub.data.distill.DistillMaterialEntity
+import me.rerere.rikkihub.data.distill.DistillMaterialSectionEntity
 import me.rerere.rikkihub.data.distill.DistillOperationEntity
 import me.rerere.rikkihub.data.distill.DistillSourceEntity
 import me.rerere.rikkihub.data.distill.DistillStyleEntity
@@ -96,7 +99,7 @@ import me.rerere.rikkihub.data.distill.DistillTextChunkEntity
 import me.rerere.rikkihub.data.distill.DistillVersionEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 64
+internal const val APP_DATABASE_VERSION = 65
 
 @Database(
     entities = [
@@ -153,6 +156,9 @@ internal const val APP_DATABASE_VERSION = 64
         DistillStyleEntity::class,
         DistillBlockEntity::class,
         DistillSourceEntity::class,
+        DistillMaterialEntity::class,
+        DistillMaterialSectionEntity::class,
+        DistillBatchEntity::class,
         DistillVersionEntity::class,
         DistillTemplateEntity::class,
         DistillConfigEntity::class,
@@ -218,6 +224,7 @@ internal const val APP_DATABASE_VERSION = 64
         AutoMigration(from = 61, to = 62),
         AutoMigration(from = 62, to = 63),
         AutoMigration(from = 63, to = 64),
+        AutoMigration(from = 64, to = 65),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)

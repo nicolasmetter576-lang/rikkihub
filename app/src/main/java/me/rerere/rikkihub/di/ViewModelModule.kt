@@ -141,6 +141,7 @@ val viewModelModule = module {
             templateLoader = get(),
             coverStore = get(),
             jobService = get(),
+            materialService = get(),
             appScope = get(),
         )
     }

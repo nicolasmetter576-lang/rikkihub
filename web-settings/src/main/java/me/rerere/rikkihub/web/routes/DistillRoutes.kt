@@ -22,8 +22,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import me.rerere.document.book.BookReadException
+import me.rerere.document.book.BookReadFailure
 import me.rerere.rikkihub.data.distill.DistillAdoptCandidateRequest
 import me.rerere.rikkihub.data.distill.DistillAdoptResult
+import me.rerere.rikkihub.data.distill.DistillBatchMode
 import me.rerere.rikkihub.data.distill.DistillConfigUpdateResult
 import me.rerere.rikkihub.data.distill.DistillCoverFiles
 import me.rerere.rikkihub.data.distill.DistillCoverStore
@@ -38,11 +41,14 @@ import me.rerere.rikkihub.data.distill.DistillJobService
 import me.rerere.rikkihub.data.distill.DistillJobStartResult
 import me.rerere.rikkihub.data.distill.DistillLibraryQuery
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
+import me.rerere.rikkihub.data.distill.DistillMaterialResult
+import me.rerere.rikkihub.data.distill.DistillMaterialService
 import me.rerere.rikkihub.data.distill.DistillMergeApplyRequest
 import me.rerere.rikkihub.data.distill.DistillMergePreviewRequest
 import me.rerere.rikkihub.data.distill.DistillMergePreviewResult
 import me.rerere.rikkihub.data.distill.DistillMergeService
 import me.rerere.rikkihub.data.distill.DistillMergeUndoRequest
+import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillPrompt
 import me.rerere.rikkihub.data.distill.DistillPromptRequest
 import me.rerere.rikkihub.data.distill.DistillRepository
@@ -70,6 +76,7 @@ import kotlin.uuid.Uuid
 class WebDistillServices(
     val repository: DistillRepository,
     val coverStore: DistillCoverStore,
+    val materials: DistillMaterialService,
     val templateLoader: DistillTemplateLoader,
     val jobService: DistillJobService,
     val mergeService: DistillMergeService,
@@ -103,6 +110,8 @@ fun Route.distillRoutes(services: WebDistillServices) {
                 }
             }
         }
+
+        distillMaterialRoutes(services)
 
         // ---- Styles & Library ----
 
@@ -664,7 +673,7 @@ fun Route.distillRoutes(services: WebDistillServices) {
                             sourceText = effectiveSource,
                             sourceTitle = request.sourceTitle
                                 ?: styleDetail?.source?.title?.takeIf { it.isNotBlank() },
-                            isSelectionScope = isSelection,
+                            isSelectionScope = isSelection || request.isExcerpt,
                             selectedBlockIds = selectedIds,
                             generalPromptOverride = request.generalPromptOverride,
                             outputFormatOverride = request.outputFormatOverride ?: styleDetail?.outputFormat,
@@ -721,10 +730,17 @@ fun Route.distillRoutes(services: WebDistillServices) {
                         selectionOverride = request.selection,
                         selectedBlockIds = request.selectedBlockIds,
                         supplementOverride = request.supplementText,
+                        resendUnconfirmed = request.resendUnconfirmed,
+                        useFinishedBatches = request.useFinishedBatches,
                     ),
                 )
             } else {
                 if (request.styleId.isBlank()) throw BadRequestException("Missing styleId")
+                val batch = request.batchOptions
+                val limits = listOfNotNull(batch.tokensPerBatch, batch.chaptersPerBatch)
+                if (batch.mode == DistillBatchMode.MANUAL && (limits.isEmpty() || limits.any { it <= 0 })) {
+                    throw BadRequestException("Manual batching needs a positive limit")
+                }
                 services.jobService.start(
                     DistillStartJobParams(
                         operationId = request.operationId,
@@ -744,6 +760,7 @@ fun Route.distillRoutes(services: WebDistillServices) {
                         sourceId = request.sourceId,
                         sourceVersion = request.sourceVersion,
                         sourceText = request.sourceText,
+                        batchOptions = request.batchOptions,
                     ),
                 )
             }
@@ -766,6 +783,8 @@ fun Route.distillRoutes(services: WebDistillServices) {
                     selectionOverride = request.selectionOverride,
                     selectedBlockIds = request.selectedBlockIds,
                     supplementOverride = request.supplementOverride,
+                    resendUnconfirmed = request.resendUnconfirmed,
+                    useFinishedBatches = request.useFinishedBatches,
                 ),
             )
             respondJobStartResult(call, result)
@@ -833,6 +852,132 @@ internal fun scheduleDistillCoverOrphanSweep(services: WebDistillServices) {
             // Orphan sweep is best-effort; startup maintenance retries on next launch.
         }
     }
+}
+
+private fun Route.distillMaterialRoutes(services: WebDistillServices) {
+    val materials = services.materials
+
+    get("/styles/{id}/materials") {
+        val styleId = requirePathParam(call, "id", "style id")
+        if (!services.repository.styleExists(styleId)) throw NotFoundException("Distill style not found")
+        call.respond(DistillMaterialsWebResponse(materials.list(styleId)))
+    }
+
+    post("/styles/{id}/materials") {
+        val styleId = requirePathParam(call, "id", "style id")
+        val materialId = call.request.queryParameters["materialId"]?.let(Uuid::parseOrNull)
+            ?: throw BadRequestException("Invalid materialId")
+        val multipart = call.receiveMultipart(formFieldLimit = Long.MAX_VALUE)
+        while (true) {
+            val part = multipart.readPart() ?: throw BadRequestException("Missing book file")
+            try {
+                if (part !is PartData.FileItem) continue
+                val material = bookReading {
+                    part.provider().toInputStream().use { input ->
+                        materials.import(styleId, materialId.toString(), part.originalFileName.orEmpty(), input)
+                    }
+                } ?: throw NotFoundException("Distill style not found")
+                call.respond(HttpStatusCode.Created, material)
+                return@post
+            } finally {
+                part.dispose()
+            }
+        }
+    }
+
+    post("/styles/{id}/materials/activate") {
+        val styleId = requirePathParam(call, "id", "style id")
+        val request = call.receive<DistillActivateMaterialWebRequest>()
+        call.respond(DistillMaterialsWebResponse(materials.activate(styleId, request.materialId)))
+    }
+
+    get("/styles/{id}/capacity") {
+        val styleId = requirePathParam(call, "id", "style id")
+        val modelId = call.request.queryParameters["modelId"]?.takeIf { it.isNotBlank() }
+        val capacity = services.jobService.capacity(styleId, modelId?.let { DistillModelSelection(modelId = it) })
+            ?: throw NotFoundException("Distill style not found")
+        call.respond(capacity)
+    }
+
+    post("/materials/{id}/edit") {
+        val materialId = requirePathParam(call, "id", "material id")
+        val request = call.receive<DistillEditMaterialWebRequest>()
+        val result = try {
+            materials.edit(materialId, request.baseRevision, request.edit)
+        } catch (error: IllegalArgumentException) {
+            throw BadRequestException(error.message ?: "Invalid material edit")
+        }
+        respondMaterialResult(call, result)
+    }
+
+    post("/materials/{id}/charset") {
+        val materialId = requirePathParam(call, "id", "material id")
+        val request = call.receive<DistillMaterialCharsetWebRequest>()
+        respondMaterialResult(
+            call,
+            bookReading { materials.changeCharset(materialId, request.baseRevision, request.charset) },
+        )
+    }
+
+    get("/materials/{id}/text") {
+        val materialId = requirePathParam(call, "id", "material id")
+        val start = call.request.queryParameters["start"]?.toIntOrNull()?.takeIf { it >= 0 }
+            ?: throw BadRequestException("Invalid start")
+        val end = call.request.queryParameters["end"]?.toIntOrNull()
+            ?.takeIf { it >= start && it - start <= MAX_MATERIAL_TEXT_CHARS }
+            ?: throw BadRequestException("Invalid end")
+        val text = materials.readText(materialId, start, end) ?: throw NotFoundException("Distill material text not found")
+        call.respond(DistillMaterialTextWebResponse(text))
+    }
+
+    get("/materials/{id}/search") {
+        val materialId = requirePathParam(call, "id", "material id")
+        val matches = materials.search(materialId, call.request.queryParameters["q"].orEmpty())
+            ?: throw NotFoundException("Distill material text not found")
+        call.respond(matches)
+    }
+
+    post("/materials/{id}/delete") {
+        call.respond(DistillDeleteWebResponse(materials.remove(requirePathParam(call, "id", "material id"))))
+    }
+
+    post("/materials/{id}/restore") {
+        val material = materials.restore(requirePathParam(call, "id", "material id"))
+            ?: throw NotFoundException("Distill material not found")
+        call.respond(material)
+    }
+}
+
+private const val MAX_MATERIAL_TEXT_CHARS = 200_000
+
+private suspend fun respondMaterialResult(call: ApplicationCall, result: DistillMaterialResult) = when (result) {
+    is DistillMaterialResult.Updated -> call.respond(result.material)
+    is DistillMaterialResult.Conflict -> call.respond(
+        HttpStatusCode.Conflict,
+        DistillMaterialConflictWebResponse(
+            error = "Distill material changed",
+            code = HttpStatusCode.Conflict.value,
+            errorCode = "material_conflict",
+            current = result.current,
+        ),
+    )
+    DistillMaterialResult.NotFound -> throw NotFoundException("Distill material not found")
+}
+
+private inline fun <T> bookReading(block: () -> T): T = try {
+    block()
+} catch (error: BookReadException) {
+    throw CodedApiException(
+        status = HttpStatusCode.UnprocessableEntity,
+        errorCode = when (error.failure) {
+            BookReadFailure.UNSUPPORTED -> "book_unsupported"
+            BookReadFailure.ENCRYPTED -> "book_encrypted"
+            BookReadFailure.TOO_LARGE -> "book_too_large"
+            BookReadFailure.DAMAGED -> "book_damaged"
+            BookReadFailure.EMPTY -> "book_empty"
+        },
+        message = "Cannot read this book",
+    )
 }
 
 private fun requirePathParam(call: ApplicationCall, name: String, label: String): String =
@@ -1009,6 +1154,10 @@ private fun distillJobRejectedStatusAndMessage(errorCode: String): Pair<HttpStat
         DistillErrorCodes.MODEL_UNAVAILABLE,
         DistillErrorCodes.PROVIDER_DISABLED,
             -> HttpStatusCode.BadRequest to "Selected model is unavailable"
+        DistillErrorCodes.BATCH_UNCONFIRMED ->
+            HttpStatusCode.Conflict to "Some batches may already have been processed"
+        DistillErrorCodes.SOURCE_UNAVAILABLE ->
+            HttpStatusCode.Conflict to "Distill source text is no longer on this device"
         DistillErrorCodes.EMPTY_SOURCE,
         DistillErrorCodes.EMPTY_SELECTION,
         DistillErrorCodes.NO_TARGET_BLOCKS,

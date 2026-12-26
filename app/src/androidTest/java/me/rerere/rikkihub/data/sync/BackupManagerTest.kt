@@ -11,6 +11,11 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.entity.NoteEntity
+import me.rerere.rikkihub.data.distill.DistillCreateStyleRequest
+import me.rerere.rikkihub.data.distill.DistillMaterialService
+import me.rerere.rikkihub.data.distill.DistillMaterialStore
+import me.rerere.rikkihub.data.distill.DistillRepository
+import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -25,6 +30,7 @@ import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import kotlin.uuid.Uuid
 
 @RunWith(AndroidJUnit4::class)
 class BackupManagerTest {
@@ -222,6 +228,35 @@ class BackupManagerTest {
         assertFalse(File(context.noBackupFilesDir, "backup-restore/pending").exists())
         assertEquals("live", probe(liveDatabase))
     }
+
+    @Test fun importedBookReturnsWithAttachmentsAndIsReportedMissingWithoutThem() = runBlocking {
+        val style = DistillRepository(liveDatabase).createStyle(DistillCreateStyleRequest(name = "长街"))
+        val text = "第一章 雨夜\n檐下滴水。\n第二章 归途\n灯笼灭了。"
+        val book = books(liveDatabase).import(style.id, Uuid.random().toString(), "长街.txt", text.byteInputStream())!!
+        val folder = File(context.filesDir, FileFolders.DISTILL_MATERIALS)
+        File(folder, "${Uuid.random()}.text").writeText("unreferenced")
+
+        for (includeFiles in listOf(true, false)) {
+            val archive = manager.createBackup(includeDatabase = true, includeFiles = includeFiles)
+            ZipFile(archive).use { zip ->
+                val packed = zip.entries().asSequence().count { it.name.startsWith("${FileFolders.DISTILL_MATERIALS}/") }
+                assertEquals(if (includeFiles) 2 else 0, packed)
+            }
+            manager.stageRestore(archive, includeDatabase = true, includeFiles = includeFiles)
+            liveDatabase.close()
+            assertTrue(folder.deleteRecursively())
+            assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+            liveDatabase = AppDatabaseFactory.create(context)
+            manager = BackupManager(context, liveDatabase, GlobalContext.get().get<SettingsStore>(), JsonInstant)
+            val restored = books(liveDatabase).list(style.id).single()
+            assertEquals(book.sections, restored.sections)
+            assertEquals(includeFiles, restored.textAvailable)
+            assertEquals(if (includeFiles) text else null, books(liveDatabase).readText(book.id, 0, book.charLength))
+        }
+    }
+
+    private fun books(database: AppDatabase) =
+        DistillMaterialService(database, DistillMaterialStore(context), File(directory, "imports"))
 
     private fun probe(database: AppDatabase): String = database.openHelper.readableDatabase
         .query("SELECT text FROM backup_probe").use { check(it.moveToFirst()); it.getString(0) }

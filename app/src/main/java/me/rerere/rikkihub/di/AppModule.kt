@@ -561,6 +561,14 @@ val appModule = module {
     }
 
     single {
+        me.rerere.rikkihub.data.distill.DistillMaterialService(
+            database = get(),
+            store = get(),
+            importDirectory = java.io.File(get<Context>().cacheDir, "distill-import"),
+        )
+    }
+
+    single {
         me.rerere.rikkihub.data.distill.DistillJobService(
             context = get(),
             appScope = get<AppScope>(),
@@ -568,6 +576,8 @@ val appModule = module {
             settingsStore = get(),
             providerManager = get(),
             usageRecorder = get(),
+            materials = get(),
+            materialStore = get(),
             templateLoader = get(),
         )
     }
@@ -633,6 +643,7 @@ val appModule = module {
                 me.rerere.rikkihub.web.routes.WebDistillServices(
                     repository = get(),
                     coverStore = get(),
+                    materials = get(),
                     templateLoader = get(),
                     jobService = get(),
                     mergeService = get(),

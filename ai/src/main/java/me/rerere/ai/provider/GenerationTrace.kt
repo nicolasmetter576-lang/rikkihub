@@ -6,9 +6,11 @@ import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
+import okio.BufferedSink
 import okio.ForwardingSource
 import okio.buffer
 import java.io.IOException
@@ -21,8 +23,16 @@ import javax.net.ssl.SSLException
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
-/** One provider attempt. Credential switches and WebSocket fallback each start a new exchange. */
-class GenerationTrace(val withoutPings: Boolean = false) : AbstractCoroutineContextElement(GenerationTrace) {
+/**
+ * One provider attempt. Credential switches and WebSocket fallback each start a new exchange.
+ *
+ * @param sendOnce never repeats a request that already started leaving the device. OkHttp otherwise sends
+ * it again by itself when a reused connection breaks, although the service may have processed it.
+ */
+class GenerationTrace(
+    val withoutPings: Boolean = false,
+    val sendOnce: Boolean = false,
+) : AbstractCoroutineContextElement(GenerationTrace) {
     class IncompleteStream(message: String) : IOException(message)
     class UpstreamFailure(message: String, val code: Int?, val status: String?) : IOException(message)
 
@@ -153,14 +163,28 @@ class GenerationTrace(val withoutPings: Boolean = false) : AbstractCoroutineCont
                 .connectionPool(pool)
                 .pingInterval(PING_SECONDS, TimeUnit.SECONDS)
                 .build()
-            return Call.Factory { request ->
-                val trace = request.tag(GenerationTrace::class.java)
+            return Call.Factory { original ->
+                val trace = original.tag(GenerationTrace::class.java)
+                val request = if (trace?.sendOnce == true) original.sentOnce() else original
                 when {
                     trace == null -> this.newCall(request)
                     trace.withoutPings -> observed.newCall(request)
                     else -> pinging.newCall(request)
                 }
             }
+        }
+
+        private fun Request.sentOnce(): Request {
+            val content = body ?: return this
+            return newBuilder().method(
+                method,
+                object : RequestBody() {
+                    override fun contentType() = content.contentType()
+                    override fun contentLength() = content.contentLength()
+                    override fun writeTo(sink: BufferedSink) = content.writeTo(sink)
+                    override fun isOneShot() = true
+                },
+            ).build()
         }
     }
 }

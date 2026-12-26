@@ -54,11 +54,14 @@ import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
 import {
   DISTILL_BUILTIN_BRIEF_ID,
+  type DistillBatchOptions,
   type DistillBlock,
   type DistillBlockFormatOverride,
   type DistillExtractScopeMode,
   type DistillExtractTargetMode,
   type DistillFieldConflict,
+  type DistillJobRetryActionOptions,
+  type DistillJobRetryOutcome,
   type DistillMetadataPatch,
   type DistillModelSelection,
   type DistillOutputFormat,
@@ -83,6 +86,8 @@ import {
   formatDistillApiError,
   isJobActiveLike,
 } from "./job-banner";
+import { BookSourceSection, useDistillMaterials } from "./book-source";
+import { getSelectedMaterialStats } from "./book-contents-dialog";
 import {
   DistillDualPreviewPanel,
   normalizeOutputFormat,
@@ -2076,60 +2081,68 @@ export function DistillSourcePanel({
   /**
    * Strict precondition flush for model distillation:
    * returns a confirmed `DistillStyleDetail` ONLY when there are zero unresolved conflicts,
-   * zero unconfirmed diffs, and exact source text / selection parity with the server snapshot.
+   * zero unconfirmed diffs, and exact source text / selection parity with the server snapshot
+   * (unless using an imported book material, which replaces the pasted source text).
    */
-  const flushForAction = React.useCallback(async (): Promise<DistillStyleDetail | null> => {
-    const confirmed = await persistDraftNow({ silent: true });
-    if (!confirmed) return null;
+  const flushForAction = React.useCallback(
+    async (options?: { usingMaterial?: boolean }): Promise<DistillStyleDetail | null> => {
+      const confirmed = await persistDraftNow({ silent: true });
+      if (!confirmed) return null;
 
-    const targetDraftId = latestDraftIdRef.current;
-    if (targetDraftId && confirmed.id !== targetDraftId) return null;
+      const targetDraftId = latestDraftIdRef.current;
+      if (targetDraftId && confirmed.id !== targetDraftId) return null;
 
-    const latestDraft = latestDraftRef.current;
-    if (latestDraft) {
-      if (latestDraft.conflictedFields.length > 0) return null;
-      const rawTpl = resolveRawTemplate(
-        latestDraft.current.templateId,
-        latestDraft.explicitTemplateChanged,
-        confirmed,
-        latestTemplatesRef.current,
-        latestConfigRef.current?.defaultTemplateId,
-      );
-      const alignedBound = rawTpl
-        ? bindTemplateToStyleBlocks(rawTpl, confirmed.blocks, latestDraft.templateBlockIdMap)
-        : null;
-      if (
-        buildSourceUpdatePayload({
-          draft: latestDraft,
-          serverStyle: confirmed,
-          alignedBoundTemplate: alignedBound,
-          includeConflicted: true,
-        }) !== null
-      ) {
+      const latestDraft = latestDraftRef.current;
+      if (latestDraft) {
+        if (latestDraft.conflictedFields.length > 0) return null;
+        const rawTpl = resolveRawTemplate(
+          latestDraft.current.templateId,
+          latestDraft.explicitTemplateChanged,
+          confirmed,
+          latestTemplatesRef.current,
+          latestConfigRef.current?.defaultTemplateId,
+        );
+        const alignedBound = rawTpl
+          ? bindTemplateToStyleBlocks(rawTpl, confirmed.blocks, latestDraft.templateBlockIdMap)
+          : null;
+        if (
+          buildSourceUpdatePayload({
+            draft: latestDraft,
+            serverStyle: confirmed,
+            alignedBoundTemplate: alignedBound,
+            includeConflicted: true,
+          }) !== null
+        ) {
+          return null;
+        }
+      }
+
+      if (options?.usingMaterial) {
+        return confirmed;
+      }
+
+      const latestValues = latestStateRef.current;
+      if (!confirmed.source || confirmed.source.content !== latestValues.sourceText) {
         return null;
       }
-    }
-
-    const latestValues = latestStateRef.current;
-    if (!confirmed.source || confirmed.source.content !== latestValues.sourceText) {
-      return null;
-    }
-    if (latestValues.extractScopeMode === "selection") {
-      const localSel = clampSelectionToText(latestValues.selection, latestValues.sourceText);
-      const serverSel = confirmed.selection;
-      if (
-        !localSel ||
-        !serverSel ||
-        serverSel.sourceId !== confirmed.source.id ||
-        serverSel.sourceVersion !== confirmed.source.version ||
-        serverSel.startOffset !== localSel.startOffset ||
-        serverSel.endOffset !== localSel.endOffset
-      ) {
-        return null;
+      if (latestValues.extractScopeMode === "selection") {
+        const localSel = clampSelectionToText(latestValues.selection, latestValues.sourceText);
+        const serverSel = confirmed.selection;
+        if (
+          !localSel ||
+          !serverSel ||
+          serverSel.sourceId !== confirmed.source.id ||
+          serverSel.sourceVersion !== confirmed.source.version ||
+          serverSel.startOffset !== localSel.startOffset ||
+          serverSel.endOffset !== localSel.endOffset
+        ) {
+          return null;
+        }
       }
-    }
-    return confirmed;
-  }, [persistDraftNow]);
+      return confirmed;
+    },
+    [persistDraftNow],
+  );
 
   // Debounced auto-save whenever user edits non-empty content (pauses during IME composition & conflicts).
   React.useEffect(() => {
@@ -2203,6 +2216,103 @@ export function DistillSourcePanel({
   const effectiveCliIssue = Boolean(effectiveCliDetails.issue);
   const hasAnyModel = hasUsableNonSiwcChatModel(settings);
 
+  const bookAutoNameRef = React.useRef<string | null>(null);
+  const ensureStyleForBookImport = React.useCallback(
+    async (
+      autoNameIfEmpty: string,
+    ): Promise<{ style: DistillStyleDetail; autoNamed: boolean } | null> => {
+      // A name taken from an earlier file that failed to import is still ours to replace.
+      const currentName = latestStateRef.current.name.trim();
+      const isNameEmpty = currentName.length === 0 || currentName === bookAutoNameRef.current;
+      if (isNameEmpty) {
+        bookAutoNameRef.current = autoNameIfEmpty.trim();
+        updateState((prev) => ({ ...prev, name: autoNameIfEmpty }));
+      }
+      if (latestStyleRef.current) {
+        return { style: latestStyleRef.current, autoNamed: isNameEmpty };
+      }
+      const created = await persistDraftNow({ silent: true });
+      if (!created) return null;
+      return { style: created, autoNamed: isNameEmpty };
+    },
+    [persistDraftNow, updateState],
+  );
+
+  const handleAutoNameImportedBook = React.useCallback(
+    (autoNameBaseline: string, bookTitle: string) => {
+      const trimmedBook = bookTitle.trim();
+      bookAutoNameRef.current = null;
+      if (!trimmedBook || trimmedBook === autoNameBaseline.trim()) return;
+      if (latestStateRef.current.name.trim() !== autoNameBaseline.trim()) return;
+      updateState((prev) => ({ ...prev, name: trimmedBook }));
+      void persistDraftNow({ silent: true });
+    },
+    [persistDraftNow, updateState],
+  );
+
+  const materialsCtrl = useDistillMaterials({
+    styleId: style?.id ?? null,
+    styleRevision: style?.revision ?? null,
+    modelId: effectiveChoice.modelId ?? null,
+    ensureStyleForImport: ensureStyleForBookImport,
+    onAutoNameImportedBook: handleAutoNameImportedBook,
+  });
+
+  const activeMaterial = materialsCtrl.activeMaterial;
+  const activeBookStats = React.useMemo(
+    () => (activeMaterial ? getSelectedMaterialStats(activeMaterial.sections) : null),
+    [activeMaterial],
+  );
+
+  const [sourceInputMode, setSourceInputMode] = React.useState<"paste" | "book">("paste");
+  const [batchOptions, setBatchOptions] = React.useState<DistillBatchOptions>({
+    mode: "auto",
+    tokensPerBatch: null,
+    chaptersPerBatch: null,
+  });
+  const lastActiveMaterialIdRef = React.useRef<string | null>(null);
+  const prevActiveMaterialIdRef = React.useRef<string | null>(null);
+  const prevInputStyleIdRef = React.useRef<string | null>(effectiveDraftId);
+
+  React.useEffect(() => {
+    if (prevInputStyleIdRef.current !== effectiveDraftId) {
+      prevInputStyleIdRef.current = effectiveDraftId;
+      lastActiveMaterialIdRef.current = null;
+      prevActiveMaterialIdRef.current = null;
+      setSourceInputMode("paste");
+      setBatchOptions({ mode: "auto", tokensPerBatch: null, chaptersPerBatch: null });
+    }
+  }, [effectiveDraftId]);
+
+  React.useEffect(() => {
+    const activeId = activeMaterial?.id ?? null;
+    if (activeId) {
+      lastActiveMaterialIdRef.current = activeId;
+      if (prevActiveMaterialIdRef.current !== activeId) {
+        setSourceInputMode("book");
+      }
+    }
+    prevActiveMaterialIdRef.current = activeId;
+  }, [activeMaterial?.id]);
+
+  const handleSourceInputModeChange = (nextMode: "paste" | "book") => {
+    setSourceInputMode(nextMode);
+    if (nextMode === "paste") {
+      if (activeMaterial) {
+        void materialsCtrl.activateMaterial(null);
+      }
+      return;
+    }
+    if (!activeMaterial && materialsCtrl.materials.length > 0) {
+      const preferredId =
+        lastActiveMaterialIdRef.current &&
+        materialsCtrl.materials.some((m) => m.id === lastActiveMaterialIdRef.current)
+          ? lastActiveMaterialIdRef.current
+          : materialsCtrl.materials[0].id;
+      void materialsCtrl.activateMaterial(preferredId);
+    }
+  };
+
   const selectedTextSlice = React.useMemo(() => {
     if (state.extractScopeMode !== "selection" || !state.selection) return "";
     const clamped = clampSelectionToText(state.selection, state.sourceText);
@@ -2218,13 +2328,32 @@ export function DistillSourcePanel({
   const partialMissingBlocks =
     state.extractTargetMode === "partial" && effectiveSelectedBlockIds.length === 0;
 
+  const manualBatchInvalid =
+    activeMaterial !== null &&
+    batchOptions.mode === "manual" &&
+    !(batchOptions.tokensPerBatch && batchOptions.tokensPerBatch > 0) &&
+    !(batchOptions.chaptersPerBatch && batchOptions.chaptersPerBatch > 0);
+
   const startDisabledReason: string | null = React.useMemo(() => {
     if (jobIsActive) return t("job.running");
     if (hasUnresolvedConflict) return t("editor.conflictTitle");
-    if (state.extractScopeMode === "selection" && selectedTextSlice.trim().length === 0) {
-      return t("source.selectionEmpty");
+    if (activeMaterial) {
+      if (!activeMaterial.textAvailable) return t("book.textUnavailable");
+      if (!activeBookStats || activeBookStats.selectedChars === 0) {
+        return t("book.emptySelectionHint");
+      }
+      if (manualBatchInvalid) return t("book.batchManualRequired");
+    } else if (sourceInputMode === "book") {
+      if (materialsCtrl.importState.status === "importing") {
+        return t("book.importing", { name: materialsCtrl.importState.fileName });
+      }
+      return t("book.supportedFormats");
+    } else {
+      if (state.extractScopeMode === "selection" && selectedTextSlice.trim().length === 0) {
+        return t("source.selectionEmpty");
+      }
+      if (effectiveSourceForRun.trim().length === 0) return t("source.emptyInputHint");
     }
-    if (effectiveSourceForRun.trim().length === 0) return t("source.emptyInputHint");
     if (effectiveIsSiwc) return t("source.modelSiwcBlocked");
     if (effectiveMissing) return t("source.modelMissing");
     if (!effectiveChoice.modelId || !hasAnyModel) return t("source.modelUnavailable");
@@ -2240,6 +2369,8 @@ export function DistillSourcePanel({
     }
     return null;
   }, [
+    activeBookStats,
+    activeMaterial,
     effectiveChoice.modelId,
     effectiveCliDetails.label,
     effectiveCliIssue,
@@ -2250,8 +2381,11 @@ export function DistillSourcePanel({
     hasUnresolvedConflict,
     isZh,
     jobIsActive,
+    manualBatchInvalid,
+    materialsCtrl.importState,
     partialMissingBlocks,
     selectedTextSlice,
+    sourceInputMode,
     state.extractScopeMode,
     t,
   ]);
@@ -2452,7 +2586,7 @@ export function DistillSourcePanel({
 
   /**
    * Start a new distillation job ONLY after `flushForAction()` confirms the current Source draft
-   * is cleanly persisted on the server with zero unresolved conflicts and matching source version.
+   * (and any pending book chapter selections) are cleanly persisted on the server.
    */
   const handleStartJob = React.useCallback(async (forceNonStream = false) => {
     if (submittingJobRef.current || jobIsActive) return;
@@ -2460,13 +2594,29 @@ export function DistillSourcePanel({
       toast.error(t("editor.conflictTitle"));
       return;
     }
-    if (state.extractScopeMode === "selection" && selectedTextSlice.trim().length === 0) {
-      toast.error(t("source.selectionEmpty"));
-      return;
-    }
-    if (effectiveSourceForRun.trim().length === 0) {
-      toast.error(t("source.emptyInputHint"));
-      return;
+    const usingMaterial = activeMaterial !== null;
+    if (usingMaterial) {
+      if (!activeMaterial.textAvailable) {
+        toast.error(t("book.textUnavailable"));
+        return;
+      }
+      if (!activeBookStats || activeBookStats.selectedChars === 0) {
+        toast.error(t("book.emptySelectionHint"));
+        return;
+      }
+      if (manualBatchInvalid) {
+        toast.error(t("book.batchManualRequired"));
+        return;
+      }
+    } else {
+      if (state.extractScopeMode === "selection" && selectedTextSlice.trim().length === 0) {
+        toast.error(t("source.selectionEmpty"));
+        return;
+      }
+      if (effectiveSourceForRun.trim().length === 0) {
+        toast.error(t("source.emptyInputHint"));
+        return;
+      }
     }
     if (effectiveIsSiwc) {
       toast.error(t("source.modelSiwcBlocked"));
@@ -2494,8 +2644,26 @@ export function DistillSourcePanel({
     submittingJobRef.current = true;
     setSubmittingJob(true);
     try {
-      const confirmedStyle = await flushForAction();
-      if (!confirmedStyle || !confirmedStyle.source) {
+      let confirmedMaterial = activeMaterial;
+      if (usingMaterial) {
+        const flushed = await materialsCtrl.flushPendingEdits();
+        if (flushed.conflicted) {
+          pendingStartOpRef.current = null;
+          return;
+        }
+        confirmedMaterial = flushed.activeMaterial;
+        if (!confirmedMaterial || !confirmedMaterial.textAvailable) {
+          toast.error(t("book.textUnavailable"));
+          return;
+        }
+        if (getSelectedMaterialStats(confirmedMaterial.sections).selectedChars === 0) {
+          toast.error(t("book.emptySelectionHint"));
+          return;
+        }
+      }
+
+      const confirmedStyle = await flushForAction({ usingMaterial });
+      if (!confirmedStyle || (!usingMaterial && !confirmedStyle.source)) {
         const msg =
           latestDraftRef.current && latestDraftRef.current.conflictedFields.length > 0
             ? t("editor.conflictTitle")
@@ -2543,44 +2711,73 @@ export function DistillSourcePanel({
         return;
       }
 
-      const confirmedSelection =
-        confirmedStyle.extractScopeMode === "selection" ? (confirmedStyle.selection ?? null) : null;
-      if (confirmedStyle.extractScopeMode === "selection" && !confirmedSelection) {
-        toast.error(t("source.selectionEmpty"));
-        return;
-      }
-
       const effectiveModelConfig = buildModelSelection(
         settings,
         effectiveChoice,
         forceNonStream ? false : (confirmedStyle.modelConfig?.streamOverride ?? null),
       );
 
-      const startedJob = await distillApi.startJob({
-        operationId: startOpId,
-        styleId: confirmedStyle.id,
-        baseRevision: confirmedStyle.revision,
-        sourceId: confirmedStyle.source.id,
-        sourceVersion: confirmedStyle.source.version,
-        sourceText: confirmedStyle.source.content,
-        selection: confirmedSelection
-          ? {
-              ...confirmedSelection,
-              sourceId: confirmedStyle.source.id,
-              sourceVersion: confirmedStyle.source.version,
-            }
-          : null,
-        extractScopeMode: confirmedStyle.extractScopeMode,
-        extractTargetMode: confirmedStyle.extractTargetMode,
-        selectedBlockIds: confirmedSelectedBlockIds,
-        templateId: confirmedBoundTemplate?.id ?? confirmedStyle.templateId,
-        templateSnapshot: confirmedBoundTemplate,
-        outputFormatOverride:
-          confirmedStyle.outputFormat ?? confirmedBoundTemplate?.outputFormat ?? null,
-        supplementText: confirmedStyle.supplementText,
-        modelConfig: effectiveModelConfig,
-        retryOfJobId: null,
-      });
+      let startedJob;
+      if (usingMaterial && confirmedMaterial) {
+        const effectiveBatchOptions: DistillBatchOptions =
+          batchOptions.mode === "manual"
+            ? {
+                mode: "manual",
+                tokensPerBatch: batchOptions.tokensPerBatch ?? null,
+                chaptersPerBatch: batchOptions.chaptersPerBatch ?? null,
+              }
+            : { mode: batchOptions.mode };
+        startedJob = await distillApi.startJob({
+          operationId: startOpId,
+          styleId: confirmedStyle.id,
+          baseRevision: confirmedStyle.revision,
+          sourceId: confirmedMaterial.id,
+          sourceVersion: confirmedMaterial.revision,
+          extractScopeMode: "full",
+          extractTargetMode: confirmedStyle.extractTargetMode,
+          selectedBlockIds: confirmedSelectedBlockIds,
+          templateId: confirmedBoundTemplate?.id ?? confirmedStyle.templateId,
+          templateSnapshot: confirmedBoundTemplate,
+          outputFormatOverride:
+            confirmedStyle.outputFormat ?? confirmedBoundTemplate?.outputFormat ?? null,
+          supplementText: confirmedStyle.supplementText,
+          modelConfig: effectiveModelConfig,
+          retryOfJobId: null,
+          batchOptions: effectiveBatchOptions,
+        });
+      } else {
+        const confirmedSelection =
+          confirmedStyle.extractScopeMode === "selection" ? (confirmedStyle.selection ?? null) : null;
+        if (confirmedStyle.extractScopeMode === "selection" && !confirmedSelection) {
+          toast.error(t("source.selectionEmpty"));
+          return;
+        }
+        startedJob = await distillApi.startJob({
+          operationId: startOpId,
+          styleId: confirmedStyle.id,
+          baseRevision: confirmedStyle.revision,
+          sourceId: confirmedStyle.source!.id,
+          sourceVersion: confirmedStyle.source!.version,
+          sourceText: confirmedStyle.source!.content,
+          selection: confirmedSelection
+            ? {
+                ...confirmedSelection,
+                sourceId: confirmedStyle.source!.id,
+                sourceVersion: confirmedStyle.source!.version,
+              }
+            : null,
+          extractScopeMode: confirmedStyle.extractScopeMode,
+          extractTargetMode: confirmedStyle.extractTargetMode,
+          selectedBlockIds: confirmedSelectedBlockIds,
+          templateId: confirmedBoundTemplate?.id ?? confirmedStyle.templateId,
+          templateSnapshot: confirmedBoundTemplate,
+          outputFormatOverride:
+            confirmedStyle.outputFormat ?? confirmedBoundTemplate?.outputFormat ?? null,
+          supplementText: confirmedStyle.supplementText,
+          modelConfig: effectiveModelConfig,
+          retryOfJobId: null,
+        });
+      }
 
       pendingStartOpRef.current = null;
       onJobStarted(startedJob);
@@ -2591,7 +2788,8 @@ export function DistillSourcePanel({
       if (
         info.activeJob ||
         info.currentStyleRevision != null ||
-        info.currentSourceVersion != null
+        info.currentSourceVersion != null ||
+        info.errorCode === "source_unavailable"
       ) {
         void onRefreshStyle();
       }
@@ -2602,6 +2800,9 @@ export function DistillSourcePanel({
       }
     }
   }, [
+    activeBookStats,
+    activeMaterial,
+    batchOptions,
     effectiveChoice,
     effectiveIsSiwc,
     effectiveMissing,
@@ -2609,6 +2810,8 @@ export function DistillSourcePanel({
     flushForAction,
     isZh,
     jobIsActive,
+    manualBatchInvalid,
+    materialsCtrl,
     onJobStarted,
     onRefreshStyle,
     partialMissingBlocks,
@@ -2628,28 +2831,70 @@ export function DistillSourcePanel({
    * supplement, and model for everything untouched.
    */
   const handleRetryJob = React.useCallback(
-    async (forceNonStream: boolean) => {
-      if (!currentJobId || submittingJobRef.current || jobIsActive) return;
+    async (
+      forceNonStream: boolean,
+      options?: DistillJobRetryActionOptions,
+    ): Promise<DistillJobRetryOutcome> => {
+      if (!currentJobId || submittingJobRef.current || jobIsActive) return "skipped";
+
+      if (!options?.useFinishedBatches) {
+        if (activeMaterial || materialsCtrl.hasPendingEdits) {
+          const flushed = await materialsCtrl.flushPendingEdits();
+          if (flushed.conflicted) return "skipped";
+          const latestActive = flushed.activeMaterial;
+          const jobForCheck =
+            activeJob ?? (await distillApi.getJob(currentJobId).catch(() => null));
+          if (
+            latestActive &&
+            jobForCheck &&
+            (latestActive.id !== jobForCheck.sourceId ||
+              latestActive.revision !== jobForCheck.sourceVersion)
+          ) {
+            if (
+              latestActive.textAvailable &&
+              !manualBatchInvalid &&
+              jobForCheck.batches &&
+              jobForCheck.batches.length > 0 &&
+              latestActive.id === jobForCheck.sourceId
+            ) {
+              toast.info(t("job.batchChaptersChangedHint"));
+            }
+            await handleStartJob(forceNonStream);
+            return "started";
+          }
+        } else if (
+          activeJob?.sourceId &&
+          materialsCtrl.materials.some((m) => m.id === activeJob.sourceId)
+        ) {
+          await handleStartJob(forceNonStream);
+          return "started";
+        }
+
+        const edited = retryEditedFieldsRef.current;
+        const currentValues = latestStateRef.current;
+        if (edited.has("selection") && currentValues.extractScopeMode === "full") {
+          await handleStartJob(forceNonStream);
+          return "started";
+        }
+      }
 
       const edited = retryEditedFieldsRef.current;
       const currentValues = latestStateRef.current;
-      if (edited.has("selection") && currentValues.extractScopeMode === "full") {
-        await handleStartJob(forceNonStream);
-        return;
-      }
 
       if (edited.has("model")) {
         if (effectiveIsSiwc) {
           toast.error(t("source.modelSiwcBlocked"));
-          return;
+          return "failed";
         }
         if (effectiveMissing || !effectiveChoice.modelId) {
           toast.error(t("source.modelMissing"));
-          return;
+          return "failed";
         }
       }
 
+      const writesFromFinished = Boolean(options?.useFinishedBatches);
       if (
+        !writesFromFinished &&
         edited.has("targetBlocks") &&
         currentValues.extractTargetMode === "partial" &&
         effectiveSelectedBlockIds.length === 0
@@ -2663,10 +2908,10 @@ export function DistillSourcePanel({
             isZh,
           ),
         );
-        return;
+        return "failed";
       }
 
-      const retrySig = `${currentJobId}:${currentJobAttempt}:${forceNonStream}:${latestDraftRef.current?.editSeq ?? 0}`;
+      const retrySig = `${currentJobId}:${currentJobAttempt}:${forceNonStream}:${Boolean(options?.resendUnconfirmed)}:${Boolean(options?.useFinishedBatches)}:${latestDraftRef.current?.editSeq ?? 0}`;
       const operationId =
         pendingRetryOpRef.current?.sig === retrySig
           ? pendingRetryOpRef.current.opId
@@ -2676,6 +2921,8 @@ export function DistillSourcePanel({
       const payload: DistillRetryJobRequest = {
         operationId,
         jobId: currentJobId,
+        ...(options?.resendUnconfirmed ? { resendUnconfirmed: true } : {}),
+        ...(options?.useFinishedBatches ? { useFinishedBatches: true } : {}),
       };
 
       if (forceNonStream) {
@@ -2695,7 +2942,7 @@ export function DistillSourcePanel({
         }
       }
 
-      if (edited.has("selection") && currentValues.extractScopeMode === "selection") {
+      if (!writesFromFinished && edited.has("selection") && currentValues.extractScopeMode === "selection") {
         const clamped = clampSelectionToText(currentValues.selection, currentValues.sourceText);
         if (clamped) {
           const syncedSource = latestStyleRef.current?.source;
@@ -2717,11 +2964,11 @@ export function DistillSourcePanel({
         }
       }
 
-      if (edited.has("targetBlocks") && currentValues.extractTargetMode === "partial") {
+      if (!writesFromFinished && edited.has("targetBlocks") && currentValues.extractTargetMode === "partial") {
         payload.selectedBlockIds = effectiveSelectedBlockIds;
       }
 
-      if (edited.has("supplement")) {
+      if (!writesFromFinished && edited.has("supplement")) {
         payload.supplementOverride = currentValues.supplementText;
       }
 
@@ -2731,9 +2978,15 @@ export function DistillSourcePanel({
         const retried = await distillApi.retryJob(payload);
         pendingRetryOpRef.current = null;
         onJobStarted(retried);
+        return "started";
       } catch (error) {
         pendingRetryOpRef.current = null;
         const info = extractDistillErrorInfo(error);
+        if (info.errorCode === "batch_unconfirmed") {
+          const latest = await distillApi.getJob(currentJobId).catch(() => null);
+          if (latest) onJobChanged(latest);
+          return "batch_unconfirmed";
+        }
         toast.error(formatDistillApiError(t, error, "job.errorGeneric", isZh));
         if (
           info.activeJob ||
@@ -2742,6 +2995,7 @@ export function DistillSourcePanel({
         ) {
           void onRefreshStyle();
         }
+        return "failed";
       } finally {
         submittingJobRef.current = false;
         if (mountedRef.current) {
@@ -2751,8 +3005,8 @@ export function DistillSourcePanel({
     },
     [
       handleStartJob,
-      activeJob?.sourceId,
-      activeJob?.sourceVersion,
+      activeJob,
+      activeMaterial,
       currentJobAttempt,
       currentJobId,
       effectiveChoice,
@@ -2761,6 +3015,8 @@ export function DistillSourcePanel({
       effectiveSelectedBlockIds,
       isZh,
       jobIsActive,
+      materialsCtrl,
+      onJobChanged,
       onJobStarted,
       onRefreshStyle,
       settings,
@@ -2768,13 +3024,20 @@ export function DistillSourcePanel({
     ],
   );
 
-  const handleRetryNonStream = React.useCallback(() => {
-    void handleRetryJob(true);
-  }, [handleRetryJob]);
+  const handleRetryNonStream = React.useCallback(
+    (options?: DistillJobRetryActionOptions) => handleRetryJob(true, options),
+    [handleRetryJob],
+  );
 
-  const handleRetryManual = React.useCallback(() => {
-    void handleRetryJob(false);
-  }, [handleRetryJob]);
+  const handleRetryManual = React.useCallback(
+    (options?: DistillJobRetryActionOptions) => handleRetryJob(false, options),
+    [handleRetryJob],
+  );
+
+  const handleUseFinishedBatches = React.useCallback(
+    () => handleRetryJob(false, { useFinishedBatches: true }),
+    [handleRetryJob],
+  );
 
   const handleConflictKeepMine = async () => {
     const currentDraft = latestDraftRef.current;
@@ -2990,6 +3253,23 @@ export function DistillSourcePanel({
     return rows;
   }, [savedDraft]);
 
+  const activeBookChanged = Boolean(
+    activeJob &&
+      ((activeMaterial &&
+        (activeMaterial.id !== activeJob.sourceId ||
+          activeMaterial.revision !== activeJob.sourceVersion ||
+          materialsCtrl.hasPendingEdits)) ||
+        (!activeMaterial &&
+          activeJob.sourceId &&
+          materialsCtrl.materials.some((m) => m.id === activeJob.sourceId))),
+  );
+  const bookChaptersChanged = Boolean(
+    activeJob &&
+      activeMaterial &&
+      activeMaterial.id === activeJob.sourceId &&
+      (activeMaterial.revision !== activeJob.sourceVersion || materialsCtrl.hasPendingEdits),
+  );
+
   return (
     <div className="mx-auto max-w-3xl space-y-4 pb-8">
       {(activeJob || activeJobBrief) && (
@@ -2998,10 +3278,13 @@ export function DistillSourcePanel({
           jobBrief={activeJobBrief}
           isPolling={isPolling}
           reconnecting={reconnecting}
+          bookChaptersChanged={bookChaptersChanged}
+          sourceChanged={activeBookChanged}
           onJobChanged={onJobChanged}
           onOpenCandidate={onOpenStyleTab}
           onRetryNonStream={handleRetryNonStream}
           onRetryManual={handleRetryManual}
+          onUseFinishedBatches={handleUseFinishedBatches}
           onRefreshStyle={onRefreshStyle}
         />
       )}
@@ -3081,13 +3364,18 @@ export function DistillSourcePanel({
           />
         </SettingsField>
 
-        <div className="space-y-1.5">
+        <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label htmlFor="distill-source-textarea" className="text-sm font-medium">
+            <label
+              htmlFor={sourceInputMode === "paste" ? "distill-source-textarea" : undefined}
+              className="text-sm font-medium"
+            >
               {t("source.textLabel")}
             </label>
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span>{t("common.chars", { count: state.sourceText.length })}</span>
+              {sourceInputMode === "paste" && (
+                <span>{t("common.chars", { count: state.sourceText.length })}</span>
+              )}
               {savingDraft && (
                 <span className="flex items-center gap-1">
                   <Loader2 className="size-3 motion-safe:animate-spin" />
@@ -3100,106 +3388,130 @@ export function DistillSourcePanel({
             </div>
           </div>
 
-          <Textarea
-            id="distill-source-textarea"
-            ref={textareaRef}
-            rows={10}
-            value={state.sourceText}
-            onChange={handleSourceTextChange}
-            onSelect={handleTextareaSelect}
-            onKeyUp={handleTextareaSelect}
-            onMouseUp={handleTextareaSelect}
-            onFocus={handleTextareaSelect}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-              composingStartRef.current = textareaRef.current?.selectionStart ?? 0;
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false;
-              composingStartRef.current = null;
-            }}
-            placeholder={t("source.textPlaceholder")}
-            className="font-normal leading-relaxed"
+          <SettingsSegmented<"paste" | "book">
+            value={sourceInputMode}
+            onChange={handleSourceInputModeChange}
+            options={[
+              { value: "paste", label: t("book.modePaste") },
+              { value: "book", label: t("book.modeBook") },
+            ]}
           />
 
-          {/* Reading scope: full text vs continuous UTF-16 excerpt selection */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-muted-foreground">
-                {t("source.scopeLabel")}
-              </span>
-              <SettingsSegmented<DistillExtractScopeMode>
-                value={state.extractScopeMode}
-                onChange={handleScopeChange}
-                options={[
-                  { value: "full", label: t("source.scopeFull") },
-                  { value: "selection", label: t("source.scopeSelection") },
-                ]}
+          {sourceInputMode === "book" ? (
+            <BookSourceSection
+              controller={materialsCtrl}
+              batchOptions={batchOptions}
+              onBatchOptionsChange={setBatchOptions}
+              fallbackModelName={
+                effectiveModel
+                  ? getModelDisplayName(effectiveModel.displayName, effectiveModel.modelId)
+                  : null
+              }
+            />
+          ) : (
+            <>
+              <Textarea
+                id="distill-source-textarea"
+                ref={textareaRef}
+                rows={10}
+                value={state.sourceText}
+                onChange={handleSourceTextChange}
+                onSelect={handleTextareaSelect}
+                onKeyUp={handleTextareaSelect}
+                onMouseUp={handleTextareaSelect}
+                onFocus={handleTextareaSelect}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                  composingStartRef.current = textareaRef.current?.selectionStart ?? 0;
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false;
+                  composingStartRef.current = null;
+                }}
+                placeholder={t("source.textPlaceholder")}
+                className="font-normal leading-relaxed"
               />
-            </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {liveHighlight && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="xs"
-                  onClick={handleApplyHighlightSelection}
-                >
-                  <Scissors className="size-3" />
-                  <span>
-                    {t("source.selectionUseCurrent")} (
-                    {t("common.chars", { count: liveHighlight.end - liveHighlight.start })})
+              {/* Reading scope: full text vs continuous UTF-16 excerpt selection */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {t("source.scopeLabel")}
                   </span>
-                </Button>
-              )}
-              {state.selection && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={handleClearSelection}
-                >
-                  <X className="size-3" />
-                  <span>{t("source.selectionClear")}</span>
-                </Button>
-              )}
-            </div>
-          </div>
+                  <SettingsSegmented<DistillExtractScopeMode>
+                    value={state.extractScopeMode}
+                    onChange={handleScopeChange}
+                    options={[
+                      { value: "full", label: t("source.scopeFull") },
+                      { value: "selection", label: t("source.scopeSelection") },
+                    ]}
+                  />
+                </div>
 
-          {state.extractScopeMode === "selection" && (
-            <div className="space-y-1.5 rounded-lg border bg-muted/30 p-2.5 text-xs">
-              {state.selection && selectedTextSlice.length > 0 ? (
-                <>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-foreground">
-                      {t("source.selectionRange", {
-                        start: state.selection.startOffset + 1,
-                        end: state.selection.endOffset,
-                        count: state.selection.endOffset - state.selection.startOffset,
-                      })}
-                    </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {liveHighlight && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      onClick={handleApplyHighlightSelection}
+                    >
+                      <Scissors className="size-3" />
+                      <span>
+                        {t("source.selectionUseCurrent")} (
+                        {t("common.chars", { count: liveHighlight.end - liveHighlight.start })})
+                      </span>
+                    </Button>
+                  )}
+                  {state.selection && (
                     <Button
                       type="button"
                       variant="ghost"
                       size="xs"
-                      onClick={() => void handleCopyExcerpt()}
+                      onClick={handleClearSelection}
                     >
-                      <Copy className="size-3" />
-                      <span>{t("common.copy")}</span>
+                      <X className="size-3" />
+                      <span>{t("source.selectionClear")}</span>
                     </Button>
-                  </div>
-                  <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded border bg-background/70 p-2 font-sans text-xs leading-relaxed text-muted-foreground">
-                    {selectedTextSlice}
-                  </pre>
-                </>
-              ) : (
-                <div className="space-y-0.5 text-muted-foreground">
-                  <p className="font-medium text-foreground">{t("source.selectionEmpty")}</p>
-                  <p>{t("source.selectionHint")}</p>
+                  )}
+                </div>
+              </div>
+
+              {state.extractScopeMode === "selection" && (
+                <div className="space-y-1.5 rounded-lg border bg-muted/30 p-2.5 text-xs">
+                  {state.selection && selectedTextSlice.length > 0 ? (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-foreground">
+                          {t("source.selectionRange", {
+                            start: state.selection.startOffset + 1,
+                            end: state.selection.endOffset,
+                            count: state.selection.endOffset - state.selection.startOffset,
+                          })}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => void handleCopyExcerpt()}
+                        >
+                          <Copy className="size-3" />
+                          <span>{t("common.copy")}</span>
+                        </Button>
+                      </div>
+                      <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded border bg-background/70 p-2 font-sans text-xs leading-relaxed text-muted-foreground">
+                        {selectedTextSlice}
+                      </pre>
+                    </>
+                  ) : (
+                    <div className="space-y-0.5 text-muted-foreground">
+                      <p className="font-medium text-foreground">{t("source.selectionEmpty")}</p>
+                      <p>{t("source.selectionHint")}</p>
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
+            </>
           )}
 
           {saveError && (
@@ -3539,6 +3851,7 @@ export function DistillSourcePanel({
         outputFormatOverride={state.outputFormat ?? boundTemplate?.outputFormat ?? null}
         supplementText={state.supplementText}
         styleBlocks={style?.blocks ?? null}
+        activeMaterial={activeMaterial}
       />
 
       {/* Primary actions footer */}

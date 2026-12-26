@@ -66,6 +66,7 @@ interface DistillDao {
             "OR EXISTS(SELECT 1 FROM distill_version WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_template WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_job WHERE source_blob_id = :blobId OR template_snapshot_blob_id = :blobId OR streaming_preview_blob_id = :blobId OR output_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_batch WHERE output_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_candidate WHERE raw_text_blob_id = :blobId OR payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_operation WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_draft_recovery WHERE payload_blob_id = :blobId)"
@@ -170,6 +171,86 @@ interface DistillDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSource(source: DistillSourceEntity)
+
+    // ---- Materials ----
+
+    @Query("SELECT * FROM distill_material WHERE style_id = :styleId AND deleted_at IS NULL ORDER BY order_index")
+    fun observeMaterials(styleId: String): Flow<List<DistillMaterialEntity>>
+
+    @Query("SELECT * FROM distill_material WHERE style_id = :styleId AND deleted_at IS NULL ORDER BY order_index")
+    suspend fun listMaterials(styleId: String): List<DistillMaterialEntity>
+
+    @Query("SELECT * FROM distill_material WHERE id = :materialId AND deleted_at IS NULL")
+    suspend fun getMaterial(materialId: String): DistillMaterialEntity?
+
+    @Query("SELECT * FROM distill_material WHERE id = :materialId AND deleted_at IS NOT NULL")
+    suspend fun getDeletedMaterial(materialId: String): DistillMaterialEntity?
+
+    @Query("SELECT * FROM distill_material WHERE style_id = :styleId AND active = 1 AND deleted_at IS NULL LIMIT 1")
+    suspend fun getActiveMaterial(styleId: String): DistillMaterialEntity?
+
+    @Query("SELECT COALESCE(MAX(order_index), -1) + 1 FROM distill_material WHERE style_id = :styleId")
+    suspend fun nextMaterialOrder(styleId: String): Int
+
+    @Insert
+    suspend fun insertMaterial(material: DistillMaterialEntity)
+
+    @Update
+    suspend fun updateMaterial(material: DistillMaterialEntity)
+
+    @Query("UPDATE distill_material SET active = 0, updated_at = :now WHERE style_id = :styleId AND active = 1 AND deleted_at IS NULL")
+    suspend fun deactivateMaterials(styleId: String, now: Long)
+
+    @Query("UPDATE distill_material SET active = 1, updated_at = :now WHERE id = :materialId AND style_id = :styleId AND deleted_at IS NULL")
+    suspend fun activateMaterial(styleId: String, materialId: String, now: Long)
+
+    @Query("UPDATE distill_material SET deleted_at = :deletedAt, updated_at = :now WHERE id = :materialId AND (deleted_at IS NULL) = (:deletedAt IS NOT NULL)")
+    suspend fun setMaterialDeleted(materialId: String, deletedAt: Long?, now: Long): Int
+
+    @Query("DELETE FROM distill_material WHERE deleted_at IS NOT NULL")
+    suspend fun purgeDeletedMaterials()
+
+    @Query("SELECT text_file FROM distill_material UNION SELECT original_file FROM distill_material WHERE original_file IS NOT NULL " +
+            "UNION SELECT text_file FROM distill_batch WHERE text_file IS NOT NULL AND status <> 'DONE'")
+    suspend fun allMaterialFiles(): List<String>
+
+    @Query("SELECT * FROM distill_material_section WHERE material_id = :materialId ORDER BY section_index")
+    suspend fun listMaterialSections(materialId: String): List<DistillMaterialSectionEntity>
+
+    /** Contents of a text file, taken from one material when copies of a style share it. */
+    @Query(
+        "SELECT * FROM distill_material_section WHERE material_id = " +
+            "(SELECT id FROM distill_material WHERE text_file = :textFile LIMIT 1) ORDER BY section_index"
+    )
+    suspend fun listSectionsOfText(textFile: String): List<DistillMaterialSectionEntity>
+
+    @Insert
+    suspend fun insertMaterialSections(sections: List<DistillMaterialSectionEntity>)
+
+    @Query("DELETE FROM distill_material_section WHERE material_id = :materialId")
+    suspend fun deleteMaterialSections(materialId: String)
+
+    // ---- Batches ----
+
+    @Query("SELECT * FROM distill_batch WHERE job_id = :jobId ORDER BY level, order_index")
+    suspend fun listBatches(jobId: String): List<DistillBatchEntity>
+
+    /** Finished readings of the same file with the same instructions, newest first. */
+    @Query(
+        "SELECT b.* FROM distill_batch b JOIN distill_job j ON j.id = b.job_id " +
+            "WHERE j.style_id = :styleId AND b.level = 0 AND b.status = 'DONE' " +
+            "AND b.text_file = :textFile AND b.prompt_key = :promptKey ORDER BY b.updated_at DESC"
+    )
+    suspend fun listReusableBatches(styleId: String, textFile: String, promptKey: String): List<DistillBatchEntity>
+
+    @Insert
+    suspend fun insertBatches(batches: List<DistillBatchEntity>)
+
+    @Update
+    suspend fun updateBatch(batch: DistillBatchEntity)
+
+    @Query("DELETE FROM distill_batch WHERE id = :batchId")
+    suspend fun deleteBatch(batchId: String)
 
     // ---- Versions ----
 

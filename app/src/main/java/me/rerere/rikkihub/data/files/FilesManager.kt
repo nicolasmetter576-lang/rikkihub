@@ -1168,6 +1168,9 @@ object FileFolders {
     /** 提炼文风封面：应用生成的唯一文件名，随备份走。 */
     const val DISTILL_COVERS = "distill_covers"
 
+    /** 提炼导入的书籍正文与原文件：应用生成的唯一文件名，随备份走。 */
+    const val DISTILL_MATERIALS = "distill_materials"
+
     /** 子代理运行日志专用持久目录: 不在启动时清空, 重启后仍可读历史运行过程 */
     const val SUBAGENT_RUNS = "subagent_runs"
 

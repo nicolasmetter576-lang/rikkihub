@@ -341,6 +341,9 @@ internal class PendingRestore(
                 if (relative.startsWith("${FileFolders.DISTILL_COVERS}/")) {
                     require(BackupManager.isManagedAttachmentPath(relative)) { "Invalid distill cover path" }
                 }
+                if (relative.startsWith("${FileFolders.DISTILL_MATERIALS}/")) {
+                    require(BackupManager.isManagedAttachmentPath(relative)) { "Invalid distill material path" }
+                }
                 resolveInside(filesDir, relative)
             }
             else -> error("Invalid restore path: $path")

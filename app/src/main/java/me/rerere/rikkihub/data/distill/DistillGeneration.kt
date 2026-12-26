@@ -72,6 +72,10 @@ object DistillErrorCodes {
     const val JOB_ALREADY_ACTIVE = "job_already_active"
     const val OPERATION_CONFLICT = "operation_conflict"
     const val EMPTY_SOURCE = "empty_source"
+    const val SOURCE_UNAVAILABLE = "source_unavailable"
+
+    /** A batch may already have been processed; continuing needs the user's consent to send it again. */
+    const val BATCH_UNCONFIRMED = "batch_unconfirmed"
     const val EMPTY_SELECTION = "empty_selection"
     const val NO_TARGET_BLOCKS = "no_target_blocks"
     const val SPEND_LIMIT_REACHED = "spend_limit_reached"
@@ -188,6 +192,11 @@ sealed interface DistillModelResolution {
 
 /** Live mutable capture updated during a single attempt so `finally` always sees exact state on cancel/error. */
 class DistillAttemptCapture {
+    /** What ended the attempt early; null when the service finished its answer. */
+    @Volatile
+    var error: Throwable? = null
+        internal set
+
     @Volatile
     var visibleText: String = ""
         internal set
@@ -682,6 +691,7 @@ object DistillGeneration {
             throw cancel
         } catch (error: Throwable) {
             terminalError = error
+            capture.error = error
         } finally {
             refreshCapture()
         }

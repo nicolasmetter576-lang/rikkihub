@@ -39,6 +39,9 @@ import type {
   DistillConfig,
   DistillJob,
   DistillJobBrief,
+  DistillJobRetryActionOptions,
+  DistillJobRetryOutcome,
+  DistillMaterial,
   DistillMergeSourceSpec,
   DistillMergeTargetContext,
   DistillStyleDetail,
@@ -52,6 +55,7 @@ const NO_STYLES: readonly DistillStyleSummary[] = [];
 const NO_JOBS: readonly DistillJobBrief[] = [];
 const NO_TEMPLATES: DistillTemplate[] = [];
 const NO_ASSISTANTS: readonly AssistantProfile[] = [];
+const NO_MATERIALS: readonly DistillMaterial[] = [];
 
 function pickNewestJobBrief(
   tracked: DistillJob | null,
@@ -301,6 +305,7 @@ export default function DistillPage() {
     await queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.styles() });
     if (activeStyleId) {
       await queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.style(activeStyleId) });
+      await queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.materials(activeStyleId) });
       await queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.versions(activeStyleId) });
       await queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.candidates(activeStyleId) });
     }
@@ -695,33 +700,153 @@ function DistillWorkspaceShell({
   const title = style?.name.trim() || (styleId ? t("library.untitled") : t("library.newDistill"));
   const showJobBanner = tab === "style" && Boolean(activeJob || activeJobBrief);
 
+  const materialsQuery = useQuery({
+    queryKey: DISTILL_QUERY_KEYS.materials(style?.id ?? ""),
+    queryFn: ({ signal }) => distillApi.listMaterials(style!.id, { signal }),
+    enabled: Boolean(style?.id) && showJobBanner,
+    retry: false,
+  });
+  const styleMaterials = materialsQuery.data ?? NO_MATERIALS;
+  const activeStyleMaterial = React.useMemo(
+    () => styleMaterials.find((item) => item.active) ?? null,
+    [styleMaterials],
+  );
+  const styleSourceChanged = Boolean(
+    activeJob &&
+      ((activeStyleMaterial &&
+        (activeStyleMaterial.id !== activeJob.sourceId ||
+          activeStyleMaterial.revision !== activeJob.sourceVersion)) ||
+        (!activeStyleMaterial &&
+          activeJob.sourceId &&
+          styleMaterials.some((item) => item.id === activeJob.sourceId))),
+  );
+  const styleBookChaptersChanged = Boolean(
+    activeJob &&
+      activeStyleMaterial &&
+      activeStyleMaterial.id === activeJob.sourceId &&
+      activeStyleMaterial.revision !== activeJob.sourceVersion,
+  );
+
   const runOriginalSnapshotRetry = React.useCallback(
-    async (forceNonStream: boolean) => {
+    async (
+      forceNonStream: boolean,
+      options?: DistillJobRetryActionOptions,
+    ): Promise<DistillJobRetryOutcome> => {
       const targetJobId = activeJob?.id ?? activeJobBrief?.jobId ?? null;
-      if (!targetJobId || retryingRef.current) return;
+      if (!targetJobId || retryingRef.current) return "skipped";
       retryingRef.current = true;
       try {
+        if (style && !options?.useFinishedBatches) {
+          const jobForCheck =
+            activeJob ?? (await distillApi.getJob(targetJobId).catch(() => null));
+          const list = await distillApi.listMaterials(style.id).catch(() => null);
+          const currentMaterial = list?.find((item) => item.active) ?? null;
+          if (
+            jobForCheck &&
+            currentMaterial &&
+            (currentMaterial.id !== jobForCheck.sourceId ||
+              currentMaterial.revision !== jobForCheck.sourceVersion)
+          ) {
+            if (!currentMaterial.textAvailable) {
+              toast.error(t("book.textUnavailable"));
+              return "failed";
+            }
+            if (
+              jobForCheck.batches &&
+              jobForCheck.batches.length > 0 &&
+              currentMaterial.id === jobForCheck.sourceId
+            ) {
+              toast.info(t("job.batchChaptersChangedHint"));
+            }
+            const started = await distillApi.startJob({
+              operationId: createDistillOperationId(),
+              styleId: style.id,
+              baseRevision: style.revision,
+              sourceId: currentMaterial.id,
+              sourceVersion: currentMaterial.revision,
+              extractScopeMode: "full",
+              extractTargetMode: style.extractTargetMode,
+              selectedBlockIds:
+                style.extractTargetMode === "partial" ? (style.selectedBlockIds ?? null) : null,
+              templateId: style.templateId,
+              templateSnapshot: style.templateSnapshot ?? null,
+              outputFormatOverride: style.outputFormat ?? null,
+              supplementText: style.supplementText,
+              modelConfig: forceNonStream
+                ? { ...(style.modelConfig ?? jobForCheck.modelConfig), streamOverride: false }
+                : (style.modelConfig ?? jobForCheck.modelConfig),
+              retryOfJobId: null,
+              batchOptions: { mode: "auto" },
+            });
+            onJobStarted(started);
+            return "started";
+          }
+          if (
+            jobForCheck &&
+            !currentMaterial &&
+            jobForCheck.sourceId &&
+            list?.some((item) => item.id === jobForCheck.sourceId)
+          ) {
+            if (!style.source || !style.source.content.trim()) {
+              toast.error(t("source.emptyInputHint"));
+              return "failed";
+            }
+            const started = await distillApi.startJob({
+              operationId: createDistillOperationId(),
+              styleId: style.id,
+              baseRevision: style.revision,
+              sourceId: style.source.id,
+              sourceVersion: style.source.version,
+              sourceText: style.source.content,
+              selection: style.extractScopeMode === "selection" ? (style.selection ?? null) : null,
+              extractScopeMode: style.extractScopeMode,
+              extractTargetMode: style.extractTargetMode,
+              selectedBlockIds:
+                style.extractTargetMode === "partial" ? (style.selectedBlockIds ?? null) : null,
+              templateId: style.templateId,
+              templateSnapshot: style.templateSnapshot ?? null,
+              outputFormatOverride: style.outputFormat ?? null,
+              supplementText: style.supplementText,
+              modelConfig: forceNonStream
+                ? { ...(style.modelConfig ?? jobForCheck.modelConfig), streamOverride: false }
+                : (style.modelConfig ?? jobForCheck.modelConfig),
+              retryOfJobId: null,
+            });
+            onJobStarted(started);
+            return "started";
+          }
+        }
         const retried = await distillApi.retryJob({
           operationId: createDistillOperationId(),
           jobId: targetJobId,
           ...(forceNonStream ? { streamOverride: false } : {}),
+          ...(options?.resendUnconfirmed ? { resendUnconfirmed: true } : {}),
+          ...(options?.useFinishedBatches ? { useFinishedBatches: true } : {}),
         });
         onJobStarted(retried);
+        return "started";
       } catch (err) {
         const info = extractDistillErrorInfo(err);
+        if (info.errorCode === "batch_unconfirmed") {
+          const latest = await distillApi.getJob(targetJobId).catch(() => null);
+          if (latest) onJobChanged(latest);
+          return "batch_unconfirmed";
+        }
         toast.error(formatDistillApiError(t, err, "job.errorGeneric", isZh));
         if (
           info.activeJob ||
           info.currentStyleRevision != null ||
-          info.currentSourceVersion != null
+          info.currentSourceVersion != null ||
+          info.errorCode === "source_unavailable"
         ) {
           void onRefreshStyle();
         }
+        return "failed";
       } finally {
         retryingRef.current = false;
       }
     },
-    [activeJob?.id, activeJobBrief?.jobId, isZh, onJobStarted, onRefreshStyle, t],
+    [activeJob, activeJobBrief?.jobId, isZh, onJobChanged, onJobStarted, onRefreshStyle, style, t],
   );
 
   return (
@@ -793,9 +918,14 @@ function DistillWorkspaceShell({
               jobBrief={activeJobBrief}
               isPolling={isPolling}
               reconnecting={reconnecting}
+              bookChaptersChanged={styleBookChaptersChanged}
+              sourceChanged={styleSourceChanged}
               onJobChanged={onJobChanged}
-              onRetryNonStream={() => void runOriginalSnapshotRetry(true)}
-              onRetryManual={() => void runOriginalSnapshotRetry(false)}
+              onRetryNonStream={(options) => runOriginalSnapshotRetry(true, options)}
+              onRetryManual={(options) => runOriginalSnapshotRetry(false, options)}
+              onUseFinishedBatches={() =>
+                runOriginalSnapshotRetry(false, { useFinishedBatches: true })
+              }
               onRefreshStyle={onRefreshStyle}
             />
           </div>

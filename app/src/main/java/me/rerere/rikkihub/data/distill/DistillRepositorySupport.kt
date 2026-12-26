@@ -351,6 +351,24 @@ internal object DistillEntityCodec {
             createdAt = entity.createdAt,
         )
 
+    suspend fun loadBatches(dao: DistillDao, job: DistillJobEntity): List<DistillBatch> {
+        val active = parseJobStatus(job.status).isActive
+        return dao.listBatches(job.id).map { row ->
+            DistillBatch(
+                id = row.id,
+                level = row.level,
+                firstTitle = row.firstTitle,
+                lastTitle = row.lastTitle,
+                charLength = row.charLength,
+                tokens = row.tokens,
+                // A request that was under way when its process ended has an unknown result.
+                status = row.batchStatus.takeIf { active || it != DistillBatchStatus.RUNNING } ?: DistillBatchStatus.UNCONFIRMED,
+                usage = decodeJobUsage(row.usageJson),
+                errorCode = row.errorCode,
+            )
+        }
+    }
+
     fun entityToJobBrief(entity: DistillJobEntity): DistillJobBrief = DistillJobBrief(
         jobId = entity.id,
         styleId = entity.styleId,

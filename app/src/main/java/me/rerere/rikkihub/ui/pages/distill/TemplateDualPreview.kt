@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
@@ -82,6 +83,9 @@ internal fun TemplateDualPreviewSheet(
     sourceTitle: String? = null,
     selection: DistillTextSelection? = null,
     isSelectionScope: Boolean = false,
+    isExcerpt: Boolean = false,
+    sourceBeginningOnly: Boolean = false,
+    sourceLoading: Boolean = false,
     selectedBlockIds: List<String>? = null,
     outputFormatOverride: DistillOutputFormat? = null,
     blockRunOverrides: Map<String, DistillBlockRunOverride> = emptyMap(),
@@ -127,6 +131,9 @@ internal fun TemplateDualPreviewSheet(
                 sourceTitle = sourceTitle,
                 selection = selection,
                 isSelectionScope = isSelectionScope,
+                isExcerpt = isExcerpt,
+                sourceBeginningOnly = sourceBeginningOnly,
+                sourceLoading = sourceLoading,
                 selectedBlockIds = selectedBlockIds,
                 outputFormatOverride = outputFormatOverride,
                 blockRunOverrides = blockRunOverrides,
@@ -154,6 +161,9 @@ internal fun TemplateDualPreviewContent(
     sourceTitle: String? = null,
     selection: DistillTextSelection? = null,
     isSelectionScope: Boolean = false,
+    isExcerpt: Boolean = false,
+    sourceBeginningOnly: Boolean = false,
+    sourceLoading: Boolean = false,
     selectedBlockIds: List<String>? = null,
     outputFormatOverride: DistillOutputFormat? = null,
     blockRunOverrides: Map<String, DistillBlockRunOverride> = emptyMap(),
@@ -175,7 +185,7 @@ internal fun TemplateDualPreviewContent(
             sourceText
         }
     }
-    val effectiveIsSelectionScope = isSelectionScope && selection != null && !selection.isEmpty
+    val effectiveIsSelectionScope = (isSelectionScope && selection != null && !selection.isEmpty) || isExcerpt
 
     val modelPreview = remember(
         template,
@@ -269,6 +279,8 @@ internal fun TemplateDualPreviewContent(
                 DistillPreviewTab.TO_MODEL -> {
                     ModelPreviewSection(
                         preview = modelPreview,
+                        sourceBeginningOnly = sourceBeginningOnly,
+                        sourceLoading = sourceLoading,
                         onCopyText = onCopyText,
                     )
                 }
@@ -291,6 +303,8 @@ internal fun TemplateDualPreviewContent(
 @Composable
 private fun ModelPreviewSection(
     preview: DistillModelPreview,
+    sourceBeginningOnly: Boolean,
+    sourceLoading: Boolean,
     onCopyText: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -298,11 +312,18 @@ private fun ModelPreviewSection(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (preview.isSampleSource) {
+            if (preview.isSampleSource && !sourceLoading) {
                 PreviewBadge(
                     text = stringResource(R.string.distill_preview_sample_badge),
                     emphasized = true,
                     tag = "distill_preview_model_sample_badge",
+                )
+            }
+            if (sourceBeginningOnly) {
+                PreviewBadge(
+                    text = stringResource(R.string.distill_book_preview_beginning_only),
+                    emphasized = true,
+                    tag = "distill_preview_beginning_only_badge",
                 )
             }
             PreviewBadge(
@@ -332,13 +353,31 @@ private fun ModelPreviewSection(
             testTag = "distill_preview_system_prompt",
         )
 
-        PreviewTextBlock(
-            title = stringResource(R.string.distill_preview_user_material),
-            subtitle = stringResource(R.string.distill_preview_char_count, preview.sourceTextLength),
-            text = preview.userPrompt,
-            onCopy = { onCopyText(preview.userPrompt) },
-            testTag = "distill_preview_user_prompt",
-        )
+        if (sourceLoading) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
+            }
+        } else {
+            val charSubtitle = stringResource(R.string.distill_preview_char_count, preview.sourceTextLength)
+            val userSubtitle = if (sourceBeginningOnly) {
+                "$charSubtitle · ${stringResource(R.string.distill_book_preview_beginning_only)}"
+            } else {
+                charSubtitle
+            }
+            PreviewTextBlock(
+                title = stringResource(R.string.distill_preview_user_material),
+                subtitle = userSubtitle,
+                text = preview.userPrompt,
+                onCopy = { onCopyText(preview.userPrompt) },
+                testTag = "distill_preview_user_prompt",
+            )
+        }
     }
 }
 

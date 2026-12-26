@@ -186,6 +186,15 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 Log.w(TAG, "Distill cover orphan sweep failed", it)
             }
             runCatching {
+                val backupManager = get<BackupManager>()
+                get<me.rerere.rikkihub.data.distill.DistillMaterialService>().cleanUp(
+                    canSweepNow = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
+                )
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill material cleanup failed", it)
+            }
+            runCatching {
                 get<me.rerere.rikkihub.data.distill.DistillJobService>().reconcileOrphanedJobs()
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it

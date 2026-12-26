@@ -1417,6 +1417,7 @@ class DistillRepository(
                     j.templateSnapshotBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                     j.streamingPreviewBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                     j.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                    dao.listBatches(j.id).forEach { b -> b.outputBlobId?.let(blobsToCheck::add) }
                 }
                 dao.listCandidates(style.id).forEach { c ->
                     c.rawTextBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
@@ -1505,7 +1506,16 @@ class DistillRepository(
                 opDomain = DISTILL_OP_STYLE_DUPLICATE,
                 gen = gen,
                 now = now,
-            )
+            ).also { copyMaterialsInTx(fromStyleId = styleId, toStyleId = it.id, now = now) }
+        }
+    }
+
+    /** Material files never change once published, so both styles can point at the same ones. */
+    private suspend fun copyMaterialsInTx(fromStyleId: String, toStyleId: String, now: Long) {
+        for (material in dao.listMaterials(fromStyleId)) {
+            val copyId = Uuid.random().toString()
+            dao.insertMaterial(material.copy(id = copyId, styleId = toStyleId, revision = 1L, createdAt = now, updatedAt = now))
+            dao.insertMaterialSections(dao.listMaterialSections(material.id).map { it.copy(materialId = copyId) })
         }
     }
 
@@ -3207,6 +3217,7 @@ class DistillRepository(
             createdAt = entity.createdAt,
             updatedAt = entity.updatedAt,
             finishedAt = entity.finishedAt,
+            batches = DistillEntityCodec.loadBatches(dao, entity),
         )
     }
 

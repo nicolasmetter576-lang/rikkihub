@@ -31,6 +31,7 @@ import type {
   DistillHeadingBodySpacing,
   DistillHeadingStyle,
   DistillListStyle,
+  DistillMaterial,
   DistillOutputFormat,
   DistillParagraphSpacing,
   DistillPreviewRequest,
@@ -41,6 +42,10 @@ import type {
   DistillTextSelection,
   DistillWritingStyle,
 } from "@overlay/lib/distill-types";
+import {
+  computeSelectedTextRanges,
+  isMaterialExcerpt,
+} from "./book-contents-dialog";
 import { formatDistillApiError } from "./job-banner";
 
 export const DEFAULT_OUTPUT_FORMAT: DistillOutputFormat = {
@@ -959,8 +964,24 @@ export interface DistillDualPreviewPanelProps {
   outputFormatOverride?: DistillOutputFormat | null;
   supplementText?: string;
   styleBlocks?: readonly DistillBlock[] | null;
+  activeMaterial?: DistillMaterial | null;
   /** Default collapsed to keep Source/Settings steady-state compact; opens on demand. */
   defaultOpen?: boolean;
+}
+
+const BOOK_PREVIEW_MAX_CHARS = 20_000;
+
+function snapEndForPreview(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let end = limit;
+  if (end > 0 && end < text.length) {
+    const prev = text.charCodeAt(end - 1);
+    const curr = text.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
 }
 
 export function DistillDualPreviewPanel({
@@ -976,6 +997,7 @@ export function DistillDualPreviewPanel({
   outputFormatOverride = null,
   supplementText = "",
   styleBlocks = null,
+  activeMaterial = null,
   defaultOpen = false,
 }: DistillDualPreviewPanelProps) {
   const { t, i18n } = useTranslation("distill");
@@ -1004,6 +1026,23 @@ export function DistillDualPreviewPanel({
     [effectiveTemplate, isZh, outputFormatOverride, styleBlocks],
   );
 
+  const materialRanges = React.useMemo(
+    () => (activeMaterial ? computeSelectedTextRanges(activeMaterial.sections) : null),
+    [activeMaterial],
+  );
+  const materialIsExcerpt = React.useMemo(
+    () => (activeMaterial ? isMaterialExcerpt(activeMaterial.sections) : false),
+    [activeMaterial],
+  );
+  const materialTotalChars = React.useMemo(
+    () =>
+      materialRanges
+        ? materialRanges.reduce((sum, r) => sum + Math.max(0, r.end - r.start), 0)
+        : 0,
+    [materialRanges],
+  );
+  const materialTruncated = Boolean(activeMaterial && materialTotalChars > BOOK_PREVIEW_MAX_CHARS);
+
   // Only model-affecting inputs should re-trigger `/api/distill/preview` for target="model".
   // Pure presentation tweaks (headingStyle, separators, spacing) intentionally DO NOT appear here.
   const modelKey = React.useMemo(() => {
@@ -1021,10 +1060,20 @@ export function DistillDualPreviewPanel({
     }));
     return JSON.stringify({
       styleId: styleId ?? null,
-      sourceText,
-      sourceTitle: sourceTitle ?? null,
-      extractScopeMode,
-      selection: extractScopeMode === "selection" ? selection : null,
+      material: activeMaterial
+        ? {
+            id: activeMaterial.id,
+            revision: activeMaterial.revision,
+            title: activeMaterial.title,
+            textAvailable: activeMaterial.textAvailable,
+            isExcerpt: materialIsExcerpt,
+            ranges: materialRanges,
+          }
+        : null,
+      sourceText: activeMaterial ? null : sourceText,
+      sourceTitle: activeMaterial ? activeMaterial.title || sourceTitle : (sourceTitle ?? null),
+      extractScopeMode: activeMaterial ? "full" : extractScopeMode,
+      selection: activeMaterial ? null : extractScopeMode === "selection" ? selection : null,
       extractTargetMode,
       selectedBlockIds: extractTargetMode === "partial" ? (selectedBlockIds ?? []) : null,
       templateId: effectiveTemplate?.id ?? null,
@@ -1036,9 +1085,12 @@ export function DistillDualPreviewPanel({
       supplementText,
     });
   }, [
+    activeMaterial,
     effectiveTemplate,
     extractScopeMode,
     extractTargetMode,
+    materialIsExcerpt,
+    materialRanges,
     outputFormatOverride,
     selectedBlockIds,
     selection,
@@ -1056,38 +1108,87 @@ export function DistillDualPreviewPanel({
     templateId: effectiveTemplate?.id ?? null,
     template: templateOverride ?? effectiveTemplate ?? null,
     sourceText,
-    sourceTitle: sourceTitle ?? null,
-    selection: extractScopeMode === "selection" ? selection : null,
-    extractScopeMode,
+    sourceTitle: activeMaterial ? activeMaterial.title || sourceTitle || null : (sourceTitle ?? null),
+    selection: activeMaterial ? null : extractScopeMode === "selection" ? selection : null,
+    extractScopeMode: activeMaterial ? "full" : extractScopeMode,
     extractTargetMode,
     selectedBlockIds: extractTargetMode === "partial" ? selectedBlockIds : null,
     outputFormatOverride: outputFormatOverride ?? effectiveTemplate?.outputFormat ?? null,
     supplementText,
-    allowSampleSource: sourceText.trim().length === 0,
+    allowSampleSource: activeMaterial ? materialTotalChars === 0 : sourceText.trim().length === 0,
+    isExcerpt: activeMaterial ? materialIsExcerpt : false,
   };
+  const latestMaterialContextRef = React.useRef({
+    activeMaterial,
+    materialRanges,
+    materialIsExcerpt,
+  });
+  latestMaterialContextRef.current = { activeMaterial, materialRanges, materialIsExcerpt };
 
   React.useEffect(() => {
     if (!open || target !== "model") return;
     let cancelled = false;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      const payload = latestModelRequestRef.current;
-      if (!payload || cancelled) return;
-      setModelLoading(true);
-      setModelError(null);
-      void distillApi
-        .preview(payload, { signal: controller.signal })
-        .then((response) => {
+      const basePayload = latestModelRequestRef.current;
+      const matCtx = latestMaterialContextRef.current;
+      if (!basePayload || cancelled) return;
+
+      const run = async () => {
+        if (matCtx.activeMaterial && !matCtx.activeMaterial.textAvailable) {
+          setModelPreview(null);
+          setModelError(t("book.textUnavailable"));
+          setModelLoading(false);
+          return;
+        }
+        setModelLoading(true);
+        setModelError(null);
+        try {
+          let payload = basePayload;
+          if (matCtx.activeMaterial) {
+            let remaining = BOOK_PREVIEW_MAX_CHARS;
+            const chunks: string[] = [];
+            for (const range of matCtx.materialRanges ?? []) {
+              if (remaining <= 0) break;
+              const sepCost = chunks.length > 0 ? 2 : 0;
+              const budget = remaining - sepCost;
+              if (budget <= 0) break;
+              const sliceEnd = Math.min(range.end, range.start + budget);
+              const rawChunk = await distillApi.readMaterialText(
+                matCtx.activeMaterial.id,
+                range.start,
+                sliceEnd,
+                { signal: controller.signal },
+              );
+              if (cancelled) return;
+              const trimmed = rawChunk.replace(/^\n+|\n+$/g, "");
+              if (trimmed.length > 0) {
+                chunks.push(trimmed);
+                remaining -= sepCost + trimmed.length;
+              }
+            }
+            const bookText = snapEndForPreview(chunks.join("\n\n"), BOOK_PREVIEW_MAX_CHARS);
+            payload = {
+              ...basePayload,
+              sourceText: bookText,
+              extractScopeMode: "full",
+              selection: null,
+              isExcerpt: matCtx.materialIsExcerpt,
+              allowSampleSource: bookText.trim().length === 0,
+            };
+          }
+          const response = await distillApi.preview(payload, { signal: controller.signal });
           if (cancelled) return;
           setModelPreview(response);
-        })
-        .catch((error) => {
+        } catch (error) {
           if (cancelled || (error instanceof Error && error.name === "AbortError")) return;
           setModelError(formatDistillApiError(t, error, "source.previewError", isZh));
-        })
-        .finally(() => {
+        } finally {
           if (!cancelled) setModelLoading(false);
-        });
+        }
+      };
+
+      void run();
     }, 240);
 
     return () => {
@@ -1095,7 +1196,7 @@ export function DistillDualPreviewPanel({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [modelKey, modelRefreshNonce, open, t, target]);
+  }, [isZh, modelKey, modelRefreshNonce, open, t, target]);
 
   const handleCopy = async (text: string) => {
     if (!text) return;
@@ -1226,6 +1327,11 @@ export function DistillDualPreviewPanel({
                         {mp?.isSampleSource && (
                           <Badge variant="secondary" className="text-[11px]">
                             {t("source.previewSampleBadge")}
+                          </Badge>
+                        )}
+                        {activeMaterial && !mp?.isSampleSource && materialTruncated && (
+                          <Badge variant="secondary" className="text-[11px]">
+                            {t("source.previewOpeningOnly")}
                           </Badge>
                         )}
                         {modelLoading && (

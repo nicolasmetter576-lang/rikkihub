@@ -452,6 +452,7 @@ fun DistillPage(
                                             settings = settings,
                                             builtIns = vm.builtInTemplates,
                                             jobService = vm.jobService,
+                                            materialService = vm.materialService,
                                             flushScope = vm.flushScope,
                                             styleId = route.styleId,
                                             styleDetail = activeDetail,

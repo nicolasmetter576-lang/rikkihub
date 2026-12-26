@@ -20,6 +20,15 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Progress } from "~/components/ui/progress";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { isCliModel } from "~/lib/cli-models";
 import { cn } from "~/lib/utils";
@@ -30,12 +39,16 @@ import {
   isDistillJobActive,
 } from "@overlay/lib/distill";
 import type {
+  DistillBatch,
+  DistillBatchStatus,
   DistillJob,
   DistillJobBannerProps,
+  DistillJobRetryActionOptions,
   DistillJobStatus,
   DistillJobUsage,
   DistillReceiptStatus,
 } from "@overlay/lib/distill-types";
+import { formatCharCount } from "./book-contents-dialog";
 
 interface AgyNoticePayload {
   compacted?: boolean;
@@ -310,8 +323,32 @@ export function resolveDistillErrorMessage(
     case "config_conflict":
       base = t("editor.conflictTitle");
       break;
+    case "source_unavailable":
+      base = t("book.textUnavailable");
+      break;
+    case "material_conflict":
+      base = t("book.conflictRefreshed");
+      break;
+    case "book_unsupported":
+      base = t("book.errorUnsupported");
+      break;
+    case "book_encrypted":
+      base = t("book.errorEncrypted");
+      break;
+    case "book_too_large":
+      base = t("book.errorTooLarge");
+      break;
+    case "book_damaged":
+      base = t("book.errorDamaged");
+      break;
+    case "book_empty":
+      base = t("book.errorEmpty");
+      break;
     case "job_already_active":
       base = t("job.running");
+      break;
+    case "batch_unconfirmed":
+      base = t("job.errorBatchUnconfirmed");
       break;
     case "http_error":
       base = l(
@@ -456,15 +493,178 @@ function formatUsageSegments(
   };
 }
 
+const BATCH_ROW_HEIGHT = 54;
+const BATCH_OVERSCAN = 6;
+const NO_BATCHES: readonly DistillBatch[] = [];
+
+function batchStatusLabel(t: TFunction<"distill">, status: DistillBatchStatus): string {
+  switch (status) {
+    case "pending":
+      return t("job.batchStatusPending");
+    case "running":
+      return t("job.batchStatusRunning");
+    case "done":
+      return t("job.batchStatusDone");
+    case "failed":
+      return t("job.batchStatusFailed");
+    case "unconfirmed":
+      return t("job.batchStatusUnconfirmed");
+  }
+}
+
+function batchStatusToneClass(status: DistillBatchStatus): string {
+  switch (status) {
+    case "done":
+      return "border-emerald-500/40 text-emerald-700 dark:text-emerald-300";
+    case "running":
+      return "border-primary/40 text-primary";
+    case "failed":
+      return "border-destructive/40 text-destructive";
+    case "unconfirmed":
+      return "border-amber-500/40 text-amber-700 dark:text-amber-300";
+    default:
+      return "text-muted-foreground";
+  }
+}
+
+function formatBatchTitleRange(
+  batch: DistillBatch,
+  index: number,
+  t: TFunction<"distill">,
+): string {
+  const first = batch.firstTitle.trim();
+  const last = batch.lastTitle.trim();
+  if (!first && !last) return t("job.batchNumber", { index: index + 1 });
+  if (!last || first === last) return first || last;
+  if (!first) return last;
+  return t("job.batchRange", { first, last });
+}
+
+function VirtualizedBatchList({
+  batches,
+  isZh,
+}: {
+  batches: readonly DistillBatch[];
+  isZh: boolean;
+}) {
+  const { t } = useTranslation("distill");
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = React.useState(0);
+  const [viewportHeight, setViewportHeight] = React.useState(260);
+
+  React.useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const totalHeight = batches.length * BATCH_ROW_HEIGHT;
+  const startIndex = Math.max(0, Math.floor(scrollTop / BATCH_ROW_HEIGHT) - BATCH_OVERSCAN);
+  const endIndex = Math.min(
+    batches.length,
+    Math.ceil((scrollTop + viewportHeight) / BATCH_ROW_HEIGHT) + BATCH_OVERSCAN,
+  );
+  const visible = batches.slice(startIndex, endIndex);
+
+  return (
+    <div
+      ref={scrollRef}
+      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+      className="max-h-64 overflow-y-auto border-t border-border/60"
+    >
+      <div style={{ height: totalHeight, position: "relative" }}>
+        {visible.map((batch, offset) => {
+          const index = startIndex + offset;
+          const titleRange = formatBatchTitleRange(batch, index, t);
+          const usage = formatUsageSegments(t, batch.usage);
+          const errorText = batch.errorCode
+            ? resolveDistillErrorMessage(t, batch.errorCode, null, "job.errorGeneric", isZh)
+            : null;
+
+          return (
+            <div
+              key={batch.id}
+              style={{
+                position: "absolute",
+                top: index * BATCH_ROW_HEIGHT,
+                left: 0,
+                right: 0,
+                height: BATCH_ROW_HEIGHT,
+              }}
+              className="flex flex-col justify-center gap-0.5 border-b border-border/40 px-2.5 py-1.5 last:border-b-0"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  {batch.level > 0 && (
+                    <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("job.batchCondenseBadge")}
+                    </Badge>
+                  )}
+                  <span className="truncate font-medium text-foreground" title={titleRange}>
+                    {titleRange}
+                  </span>
+                </div>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "shrink-0 px-1.5 py-0 text-[10px] font-normal",
+                    batchStatusToneClass(batch.status),
+                  )}
+                >
+                  {batch.status === "running" && (
+                    <Loader2 className="mr-0.5 size-2.5 motion-safe:animate-spin" />
+                  )}
+                  <span>{batchStatusLabel(t, batch.status)}</span>
+                </Badge>
+              </div>
+              <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground">
+                <span className="shrink-0 tabular-nums">
+                  {formatCharCount(batch.charLength, isZh)}
+                </span>
+                {usage.hasNumeric && (
+                  <span className="truncate tabular-nums">· {usage.segments.join(" · ")}</span>
+                )}
+                {errorText && (
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate",
+                      batch.status === "unconfirmed"
+                        ? "text-amber-700 dark:text-amber-300"
+                        : "text-destructive",
+                    )}
+                    title={errorText}
+                  >
+                    · {errorText}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function DistillJobBanner({
   job,
   jobBrief,
   isPolling,
   reconnecting,
+  bookChaptersChanged = false,
+  sourceChanged = false,
   onJobChanged,
   onOpenCandidate,
   onRetryNonStream,
   onRetryManual,
+  onUseFinishedBatches,
   onRefreshStyle,
 }: DistillJobBannerProps) {
   const { t, i18n } = useTranslation("distill");
@@ -472,10 +672,21 @@ export function DistillJobBanner({
   const settings = useSettingsStore((state) => state.settings);
   const [busyAction, setBusyAction] = React.useState<"pause" | "stop" | "refresh" | null>(null);
   const [outputExpanded, setOutputExpanded] = React.useState(false);
+  const [batchesExpanded, setBatchesExpanded] = React.useState(false);
+  const [unconfirmedDialogMode, setUnconfirmedDialogMode] = React.useState<
+    "manual" | "non_stream" | null
+  >(null);
+  const [unconfirmedDialogCount, setUnconfirmedDialogCount] = React.useState(0);
+  const [submittingRetry, setSubmittingRetry] = React.useState(false);
 
   const [dismissed, setDismissed] = React.useState<string | null>(null);
   const jobId = job?.id ?? jobBrief?.jobId ?? null;
   const rawStatus = job?.status ?? jobBrief?.status ?? null;
+
+  React.useEffect(() => {
+    setUnconfirmedDialogMode(null);
+  }, [jobId]);
+
   if (!jobId || !rawStatus) return null;
 
   const extJob = (job ?? null) as ExtendedJobFields | null;
@@ -490,9 +701,31 @@ export function DistillJobBanner({
   const errorHttpStatus = job?.errorHttpStatus ?? null;
   const outputConfirmed = job?.outputConfirmed ?? jobBrief?.outputConfirmed;
 
+  const batches = job?.batches && job.batches.length > 0 ? job.batches : NO_BATCHES;
+  const isBatched = batches.length > 0;
+  const level0Batches = isBatched ? batches.filter((b) => b.level === 0) : NO_BATCHES;
+  const higherLevelBatches = isBatched ? batches.filter((b) => b.level > 0) : NO_BATCHES;
+  const totalLevel0 = level0Batches.length;
+  const doneLevel0 = level0Batches.reduce((sum, b) => sum + (b.status === "done" ? 1 : 0), 0);
+  const allLevel0Done = totalLevel0 > 0 && doneLevel0 === totalLevel0;
+  const runningLevel0Index = level0Batches.findIndex((b) => b.status === "running");
+  const runningHigher = higherLevelBatches.some((b) => b.status === "running");
+  const anyBatchRunning = batches.some((b) => b.status === "running");
+  const unconfirmedCount = batches.reduce(
+    (sum, b) => sum + (b.status === "unconfirmed" || (!active && b.status === "running") ? 1 : 0),
+    0,
+  );
+  const batchProgressPercent = totalLevel0 > 0 ? Math.round((doneLevel0 / totalLevel0) * 100) : 0;
+
   const receiptStatus = normalizeReceiptStatus(
     job?.inputReceiptStatus ?? jobBrief?.inputReceiptStatus,
   );
+  const receiptOk =
+    receiptStatus === null ||
+    receiptStatus === "not_applicable" ||
+    receiptStatus === "verified_full";
+  const showFullProcessed = isBatched && status === "completed" && allLevel0Done && receiptOk;
+
   const rawFinishCategory = classifyFinishReason(job?.stopReason ?? job?.finishReasonRaw);
   const finishCategory: FinishReasonCategory =
     rawFinishCategory ??
@@ -561,6 +794,16 @@ export function DistillJobBanner({
       status === "stopped" ||
       status === "paused");
 
+  const showUseFinishedButton =
+    Boolean(onUseFinishedBatches) &&
+    isBatched &&
+    !active &&
+    !sourceChanged &&
+    status !== "completed" &&
+    status !== "partial" &&
+    doneLevel0 > 0 &&
+    doneLevel0 < totalLevel0;
+
   const handleStop = async () => {
     if (busyAction !== null || stopRequested) return;
     setBusyAction("stop");
@@ -581,7 +824,7 @@ export function DistillJobBanner({
     try {
       const next = await distillApi.pauseJob(jobId);
       onJobChanged(next);
-      toast.info(t("job.pauseNote"));
+      toast.info(isBatched ? t("job.batchPausingNote") : t("job.pauseNote"));
     } catch (error) {
       toast.error(formatDistillApiError(t, error, "job.errorGeneric", isZh));
     } finally {
@@ -600,6 +843,48 @@ export function DistillJobBanner({
       toast.error(formatDistillApiError(t, error, "job.errorNetwork", isZh));
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleTriggerRetry = async (
+    mode: "manual" | "non_stream",
+    options?: DistillJobRetryActionOptions,
+  ) => {
+    const handler = mode === "non_stream" ? onRetryNonStream : onRetryManual;
+    if (!handler || submittingRetry) return;
+    if (
+      !options?.resendUnconfirmed &&
+      !options?.useFinishedBatches &&
+      !sourceChanged &&
+      isBatched &&
+      unconfirmedCount > 0
+    ) {
+      setUnconfirmedDialogCount(unconfirmedCount);
+      setUnconfirmedDialogMode(mode);
+      return;
+    }
+    setSubmittingRetry(true);
+    try {
+      const outcome = await handler(options);
+      if (outcome === "batch_unconfirmed") {
+        setUnconfirmedDialogCount(Math.max(1, unconfirmedCount));
+        setUnconfirmedDialogMode(mode);
+      } else {
+        setUnconfirmedDialogMode(null);
+      }
+    } finally {
+      setSubmittingRetry(false);
+    }
+  };
+
+  const handleTriggerUseFinished = async () => {
+    if (!onUseFinishedBatches || submittingRetry) return;
+    setSubmittingRetry(true);
+    try {
+      await onUseFinishedBatches();
+      setUnconfirmedDialogMode(null);
+    } finally {
+      setSubmittingRetry(false);
     }
   };
 
@@ -635,11 +920,37 @@ export function DistillJobBanner({
       <Info className="size-3.5 shrink-0 text-muted-foreground" />
     );
 
-  const primaryLabel = reconnecting
-    ? t("job.reconnecting")
-    : needsConfirm
-      ? t("job.needsConfirmTitle")
-      : t(`job.${status}`, { defaultValue: status });
+  let primaryLabel: string;
+  if (reconnecting) {
+    primaryLabel = t("job.reconnecting");
+  } else if (isBatched && active && status !== "queued" && status !== "stopping") {
+    if (runningHigher) {
+      primaryLabel = t("job.batchCondensing");
+    } else if (allLevel0Done && !anyBatchRunning) {
+      primaryLabel = t("job.batchWritingFinal");
+    } else if (job?.hasStreamingPreview && !anyBatchRunning) {
+      primaryLabel = t("job.batchWritingFinal");
+    } else if (runningLevel0Index >= 0 || !allLevel0Done) {
+      primaryLabel = t("job.batchReading", {
+        current: Math.min(totalLevel0, doneLevel0 + 1),
+        total: totalLevel0,
+      });
+    } else if (higherLevelBatches.some((b) => b.status === "pending")) {
+      primaryLabel = t("job.batchCondensing");
+    } else {
+      primaryLabel = t("job.batchWritingFinal");
+    }
+  } else if (isBatched && status === "paused" && totalLevel0 > 0) {
+    primaryLabel = t("job.batchPausedProgress", { done: doneLevel0, total: totalLevel0 });
+  } else if (isBatched && status === "partial" && totalLevel0 > 0) {
+    primaryLabel = t("job.batchPartialProgress", { done: doneLevel0, total: totalLevel0 });
+  } else if (showFullProcessed) {
+    primaryLabel = t("job.batchFullCompleted");
+  } else if (needsConfirm) {
+    primaryLabel = t("job.needsConfirmTitle");
+  } else {
+    primaryLabel = t(`job.${status}`, { defaultValue: status });
+  }
 
   const executionMeta = [
     modelConfig?.providerName?.trim(),
@@ -659,6 +970,24 @@ export function DistillJobBanner({
     (Boolean(errorCode) && !LIFECYCLE_ONLY_ERROR_CODES.has(normalizedErrCode)) ||
     (typeof errorHttpStatus === "number" && errorHttpStatus > 0) ||
     status === "failed";
+
+  const showBatchPausingNote = isBatched && active && (pauseRequested || status === "pausing");
+  const showSinglePauseNote =
+    !isBatched && (pauseRequested || status === "pausing" || status === "paused");
+  const showBatchFinishedNoResendNote =
+    isBatched &&
+    !active &&
+    !bookChaptersChanged &&
+    !sourceChanged &&
+    doneLevel0 > 0 &&
+    (status === "failed" ||
+      status === "stopped" ||
+      status === "needs_verification" ||
+      status === "truncated");
+  const showChaptersChangedNote =
+    isBatched && !active && bookChaptersChanged && showManualRetry;
+  const dialogUnconfirmedCount =
+    unconfirmedCount > 0 ? unconfirmedCount : Math.max(1, unconfirmedDialogCount);
 
   return (
     <section
@@ -727,16 +1056,40 @@ export function DistillJobBanner({
           )}
 
           {showNonStreamRetry && onRetryNonStream && (
-            <Button type="button" variant="outline" size="xs" onClick={onRetryNonStream}>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={submittingRetry}
+              onClick={() => void handleTriggerRetry("non_stream")}
+            >
               <RotateCcw className="size-3" />
               <span>{t("job.retryNonStream")}</span>
             </Button>
           )}
 
+          {showUseFinishedButton && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={submittingRetry}
+              onClick={() => void handleTriggerUseFinished()}
+            >
+              <span>{t("job.batchUseFinished")}</span>
+            </Button>
+          )}
+
           {showManualRetry && onRetryManual && (
-            <Button type="button" variant="outline" size="xs" onClick={onRetryManual}>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={submittingRetry}
+              onClick={() => void handleTriggerRetry("manual")}
+            >
               <RotateCcw className="size-3" />
-              <span>{t("job.retry")}</span>
+              <span>{isBatched ? t("job.batchContinue") : t("job.retry")}</span>
             </Button>
           )}
 
@@ -749,14 +1102,59 @@ export function DistillJobBanner({
         </div>
       </div>
 
+      {/* Batch progress bar while running */}
+      {isBatched && active && totalLevel0 > 0 && (
+        <Progress value={batchProgressPercent} className="h-1.5" />
+      )}
+
       {/* Independent Slot A: Needs-verification recovery notice (never auto-resends) */}
       {needsConfirm && (
         <p className="text-amber-700 dark:text-amber-300">{t("job.needsConfirmDesc")}</p>
       )}
 
-      {/* Independent Slot B: Single-batch pause intent note */}
-      {(pauseRequested || status === "pausing" || status === "paused") && (
+      {/* Independent Slot B: Pause intent note */}
+      {showBatchPausingNote && (
+        <p className="text-muted-foreground">{t("job.batchPausingNote")}</p>
+      )}
+      {showSinglePauseNote && (
         <p className="text-muted-foreground">{t("job.pauseNote")}</p>
+      )}
+
+      {/* Batch resume hints */}
+      {showBatchFinishedNoResendNote && (
+        <p className="text-muted-foreground">
+          {t("job.batchFinishedNoResend", { count: doneLevel0 })}
+        </p>
+      )}
+      {showChaptersChangedNote && (
+        <p className="text-muted-foreground">{t("job.batchChaptersChangedHint")}</p>
+      )}
+
+      {/* Expandable virtualized batch list */}
+      {isBatched && (
+        <div className="rounded-md border border-border/70 bg-background/60">
+          <button
+            type="button"
+            aria-expanded={batchesExpanded}
+            onClick={() => setBatchesExpanded((prev) => !prev)}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent/40"
+          >
+            <span className="flex items-center gap-1.5">
+              <span>{t("job.batchViewList")}</span>
+              {totalLevel0 > 0 && (
+                <span className="font-normal tabular-nums text-muted-foreground">
+                  ({doneLevel0} / {totalLevel0})
+                </span>
+              )}
+            </span>
+            {batchesExpanded ? (
+              <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+          </button>
+          {batchesExpanded && <VirtualizedBatchList batches={batches} isZh={isZh} />}
+        </div>
       )}
 
       {/* Independent Slot C: Localized structured error reason + optional HTTP status */}
@@ -912,6 +1310,53 @@ export function DistillJobBanner({
           </pre>
         </div>
       )}
+
+      <Dialog
+        open={unconfirmedDialogMode !== null}
+        onOpenChange={(open) => {
+          if (!open && !submittingRetry) setUnconfirmedDialogMode(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t("job.batchUnconfirmedTitle")}</DialogTitle>
+            <DialogDescription>
+              {t("job.batchUnconfirmedBody", { count: dialogUnconfirmedCount })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
+            <Button
+              type="button"
+              disabled={submittingRetry}
+              onClick={() => {
+                if (unconfirmedDialogMode) {
+                  void handleTriggerRetry(unconfirmedDialogMode, { resendUnconfirmed: true });
+                }
+              }}
+            >
+              {t("job.batchUnconfirmedResend")}
+            </Button>
+            {doneLevel0 > 0 && onUseFinishedBatches && (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={submittingRetry}
+                onClick={() => void handleTriggerUseFinished()}
+              >
+                {t("job.batchUseFinished")}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              disabled={submittingRetry}
+              onClick={() => setUnconfirmedDialogMode(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }
