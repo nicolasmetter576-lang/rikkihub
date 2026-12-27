@@ -447,6 +447,26 @@ export interface DistillBatch {
   status: DistillBatchStatus;
   usage: DistillJobUsage;
   errorCode?: string | null;
+  materialId?: string | null;
+  materialTitle?: string | null;
+  groupId?: string | null;
+  blockIds?: string[];
+}
+
+export interface DistillJobSourceCoverage {
+  materialId: string;
+  materialRevision: number;
+  title: string;
+  orderIndex: number;
+  blockIds: string[];
+  samplingMode: DistillSamplingMode | string;
+  isExcerpt: boolean;
+  totalBodyChars: number;
+  plannedChars: number;
+  readChars: number;
+  hasParseGaps: boolean;
+  pendingScanPages: number;
+  fullBookCovered: boolean;
 }
 
 export interface DistillJob {
@@ -492,6 +512,11 @@ export interface DistillJob {
   updatedAt: number;
   finishedAt?: number | null;
   batches?: DistillBatch[];
+  materialMode?: DistillMaterialMode | string;
+  selectionWorkId?: string | null;
+  sources?: DistillJobSourceCoverage[];
+  uncoveredBlockIds?: string[];
+  fullTextCompleted?: boolean;
 }
 
 /** Enriched job snapshot aligned with C (`DistillJobService.kt#DistillJobSnapshot`). */
@@ -835,6 +860,7 @@ export interface DistillPreviewRequest {
   blocks?: DistillBlock[];
   allowSampleSource?: boolean;
   isExcerpt?: boolean;
+  isSampled?: boolean;
 }
 
 export interface DistillPreviewResponse {
@@ -842,6 +868,8 @@ export interface DistillPreviewResponse {
   modelPreview?: DistillModelPreview | null;
   assistantPreview?: DistillAssistantPreview | null;
 }
+
+export type DistillMaterialMode = "combined" | "assigned";
 
 export interface DistillStartJobRequest {
   operationId: string;
@@ -864,6 +892,41 @@ export interface DistillStartJobRequest {
   batchOptions?: DistillBatchOptions;
   resendUnconfirmed?: boolean;
   useFinishedBatches?: boolean;
+  /** Ordered active material refs `(id, revision)` seen by the client; omit for legacy single-source jobs. */
+  materials?: DistillMaterialRef[] | null;
+  /** Multi-material mode (`combined` default or `assigned`); ignored for legacy single-source jobs. */
+  materialMode?: DistillMaterialMode;
+  /** Optional completed AI-selection work ID whose frozen ranges constrain this job. */
+  selectionWorkId?: string | null;
+}
+
+export interface DistillStartSeparateJobsRequest
+  extends Omit<DistillStartJobRequest, "retryOfJobId" | "materials"> {
+  materials: DistillMaterialRef[];
+}
+
+export interface DistillJobRejectedResponse {
+  error: string;
+  code: number;
+  errorCode: string;
+  selectionSnapshot?: DistillModelSelection | null;
+  activeJob?: DistillJobBrief | null;
+  currentStyleRevision?: number | null;
+  currentSourceId?: string | null;
+  currentSourceVersion?: number | null;
+}
+
+export interface DistillSeparateJobItem {
+  materialId?: string | null;
+  accepted: boolean;
+  reusedExisting: boolean;
+  job?: DistillJob | null;
+  rejection?: DistillJobRejectedResponse | null;
+}
+
+export interface DistillSeparateJobsResponse {
+  operationId: string;
+  items: DistillSeparateJobItem[];
 }
 
 /** Explicit original-snapshot retry payload aligned with C (`DistillJobService.kt#DistillRetryJobParams`). */
@@ -1231,6 +1294,7 @@ export interface DistillJobBannerProps {
   reconnecting: boolean;
   bookChaptersChanged?: boolean;
   sourceChanged?: boolean;
+  styleBlocks?: readonly DistillBlock[] | null;
   onJobChanged: (job: DistillJob) => void;
   onOpenCandidate?: () => void;
   onRetryNonStream?: (
@@ -1260,7 +1324,31 @@ export interface DistillSettingsPaneProps {
   onTemplatesChanged: () => Promise<void>;
 }
 
-// ---- Phase 2 Step 1: DistillMaterial.kt ----
+// ---- Phase 2 Step 1 & Step 3/4: DistillMaterial.kt ----
+
+export interface DistillMaterialRef {
+  id: string;
+  revision: number;
+}
+
+export type DistillSamplingMode = "full" | "uniform" | "random" | "manual";
+
+export interface DistillSampling {
+  mode: DistillSamplingMode;
+  count: number;
+  length: number;
+  seed: number;
+  ranges: DistillTextRange[];
+}
+
+export interface DistillPasteMaterialRequest {
+  materialId: string;
+  title?: string;
+  text: string;
+  append?: boolean;
+}
+
+export type DistillMarkdownScope = "all" | "selected";
 
 export interface DistillMaterialSection {
   title: string;
@@ -1303,6 +1391,14 @@ export interface DistillMaterial {
   issues: DistillMaterialIssue[];
   createdAt: number;
   updatedAt: number;
+  blockIds?: string[];
+  sampling?: DistillSampling;
+  excluded?: DistillTextRange[];
+  orderIndex?: number;
+  originalAvailable?: boolean;
+  preRefineAvailable?: boolean;
+  rangesNeedReview?: boolean;
+  pendingScanPages?: number;
 }
 
 export type DistillMaterialEdit =
@@ -1310,7 +1406,13 @@ export type DistillMaterialEdit =
   | { type: "rename"; title: string }
   | { type: "rename_section"; section: number; title: string }
   | { type: "split"; offset: number; title?: string }
-  | { type: "merge_up"; section: number };
+  | { type: "merge_up"; section: number }
+  | { type: "active"; active: boolean }
+  | { type: "move"; orderIndex: number }
+  | { type: "blocks"; blockIds: string[] }
+  | { type: "sampling"; sampling: DistillSampling }
+  | { type: "exclude"; ranges: DistillTextRange[] }
+  | { type: "confirm_ranges" };
 
 export interface DistillMaterialMatch {
   section: number;
@@ -1329,4 +1431,786 @@ export interface DistillCapacity {
   modelName?: string | null;
   contextWindow?: number | null;
   availableTokens?: number | null;
+}
+
+// ---- Phase 2 Step 3: AI Refine (DistillRefineModels.kt) ----
+
+export type DistillRefineMode = "suspects" | "full";
+export type DistillRefineScope = "all" | "selected";
+
+export type DistillRefineStatus =
+  | "queued"
+  | "running"
+  | "pausing"
+  | "paused"
+  | "stopping"
+  | "stopped"
+  | "completed"
+  | "failed"
+  | "needs_verification";
+
+export type DistillRefineCategory =
+  | "whitespace_line_wrap"
+  | "page_artifact"
+  | "residual_tag"
+  | "image_placeholder"
+  | "garbled_mark";
+
+export type DistillRefineItemDecision = "pending" | "accepted" | "ignored";
+
+export type DistillRefineRejectReason =
+  | "disallowed_category"
+  | "unknown_segment"
+  | "empty_original"
+  | "original_not_found"
+  | "ambiguous_match"
+  | "no_op"
+  | "garbled_guess_rejected"
+  | "prose_modified"
+  | "introduces_new_text"
+  | "non_noise_deletion"
+  | "whole_paragraph_deletion"
+  | "cross_paragraph_deletion"
+  | "cross_section_boundary"
+  | "conflicting_overlap"
+  | "excluded_range";
+
+export interface DistillRefineBatch {
+  id: string;
+  orderIndex: number;
+  firstTitle: string;
+  lastTitle: string;
+  segmentCount: number;
+  charLength: number;
+  tokens: number;
+  status: DistillBatchStatus;
+  itemCount: number;
+  rejectedCount: number;
+  usage: DistillJobUsage;
+  errorCode?: string | null;
+  errorHttpStatus?: number | null;
+  canRetryNonStream: boolean;
+  inputReceiptStatus: DistillReceiptStatus;
+  notices: DistillAgyNotices;
+}
+
+export interface DistillRefineItem {
+  id: string;
+  batchId: string;
+  segmentId: number;
+  sectionIndex: number;
+  sectionTitle: string;
+  start: number;
+  end: number;
+  category: DistillRefineCategory;
+  markOnly: boolean;
+  original: string;
+  replacement?: string | null;
+  beforeContext: string;
+  afterContext: string;
+  reason: string;
+  decision: DistillRefineItemDecision;
+}
+
+export interface DistillRefineEstimate {
+  styleId: string;
+  materialId: string;
+  materialRevision: number;
+  materialTitle: string;
+  mode: DistillRefineMode;
+  scope: DistillRefineScope;
+  modelSelection?: DistillModelSelection | null;
+  modelErrorCode?: string | null;
+  capacity: DistillCapacity;
+  totalChars: number;
+  scopedChars: number;
+  excludedChars: number;
+  effectiveRanges: DistillTextRange[];
+  suspectSegmentCount: number;
+  suspectReasonCounts: Record<string, number>;
+  plannedBatchCount: number;
+  plannedSegmentCount: number;
+  estimatedInputChars: number;
+  estimatedInputTokens: number;
+  nothingToCheck: boolean;
+}
+
+export interface DistillRefineWork {
+  id: string;
+  styleId: string;
+  materialId: string;
+  materialTitle: string;
+  baseRevision: number;
+  appliedRevision?: number | null;
+  seq: number;
+  mode: DistillRefineMode;
+  scope: DistillRefineScope;
+  status: DistillRefineStatus;
+  pauseRequested: boolean;
+  stopRequested: boolean;
+  modelSelection: DistillModelSelection;
+  transport?: DistillTransportMode | null;
+  effectiveRanges: DistillTextRange[];
+  totalChars: number;
+  scannedChars: number;
+  batches: DistillRefineBatch[];
+  items: DistillRefineItem[];
+  totalItemCount: number;
+  pendingItemCount: number;
+  acceptedItemCount: number;
+  ignoredItemCount: number;
+  markOnlyItemCount: number;
+  rejectedCount: number;
+  rejectedReasonCounts: Record<string, number>;
+  usage: DistillJobUsage;
+  notices: DistillAgyNotices;
+  errorCode?: string | null;
+  errorHttpStatus?: number | null;
+  canRetryNonStream: boolean;
+  hasUnconfirmedBatch: boolean;
+  canRestoreOriginal: boolean;
+  restoredOriginal: boolean;
+  inCurrentProcess: boolean;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number | null;
+}
+
+export interface DistillRefineEstimateParams {
+  styleId: string;
+  materialId: string;
+  mode?: DistillRefineMode;
+  scope?: DistillRefineScope;
+  modelOverride?: DistillModelSelection | null;
+}
+
+export interface DistillRefineStartParams {
+  operationId?: string;
+  styleId: string;
+  materialId: string;
+  baseRevision?: number | null;
+  mode?: DistillRefineMode;
+  scope?: DistillRefineScope;
+  modelOverride?: DistillModelSelection | null;
+}
+
+export interface DistillRefineControlParams {
+  operationId?: string;
+  expectedSeq?: number | null;
+}
+
+export interface DistillRefineResumeParams {
+  operationId?: string;
+  expectedSeq?: number | null;
+  modelOverride?: DistillModelSelection | null;
+  streamOverride?: boolean | null;
+  resendUnconfirmed?: boolean;
+}
+
+export interface DistillRefineItemActionParams {
+  operationId?: string;
+  itemId: string;
+  decision: DistillRefineItemDecision;
+  baseRevision?: number | null;
+  expectedSeq?: number | null;
+}
+
+export interface DistillRefineBulkActionParams {
+  operationId?: string;
+  decision: DistillRefineItemDecision;
+  includeDecided?: boolean;
+  baseRevision?: number | null;
+  expectedSeq?: number | null;
+}
+
+export interface DistillRefineRestoreParams {
+  operationId?: string;
+  baseRevision?: number | null;
+  expectedSeq?: number | null;
+  forceOverwrite?: boolean;
+}
+
+export interface DistillRefineActionResponse {
+  work: DistillRefineWork;
+  material?: DistillMaterial | null;
+  reusedExisting: boolean;
+}
+
+export interface DistillRefineConflictInfo {
+  errorCode: string | null;
+  httpStatus: number | null;
+  work?: DistillRefineWork | null;
+  activeWork?: DistillRefineWork | null;
+  currentMaterial?: DistillMaterial | null;
+  currentMaterialRevision?: number | null;
+  selectionSnapshot?: DistillModelSelection | null;
+  hasSubsequentEdits: boolean;
+}
+
+// ---- Phase 2 Step 4: AI Material Selection (DistillSelectionModels.kt) ----
+
+export type DistillSelectionMaterialMode = "combined" | "separate" | "assigned";
+
+export type DistillSelectionReviewMode = "auto" | "first_only" | "every_time";
+
+export type DistillSelectionStatus =
+  | "running"
+  | "pausing"
+  | "paused"
+  | "stopping"
+  | "stopped"
+  | "awaiting_review"
+  | "needs_verification"
+  | "needs_input"
+  | "ready"
+  | "handing_off"
+  | "handed_off"
+  | "failed";
+
+export type DistillSelectionPhase =
+  | "searching"
+  | "reviewing"
+  | "reading"
+  | "followup_search"
+  | "finalizing"
+  | "done";
+
+export type DistillSelectionCandidateOrigin =
+  | "search"
+  | "followup_search"
+  | "expand"
+  | "manual_focus"
+  | "manual_added";
+
+export type DistillSelectionCandidateStatus = "pending_review" | "approved" | "excluded";
+
+export type DistillSelectionExclusionOrigin = "initial" | "rejected" | "shrunk" | "manual";
+
+export type DistillSelectionReadVerification = "unread" | "verified" | "unverified";
+
+export type DistillSelectionUnconfirmedKind =
+  | "search_batch"
+  | "search_clarify"
+  | "distill_turn";
+
+export type DistillSelectionStaleReason =
+  | "missing"
+  | "inactive"
+  | "revision_changed"
+  | "allowed_changed"
+  | "excluded_changed"
+  | "purpose_changed"
+  | "text_unavailable";
+
+export interface DistillSelectionStartRequest {
+  operationId?: string;
+  styleId: string;
+  baseStyleRevision?: number | null;
+  materials: DistillMaterialRef[];
+  materialMode?: DistillSelectionMaterialMode;
+  generalQuery?: string;
+  blockQueries?: Record<string, string>;
+  selectorModel?: DistillModelSelection | null;
+  distillModel?: DistillModelSelection | null;
+  reviewMode?: DistillSelectionReviewMode;
+  focusRanges?: Record<string, DistillTextRange[]>;
+  includeManualSamplingAsFocus?: boolean;
+  targetMode?: DistillExtractTargetMode | null;
+  selectedBlockIds?: string[] | null;
+  templateIdOverride?: string | null;
+  templateOverride?: DistillTemplate | null;
+  outputFormatOverride?: DistillOutputFormat | null;
+  blockOverrides?: Record<string, DistillBlockRunOverride>;
+  supplementOverride?: string | null;
+  batchOptions?: DistillBatchOptions;
+  autoHandoff?: boolean;
+}
+
+export interface DistillSelectionCandidateAdjustment {
+  candidateId: string;
+  start: number;
+  end: number;
+}
+
+export interface DistillSelectionManualAdd {
+  materialId: string;
+  start: number;
+  end: number;
+  blockId?: string | null;
+  isFocus?: boolean;
+  note?: string;
+}
+
+export interface DistillSelectionReviewAction {
+  operationId?: string;
+  expectedSeq?: number | null;
+  approveIds?: string[] | null;
+  excludeIds?: string[];
+  adjustments?: DistillSelectionCandidateAdjustment[];
+  focusIds?: string[];
+  unfocusIds?: string[];
+  manualAdditions?: DistillSelectionManualAdd[];
+  switchToAuto?: boolean;
+  confirmAndContinue?: boolean;
+}
+
+export interface DistillSelectionControlParams {
+  operationId?: string;
+  expectedSeq?: number | null;
+}
+
+export interface DistillSelectionResumeRequest {
+  operationId?: string;
+  expectedSeq?: number | null;
+  resendUnconfirmed?: boolean;
+  skipUnconfirmed?: boolean;
+  selectorModelOverride?: DistillModelSelection | null;
+  distillModelOverride?: DistillModelSelection | null;
+}
+
+export interface DistillSelectionUpdateQueryRequest {
+  operationId?: string;
+  expectedSeq?: number | null;
+  generalQuery?: string | null;
+  blockQueries?: Record<string, string> | null;
+  manualAdditions?: DistillSelectionManualAdd[];
+}
+
+export interface DistillSelectionProceedRequest {
+  operationId?: string;
+  expectedSeq?: number | null;
+  baseStyleRevision?: number | null;
+  autoHandoff?: boolean;
+}
+
+export interface DistillSelectionReuseRequest {
+  operationId?: string;
+  sourceWorkId?: string;
+  baseStyleRevision?: number | null;
+  materials: DistillMaterialRef[];
+  selectorModel?: DistillModelSelection | null;
+  distillModel?: DistillModelSelection | null;
+  reviewMode?: DistillSelectionReviewMode | null;
+  autoHandoff?: boolean;
+}
+
+export interface DistillSelectionPreviewSource {
+  materialId: string;
+  revision: number;
+  title: string;
+  allowedChars: number;
+  excludedRangeCount: number;
+  focusChars: number;
+  blockIds: string[];
+  textAvailable: boolean;
+}
+
+export interface DistillSelectionPreview {
+  styleId: string;
+  materialMode: DistillSelectionMaterialMode;
+  reviewMode: DistillSelectionReviewMode;
+  selectorModel: DistillModelSelection;
+  selectorModelReady: boolean;
+  selectorErrorCode?: string | null;
+  distillModel: DistillModelSelection;
+  distillModelReady: boolean;
+  distillErrorCode?: string | null;
+  generalQuery: string;
+  blockQueries: Record<string, string>;
+  sources: DistillSelectionPreviewSource[];
+  uncoveredBlockIds: string[];
+  validationErrorCode?: string | null;
+}
+
+export interface DistillSelectionSourceSummary {
+  materialId: string;
+  revision: number;
+  title: string;
+  charLength: number;
+  allowedChars: number;
+  excludedChars: number;
+  focusChars: number;
+  searchedChars: number;
+  candidateCount: number;
+  approvedCount: number;
+  excludedCount: number;
+  verifiedReadChars: number;
+  unverifiedReadChars: number;
+  finalChars: number;
+  blockIds: string[];
+}
+
+export interface DistillSelectionSearchRoundSummary {
+  roundIndex: number;
+  origin: DistillSelectionCandidateOrigin;
+  blockId?: string | null;
+  query: string;
+  totalBatches: number;
+  completedBatches: number;
+  failedBatches: number;
+  unconfirmedBatches: number;
+  hitCount: number;
+  newHitCount: number;
+  usage: DistillJobUsage;
+}
+
+export interface DistillSelectionCandidate {
+  id: string;
+  materialId: string;
+  materialTitle: string;
+  blockId?: string | null;
+  sectionIndex: number;
+  sectionTitle: string;
+  range: DistillTextRange;
+  charLength: number;
+  description: string;
+  reasons: string[];
+  origin: DistillSelectionCandidateOrigin;
+  status: DistillSelectionCandidateStatus;
+  isFocus: boolean;
+  roundIndex: number;
+  readVerification: DistillSelectionReadVerification;
+}
+
+export interface DistillSelectionExclusion {
+  materialId: string;
+  range: DistillTextRange;
+  origin: DistillSelectionExclusionOrigin;
+}
+
+export interface DistillSelectionReadRecord {
+  turnIndex: number;
+  materialId: string;
+  blockId?: string | null;
+  candidateIds: string[];
+  ranges: DistillTextRange[];
+  charLength: number;
+  receiptStatus: DistillReceiptStatus;
+  verification: DistillSelectionReadVerification;
+}
+
+export interface DistillSelectionFinalRange {
+  materialId: string;
+  blockId?: string | null;
+  ranges: DistillTextRange[];
+  charLength: number;
+}
+
+export interface DistillSelectionProgress {
+  totalSearchBatches: number;
+  completedSearchBatches: number;
+  searchedChapters: number;
+  totalChapters: number;
+  candidateCount: number;
+  pendingReviewCount: number;
+  approvedCount: number;
+  excludedCount: number;
+  readPassageCount: number;
+  verifiedReadChars: number;
+  unverifiedReadChars: number;
+  finalChars: number;
+  readTurnsCompleted: number;
+  followupSearchRounds: number;
+}
+
+export interface DistillSelectionUnconfirmedStep {
+  kind: DistillSelectionUnconfirmedKind;
+  stepId: string;
+  materialId?: string | null;
+  materialTitle?: string | null;
+  blockId?: string | null;
+  label: string;
+  errorCode?: string | null;
+}
+
+export interface DistillSelectionHandoffItem {
+  materialId: string;
+  styleId?: string | null;
+  jobId?: string | null;
+  errorCode?: string | null;
+  reusedExisting: boolean;
+}
+
+export interface DistillSelectionState {
+  workId: string;
+  styleId: string;
+  seq: number;
+  status: DistillSelectionStatus;
+  phase: DistillSelectionPhase;
+  reviewMode: DistillSelectionReviewMode;
+  materialMode: DistillSelectionMaterialMode;
+  generalQuery: string;
+  blockQueries: Record<string, string>;
+  selectorModel: DistillModelSelection;
+  distillModel: DistillModelSelection;
+  pauseRequested: boolean;
+  stopRequested: boolean;
+  autoHandoff: boolean;
+  inCurrentProcess: boolean;
+  sources: DistillSelectionSourceSummary[];
+  searchRounds: DistillSelectionSearchRoundSummary[];
+  candidates: DistillSelectionCandidate[];
+  exclusions: DistillSelectionExclusion[];
+  readRecords: DistillSelectionReadRecord[];
+  finalRanges: DistillSelectionFinalRange[];
+  insufficientBlockIds: string[];
+  progress: DistillSelectionProgress;
+  selectorUsage: DistillJobUsage;
+  distillUsage: DistillJobUsage;
+  totalUsage: DistillJobUsage;
+  unconfirmedStep?: DistillSelectionUnconfirmedStep | null;
+  errorCode?: string | null;
+  errorHttpStatus?: number | null;
+  canRetryNonStream: boolean;
+  downstreamOperationId?: string | null;
+  downstreamJobs: DistillSelectionHandoffItem[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DistillSelectionTextSegment {
+  range: DistillTextRange;
+  text: string;
+  sectionTitle: string;
+}
+
+export interface DistillSelectionTextSlice {
+  workId: string;
+  materialId: string;
+  candidateId?: string | null;
+  segments: DistillSelectionTextSegment[];
+  hasGaps: boolean;
+}
+
+export interface DistillSelectionStaleSource {
+  materialId: string;
+  title: string;
+  frozenRevision: number;
+  currentRevision?: number | null;
+  reasons: DistillSelectionStaleReason[];
+}
+
+export interface DistillSelectionReuseReport {
+  workId: string;
+  styleId: string;
+  reusable: boolean;
+  validMaterialIds: string[];
+  staleSources: DistillSelectionStaleSource[];
+}
+
+export interface DistillSelectionActionResponse {
+  state: DistillSelectionState;
+  reusedExisting: boolean;
+}
+
+export interface DistillSelectionConflictInfo {
+  errorCode: string | null;
+  httpStatus: number | null;
+  current?: DistillSelectionState | null;
+  activeWorkId?: string | null;
+  currentStyleRevision?: number | null;
+  currentMaterials: DistillMaterialRef[];
+  selectorModel?: DistillModelSelection | null;
+  distillModel?: DistillModelSelection | null;
+}
+
+// ---- Phase 2 Step 3: PDF Local OCR & Proofreading (DistillPdfModels.kt) ----
+
+export type DistillMaterialPageStatus =
+  | "pending"
+  | "recognizing"
+  | "recognized"
+  | "corrected"
+  | "failed"
+  | "skipped";
+
+export interface DistillMaterialPage {
+  materialId: string;
+  pageNumber: number;
+  status: DistillMaterialPageStatus;
+  text: string;
+  lowConfidenceLines: number[];
+  startOffset: number;
+  endOffset: number;
+  errorMessage?: string | null;
+  revision: number;
+  updatedAt: number;
+}
+
+export type DistillPdfOcrModelStateKind =
+  | "not_installed"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "error";
+
+export interface DistillPdfOcrModelStatus {
+  state: DistillPdfOcrModelStateKind;
+  packVersion: string;
+  expectedDownloadBytes: number;
+  installedBytes?: number | null;
+  progress: number;
+  currentFileIndex: number;
+  totalFiles: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  errorReason?: string | null;
+  errorDetail?: string | null;
+}
+
+export type DistillPdfRunStatus =
+  | "idle"
+  | "running"
+  | "pausing"
+  | "paused"
+  | "stopping"
+  | "stopped"
+  | "completed"
+  | "failed";
+
+export interface DistillPdfRunState {
+  materialId: string;
+  operationId?: string | null;
+  seq: number;
+  status: DistillPdfRunStatus;
+  pauseRequested: boolean;
+  stopRequested: boolean;
+  currentPage?: number | null;
+  targetPages: number[];
+  completedInRun: number;
+  failedInRun: number;
+  skippedInRun: number;
+  totalInRun: number;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  updatedAt: number;
+}
+
+export interface DistillPdfLineBox {
+  lineIndex: number;
+  confidence: number;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface DistillPdfPageSummary {
+  pageNumber: number;
+  status: DistillMaterialPageStatus;
+  charLength: number;
+  preview: string;
+  lowConfidenceCount: number;
+  lowConfidenceLines: number[];
+  hasAnchor: boolean;
+  startOffset: number;
+  endOffset: number;
+  needsTextSync: boolean;
+  errorMessage?: string | null;
+  revision: number;
+  updatedAt: number;
+}
+
+export interface DistillPdfPageDetail {
+  materialId: string;
+  materialRevision: number;
+  originalAvailable: boolean;
+  page: DistillMaterialPage;
+  lowConfidenceBoxes: DistillPdfLineBox[];
+  needsTextSync: boolean;
+  run: DistillPdfRunState;
+}
+
+export interface DistillPdfState {
+  materialId: string;
+  styleId: string;
+  materialRevision: number;
+  materialTitle: string;
+  originalAvailable: boolean;
+  textAvailable: boolean;
+  rangesNeedReview: boolean;
+  totalPdfPages?: number | null;
+  scanPageCount: number;
+  pendingCount: number;
+  recognizedCount: number;
+  correctedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  lowConfidencePageCount: number;
+  unsyncedPageCount: number;
+  missingPages: number[];
+  canResume: boolean;
+  model: DistillPdfOcrModelStatus;
+  run: DistillPdfRunState;
+  pages: DistillPdfPageSummary[];
+}
+
+export type DistillPdfImageFormat = "jpeg" | "webp" | "png";
+
+export interface DistillPdfPageImageOptions {
+  maxWidth?: number;
+  maxHeight?: number;
+  format?: DistillPdfImageFormat;
+  quality?: number;
+}
+
+export interface DistillPdfStartOcrParams {
+  operationId?: string;
+  pageNumbers?: number[] | null;
+  retryFailedOnly?: boolean;
+  includeRecognized?: boolean;
+  includeCorrected?: boolean;
+  lowConfidenceThreshold?: number;
+}
+
+export interface DistillPdfControlParams {
+  operationId?: string;
+  expectedSeq?: number | null;
+}
+
+export interface DistillPdfProofreadParams {
+  operationId?: string;
+  baseRevision: number;
+  basePageRevision?: number | null;
+  text: string;
+  status?: "corrected" | "skipped";
+}
+
+export interface DistillPdfRebuildParams {
+  operationId?: string;
+  baseRevision?: number | null;
+}
+
+export interface DistillPdfStartOcrResponse {
+  state: DistillPdfState;
+  started: boolean;
+  reusedExisting: boolean;
+}
+
+export interface DistillPdfProofreadResponse {
+  material: DistillMaterial;
+  page: DistillMaterialPage;
+  state: DistillPdfState;
+  reusedExisting: boolean;
+}
+
+export interface DistillPdfRebuildResponse {
+  material: DistillMaterial;
+  state: DistillPdfState;
+  appliedPages: number;
+  changed: boolean;
+}
+
+export interface DistillPdfAttachOriginalResponse {
+  material: DistillMaterial;
+  state: DistillPdfState;
+}
+
+export interface DistillPdfErrorInfo {
+  errorCode: string | null;
+  httpStatus: number | null;
+  state?: DistillPdfState | null;
+  model?: DistillPdfOcrModelStatus | null;
+  currentMaterial?: DistillMaterial | null;
+  currentPage?: DistillMaterialPage | null;
 }

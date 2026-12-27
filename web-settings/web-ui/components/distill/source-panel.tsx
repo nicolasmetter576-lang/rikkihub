@@ -3,16 +3,20 @@ import { Link } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
   Copy,
   FilePenLine,
   Loader2,
   Play,
   RefreshCw,
+  RotateCcw,
   Save,
   Scissors,
   Settings,
   Sparkles,
   X,
+  XCircle,
 } from "lucide-react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -60,8 +64,12 @@ import {
   type DistillExtractScopeMode,
   type DistillExtractTargetMode,
   type DistillFieldConflict,
+  type DistillJob,
+  type DistillJobRejectedResponse,
   type DistillJobRetryActionOptions,
   type DistillJobRetryOutcome,
+  type DistillMaterial,
+  type DistillMaterialRef,
   type DistillMetadataPatch,
   type DistillModelSelection,
   type DistillOutputFormat,
@@ -69,11 +77,13 @@ import {
   type DistillSourceConflict,
   type DistillSourcePaneProps,
   type DistillSourcePatch,
+  type DistillStartJobRequest,
   type DistillStyleDetail,
   type DistillStyleUpdateRequest,
   type DistillTemplate,
   type DistillTemplateBlock,
   type DistillTextSelection,
+  type DistillWorkspaceTab,
 } from "@overlay/lib/distill-types";
 import type {
   ModelChoice,
@@ -82,12 +92,27 @@ import type {
   Settings as AppSettings,
 } from "@overlay/types/settings";
 import {
+  DistillAiSelectionDialog,
+  DistillAiSelectionStatusBanner,
+} from "./ai-selection-dialog";
+import {
   DistillJobBanner,
   formatDistillApiError,
   isJobActiveLike,
+  resolveDistillErrorMessage,
 } from "./job-banner";
 import { BookSourceSection, useDistillMaterials } from "./book-source";
-import { getSelectedMaterialStats } from "./book-contents-dialog";
+import type {
+  DistillAiSelectionStartContext,
+  DistillMultiMaterialMode,
+} from "./distill-extension-contracts";
+import {
+  computeAllowedRanges,
+  computeEffectiveMaterialRangesForRun,
+  computeParticipatingMaterialsForRun,
+  isTaskSamplingActive,
+  sumRangeChars,
+} from "./distill-ranges";
 import {
   DistillDualPreviewPanel,
   normalizeOutputFormat,
@@ -1255,6 +1280,24 @@ function remapSelectedBlocksForTemplate(
   return nextTemplate.blocks.filter((b) => b.enabled).map((b) => b.id);
 }
 
+export interface DistillSourcePanelProps extends DistillSourcePaneProps {
+  onOpenStyle?: (styleId: string, tab?: DistillWorkspaceTab) => void;
+}
+
+interface SeparateRunResultItem {
+  materialId: string | null;
+  title: string;
+  accepted: boolean;
+  reusedExisting: boolean;
+  job?: DistillJob | null;
+  rejection?: DistillJobRejectedResponse | null;
+}
+
+interface SeparateRunResultState {
+  operationId: string;
+  items: SeparateRunResultItem[];
+}
+
 export function DistillSourcePanel({
   style,
   draftId,
@@ -1271,7 +1314,8 @@ export function DistillSourcePanel({
   onOpenStyleTab,
   onOpenSettings,
   onRefreshStyle,
-}: DistillSourcePaneProps) {
+  onOpenStyle,
+}: DistillSourcePanelProps) {
   const { t, i18n } = useTranslation("distill");
   const isZh = i18n.language.startsWith("zh");
   const queryClient = useQueryClient();
@@ -2258,60 +2302,123 @@ export function DistillSourcePanel({
     onAutoNameImportedBook: handleAutoNameImportedBook,
   });
 
+  const activeMaterials = materialsCtrl.activeMaterials;
   const activeMaterial = materialsCtrl.activeMaterial;
-  const activeBookStats = React.useMemo(
-    () => (activeMaterial ? getSelectedMaterialStats(activeMaterial.sections) : null),
-    [activeMaterial],
-  );
+  const hasActiveMaterials = activeMaterials.length > 0;
 
   const [sourceInputMode, setSourceInputMode] = React.useState<"paste" | "book">("paste");
+  const [materialMode, setMaterialMode] = React.useState<DistillMultiMaterialMode>("combined");
   const [batchOptions, setBatchOptions] = React.useState<DistillBatchOptions>({
     mode: "auto",
     tokensPerBatch: null,
     chaptersPerBatch: null,
   });
-  const lastActiveMaterialIdRef = React.useRef<string | null>(null);
-  const prevActiveMaterialIdRef = React.useRef<string | null>(null);
+  const [separateResult, setSeparateResult] = React.useState<SeparateRunResultState | null>(null);
+  const [adoptedLegacyPasteText, setAdoptedLegacyPasteText] = React.useState<string | null>(null);
+  const [aiSelectionDialog, setAiSelectionDialog] = React.useState<{
+    open: boolean;
+    workId: string | null;
+  }>({ open: false, workId: null });
+
+  const lastActiveMaterialIdsRef = React.useRef<string[]>([]);
+  const prevActiveKeyRef = React.useRef<string>("");
   const prevInputStyleIdRef = React.useRef<string | null>(effectiveDraftId);
 
   React.useEffect(() => {
     if (prevInputStyleIdRef.current !== effectiveDraftId) {
       prevInputStyleIdRef.current = effectiveDraftId;
-      lastActiveMaterialIdRef.current = null;
-      prevActiveMaterialIdRef.current = null;
+      lastActiveMaterialIdsRef.current = [];
+      prevActiveKeyRef.current = "";
       setSourceInputMode("paste");
+      setMaterialMode("combined");
       setBatchOptions({ mode: "auto", tokensPerBatch: null, chaptersPerBatch: null });
+      setSeparateResult(null);
+      setAdoptedLegacyPasteText(null);
+      setAiSelectionDialog({ open: false, workId: null });
     }
   }, [effectiveDraftId]);
 
+  const activeMaterialsKey = activeMaterials.map((m) => m.id).join(",");
   React.useEffect(() => {
-    const activeId = activeMaterial?.id ?? null;
-    if (activeId) {
-      lastActiveMaterialIdRef.current = activeId;
-      if (prevActiveMaterialIdRef.current !== activeId) {
+    if (activeMaterialsKey.length > 0) {
+      lastActiveMaterialIdsRef.current = activeMaterials.map((m) => m.id);
+      if (prevActiveKeyRef.current.length === 0) {
         setSourceInputMode("book");
       }
     }
-    prevActiveMaterialIdRef.current = activeId;
-  }, [activeMaterial?.id]);
+    prevActiveKeyRef.current = activeMaterialsKey;
+  }, [activeMaterials, activeMaterialsKey]);
 
   const handleSourceInputModeChange = (nextMode: "paste" | "book") => {
     setSourceInputMode(nextMode);
     if (nextMode === "paste") {
-      if (activeMaterial) {
+      if (activeMaterials.length > 0) {
         void materialsCtrl.activateMaterial(null);
       }
       return;
     }
-    if (!activeMaterial && materialsCtrl.materials.length > 0) {
-      const preferredId =
-        lastActiveMaterialIdRef.current &&
-        materialsCtrl.materials.some((m) => m.id === lastActiveMaterialIdRef.current)
-          ? lastActiveMaterialIdRef.current
-          : materialsCtrl.materials[0].id;
-      void materialsCtrl.activateMaterial(preferredId);
+    if (activeMaterials.length === 0 && materialsCtrl.materials.length > 0) {
+      const preferredIds = lastActiveMaterialIdsRef.current.filter((id) =>
+        materialsCtrl.materials.some((m) => m.id === id),
+      );
+      if (preferredIds.length > 0) {
+        void (async () => {
+          for (const id of preferredIds) {
+            await materialsCtrl.setMaterialActive(id, true);
+          }
+        })();
+      } else {
+        void materialsCtrl.setMaterialActive(materialsCtrl.materials[0].id, true);
+      }
     }
   };
+
+  const handleAdoptLegacyPaste = React.useCallback(async () => {
+    const rawText = latestStateRef.current.sourceText;
+    if (rawText.trim().length === 0) return;
+    const defaultTitle =
+      latestStateRef.current.name.trim() || t("book.legacyPasteDefaultTitle");
+    const created = await materialsCtrl.pasteNamedMaterial(defaultTitle, rawText);
+    if (created) {
+      setAdoptedLegacyPasteText(rawText);
+    }
+  }, [materialsCtrl, t]);
+
+  const effectiveTargetBlocks: DistillTemplateBlock[] = React.useMemo(() => {
+    if (!boundTemplate) return [];
+    if (state.extractTargetMode === "partial") {
+      const chosen = new Set(effectiveSelectedBlockIds);
+      return boundTemplate.blocks.filter((b) => chosen.has(b.id));
+    }
+    return boundTemplate.blocks.filter((b) => b.enabled);
+  }, [boundTemplate, effectiveSelectedBlockIds, state.extractTargetMode]);
+
+  const effectiveMultiMode: DistillMultiMaterialMode =
+    activeMaterials.length >= 2 ? materialMode : "combined";
+  const taskSamplingActive = React.useMemo(
+    () => isTaskSamplingActive(activeMaterials),
+    [activeMaterials],
+  );
+  const effectiveTargetBlockIds = React.useMemo(
+    () => effectiveTargetBlocks.map((block) => block.id),
+    [effectiveTargetBlocks],
+  );
+
+  // In `assigned` mode, empty `blockIds` means unassigned (does NOT participate).
+  const assignedAllBlocksUncovered = React.useMemo(() => {
+    if (activeMaterials.length < 2 || effectiveMultiMode !== "assigned") return false;
+    if (effectiveTargetBlocks.length === 0) return true;
+    const covered = new Set<string>();
+    for (const m of activeMaterials) {
+      const assigned = m.blockIds ?? [];
+      if (assigned.length === 0) continue;
+      if (sumRangeChars(computeEffectiveMaterialRangesForRun(m, taskSamplingActive)) === 0) {
+        continue;
+      }
+      for (const id of assigned) covered.add(id);
+    }
+    return !effectiveTargetBlocks.some((b) => covered.has(b.id));
+  }, [activeMaterials, effectiveMultiMode, effectiveTargetBlocks, taskSamplingActive]);
 
   const selectedTextSlice = React.useMemo(() => {
     if (state.extractScopeMode !== "selection" || !state.selection) return "";
@@ -2329,23 +2436,56 @@ export function DistillSourcePanel({
     state.extractTargetMode === "partial" && effectiveSelectedBlockIds.length === 0;
 
   const manualBatchInvalid =
-    activeMaterial !== null &&
+    hasActiveMaterials &&
     batchOptions.mode === "manual" &&
     !(batchOptions.tokensPerBatch && batchOptions.tokensPerBatch > 0) &&
     !(batchOptions.chaptersPerBatch && batchOptions.chaptersPerBatch > 0);
 
   const startDisabledReason: string | null = React.useMemo(() => {
-    if (jobIsActive) return t("job.running");
+    if (jobIsActive && effectiveMultiMode !== "separate") return t("job.running");
     if (hasUnresolvedConflict) return t("editor.conflictTitle");
-    if (activeMaterial) {
-      if (!activeMaterial.textAvailable) return t("book.textUnavailable");
-      if (!activeBookStats || activeBookStats.selectedChars === 0) {
-        return t("book.emptySelectionHint");
+    if (materialsCtrl.conflictedMaterials.length > 0) {
+      return t("book.crossDeviceConflictTitle");
+    }
+    if (hasActiveMaterials) {
+      const isSeparate = effectiveMultiMode === "separate";
+      if (isSeparate) {
+        if (activeMaterials.every((m) => !m.textAvailable)) return t("book.textUnavailable");
+        if (activeMaterials.every((m) => Boolean(m.rangesNeedReview))) {
+          return t("job.errorRangesNeedReview");
+        }
+      } else {
+        const missingTextMat = activeMaterials.find((m) => !m.textAvailable);
+        if (missingTextMat) return t("book.textUnavailable");
+        const needsReviewMat = activeMaterials.find((m) => Boolean(m.rangesNeedReview));
+        if (needsReviewMat) return t("job.errorRangesNeedReview");
+      }
+
+      const participating = computeParticipatingMaterialsForRun(
+        activeMaterials,
+        effectiveMultiMode,
+        effectiveTargetBlockIds,
+      );
+      const totalEffectiveChars = participating.reduce(
+        (sum, m) => sum + sumRangeChars(computeEffectiveMaterialRangesForRun(m, taskSamplingActive)),
+        0,
+      );
+      // An empty-sample book does NOT block sibling books; only block when the entire run has 0 chars.
+      if (effectiveMultiMode === "assigned" && assignedAllBlocksUncovered) {
+        return t("book.assignedAllBlocksUncovered");
+      }
+      if (totalEffectiveChars === 0) {
+        return taskSamplingActive ? t("sampling.emptySamplesWarning") : t("book.emptySelectionHint");
       }
       if (manualBatchInvalid) return t("book.batchManualRequired");
     } else if (sourceInputMode === "book") {
-      if (materialsCtrl.importState.status === "importing") {
-        return t("book.importing", { name: materialsCtrl.importState.fileName });
+      if (materialsCtrl.isImporting) {
+        return t("book.importing", {
+          name: materialsCtrl.importEntries[0]?.fileName ?? "",
+        });
+      }
+      if (materialsCtrl.materials.length > 0) {
+        return t("book.noActiveMaterialsHint");
       }
       return t("book.supportedFormats");
     } else {
@@ -2369,25 +2509,32 @@ export function DistillSourcePanel({
     }
     return null;
   }, [
-    activeBookStats,
-    activeMaterial,
+    activeMaterials,
+    assignedAllBlocksUncovered,
     effectiveChoice.modelId,
     effectiveCliDetails.label,
     effectiveCliIssue,
     effectiveIsSiwc,
     effectiveMissing,
+    effectiveMultiMode,
     effectiveSourceForRun,
+    effectiveTargetBlockIds,
+    hasActiveMaterials,
     hasAnyModel,
     hasUnresolvedConflict,
     isZh,
     jobIsActive,
     manualBatchInvalid,
-    materialsCtrl.importState,
+    materialsCtrl.conflictedMaterials.length,
+    materialsCtrl.importEntries,
+    materialsCtrl.isImporting,
+    materialsCtrl.materials.length,
     partialMissingBlocks,
     selectedTextSlice,
     sourceInputMode,
     state.extractScopeMode,
     t,
+    taskSamplingActive,
   ]);
 
   const handleTextareaSelect = () => {
@@ -2585,92 +2732,29 @@ export function DistillSourcePanel({
   };
 
   /**
-   * Start a new distillation job ONLY after `flushForAction()` confirms the current Source draft
-   * (and any pending book chapter selections) are cleanly persisted on the server.
+   * Build the canonical `DistillStartJobRequest` for the confirmed style and active materials.
+   * Used both by direct extraction start and by AI selection's frozen start context.
    */
-  const handleStartJob = React.useCallback(async (forceNonStream = false) => {
-    if (submittingJobRef.current || jobIsActive) return;
-    if (latestDraftRef.current && latestDraftRef.current.conflictedFields.length > 0) {
-      toast.error(t("editor.conflictTitle"));
-      return;
-    }
-    const usingMaterial = activeMaterial !== null;
-    if (usingMaterial) {
-      if (!activeMaterial.textAvailable) {
-        toast.error(t("book.textUnavailable"));
-        return;
-      }
-      if (!activeBookStats || activeBookStats.selectedChars === 0) {
-        toast.error(t("book.emptySelectionHint"));
-        return;
-      }
-      if (manualBatchInvalid) {
-        toast.error(t("book.batchManualRequired"));
-        return;
-      }
-    } else {
-      if (state.extractScopeMode === "selection" && selectedTextSlice.trim().length === 0) {
-        toast.error(t("source.selectionEmpty"));
-        return;
-      }
-      if (effectiveSourceForRun.trim().length === 0) {
-        toast.error(t("source.emptyInputHint"));
-        return;
-      }
-    }
-    if (effectiveIsSiwc) {
-      toast.error(t("source.modelSiwcBlocked"));
-      return;
-    }
-    if (effectiveMissing || !effectiveChoice.modelId) {
-      toast.error(t("source.modelMissing"));
-      return;
-    }
-    if (partialMissingBlocks) {
-      toast.error(
-        l(
-          t,
-          "source.selectBlocksEmpty",
-          "局部提炼请至少勾选一个类块。",
-          "Select at least one block for partial distillation.",
-          isZh,
-        ),
-      );
-      return;
-    }
-
-    const startOpId = pendingStartOpRef.current ?? createDistillOperationId();
-    pendingStartOpRef.current = startOpId;
-    submittingJobRef.current = true;
-    setSubmittingJob(true);
-    try {
-      let confirmedMaterial = activeMaterial;
-      if (usingMaterial) {
-        const flushed = await materialsCtrl.flushPendingEdits();
-        if (flushed.conflicted) {
-          pendingStartOpRef.current = null;
-          return;
-        }
-        confirmedMaterial = flushed.activeMaterial;
-        if (!confirmedMaterial || !confirmedMaterial.textAvailable) {
-          toast.error(t("book.textUnavailable"));
-          return;
-        }
-        if (getSelectedMaterialStats(confirmedMaterial.sections).selectedChars === 0) {
-          toast.error(t("book.emptySelectionHint"));
-          return;
-        }
-      }
-
-      const confirmedStyle = await flushForAction({ usingMaterial });
-      if (!confirmedStyle || (!usingMaterial && !confirmedStyle.source)) {
-        const msg =
-          latestDraftRef.current && latestDraftRef.current.conflictedFields.length > 0
-            ? t("editor.conflictTitle")
-            : t("source.draftSaveFailed");
-        toast.error(msg);
-        return;
-      }
+  const buildConfirmedStartRequest = React.useCallback(
+    (params: {
+      operationId: string;
+      confirmedStyle: DistillStyleDetail;
+      confirmedMaterials: DistillMaterial[];
+      forceNonStream?: boolean;
+      selectionWorkId?: string | null;
+      overrideMaterialMode?: "combined" | "assigned";
+    }): {
+      request: DistillStartJobRequest;
+      targetBlocks: DistillTemplateBlock[];
+    } | null => {
+      const {
+        operationId,
+        confirmedStyle,
+        confirmedMaterials,
+        forceNonStream = false,
+        selectionWorkId = null,
+        overrideMaterialMode,
+      } = params;
 
       const confirmedRawTpl = resolveRawTemplate(
         confirmedStyle.templateId,
@@ -2708,8 +2792,14 @@ export function DistillSourcePanel({
             isZh,
           ),
         );
-        return;
+        return null;
       }
+
+      const targetBlocks = confirmedBoundTemplate
+        ? confirmedStyle.extractTargetMode === "partial" && confirmedSelectedBlockIds
+          ? confirmedBoundTemplate.blocks.filter((b) => confirmedSelectedBlockIds.includes(b.id))
+          : confirmedBoundTemplate.blocks.filter((b) => b.enabled)
+        : [];
 
       const effectiveModelConfig = buildModelSelection(
         settings,
@@ -2717,8 +2807,7 @@ export function DistillSourcePanel({
         forceNonStream ? false : (confirmedStyle.modelConfig?.streamOverride ?? null),
       );
 
-      let startedJob;
-      if (usingMaterial && confirmedMaterial) {
+      if (confirmedMaterials.length > 0) {
         const effectiveBatchOptions: DistillBatchOptions =
           batchOptions.mode === "manual"
             ? {
@@ -2727,43 +2816,62 @@ export function DistillSourcePanel({
                 chaptersPerBatch: batchOptions.chaptersPerBatch ?? null,
               }
             : { mode: batchOptions.mode };
-        startedJob = await distillApi.startJob({
-          operationId: startOpId,
+        const refs: DistillMaterialRef[] = confirmedMaterials.map((m) => ({
+          id: m.id,
+          revision: m.revision,
+        }));
+        const wireMaterialMode: "combined" | "assigned" =
+          overrideMaterialMode ??
+          (confirmedMaterials.length >= 2 && materialMode === "assigned" ? "assigned" : "combined");
+
+        return {
+          targetBlocks,
+          request: {
+            operationId,
+            styleId: confirmedStyle.id,
+            baseRevision: confirmedStyle.revision,
+            sourceId: confirmedMaterials[0].id,
+            sourceVersion: confirmedMaterials[0].revision,
+            extractScopeMode: "full",
+            extractTargetMode: confirmedStyle.extractTargetMode,
+            selectedBlockIds: confirmedSelectedBlockIds,
+            templateId: confirmedBoundTemplate?.id ?? confirmedStyle.templateId,
+            templateSnapshot: confirmedBoundTemplate,
+            outputFormatOverride:
+              confirmedStyle.outputFormat ?? confirmedBoundTemplate?.outputFormat ?? null,
+            supplementText: confirmedStyle.supplementText,
+            modelConfig: effectiveModelConfig,
+            retryOfJobId: null,
+            batchOptions: effectiveBatchOptions,
+            materials: refs,
+            materialMode: wireMaterialMode,
+            selectionWorkId,
+          },
+        };
+      }
+
+      if (!confirmedStyle.source) return null;
+      const confirmedSelection =
+        confirmedStyle.extractScopeMode === "selection" ? (confirmedStyle.selection ?? null) : null;
+      if (confirmedStyle.extractScopeMode === "selection" && !confirmedSelection) {
+        toast.error(t("source.selectionEmpty"));
+        return null;
+      }
+
+      return {
+        targetBlocks,
+        request: {
+          operationId,
           styleId: confirmedStyle.id,
           baseRevision: confirmedStyle.revision,
-          sourceId: confirmedMaterial.id,
-          sourceVersion: confirmedMaterial.revision,
-          extractScopeMode: "full",
-          extractTargetMode: confirmedStyle.extractTargetMode,
-          selectedBlockIds: confirmedSelectedBlockIds,
-          templateId: confirmedBoundTemplate?.id ?? confirmedStyle.templateId,
-          templateSnapshot: confirmedBoundTemplate,
-          outputFormatOverride:
-            confirmedStyle.outputFormat ?? confirmedBoundTemplate?.outputFormat ?? null,
-          supplementText: confirmedStyle.supplementText,
-          modelConfig: effectiveModelConfig,
-          retryOfJobId: null,
-          batchOptions: effectiveBatchOptions,
-        });
-      } else {
-        const confirmedSelection =
-          confirmedStyle.extractScopeMode === "selection" ? (confirmedStyle.selection ?? null) : null;
-        if (confirmedStyle.extractScopeMode === "selection" && !confirmedSelection) {
-          toast.error(t("source.selectionEmpty"));
-          return;
-        }
-        startedJob = await distillApi.startJob({
-          operationId: startOpId,
-          styleId: confirmedStyle.id,
-          baseRevision: confirmedStyle.revision,
-          sourceId: confirmedStyle.source!.id,
-          sourceVersion: confirmedStyle.source!.version,
-          sourceText: confirmedStyle.source!.content,
+          sourceId: confirmedStyle.source.id,
+          sourceVersion: confirmedStyle.source.version,
+          sourceText: confirmedStyle.source.content,
           selection: confirmedSelection
             ? {
                 ...confirmedSelection,
-                sourceId: confirmedStyle.source!.id,
-                sourceVersion: confirmedStyle.source!.version,
+                sourceId: confirmedStyle.source.id,
+                sourceVersion: confirmedStyle.source.version,
               }
             : null,
           extractScopeMode: confirmedStyle.extractScopeMode,
@@ -2776,50 +2884,426 @@ export function DistillSourcePanel({
           supplementText: confirmedStyle.supplementText,
           modelConfig: effectiveModelConfig,
           retryOfJobId: null,
-        });
+        },
+      };
+    },
+    [batchOptions, effectiveChoice, isZh, materialMode, settings, t],
+  );
+
+  /**
+   * Start a new distillation job (or separate multi-material jobs) ONLY after `flushForAction()`
+   * confirms the current Source draft and all pending material edits are cleanly persisted.
+   */
+  const handleStartJob = React.useCallback(
+    async (
+      forceNonStream = false,
+      options?: {
+        selectionWorkId?: string | null;
+        onlyMaterialIds?: string[];
+      },
+    ) => {
+      const isSeparateRun =
+        activeMaterials.length >= 2 &&
+        (materialMode === "separate" || Boolean(options?.onlyMaterialIds?.length));
+
+      if (submittingJobRef.current || (jobIsActive && !isSeparateRun)) return;
+      if (latestDraftRef.current && latestDraftRef.current.conflictedFields.length > 0) {
+        toast.error(t("editor.conflictTitle"));
+        return;
+      }
+      if (materialsCtrl.conflictedMaterials.length > 0) {
+        toast.error(t("book.crossDeviceConflictTitle"));
+        return;
       }
 
-      pendingStartOpRef.current = null;
-      onJobStarted(startedJob);
-    } catch (error) {
-      pendingStartOpRef.current = null;
-      const info = extractDistillErrorInfo(error);
-      toast.error(formatDistillApiError(t, error, "job.errorGeneric", isZh));
-      if (
-        info.activeJob ||
-        info.currentStyleRevision != null ||
-        info.currentSourceVersion != null ||
-        info.errorCode === "source_unavailable"
-      ) {
-        void onRefreshStyle();
+      const usingMaterial = hasActiveMaterials;
+      if (usingMaterial) {
+        if (isSeparateRun) {
+          if (activeMaterials.every((m) => !m.textAvailable)) {
+            toast.error(t("book.textUnavailable"));
+            return;
+          }
+          if (!options?.selectionWorkId && activeMaterials.every((m) => Boolean(m.rangesNeedReview))) {
+            toast.error(t("job.errorRangesNeedReview"));
+            return;
+          }
+        } else {
+          if (activeMaterials.some((m) => !m.textAvailable)) {
+            toast.error(t("book.textUnavailable"));
+            return;
+          }
+          if (!options?.selectionWorkId && activeMaterials.some((m) => Boolean(m.rangesNeedReview))) {
+            toast.error(t("job.errorRangesNeedReview"));
+            return;
+          }
+        }
+        if (!options?.selectionWorkId) {
+          if (assignedAllBlocksUncovered) {
+            toast.error(t("book.assignedAllBlocksUncovered"));
+            return;
+          }
+          const participating = computeParticipatingMaterialsForRun(
+            activeMaterials,
+            effectiveMultiMode,
+            effectiveTargetBlockIds,
+          );
+          const totalEffectiveChars = participating.reduce(
+            (sum, m) =>
+              sum + sumRangeChars(computeEffectiveMaterialRangesForRun(m, taskSamplingActive)),
+            0,
+          );
+          if (totalEffectiveChars === 0) {
+            toast.error(
+              taskSamplingActive ? t("sampling.emptySamplesWarning") : t("book.emptySelectionHint"),
+            );
+            return;
+          }
+        }
+        if (manualBatchInvalid) {
+          toast.error(t("book.batchManualRequired"));
+          return;
+        }
+      } else {
+        if (state.extractScopeMode === "selection" && selectedTextSlice.trim().length === 0) {
+          toast.error(t("source.selectionEmpty"));
+          return;
+        }
+        if (effectiveSourceForRun.trim().length === 0) {
+          toast.error(t("source.emptyInputHint"));
+          return;
+        }
       }
-    } finally {
-      submittingJobRef.current = false;
-      if (mountedRef.current) {
-        setSubmittingJob(false);
+      if (effectiveIsSiwc) {
+        toast.error(t("source.modelSiwcBlocked"));
+        return;
+      }
+      if (effectiveMissing || !effectiveChoice.modelId) {
+        toast.error(t("source.modelMissing"));
+        return;
+      }
+      if (partialMissingBlocks) {
+        toast.error(
+          l(
+            t,
+            "source.selectBlocksEmpty",
+            "局部提炼请至少勾选一个类块。",
+            "Select at least one block for partial distillation.",
+            isZh,
+          ),
+        );
+        return;
+      }
+
+      const startOpId =
+        options?.onlyMaterialIds && options.onlyMaterialIds.length > 0
+          ? createDistillOperationId()
+          : (pendingStartOpRef.current ?? createDistillOperationId());
+      if (!options?.onlyMaterialIds?.length) {
+        pendingStartOpRef.current = startOpId;
+      }
+      submittingJobRef.current = true;
+      setSubmittingJob(true);
+      try {
+        let confirmedMaterials: DistillMaterial[] = [];
+        if (usingMaterial) {
+          const flushed = await materialsCtrl.flushPendingEdits();
+          if (flushed.conflicted) {
+            pendingStartOpRef.current = null;
+            return;
+          }
+          confirmedMaterials = options?.onlyMaterialIds?.length
+            ? flushed.activeMaterials.filter((m) => options.onlyMaterialIds!.includes(m.id))
+            : flushed.activeMaterials;
+          if (confirmedMaterials.length === 0) {
+            toast.error(t("book.noActiveMaterialsHint"));
+            return;
+          }
+          if (isSeparateRun) {
+            if (confirmedMaterials.every((m) => !m.textAvailable)) {
+              toast.error(t("book.textUnavailable"));
+              return;
+            }
+          } else if (confirmedMaterials.some((m) => !m.textAvailable)) {
+            toast.error(t("book.textUnavailable"));
+            return;
+          }
+          if (!options?.selectionWorkId) {
+            const flushedSamplingActive = isTaskSamplingActive(confirmedMaterials);
+            if (
+              !isSeparateRun &&
+              confirmedMaterials.some((m) => Boolean(m.rangesNeedReview))
+            ) {
+              toast.error(t("job.errorRangesNeedReview"));
+              return;
+            }
+            const flushedMode: DistillMultiMaterialMode = isSeparateRun
+              ? "separate"
+              : confirmedMaterials.length >= 2 && materialMode === "assigned"
+                ? "assigned"
+                : "combined";
+            const flushedParticipating = computeParticipatingMaterialsForRun(
+              confirmedMaterials,
+              flushedMode,
+              effectiveTargetBlockIds,
+            );
+            const totalFlushedChars = flushedParticipating.reduce(
+              (sum, m) =>
+                sum +
+                sumRangeChars(computeEffectiveMaterialRangesForRun(m, flushedSamplingActive)),
+              0,
+            );
+            if (totalFlushedChars === 0) {
+              toast.error(
+                flushedMode === "assigned"
+                  ? t("book.assignedAllBlocksUncovered")
+                  : flushedSamplingActive
+                    ? t("sampling.emptySamplesWarning")
+                    : t("book.emptySelectionHint"),
+              );
+              return;
+            }
+          }
+        }
+
+        const confirmedStyle = await flushForAction({ usingMaterial });
+        if (!confirmedStyle || (!usingMaterial && !confirmedStyle.source)) {
+          const msg =
+            latestDraftRef.current && latestDraftRef.current.conflictedFields.length > 0
+              ? t("editor.conflictTitle")
+              : t("source.draftSaveFailed");
+          toast.error(msg);
+          return;
+        }
+
+        const built = buildConfirmedStartRequest({
+          operationId: startOpId,
+          confirmedStyle,
+          confirmedMaterials,
+          forceNonStream,
+          selectionWorkId: options?.selectionWorkId ?? null,
+          overrideMaterialMode: isSeparateRun ? "combined" : undefined,
+        });
+        if (!built) return;
+
+        if (isSeparateRun && built.request.materials && built.request.materials.length > 0) {
+          const { retryOfJobId: _omitRetry, materials: refs, ...separateBase } = built.request;
+          const resp = await distillApi.startSeparateJobs({
+            ...separateBase,
+            materials: refs,
+          });
+          pendingStartOpRef.current = null;
+
+          const titleById = new Map(
+            confirmedMaterials.map((m) => [m.id, m.title || m.fileName]),
+          );
+          const nextItems: SeparateRunResultItem[] = resp.items.map((item, idx) => {
+            const matId = item.materialId ?? confirmedMaterials[idx]?.id ?? null;
+            const title =
+              (matId && titleById.get(matId)) ||
+              confirmedMaterials[idx]?.title ||
+              confirmedMaterials[idx]?.fileName ||
+              t("book.untitledPart", { index: idx + 1 });
+            return {
+              materialId: matId,
+              title,
+              accepted: item.accepted,
+              reusedExisting: item.reusedExisting,
+              job: item.job ?? null,
+              rejection: item.rejection ?? null,
+            };
+          });
+
+          if (options?.onlyMaterialIds?.length) {
+            // Merge retried subset back into the previous separate results list.
+            setSeparateResult((prev) => {
+              if (!prev) return { operationId: resp.operationId, items: nextItems };
+              const updatedByMat = new Map(
+                nextItems
+                  .filter((it) => it.materialId)
+                  .map((it) => [it.materialId as string, it]),
+              );
+              return {
+                operationId: resp.operationId,
+                items: prev.items.map((old) =>
+                  old.materialId && updatedByMat.has(old.materialId)
+                    ? updatedByMat.get(old.materialId)!
+                    : old,
+                ),
+              };
+            });
+          } else {
+            setSeparateResult({
+              operationId: resp.operationId,
+              items: nextItems,
+            });
+          }
+
+          void queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.styles() });
+          const okCount = nextItems.filter((it) => it.accepted).length;
+          const failCount = nextItems.length - okCount;
+          if (failCount === 0) {
+            toast.success(t("book.separateAllStartedToast", { count: okCount }));
+          } else {
+            toast.warning(
+              t("book.separatePartialToast", { succeeded: okCount, failed: failCount }),
+            );
+          }
+          return;
+        }
+
+        const startedJob = await distillApi.startJob(built.request);
+        pendingStartOpRef.current = null;
+        onJobStarted(startedJob);
+      } catch (error) {
+        pendingStartOpRef.current = null;
+        const info = extractDistillErrorInfo(error);
+        toast.error(formatDistillApiError(t, error, "job.errorGeneric", isZh));
+        if (
+          info.activeJob ||
+          info.currentStyleRevision != null ||
+          info.currentSourceVersion != null ||
+          info.errorCode === "source_unavailable" ||
+          info.errorCode === "material_conflict"
+        ) {
+          void onRefreshStyle();
+        }
+      } finally {
+        submittingJobRef.current = false;
+        if (mountedRef.current) {
+          setSubmittingJob(false);
+        }
+      }
+    },
+    [
+      activeMaterials,
+      assignedAllBlocksUncovered,
+      buildConfirmedStartRequest,
+      effectiveChoice.modelId,
+      effectiveIsSiwc,
+      effectiveMissing,
+      effectiveMultiMode,
+      effectiveSourceForRun,
+      effectiveTargetBlockIds,
+      flushForAction,
+      hasActiveMaterials,
+      isZh,
+      jobIsActive,
+      manualBatchInvalid,
+      materialMode,
+      materialsCtrl,
+      onJobStarted,
+      onRefreshStyle,
+      partialMissingBlocks,
+      queryClient,
+      selectedTextSlice,
+      state.extractScopeMode,
+      t,
+      taskSamplingActive,
+    ],
+  );
+
+  // ---- Host callbacks for Independent Component 3: AI Selection ----
+
+  const handleOpenAiSelectionNew = React.useCallback(async () => {
+    if (!latestStyleRef.current) {
+      const ensured = await persistDraftNow({ silent: true });
+      if (!ensured) {
+        toast.error(t("source.draftSaveFailed"));
+        return;
       }
     }
-  }, [
-    activeBookStats,
-    activeMaterial,
-    batchOptions,
-    effectiveChoice,
-    effectiveIsSiwc,
-    effectiveMissing,
-    effectiveSourceForRun,
-    flushForAction,
-    isZh,
-    jobIsActive,
-    manualBatchInvalid,
-    materialsCtrl,
-    onJobStarted,
-    onRefreshStyle,
-    partialMissingBlocks,
-    selectedTextSlice,
-    settings,
-    state.extractScopeMode,
-    t,
-  ]);
+    const flushed = await materialsCtrl.flushPendingEdits();
+    if (flushed.conflicted) return;
+    setAiSelectionDialog({ open: true, workId: null });
+  }, [materialsCtrl, persistDraftNow, t]);
+
+  const handleFlushBeforeAiSelection =
+    React.useCallback(async (): Promise<DistillAiSelectionStartContext | null> => {
+      if (latestDraftRef.current && latestDraftRef.current.conflictedFields.length > 0) {
+        toast.error(t("editor.conflictTitle"));
+        return null;
+      }
+      if (materialsCtrl.conflictedMaterials.length > 0) {
+        toast.error(t("book.crossDeviceConflictTitle"));
+        return null;
+      }
+      const flushed = await materialsCtrl.flushPendingEdits();
+      if (flushed.conflicted) return null;
+      if (flushed.activeMaterials.length === 0) {
+        toast.error(t("book.noActiveMaterialsHint"));
+        return null;
+      }
+      if (flushed.activeMaterials.some((m) => !m.textAvailable)) {
+        toast.error(t("book.textUnavailable"));
+        return null;
+      }
+      if (flushed.activeMaterials.every((m) => sumRangeChars(computeAllowedRanges(m)) === 0)) {
+        toast.error(t("book.emptySelectionHint"));
+        return null;
+      }
+      const confirmedStyle = await flushForAction({ usingMaterial: true });
+      if (!confirmedStyle) {
+        toast.error(t("source.draftSaveFailed"));
+        return null;
+      }
+      const built = buildConfirmedStartRequest({
+        operationId: createDistillOperationId(),
+        confirmedStyle,
+        confirmedMaterials: flushed.activeMaterials,
+        overrideMaterialMode:
+          flushed.activeMaterials.length >= 2 && materialMode === "assigned"
+            ? "assigned"
+            : "combined",
+      });
+      if (!built) return null;
+      return {
+        styleId: confirmedStyle.id,
+        styleRevision: confirmedStyle.revision,
+        materials: flushed.activeMaterials,
+        materialRefs: flushed.activeMaterials.map((m) => ({ id: m.id, revision: m.revision })),
+        materialMode: flushed.activeMaterials.length >= 2 ? materialMode : "combined",
+        targetBlocks: built.targetBlocks,
+        startJobRequest: built.request,
+      };
+    }, [buildConfirmedStartRequest, flushForAction, materialMode, materialsCtrl, t]);
+
+  const handleStartExtractionWithWork = React.useCallback(
+    (selectionWorkId: string) => {
+      setAiSelectionDialog({ open: false, workId: null });
+      void handleStartJob(false, { selectionWorkId });
+    },
+    [handleStartJob],
+  );
+
+  const handleDownstreamJobStarted = React.useCallback(
+    (jobId: string, targetStyleId: string) => {
+      setAiSelectionDialog({ open: false, workId: null });
+      void queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.styles() });
+      if (targetStyleId && latestStyleRef.current?.id && targetStyleId !== latestStyleRef.current.id) {
+        onOpenStyle?.(targetStyleId, "style");
+        return;
+      }
+      void distillApi
+        .getJob(jobId)
+        .then((job) => {
+          onJobStarted(job);
+        })
+        .catch(() => {
+          void onRefreshStyle();
+        });
+    },
+    [onJobStarted, onOpenStyle, onRefreshStyle, queryClient],
+  );
+
+  const handleRetryFailedSeparate = React.useCallback(async () => {
+    if (!separateResult) return;
+    const failedIds = separateResult.items
+      .filter((item) => !item.accepted && item.materialId)
+      .map((item) => item.materialId as string);
+    if (failedIds.length === 0) return;
+    await materialsCtrl.refreshMaterials().catch(() => undefined);
+    await handleStartJob(false, { onlyMaterialIds: failedIds });
+  }, [handleStartJob, materialsCtrl, separateResult]);
 
   const currentJobId = activeJob?.id ?? activeJobBrief?.jobId ?? null;
   const currentJobAttempt = activeJob?.attempt ?? activeJobBrief?.attempt ?? 1;
@@ -2837,39 +3321,16 @@ export function DistillSourcePanel({
     ): Promise<DistillJobRetryOutcome> => {
       if (!currentJobId || submittingJobRef.current || jobIsActive) return "skipped";
 
-      if (!options?.useFinishedBatches) {
-        if (activeMaterial || materialsCtrl.hasPendingEdits) {
-          const flushed = await materialsCtrl.flushPendingEdits();
-          if (flushed.conflicted) return "skipped";
-          const latestActive = flushed.activeMaterial;
-          const jobForCheck =
-            activeJob ?? (await distillApi.getJob(currentJobId).catch(() => null));
-          if (
-            latestActive &&
-            jobForCheck &&
-            (latestActive.id !== jobForCheck.sourceId ||
-              latestActive.revision !== jobForCheck.sourceVersion)
-          ) {
-            if (
-              latestActive.textAvailable &&
-              !manualBatchInvalid &&
-              jobForCheck.batches &&
-              jobForCheck.batches.length > 0 &&
-              latestActive.id === jobForCheck.sourceId
-            ) {
-              toast.info(t("job.batchChaptersChangedHint"));
-            }
-            await handleStartJob(forceNonStream);
-            return "started";
-          }
-        } else if (
-          activeJob?.sourceId &&
-          materialsCtrl.materials.some((m) => m.id === activeJob.sourceId)
-        ) {
-          await handleStartJob(forceNonStream);
-          return "started";
-        }
+      const isFrozenMaterialJob = Boolean(
+        (activeJob?.sources && activeJob.sources.length > 0) ||
+          (activeJob?.batches && activeJob.batches.length > 0) ||
+          (activeJob?.sourceId &&
+            materialsCtrl.materials.some((m) => m.id === activeJob.sourceId)),
+      );
 
+      // Retry MUST strictly follow the prior job's frozen ranges/sources; NEVER hijack a material
+      // job into `startJob` to pull in live edits or sibling books.
+      if (!options?.useFinishedBatches && !isFrozenMaterialJob && !hasActiveMaterials) {
         const edited = retryEditedFieldsRef.current;
         const currentValues = latestStateRef.current;
         if (edited.has("selection") && currentValues.extractScopeMode === "full") {
@@ -3006,16 +3467,16 @@ export function DistillSourcePanel({
     [
       handleStartJob,
       activeJob,
-      activeMaterial,
       currentJobAttempt,
       currentJobId,
       effectiveChoice,
       effectiveIsSiwc,
       effectiveMissing,
       effectiveSelectedBlockIds,
+      hasActiveMaterials,
       isZh,
       jobIsActive,
-      materialsCtrl,
+      materialsCtrl.materials,
       onJobChanged,
       onJobStarted,
       onRefreshStyle,
@@ -3266,9 +3727,19 @@ export function DistillSourcePanel({
   const bookChaptersChanged = Boolean(
     activeJob &&
       activeMaterial &&
+      activeMaterials.length === 1 &&
       activeMaterial.id === activeJob.sourceId &&
       (activeMaterial.revision !== activeJob.sourceVersion || materialsCtrl.hasPendingEdits),
   );
+
+  const effectiveExtractionModel = React.useMemo(
+    () => buildModelSelection(settings, effectiveChoice, state.modelConfig?.streamOverride ?? null),
+    [effectiveChoice, settings, state.modelConfig?.streamOverride],
+  );
+
+  const separateFailedCount = separateResult
+    ? separateResult.items.filter((item) => !item.accepted).length
+    : 0;
 
   return (
     <div className="mx-auto max-w-3xl space-y-4 pb-8">
@@ -3280,6 +3751,7 @@ export function DistillSourcePanel({
           reconnecting={reconnecting}
           bookChaptersChanged={bookChaptersChanged}
           sourceChanged={activeBookChanged}
+          styleBlocks={style?.blocks ?? null}
           onJobChanged={onJobChanged}
           onOpenCandidate={onOpenStyleTab}
           onRetryNonStream={handleRetryNonStream}
@@ -3287,6 +3759,106 @@ export function DistillSourcePanel({
           onUseFinishedBatches={handleUseFinishedBatches}
           onRefreshStyle={onRefreshStyle}
         />
+      )}
+
+      {/* Independent Component 3 (Banner): AI Selection status & trace banner */}
+      {style?.id && (
+        <DistillAiSelectionStatusBanner
+          styleId={style.id}
+          onOpenSelection={(workId: string) => setAiSelectionDialog({ open: true, workId })}
+          onStartExtractionWithWork={handleStartExtractionWithWork}
+          onDownstreamJobStarted={handleDownstreamJobStarted}
+        />
+      )}
+
+      {/* Separate extraction results panel with direct child style navigation & retry-failed */}
+      {separateResult && (
+        <section
+          aria-live="polite"
+          className="space-y-2 rounded-xl border bg-card/60 p-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-foreground">
+              {t("book.separateResultsTitle")}
+            </h2>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {separateFailedCount > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={submittingJob}
+                  onClick={() => void handleRetryFailedSeparate()}
+                >
+                  <RotateCcw className="size-3" />
+                  <span>{t("book.separateRetryFailed", { count: separateFailedCount })}</span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => setSeparateResult(null)}
+              >
+                {t("common.close")}
+              </Button>
+            </div>
+          </div>
+
+          <ul className="divide-y rounded-lg border bg-background/70">
+            {separateResult.items.map((item, idx) => {
+              const targetStyleId = item.job?.styleId ?? null;
+              const errorText = item.rejection
+                ? resolveDistillErrorMessage(
+                    t,
+                    item.rejection.errorCode,
+                    item.rejection.code,
+                    "job.errorGeneric",
+                    isZh,
+                  )
+                : null;
+              return (
+                <li
+                  key={`${item.materialId ?? idx}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    {item.accepted ? (
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                    )}
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate font-medium text-foreground">{item.title}</span>
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          {item.accepted
+                            ? item.reusedExisting
+                              ? t("book.separateReusedBadge")
+                              : t("book.separateStartedBadge")
+                            : t("book.separateFailedBadge")}
+                        </Badge>
+                      </div>
+                      {errorText && <p className="text-destructive">{errorText}</p>}
+                    </div>
+                  </div>
+
+                  {item.accepted && targetStyleId && onOpenStyle && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => onOpenStyle(targetStyleId, "style")}
+                    >
+                      <span>{t("book.separateOpenStyle")}</span>
+                      <ArrowRight className="size-3" />
+                    </Button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       )}
 
       {/* Concurrent conflict resolution panel */}
@@ -3399,9 +3971,19 @@ export function DistillSourcePanel({
 
           {sourceInputMode === "book" ? (
             <BookSourceSection
+              styleId={style?.id ?? null}
               controller={materialsCtrl}
+              defaultModel={effectiveExtractionModel}
               batchOptions={batchOptions}
               onBatchOptionsChange={setBatchOptions}
+              materialMode={materialMode}
+              onMaterialModeChange={setMaterialMode}
+              targetBlocks={effectiveTargetBlocks}
+              legacyPasteText={
+                adoptedLegacyPasteText === state.sourceText ? "" : state.sourceText
+              }
+              onAdoptLegacyPaste={handleAdoptLegacyPaste}
+              onOpenAiSelection={() => void handleOpenAiSelectionNew()}
               fallbackModelName={
                 effectiveModel
                   ? getModelDisplayName(effectiveModel.displayName, effectiveModel.modelId)
@@ -3852,6 +4434,9 @@ export function DistillSourcePanel({
         supplementText={state.supplementText}
         styleBlocks={style?.blocks ?? null}
         activeMaterial={activeMaterial}
+        activeMaterials={activeMaterials}
+        materialMode={effectiveMultiMode}
+        targetBlockIds={effectiveTargetBlockIds}
       />
 
       {/* Primary actions footer */}
@@ -3870,9 +4455,11 @@ export function DistillSourcePanel({
             <span>
               {submittingJob
                 ? t("source.starting")
-                : hasExistingStyleContent
-                  ? t("source.restart")
-                  : t("source.start")}
+                : activeMaterials.length >= 2 && materialMode === "separate"
+                  ? t("book.startSeparateAction", { count: activeMaterials.length })
+                  : hasExistingStyleContent
+                    ? t("source.restart")
+                    : t("source.start")}
             </span>
           </Button>
 
@@ -3913,6 +4500,25 @@ export function DistillSourcePanel({
         placeholder={t("common.unnamed")}
         submitLabel={t("common.save")}
         onSubmit={handleSaveExtraAsTemplate}
+      />
+
+      {/* Independent Component 3 (Dialog): AI Selection & Autonomous Reading */}
+      <DistillAiSelectionDialog
+        open={aiSelectionDialog.open}
+        styleId={style?.id ?? null}
+        materials={activeMaterials}
+        materialMode={effectiveMultiMode}
+        targetBlocks={effectiveTargetBlocks}
+        extractionModel={effectiveExtractionModel}
+        initialWorkId={aiSelectionDialog.workId}
+        onOpenChange={(nextOpen: boolean) => {
+          if (!nextOpen) {
+            setAiSelectionDialog({ open: false, workId: null });
+          }
+        }}
+        onFlushBeforeStart={handleFlushBeforeAiSelection}
+        onStartExtractionWithWork={handleStartExtractionWithWork}
+        onDownstreamJobStarted={handleDownstreamJobStarted}
       />
     </div>
   );

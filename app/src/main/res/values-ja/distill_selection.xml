@@ -1,0 +1,235 @@
+<resources>
+    <string name="distill_selection_title">AI 素材選定</string>
+    <string name="distill_selection_subtitle_meta">%1$d 件の素材 · %2$s</string>
+    <string name="distill_selection_mode_combined">統合</string>
+    <string name="distill_selection_mode_assigned">項目別に指定</string>
+    <string name="distill_selection_mode_separate">個別に抽出</string>
+    <string name="distill_selection_new_task">新規選定</string>
+    <string name="distill_selection_back_to_setup">設定に戻る</string>
+    <string name="distill_selection_close">閉じる</string>
+    <string name="distill_selection_cancel">キャンセル</string>
+    <string name="distill_selection_refresh">更新</string>
+
+    <string name="distill_selection_status_running">実行中</string>
+    <string name="distill_selection_status_pausing">一時停止中</string>
+    <string name="distill_selection_status_paused">一時停止</string>
+    <string name="distill_selection_status_stopping">停止中</string>
+    <string name="distill_selection_status_stopped">停止済み</string>
+    <string name="distill_selection_status_awaiting_review">確認待ち</string>
+    <string name="distill_selection_status_needs_verification">要確認</string>
+    <string name="distill_selection_status_needs_input">条件調整が必要</string>
+    <string name="distill_selection_status_ready">準備完了</string>
+    <string name="distill_selection_status_handing_off">抽出を開始中</string>
+    <string name="distill_selection_status_handed_off">抽出を開始済み</string>
+    <string name="distill_selection_status_failed">失敗</string>
+
+    <string name="distill_selection_phase_searching">候補箇所を検索中</string>
+    <string name="distill_selection_phase_reviewing">候補の確認待ち</string>
+    <string name="distill_selection_phase_reading">抽出モデルが本文を読み込み中</string>
+    <string name="distill_selection_phase_followup_search">追加検索を実行中</string>
+    <string name="distill_selection_phase_finalizing">最終範囲を確定中</string>
+    <string name="distill_selection_phase_done">完了</string>
+
+    <string name="distill_selection_banner_pending_review">新規 %1$d 件が確認待ち</string>
+    <string name="distill_selection_banner_summary">検索 %1$d/%2$d バッチ · 候補 %3$d 件 · 読込 %4$d 件 · 除外 %5$d 件</string>
+    <string name="distill_selection_banner_read_chars">確認済み読込: %1$s</string>
+    <string name="distill_selection_banner_unverified_chars">未確認読込: %1$s</string>
+    <string name="distill_selection_banner_open_review">確認する</string>
+    <string name="distill_selection_banner_open_verify">対応する</string>
+    <string name="distill_selection_banner_open_input">条件を調整</string>
+    <string name="distill_selection_banner_open_detail">詳細を見る</string>
+    <string name="distill_selection_banner_start_extract">この結果で抽出</string>
+    <string name="distill_selection_banner_expand_trace">履歴を展開</string>
+    <string name="distill_selection_banner_collapse_trace">履歴を閉じる</string>
+    <string name="distill_selection_history_count">選定履歴（%1$d）</string>
+
+    <string name="distill_selection_active_exists_title">未完了の AI 素材選定タスクがあります（%1$s）</string>
+    <string name="distill_selection_active_exists_action">タスクを開く</string>
+    <string name="distill_selection_query_section">検索条件</string>
+    <string name="distill_selection_general_query_label">全体の検索条件</string>
+    <string name="distill_selection_general_query_hint">例：家族が日常の些細なことを話し合う会話箇所を、文脈が分かる前後も含めて探す</string>
+    <string name="distill_selection_block_queries_toggle">項目別の補足条件（%1$d）</string>
+    <string name="distill_selection_block_query_hint">「%1$s」の検索条件（任意）</string>
+    <string name="distill_selection_query_required_hint">全体の検索条件、または項目別の条件を 1 つ以上入力してください。</string>
+
+    <string name="distill_selection_models_section">2 段階のモデル設定</string>
+    <string name="distill_selection_selector_model_label">第 1 段階 · 選定モデル</string>
+    <string name="distill_selection_distill_model_label">第 2 段階 · 読込・抽出モデル</string>
+    <string name="distill_selection_model_follow_extract">抽出モデルと同じ</string>
+    <string name="distill_selection_model_custom">個別に指定</string>
+    <string name="distill_selection_model_unresolved">利用可能なモデルが未設定です</string>
+
+    <string name="distill_selection_review_section">確認ルール</string>
+    <string name="distill_selection_review_switch">選定結果を事前に確認する</string>
+    <string name="distill_selection_review_auto_desc">検索から読込・抽出開始まで一時停止せず自動で進めます。</string>
+    <string name="distill_selection_review_first_only">初回のみ確認</string>
+    <string name="distill_selection_review_first_only_desc">初回検索後に 1 回だけ一時停止し、確認後は読込と追加検索を自動で進めます。</string>
+    <string name="distill_selection_review_every_time">毎回確認</string>
+    <string name="distill_selection_review_every_time_desc">新規候補や確認済み範囲を超える拡張のたびに一時停止します。確認済み・除外済みは再確認しません。</string>
+
+    <string name="distill_selection_auto_handoff_switch">選定完了後に自動で抽出を開始</string>
+    <string name="distill_selection_auto_handoff_desc">最終範囲の確定後、再度開始を押さずにそのまま抽出へ引き継ぎます。</string>
+
+    <string name="distill_selection_focus_switch">手動の重点範囲を含める（%1$d 件 · %2$s）</string>
+    <string name="distill_selection_focus_desc">手動重点範囲は常に抽出モデルへ渡されます。均等・ランダム抽出は AI 検索範囲を制限しません。</string>
+
+    <string name="distill_selection_preview_section">開始前の確認</string>
+    <string name="distill_selection_preview_loading">モデルと素材範囲を確認中…</string>
+    <string name="distill_selection_preview_selector_to">検索送信先：%1$s</string>
+    <string name="distill_selection_preview_distill_to">読込・抽出送信先：%1$s</string>
+    <string name="distill_selection_preview_source_row">%1$s · 検索対象 %2$s</string>
+    <string name="distill_selection_preview_source_excluded">除外 %1$d 件</string>
+    <string name="distill_selection_preview_source_focus">重点 %1$s</string>
+    <string name="distill_selection_preview_source_missing_text">端末上に本文がありません</string>
+    <string name="distill_selection_preview_uncovered_blocks">素材未割当の項目（変更せず維持）：%1$s</string>
+    <string name="distill_selection_start_button">AI 素材選定を開始</string>
+    <string name="distill_selection_starting">開始中…</string>
+
+    <string name="distill_selection_tab_overview">進行状況</string>
+    <string name="distill_selection_tab_candidates">候補（%1$d）</string>
+    <string name="distill_selection_tab_trace">詳細履歴</string>
+    <string name="distill_selection_progress_chapters">%1$d/%2$d 章を検索（%3$d/%4$d バッチ）</string>
+    <string name="distill_selection_progress_counts">候補 %1$d · 承認 %2$d · 読込 %3$d · 除外 %4$d</string>
+    <string name="distill_selection_progress_pending">確認待ち %1$d 件</string>
+    <string name="distill_selection_progress_final_chars">抽出に確定した文字数：%1$s</string>
+    <string name="distill_selection_pause">一時停止</string>
+    <string name="distill_selection_pausing_note">現在のリクエスト完了後に安全に一時停止します。</string>
+    <string name="distill_selection_stop">停止</string>
+    <string name="distill_selection_stopping_note">停止処理中。後続リクエストを中止しています。</string>
+    <string name="distill_selection_resume">再開</string>
+    <string name="distill_selection_retry_manual">手動で再試行</string>
+    <string name="distill_selection_retry_non_stream">非ストリーミングで再試行</string>
+    <string name="distill_selection_proceed_current">取得済み素材で抽出</string>
+    <string name="distill_selection_change_model">モデルを変更</string>
+    <string name="distill_selection_apply_model_resume">モデルを適用して再開</string>
+    <string name="distill_selection_edit_query">条件を修正 / 追加検索</string>
+    <string name="distill_selection_run_followup_search">新しい条件で追加検索</string>
+    <string name="distill_selection_manual_add">手動で箇所を追加</string>
+
+    <string name="distill_selection_unconfirmed_title">未確認リクエストの対応が必要です</string>
+    <string name="distill_selection_unconfirmed_desc">中断または切断前に送信されたリクエストは、サーバー側で処理・課金済みの可能性があります。再送すると二重課金となる恐れがあります。この手順をスキップして続行することもできます。</string>
+    <string name="distill_selection_unconfirmed_kind_search_batch">検索バッチ</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">範囲外項目の再確認</string>
+    <string name="distill_selection_unconfirmed_kind_distill_turn">抽出読込ターン</string>
+    <string name="distill_selection_unconfirmed_resend">この手順を再送（二重課金の恐れあり）</string>
+    <string name="distill_selection_unconfirmed_skip">スキップして続行</string>
+    <string name="distill_selection_unconfirmed_dialog_title">未確認リクエストの再送確認</string>
+    <string name="distill_selection_unconfirmed_dialog_body">前回のリクエスト（%1$s）は確定応答を得られず、既に課金されている可能性があります。再送すると再度送信され、重複課金が発生する場合があります。続行しますか？</string>
+    <string name="distill_selection_unconfirmed_dialog_confirm">再送する</string>
+
+    <string name="distill_selection_review_banner_title">確認待ち · 新規候補 %1$d 件</string>
+    <string name="distill_selection_review_banner_desc">項目を開いて本文確認、境界調整、除外、重点指定、手動追加が行えます。画面を閉じても確認待ち状態は保持されます。</string>
+    <string name="distill_selection_review_switch_to_auto">以降は自動で進める（既存の除外は維持）</string>
+    <string name="distill_selection_review_save_draft">変更を一時保存</string>
+    <string name="distill_selection_review_confirm_continue">確定して続行</string>
+    <string name="distill_selection_review_saved_toast">確認の変更を保存しました</string>
+    <string name="distill_selection_review_staged_adds">送信待ちの手動追加（%1$d）</string>
+
+    <string name="distill_selection_filter_pending">確認待ち（%1$d）</string>
+    <string name="distill_selection_filter_approved">承認済み（%1$d）</string>
+    <string name="distill_selection_filter_excluded">除外済み（%1$d）</string>
+    <string name="distill_selection_filter_all">すべて（%1$d）</string>
+    <string name="distill_selection_candidates_empty">この条件に一致する候補はありません。</string>
+
+    <string name="distill_selection_candidate_status_pending">確認待ち</string>
+    <string name="distill_selection_candidate_status_approved">承認済み</string>
+    <string name="distill_selection_candidate_status_excluded">除外済み</string>
+    <string name="distill_selection_origin_search">初回検索</string>
+    <string name="distill_selection_origin_followup">追加検索</string>
+    <string name="distill_selection_origin_expand">範囲拡張</string>
+    <string name="distill_selection_origin_manual_focus">手動重点</string>
+    <string name="distill_selection_origin_manual_added">手動追加</string>
+    <string name="distill_selection_badge_focus">重点</string>
+    <string name="distill_selection_badge_general_block">共通</string>
+    <string name="distill_selection_read_verified">読込確認済み</string>
+    <string name="distill_selection_read_unverified">読込未確認</string>
+    <string name="distill_selection_candidate_pos">位置 %1$d–%2$d · %3$s</string>
+    <string name="distill_selection_candidate_reason_prefix">理由：%1$s</string>
+    <string name="distill_selection_candidate_read_text">本文を読む</string>
+    <string name="distill_selection_candidate_adjust">境界調整</string>
+    <string name="distill_selection_candidate_approve">承認</string>
+    <string name="distill_selection_candidate_exclude">除外</string>
+    <string name="distill_selection_candidate_mark_focus">重点にする</string>
+    <string name="distill_selection_candidate_unmark_focus">重点解除</string>
+    <string name="distill_selection_candidate_adjusted_badge">境界変更済み</string>
+
+    <string name="distill_selection_reader_title">候補本文 · %1$s</string>
+    <string name="distill_selection_reader_loading">本文を読み込み中…</string>
+    <string name="distill_selection_reader_empty">この範囲には読める本文がありません（除外済みまたは利用不可）。</string>
+    <string name="distill_selection_reader_gap_marker">— 前後が不連続（除外・未選択範囲を省略）—</string>
+    <string name="distill_selection_reader_copy">コピー</string>
+    <string name="distill_selection_bounds_section">段落境界の調整</string>
+    <string name="distill_selection_bounds_start">開始位置：%1$d</string>
+    <string name="distill_selection_bounds_end">終了位置：%1$d</string>
+    <string name="distill_selection_bounds_shrink_note">縮小して除いた部分は除外範囲に記録され、その後の拡張で再出現しません。</string>
+    <string name="distill_selection_bounds_apply">境界を適用</string>
+    <string name="distill_selection_bounds_reset">元に戻す</string>
+    <string name="distill_selection_bounds_preview_btn">範囲をプレビュー</string>
+
+    <string name="distill_selection_manual_add_title">手動で箇所を追加</string>
+    <string name="distill_selection_manual_add_source">対象素材</string>
+    <string name="distill_selection_manual_add_chapter">章から指定</string>
+    <string name="distill_selection_manual_add_block">対象項目</string>
+    <string name="distill_selection_manual_add_note_hint">メモ（任意・追加理由など）</string>
+    <string name="distill_selection_manual_add_focus">重点に設定（常に抽出モデルへ渡す）</string>
+    <string name="distill_selection_manual_add_confirm">追加する</string>
+    <string name="distill_selection_manual_add_invalid_range">終了位置は開始位置より大きくしてください。</string>
+
+    <string name="distill_selection_needs_input_title">利用可能な本文がまだありません</string>
+    <string name="distill_selection_needs_input_desc">検索条件を見直すか、手動で箇所を追加して続行してください。空の文体は生成されません。</string>
+    <string name="distill_selection_insufficient_blocks">有効素材が不足している項目：%1$s</string>
+    <string name="distill_selection_handoff_section">後続の文体抽出</string>
+    <string name="distill_selection_handoff_ready_desc">最終範囲が確定しました（%1$s）。このまま抽出を開始できます。</string>
+    <string name="distill_selection_handoff_started_item">抽出を開始済み</string>
+    <string name="distill_selection_handoff_open_job">抽出を開く</string>
+    <string name="distill_selection_handoff_retry_failed">引き継ぎを再試行</string>
+    <string name="distill_selection_handoff_reused_badge">再利用</string>
+
+    <string name="distill_selection_trace_rounds">検索ラウンド（%1$d）</string>
+    <string name="distill_selection_trace_round_item">第 %1$d 回 · %2$s · %3$d/%4$d バッチ · 検出 %5$d（新規 %6$d）</string>
+    <string name="distill_selection_trace_sources">素材別の取得範囲（%1$d）</string>
+    <string name="distill_selection_trace_source_stats">対象 %1$s · 除外 %2$s · 確認済読込 %3$s · 最終 %4$s</string>
+    <string name="distill_selection_trace_source_unverified">未確認読込 %1$s</string>
+    <string name="distill_selection_trace_exclusions">除外記録（%1$d）</string>
+    <string name="distill_selection_exclusion_initial">初期除外 %1$d</string>
+    <string name="distill_selection_exclusion_rejected">確認時除外 %1$d</string>
+    <string name="distill_selection_exclusion_shrunk">縮小除外 %1$d</string>
+    <string name="distill_selection_exclusion_manual">手動除外 %1$d</string>
+    <string name="distill_selection_trace_reads">実際の読込記録（%1$d）</string>
+    <string name="distill_selection_trace_read_turn">ターン %1$d · %2$s · %3$s</string>
+    <string name="distill_selection_trace_final_ranges">最終出力に使う範囲（%1$d）</string>
+    <string name="distill_selection_trace_usage">トークン使用量</string>
+    <string name="distill_selection_trace_usage_selector">選定段階：%1$s</string>
+    <string name="distill_selection_trace_usage_distill">読込段階：%1$s</string>
+    <string name="distill_selection_trace_usage_total">合計：%1$s</string>
+    <string name="distill_selection_trace_no_data">記録なし</string>
+
+    <string name="distill_selection_reuse_check">再利用を確認</string>
+    <string name="distill_selection_reuse_dialog_title">選定結果の再利用確認</string>
+    <string name="distill_selection_reuse_valid_count">再利用可能な素材：%1$d 件</string>
+    <string name="distill_selection_reuse_stale_count">再選定が必要な素材：%1$d 件</string>
+    <string name="distill_selection_reuse_all_valid">すべての素材が一致しています。このまま再利用できます。</string>
+    <string name="distill_selection_reuse_not_reusable">この記録から再利用できる素材はありません。</string>
+    <string name="distill_selection_reuse_confirm">有効分を再利用し変更分を再選定</string>
+    <string name="distill_selection_stale_missing">素材が削除されました</string>
+    <string name="distill_selection_stale_inactive">素材が無効になっています</string>
+    <string name="distill_selection_stale_revision">本文または版が変更されました</string>
+    <string name="distill_selection_stale_allowed">選択章が変更されました</string>
+    <string name="distill_selection_stale_excluded">除外範囲が変更されました</string>
+    <string name="distill_selection_stale_purpose">割当項目が変更されました</string>
+    <string name="distill_selection_stale_text_unavailable">端末に本文ファイルがありません</string>
+
+    <string name="distill_selection_error_work_not_found">該当する選定タスクが見つかりません。</string>
+    <string name="distill_selection_error_already_active">この文体では既に別の AI 素材選定が進行中または待機中です。</string>
+    <string name="distill_selection_error_empty_query">検索条件を 1 つ以上入力してください。</string>
+    <string name="distill_selection_error_invalid_mode">現在の複数素材モードには対応していません。</string>
+    <string name="distill_selection_error_seq_conflict">別の端末または画面で更新されました。最新状態を読み込みましたので確認してから再実行してください。</string>
+    <string name="distill_selection_error_invalid_state">現在の状態ではこの操作を実行できません。</string>
+    <string name="distill_selection_error_candidate_not_found">対象の候補箇所が見つかりません。</string>
+    <string name="distill_selection_error_range_outside_allowed">指定範囲が許可範囲外または除外範囲内にあります。</string>
+    <string name="distill_selection_error_invalid_selector_response">選定モデルの応答形式が無効でした。</string>
+    <string name="distill_selection_error_invalid_distill_response">抽出モデルの読込指示が無効でした。</string>
+    <string name="distill_selection_error_no_usable_text">利用可能な本文箇所が見つかりませんでした。</string>
+    <string name="distill_selection_error_unconfirmed_pending">続行前に未確認リクエストの対応を選択してください。</string>
+    <string name="distill_selection_error_handoff_failed">後続の抽出開始に失敗しました。下から引き継ぎを再試行できます。</string>
+</resources>

@@ -1,0 +1,20 @@
+<resources>
+    <string name="distill_selection_review_hide_text">原文を閉じる</string>
+    <string name="distill_selection_review_context_none">候補のみ</string>
+    <string name="distill_selection_review_context_chars">前後 %1$d 文字</string>
+    <string name="distill_selection_review_all_sources">すべての資料</string>
+    <string name="distill_selection_review_start_offset_label">開始位置</string>
+    <string name="distill_selection_review_end_offset_label">終了位置</string>
+    <string name="distill_selection_review_expand_before">前へ +%1$d</string>
+    <string name="distill_selection_review_shrink_before">前から -%1$d</string>
+    <string name="distill_selection_review_shrink_after">後ろから -%1$d</string>
+    <string name="distill_selection_review_expand_after">後ろへ +%1$d</string>
+    <string name="distill_selection_review_continued_toast">確認を確定して続行します</string>
+    <string name="distill_selection_review_staged_summary">未確定：承認 %1$d · 除外 %2$d · 境界 %3$d · 手動追加 %4$d</string>
+    <string name="distill_selection_review_confirm_remaining_hint">除外されていない残りの未確認候補を承認して続行します。</string>
+    <string name="distill_selection_review_remove_staged">削除</string>
+    <string name="distill_selection_review_round_badge">第 %1$d 回</string>
+    <string name="distill_selection_review_prev_window">前の範囲</string>
+    <string name="distill_selection_review_next_window">次の範囲</string>
+    <string name="distill_selection_review_unassigned_source_hint">用途指定モードでこの資料にはブロックが割り当てられていません。</string>
+</resources>

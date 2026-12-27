@@ -125,6 +125,21 @@ internal fun DistillBatchEntity.toPlan() = DistillBatchPlan(
 
 internal val DistillBatchEntity.batchStatus: DistillBatchStatus get() = DistillBatchStatus.valueOf(status)
 
+internal data class DistillBatchSourceMeta(
+    val materialId: String,
+    val title: String,
+    val textFile: String,
+    val sections: List<DistillMaterialSection>,
+    val isSampled: Boolean = false,
+)
+
+internal data class DistillSynthesisBatchOutcome(
+    val batch: DistillBatchEntity,
+    val outcome: DistillGenerationOutcome? = null,
+    val text: String = "",
+    val canRetryNonStream: Boolean = false,
+)
+
 sealed interface DistillBatchResult {
     /** Everything is read; [notes] is what the final request works from. */
     data class Ready(val notes: String, val complete: Boolean) : DistillBatchResult
@@ -135,6 +150,7 @@ sealed interface DistillBatchResult {
         val status: DistillJobStatus,
         val errorCode: String?,
         val errorHttpStatus: Int?,
+        val canRetryNonStream: Boolean = false,
     ) : DistillBatchResult
 }
 
@@ -165,64 +181,148 @@ class DistillBatchExecutor(
         mayContinue: () -> Boolean,
         isCurrent: () -> Boolean,
         onProgress: suspend () -> Unit,
+    ): DistillBatchResult = runGroup(
+        jobId = jobId,
+        groupId = DistillBatchPromptKey.DEFAULT_GROUP_ID,
+        target = target,
+        slots = slots,
+        generalPrompt = generalPrompt,
+        supplement = supplement,
+        sourcesByMaterialId = emptyMap(),
+        isMultiBook = false,
+        noteTokens = noteTokens,
+        useFinishedOnly = useFinishedOnly,
+        mayContinue = mayContinue,
+        isCurrent = isCurrent,
+        onProgress = onProgress,
+    )
+
+    /**
+     * Executes level-0 observations and higher-level note condensations strictly isolated to one
+     * purpose group ([groupId]), reading each book's slices on demand and splitting oversized
+     * batches using frozen `distill_job_source` sections instead of live shared-file lookups.
+     */
+    internal suspend fun runGroup(
+        jobId: String,
+        groupId: String,
+        target: DistillResolvedTarget,
+        slots: List<DistillPromptSlot>,
+        generalPrompt: String,
+        supplement: String,
+        sourcesByMaterialId: Map<String, DistillBatchSourceMeta>,
+        isMultiBook: Boolean,
+        noteTokens: Int?,
+        useFinishedOnly: Boolean,
+        mayContinue: () -> Boolean,
+        isCurrent: () -> Boolean,
+        onProgress: suspend () -> Unit,
     ): DistillBatchResult {
-        val observe = DistillBatching.observationPrompt(slots, generalPrompt, supplement)
+        val frozenSectionsCache = HashMap<String, List<DistillMaterialSection>>()
         if (!useFinishedOnly) {
             while (true) {
-                val batches = dao.listBatches(jobId).filter { it.level == 0 }
-                batches.firstOrNull { it.batchStatus == DistillBatchStatus.UNCONFIRMED }?.let { return it.failure() }
+                val batches = dao.listBatches(jobId).filter { it.level == 0 && batchGroupId(it) == groupId }
+                batches.firstOrNull { it.batchStatus == DistillBatchStatus.UNCONFIRMED }?.let {
+                    return it.failure(canRetryNonStream = target.transport == DistillTransportMode.API_STREAM)
+                }
                 val next = batches.firstOrNull { it.batchStatus != DistillBatchStatus.DONE } ?: break
                 if (!mayContinue()) return DistillBatchResult.Paused
-                val texts = store.readText(checkNotNull(next.textFile), next.toPlan().ranges)
+                val plan = next.toPlan()
+                val textFile = checkNotNull(next.textFile)
+                val texts = store.readText(textFile, plan.ranges)
                     ?: return DistillBatchResult.Failed(DistillJobStatus.FAILED, DistillErrorCodes.SOURCE_UNAVAILABLE, null)
-                val finished = send(next, observe, texts.joinToString("\n\n") { it.trim('\n') }, target, isCurrent, onProgress)
-                if (finished.batchStatus == DistillBatchStatus.DONE) continue
-                if (!isCurrent()) return finished.failure()
-                if (finished.errorCode !in TOO_LARGE || !splitBatch(finished)) return finished.failure()
+                val matId = batchMaterialId(next)
+                val meta = matId?.let { sourcesByMaterialId[it] }
+                val sections = loadFrozenSections(jobId, matId, textFile, meta, frozenSectionsCache)
+                val observePrompt = DistillBatching.observationPrompt(
+                    slots = slots,
+                    generalPrompt = generalPrompt,
+                    supplement = supplement,
+                    bookTitle = meta?.title,
+                    isMultiBook = isMultiBook,
+                    isSampled = meta?.isSampled == true,
+                )
+                val formattedInput = DistillBatching.formatBatchInput(
+                    bookTitle = meta?.title.orEmpty(),
+                    isMultiBook = isMultiBook,
+                    isSampled = meta?.isSampled == true,
+                    sections = sections,
+                    segments = plan.ranges.zip(texts),
+                )
+                val sent = send(next, observePrompt, formattedInput, target, isCurrent, onProgress)
+                if (sent.batch.batchStatus == DistillBatchStatus.DONE) continue
+                if (!isCurrent()) return sent.batch.failure(sent.canRetryNonStream)
+                if (sent.batch.errorCode !in TOO_LARGE || !splitBatch(sent.batch, sections, meta, isMultiBook)) {
+                    return sent.batch.failure(sent.canRetryNonStream)
+                }
                 onProgress()
             }
         }
-        val batches = dao.listBatches(jobId)
-        val read = batches.filter { it.level == 0 && it.batchStatus == DistillBatchStatus.DONE }
+        val batches = dao.listBatches(jobId).filter { it.level == 0 && batchGroupId(it) == groupId }
+        val read = batches.filter { it.batchStatus == DistillBatchStatus.DONE }
         if (read.isEmpty()) {
             return DistillBatchResult.Failed(DistillJobStatus.FAILED, DistillErrorCodes.EMPTY_OUTPUT, null)
         }
-        return condense(jobId, read, slots, target, noteTokens, mayContinue, isCurrent, onProgress)
-            .let { if (it is DistillBatchResult.Ready) it.copy(complete = read.size == batches.count { row -> row.level == 0 }) else it }
+        return condense(jobId, groupId, read, slots, isMultiBook, target, noteTokens, mayContinue, isCurrent, onProgress)
+            .let { if (it is DistillBatchResult.Ready) it.copy(complete = read.size == batches.size) else it }
     }
+
+    /**
+     * Executes and persists one isolated per-group synthesis request (`level == SYNTHESIS_LEVEL`)
+     * so completed purpose groups survive retries without being re-sent.
+     */
+    internal suspend fun runSynthesisBatch(
+        row: DistillBatchEntity,
+        assembled: DistillAssembledPrompt,
+        target: DistillResolvedTarget,
+        isCurrent: () -> Boolean,
+        onProgress: suspend () -> Unit,
+    ): DistillSynthesisBatchOutcome = sendAssembled(row, assembled, target, isCurrent, onProgress)
 
     private suspend fun condense(
         jobId: String,
+        groupId: String,
         read: List<DistillBatchEntity>,
         slots: List<DistillPromptSlot>,
+        isMultiBook: Boolean,
         target: DistillResolvedTarget,
         noteTokens: Int?,
         mayContinue: () -> Boolean,
         isCurrent: () -> Boolean,
         onProgress: suspend () -> Unit,
     ): DistillBatchResult {
+        val condensePrompt = DistillBatching.condensePrompt(slots, isMultiBook = isMultiBook)
+        val condensePromptKey = DistillBatchPromptKey.forCondense(
+            instructionHash = DistillEntityCodec.sha256Hex("condense|${slots.joinToString(",") { it.blockId }}|$condensePrompt"),
+            modelKey = DistillBatchPromptKey.modelKey(target.model.id.toString(), target.selectionSnapshot.thinkingEffort),
+            groupId = groupId,
+        ).encode()
+
         var notes = read
         var level = 1
-        while (true) {
+        while (level < SYNTHESIS_LEVEL) {
             val groups = DistillBatching.groupNotes(notes.map { it.outputTokens }, noteTokens) ?: break
             if (groups.size >= notes.size) break
             val condensed = ArrayList<DistillBatchEntity>()
+            val existingAtLevel = dao.listBatches(jobId).filter { it.level == level && batchGroupId(it) == groupId }
             for ((index, group) in groups.withIndex()) {
                 val inputs = notes.slice(group)
                 val inputIds = JsonInstant.encodeToString(inputs.map { it.id })
                 // A finished group from an earlier attempt is still valid when its inputs are the same.
-                val known = dao.listBatches(jobId).firstOrNull { it.level == level && it.inputIdsJson == inputIds }
+                val known = existingAtLevel.firstOrNull { it.inputIdsJson == inputIds }
                 if (known?.batchStatus == DistillBatchStatus.DONE) {
                     condensed.add(known)
                     continue
                 }
-                if (known?.batchStatus == DistillBatchStatus.UNCONFIRMED) return known.failure()
+                if (known?.batchStatus == DistillBatchStatus.UNCONFIRMED) {
+                    return known.failure(canRetryNonStream = target.transport == DistillTransportMode.API_STREAM)
+                }
                 if (!mayContinue()) return DistillBatchResult.Paused
                 val row = known ?: DistillBatchEntity(
                     id = Uuid.random().toString(),
                     jobId = jobId,
                     level = level,
                     orderIndex = index,
+                    promptKey = condensePromptKey,
                     inputIdsJson = inputIds,
                     firstTitle = inputs.first().firstTitle,
                     lastTitle = inputs.last().lastTitle,
@@ -230,9 +330,9 @@ class DistillBatchExecutor(
                     tokens = inputs.sumOf { it.outputTokens },
                     updatedAt = clock(),
                 ).also { dao.insertBatches(listOf(it)) }
-                val finished = send(row, DistillBatching.condensePrompt(slots), join(inputs), target, isCurrent, onProgress)
-                if (finished.batchStatus != DistillBatchStatus.DONE) return finished.failure()
-                condensed.add(finished)
+                val sent = send(row, condensePrompt, join(inputs), target, isCurrent, onProgress)
+                if (sent.batch.batchStatus != DistillBatchStatus.DONE) return sent.batch.failure(sent.canRetryNonStream)
+                condensed.add(sent.batch)
             }
             notes = condensed
             level++
@@ -248,36 +348,53 @@ class DistillBatchExecutor(
         target: DistillResolvedTarget,
         isCurrent: () -> Boolean,
         onProgress: suspend () -> Unit,
-    ): DistillBatchEntity {
+    ): DistillSynthesisBatchOutcome = sendAssembled(batch, request(systemPrompt, input), target, isCurrent, onProgress)
+
+    private suspend fun sendAssembled(
+        batch: DistillBatchEntity,
+        assembled: DistillAssembledPrompt,
+        target: DistillResolvedTarget,
+        isCurrent: () -> Boolean,
+        onProgress: suspend () -> Unit,
+    ): DistillSynthesisBatchOutcome {
         val running = batch.copy(status = DistillBatchStatus.RUNNING.name, errorCode = null, errorHttpStatus = null, updatedAt = clock())
         dao.updateBatch(running)
         onProgress()
         val capture = DistillAttemptCapture()
         val trace = GenerationTrace(withoutPings = true, sendOnce = true)
-        val result = try {
+        var outcomeRef: DistillGenerationOutcome? = null
+        var canRetryNonStream = false
+        val result: Pair<DistillBatchEntity, String> = try {
             val outcome = withContext(trace) {
                 DistillGeneration.executeSingleAttempt(
                     target = target,
-                    assembled = request(systemPrompt, input),
+                    assembled = assembled,
                     providerManager = providerManager,
                     usageRecorder = usageRecorder,
                     capture = capture,
                 )
             }
+            outcomeRef = outcome
+            canRetryNonStream = outcome.canRetryNonStream
             val complete = outcome.status == DistillJobStatus.COMPLETED && !outcome.receipt.isVerifiedIncomplete &&
                 outcome.visibleText.isNotBlank()
-            val answerLost = capture.error?.let { answerLost(it, outcome.errorCode, trace.exchange) } == true
+            val answerLost = capture.error?.let { DistillGeneration.isAnswerLost(it, outcome.errorCode, trace.exchange) } == true
+            val isUnconfirmed = !complete && (answerLost || outcome.status == DistillJobStatus.NEEDS_VERIFICATION)
+            if (isUnconfirmed && target.transport == DistillTransportMode.API_STREAM) {
+                canRetryNonStream = true
+            }
             running.copy(
                 status = when {
                     complete -> DistillBatchStatus.DONE
-                    answerLost || outcome.status == DistillJobStatus.NEEDS_VERIFICATION -> DistillBatchStatus.UNCONFIRMED
+                    isUnconfirmed -> DistillBatchStatus.UNCONFIRMED
                     else -> DistillBatchStatus.FAILED
                 }.name,
                 usageJson = JsonInstant.encodeToString(outcome.usage),
                 errorCode = when {
                     complete -> null
                     outcome.receipt.status == DistillReceiptStatus.PARTIAL -> DistillErrorCodes.INPUT_PARTIAL
-                    answerLost && trace.exchange.let { it != null && it.status == null } -> DistillErrorCodes.NETWORK_ERROR
+                    answerLost && trace.exchange.let { it != null && it.status == null } ->
+                        outcome.errorCode ?: DistillErrorCodes.NETWORK_ERROR
                     else -> outcome.errorCode ?: DistillErrorCodes.OUTPUT_INCOMPLETE
                 },
                 errorHttpStatus = outcome.errorHttpStatus,
@@ -296,28 +413,33 @@ class DistillBatchExecutor(
                 transport = target.transport,
                 notices = capture.notices,
                 hasPartialText = capture.visibleText.isNotBlank(),
+                exchange = trace.exchange,
             )
+            val lostAfterSend = DistillGeneration.isAnswerLost(error, classified.errorCode, trace.exchange)
+            val isUnconfirmed = classified.isUnconfirmed || lostAfterSend
+            canRetryNonStream = classified.canRetryNonStream || (isUnconfirmed && target.transport == DistillTransportMode.API_STREAM)
             running.copy(
-                status = (if (classified.isUnconfirmed) DistillBatchStatus.UNCONFIRMED else DistillBatchStatus.FAILED).name,
+                status = (if (isUnconfirmed) DistillBatchStatus.UNCONFIRMED else DistillBatchStatus.FAILED).name,
                 usageJson = JsonInstant.encodeToString(capture.usage),
                 errorCode = classified.errorCode,
                 errorHttpStatus = classified.httpStatus,
             ) to ""
         }
-        if (!isCurrent()) return result.first
-        return save(result.first, result.second).also { onProgress() }
-    }
-
-    /** The request was delivered but its answer got lost, so the service may have done and charged the work. */
-    private fun answerLost(error: Throwable, errorCode: String?, exchange: GenerationTrace.Exchange?): Boolean {
-        if (generateSequence(error) { it.cause }.take(16).any { it is GenerationTrace.IncompleteStream }) return true
-        if (exchange == null || !exchange.sent || exchange.failure == null) return false
-        return when (exchange.status) {
-            null -> true
-            // An error the service reported inside its answer also ends the call, but that one is a real answer.
-            in 200..299 -> errorCode == DistillErrorCodes.NETWORK_ERROR || errorCode == DistillErrorCodes.NETWORK_TIMEOUT
-            else -> false
+        if (!isCurrent()) {
+            return DistillSynthesisBatchOutcome(
+                batch = result.first,
+                outcome = outcomeRef,
+                text = result.second,
+                canRetryNonStream = canRetryNonStream,
+            )
         }
+        val saved = save(result.first, result.second).also { onProgress() }
+        return DistillSynthesisBatchOutcome(
+            batch = saved,
+            outcome = outcomeRef,
+            text = result.second,
+            canRetryNonStream = canRetryNonStream,
+        )
     }
 
     private suspend fun save(batch: DistillBatchEntity, text: String): DistillBatchEntity = database.withTransaction {
@@ -334,15 +456,30 @@ class DistillBatchExecutor(
         saved
     }
 
-    private suspend fun splitBatch(batch: DistillBatchEntity): Boolean {
+    private suspend fun splitBatch(
+        batch: DistillBatchEntity,
+        frozenSections: List<DistillMaterialSection>,
+        meta: DistillBatchSourceMeta?,
+        isMultiBook: Boolean,
+    ): Boolean {
         val textFile = checkNotNull(batch.textFile)
-        val halves = DistillBatching.split(batch.toPlan(), dao.listSectionsOfText(textFile).map { it.section }) { range ->
+        val halves = DistillBatching.split(batch.toPlan(), frozenSections) { range ->
             store.readText(textFile, listOf(range))?.single().orEmpty()
         } ?: return false
+        val bookTitle = meta?.title.orEmpty()
         database.withTransaction {
             val rows = dao.listBatches(batch.jobId).filter { it.level == 0 }
             val next = rows.flatMap { row ->
-                if (row.id == batch.id) halves.map { it.toEntity(batch.jobId, 0, textFile, batch.promptKey, clock()) } else listOf(row)
+                if (row.id == batch.id) {
+                    halves.map { half ->
+                        half.copy(
+                            firstTitle = DistillBatching.batchDisplayTitle(bookTitle, half.firstTitle, isMultiBook),
+                            lastTitle = DistillBatching.batchDisplayTitle(bookTitle, half.lastTitle, isMultiBook),
+                        ).toEntity(batch.jobId, 0, textFile, batch.promptKey, clock())
+                    }
+                } else {
+                    listOf(row)
+                }
             }
             dao.deleteBatch(batch.id)
             next.forEachIndexed { index, row ->
@@ -352,6 +489,40 @@ class DistillBatchExecutor(
         }
         return true
     }
+
+    /**
+     * Resolves chapter sections strictly from the job's frozen `distill_job_source` snapshot,
+     * falling back to `listSectionsOfText` only for legacy DB65 jobs that predate `distill_job_source`.
+     */
+    private suspend fun loadFrozenSections(
+        jobId: String,
+        materialId: String?,
+        textFile: String,
+        meta: DistillBatchSourceMeta?,
+        cache: MutableMap<String, List<DistillMaterialSection>>,
+    ): List<DistillMaterialSection> {
+        if (meta != null && meta.sections.isNotEmpty()) return meta.sections
+        val cacheKey = materialId ?: textFile
+        cache[cacheKey]?.let { return it }
+        val frozenSource = when {
+            materialId != null -> dao.getJobSource(jobId, materialId)
+            else -> dao.listJobSources(jobId).firstOrNull { it.textFile == textFile }
+        }
+        val sections = if (frozenSource != null) {
+            DistillEntityCodec.decodeMaterialSections(DistillChunkCodec.readBlob(dao, frozenSource.sectionsBlobId))
+        } else {
+            // Legacy DB65 jobs had no distill_job_source rows.
+            dao.listSectionsOfText(textFile).map { it.section }
+        }
+        cache[cacheKey] = sections
+        return sections
+    }
+
+    private fun batchGroupId(batch: DistillBatchEntity): String =
+        DistillBatchPromptKey.parse(batch.promptKey).groupId
+
+    private fun batchMaterialId(batch: DistillBatchEntity): String? =
+        DistillBatchPromptKey.parse(batch.promptKey).materialId
 
     private suspend fun join(batches: List<DistillBatchEntity>): String = DistillBatching.joinNotes(
         batches.map { DistillBatching.rangeLabel(it.firstTitle, it.lastTitle) to DistillChunkCodec.readBlob(dao, it.outputBlobId) },
@@ -377,14 +548,18 @@ class DistillBatchExecutor(
         )
     }
 
-    private fun DistillBatchEntity.failure() = DistillBatchResult.Failed(
+    private fun DistillBatchEntity.failure(canRetryNonStream: Boolean = false) = DistillBatchResult.Failed(
         status = if (batchStatus == DistillBatchStatus.UNCONFIRMED) DistillJobStatus.NEEDS_VERIFICATION else DistillJobStatus.FAILED,
         errorCode = errorCode ?: DistillErrorCodes.UNCONFIRMED_RESULT,
         errorHttpStatus = errorHttpStatus,
+        canRetryNonStream = canRetryNonStream || errorCode == DistillErrorCodes.STREAM_INCOMPATIBLE,
     )
 
     companion object {
-        /** Refusals that a smaller batch can cure. */
+        /** Dedicated batch level for isolated per-purpose-group synthesis outputs. */
+        const val SYNTHESIS_LEVEL = 1_000
+
+        /** Refusals that a smaller batch can cure. Timeout/disconnect are never treated as TOO_LARGE. */
         val TOO_LARGE = setOf(
             DistillErrorCodes.INPUT_TOO_LARGE,
             DistillErrorCodes.CONTEXT_BUDGET_EXCEEDED,

@@ -19,11 +19,15 @@ import type {
   DistillFinalizeResult,
   DistillJob,
   DistillJobBrief,
+  DistillJobRejectedResponse,
   DistillJobSnapshot,
   DistillJobStatus,
+  DistillMarkdownScope,
   DistillMaterial,
   DistillMaterialEdit,
   DistillMaterialMatches,
+  DistillMaterialPage,
+  DistillMaterialRef,
   DistillMergeApplyRequest,
   DistillMergeApplyResult,
   DistillMergePreview,
@@ -32,11 +36,55 @@ import type {
   DistillMergeUndoRequest,
   DistillMergeUndoResult,
   DistillModelSelection,
+  DistillPasteMaterialRequest,
+  DistillPdfAttachOriginalResponse,
+  DistillPdfControlParams,
+  DistillPdfErrorInfo,
+  DistillPdfOcrModelStatus,
+  DistillPdfPageDetail,
+  DistillPdfPageImageOptions,
+  DistillPdfProofreadParams,
+  DistillPdfProofreadResponse,
+  DistillPdfRebuildParams,
+  DistillPdfRebuildResponse,
+  DistillPdfRunStatus,
+  DistillPdfStartOcrParams,
+  DistillPdfStartOcrResponse,
+  DistillPdfState,
   DistillPreviewRequest,
   DistillPreviewResponse,
+  DistillRefineActionResponse,
+  DistillRefineBulkActionParams,
+  DistillRefineConflictInfo,
+  DistillRefineControlParams,
+  DistillRefineEstimate,
+  DistillRefineEstimateParams,
+  DistillRefineItemActionParams,
+  DistillRefineRestoreParams,
+  DistillRefineResumeParams,
+  DistillRefineStartParams,
+  DistillRefineStatus,
+  DistillRefineWork,
   DistillRestoreResult,
   DistillRetryJobRequest,
+  DistillSampling,
+  DistillSelectionActionResponse,
+  DistillSelectionConflictInfo,
+  DistillSelectionControlParams,
+  DistillSelectionPreview,
+  DistillSelectionProceedRequest,
+  DistillSelectionResumeRequest,
+  DistillSelectionReuseReport,
+  DistillSelectionReuseRequest,
+  DistillSelectionReviewAction,
+  DistillSelectionStartRequest,
+  DistillSelectionState,
+  DistillSelectionStatus,
+  DistillSelectionTextSlice,
+  DistillSelectionUpdateQueryRequest,
+  DistillSeparateJobsResponse,
   DistillStartJobRequest,
+  DistillStartSeparateJobsRequest,
   DistillStyleDetail,
   DistillStyleSummary,
   DistillStyleUpdateRequest,
@@ -51,12 +99,41 @@ import type {
 
 const NO_RETRY: Options = { retry: 0 };
 
+export const DEFAULT_DISTILL_SAMPLING: DistillSampling = {
+  mode: "full",
+  count: 12,
+  length: 2000,
+  seed: 0,
+  ranges: [],
+};
+
 export function createDistillOperationId(): string {
   return createId();
 }
 
 export function distillCoverUrl(coverId: string): string {
   return `/api/distill/covers/${encodeURIComponent(coverId)}`;
+}
+
+export function distillMaterialMarkdownUrl(
+  materialId: string,
+  scope: DistillMarkdownScope = "all",
+): string {
+  return `/api/distill/materials/${encodeURIComponent(materialId)}/markdown?scope=${encodeURIComponent(scope)}`;
+}
+
+export function distillPdfPageImageUrl(
+  materialId: string,
+  pageNumber: number,
+  options?: DistillPdfPageImageOptions,
+): string {
+  const params = new URLSearchParams();
+  if (options?.maxWidth !== undefined) params.set("maxWidth", String(options.maxWidth));
+  if (options?.maxHeight !== undefined) params.set("maxHeight", String(options.maxHeight));
+  if (options?.format !== undefined) params.set("format", options.format);
+  if (options?.quality !== undefined) params.set("quality", String(options.quality));
+  const query = params.toString();
+  return `/api/distill/materials/${encodeURIComponent(materialId)}/pdf/pages/${pageNumber}/image${query ? `?${query}` : ""}`;
 }
 
 /** Matches A's `DistillJobStatus.isActive`: only active states keep GET polling alive. */
@@ -67,6 +144,25 @@ export function isDistillJobActive(status: DistillJobStatus | null | undefined):
 /** Matches A's `DistillJobStatus.needsAttention`: active, paused, or needs_verification. */
 export function isDistillJobAttention(status: DistillJobStatus | null | undefined): boolean {
   return isDistillJobActive(status) || status === "paused" || status === "needs_verification";
+}
+
+export function isDistillRefineActive(status: DistillRefineStatus | null | undefined): boolean {
+  return status === "queued" || status === "running" || status === "pausing" || status === "stopping";
+}
+
+export function isDistillSelectionActive(
+  status: DistillSelectionStatus | null | undefined,
+): boolean {
+  return (
+    status === "running" ||
+    status === "pausing" ||
+    status === "stopping" ||
+    status === "handing_off"
+  );
+}
+
+export function isDistillPdfRunActive(status: DistillPdfRunStatus | null | undefined): boolean {
+  return status === "running" || status === "pausing" || status === "stopping";
 }
 
 export function jobToBrief(job: DistillJob): DistillJobBrief {
@@ -231,6 +327,19 @@ type RawDistillJobRecord = DistillJob & { agyNotices?: DistillAgyNotices | null 
 type RawDistillJobSnapshotRecord = DistillJobSnapshot & { agyNotices?: DistillAgyNotices | null };
 type RawDistillJobPayload = RawDistillJobRecord | RawDistillJobSnapshotRecord;
 
+interface RawDistillSeparateJobItem {
+  materialId?: string | null;
+  accepted: boolean;
+  reusedExisting?: boolean;
+  snapshot?: RawDistillJobPayload | null;
+  rejection?: DistillJobRejectedResponse | null;
+}
+
+interface RawDistillSeparateJobsResponse {
+  operationId: string;
+  items?: RawDistillSeparateJobItem[];
+}
+
 function isDistillJobSnapshot(raw: RawDistillJobPayload): raw is RawDistillJobSnapshotRecord {
   return "job" in raw && raw.job != null && typeof raw.job === "object";
 }
@@ -327,6 +436,111 @@ export function extractDistillMaterialConflict(error: unknown): DistillMaterial 
   const candidate = current as Record<string, unknown>;
   if (typeof candidate.id !== "string" || typeof candidate.revision !== "number") return null;
   return candidate as unknown as DistillMaterial;
+}
+
+function parseDistillRefineWork(raw: unknown): DistillRefineWork | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.id !== "string" || typeof candidate.seq !== "number") return null;
+  return candidate as unknown as DistillRefineWork;
+}
+
+function parseDistillMaterial(raw: unknown): DistillMaterial | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.id !== "string" || typeof candidate.revision !== "number") return null;
+  return candidate as unknown as DistillMaterial;
+}
+
+export function extractDistillRefineConflict(error: unknown): DistillRefineConflictInfo | null {
+  if (!(error instanceof ApiError)) return null;
+  const details = error.details;
+  if (!details) return null;
+  return {
+    errorCode: error.errorCode ?? null,
+    httpStatus: error.code > 0 ? error.code : null,
+    work: parseDistillRefineWork(details.work),
+    activeWork: parseDistillRefineWork(details.activeWork),
+    currentMaterial: parseDistillMaterial(details.currentMaterial),
+    currentMaterialRevision:
+      typeof details.currentMaterialRevision === "number" ? details.currentMaterialRevision : null,
+    selectionSnapshot: parseModelSelection(details.selectionSnapshot),
+    hasSubsequentEdits: details.hasSubsequentEdits === true,
+  };
+}
+
+function parseDistillSelectionState(raw: unknown): DistillSelectionState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.workId !== "string" || typeof candidate.seq !== "number") return null;
+  return candidate as unknown as DistillSelectionState;
+}
+
+function parseMaterialRefs(raw: unknown): DistillMaterialRef[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is DistillMaterialRef => {
+    if (!item || typeof item !== "object") return false;
+    const rec = item as Record<string, unknown>;
+    return typeof rec.id === "string" && typeof rec.revision === "number";
+  });
+}
+
+export function extractDistillSelectionConflict(
+  error: unknown,
+): DistillSelectionConflictInfo | null {
+  if (!(error instanceof ApiError)) return null;
+  const details = error.details;
+  if (!details) return null;
+  return {
+    errorCode: error.errorCode ?? null,
+    httpStatus: error.code > 0 ? error.code : null,
+    current: parseDistillSelectionState(details.current),
+    activeWorkId: typeof details.activeWorkId === "string" ? details.activeWorkId : null,
+    currentStyleRevision:
+      typeof details.currentStyleRevision === "number" ? details.currentStyleRevision : null,
+    currentMaterials: parseMaterialRefs(details.currentMaterials),
+    selectorModel: parseModelSelection(details.selectorModel),
+    distillModel: parseModelSelection(details.distillModel),
+  };
+}
+
+function parseDistillPdfState(raw: unknown): DistillPdfState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.materialId !== "string" || typeof candidate.scanPageCount !== "number") {
+    return null;
+  }
+  return candidate as unknown as DistillPdfState;
+}
+
+function parseDistillPdfModel(raw: unknown): DistillPdfOcrModelStatus | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.state !== "string") return null;
+  return candidate as unknown as DistillPdfOcrModelStatus;
+}
+
+function parseDistillMaterialPage(raw: unknown): DistillMaterialPage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.materialId !== "string" || typeof candidate.pageNumber !== "number") {
+    return null;
+  }
+  return candidate as unknown as DistillMaterialPage;
+}
+
+export function extractDistillPdfError(error: unknown): DistillPdfErrorInfo | null {
+  if (!(error instanceof ApiError)) return null;
+  const details = error.details;
+  if (!details) return null;
+  return {
+    errorCode: error.errorCode ?? null,
+    httpStatus: error.code > 0 ? error.code : null,
+    state: parseDistillPdfState(details.state),
+    model: parseDistillPdfModel(details.model),
+    currentMaterial: parseDistillMaterial(details.currentMaterial),
+    currentPage: parseDistillMaterialPage(details.currentPage),
+  };
 }
 
 /** Extract only localized errorCode + optional HTTP status and version/active-job metadata; never surface raw upstream payloads. */
@@ -766,6 +980,28 @@ export const distillApi = {
     return normalizeJobResponse(raw);
   },
 
+  async startSeparateJobs(
+    request: DistillStartSeparateJobsRequest,
+    options?: Options,
+  ): Promise<DistillSeparateJobsResponse> {
+    const raw = await api.post<RawDistillSeparateJobsResponse>("distill/jobs/separate", request, {
+      ...NO_RETRY,
+      ...options,
+    });
+    return {
+      operationId: raw.operationId,
+      items: Array.isArray(raw.items)
+        ? raw.items.map((item) => ({
+            materialId: item.materialId ?? null,
+            accepted: Boolean(item.accepted),
+            reusedExisting: Boolean(item.reusedExisting),
+            job: item.snapshot ? normalizeJobResponse(item.snapshot) : null,
+            rejection: item.rejection ?? null,
+          }))
+        : [],
+    };
+  },
+
   async retryJob(request: DistillRetryJobRequest, options?: Options): Promise<DistillJob> {
     const payload: Record<string, unknown> = {
       operationId: request.operationId ?? createDistillOperationId(),
@@ -879,14 +1115,47 @@ export const distillApi = {
     styleId: string,
     materialId: string,
     file: File,
-    options?: Options,
+    options?: Options & { append?: boolean },
   ): Promise<DistillMaterial> {
+    const { append, ...kyOptions } = options ?? {};
     const formData = new FormData();
     formData.append("file", file, file.name);
+    const params = new URLSearchParams({ materialId });
+    if (append) {
+      params.set("append", "true");
+    }
     return api.postMultipart<DistillMaterial>(
-      `distill/styles/${encodeURIComponent(styleId)}/materials?materialId=${encodeURIComponent(materialId)}`,
+      `distill/styles/${encodeURIComponent(styleId)}/materials?${params.toString()}`,
       formData,
+      { ...NO_RETRY, timeout: false, ...kyOptions },
+    );
+  },
+
+  pasteMaterial(
+    styleId: string,
+    request: DistillPasteMaterialRequest,
+    options?: Options,
+  ): Promise<DistillMaterial> {
+    return api.post<DistillMaterial>(
+      `distill/styles/${encodeURIComponent(styleId)}/materials/paste`,
+      {
+        materialId: request.materialId,
+        title: request.title ?? "",
+        text: request.text,
+        ...(request.append !== undefined ? { append: request.append } : {}),
+      },
       { ...NO_RETRY, timeout: false, ...options },
+    );
+  },
+
+  downloadMaterialMarkdown(
+    materialId: string,
+    scope: DistillMarkdownScope = "all",
+    options?: Options,
+  ): Promise<Blob> {
+    return api.getBlob(
+      `distill/materials/${encodeURIComponent(materialId)}/markdown?scope=${encodeURIComponent(scope)}`,
+      { cache: "no-store", retry: 0, timeout: false, ...options },
     );
   },
 
@@ -906,12 +1175,16 @@ export const distillApi = {
   getCapacity(
     styleId: string,
     modelId?: string | null,
-    options?: Options,
+    options?: Options & { providerId?: string | null },
   ): Promise<DistillCapacity> {
-    const query = modelId ? `?modelId=${encodeURIComponent(modelId)}` : "";
+    const { providerId, ...kyOptions } = options ?? {};
+    const params = new URLSearchParams();
+    if (modelId) params.set("modelId", modelId);
+    if (providerId) params.set("providerId", providerId);
+    const query = params.toString();
     return api.get<DistillCapacity>(
-      `distill/styles/${encodeURIComponent(styleId)}/capacity${query}`,
-      { cache: "no-store", ...options },
+      `distill/styles/${encodeURIComponent(styleId)}/capacity${query ? `?${query}` : ""}`,
+      { cache: "no-store", ...kyOptions },
     );
   },
 
@@ -978,11 +1251,481 @@ export const distillApi = {
 
   restoreMaterial(
     materialId: string,
-    options?: Options,
+    options?: Options & { keepOtherActive?: boolean },
   ): Promise<DistillMaterial> {
+    const { keepOtherActive = true, ...kyOptions } = options ?? {};
     return api.post<DistillMaterial>(
       `distill/materials/${encodeURIComponent(materialId)}/restore`,
-      {},
+      { keepOtherActive },
+      { ...NO_RETRY, ...kyOptions },
+    );
+  },
+
+  // ---- PDF Local OCR & Proofreading ----
+
+  getOcrModelStatus(options?: Options): Promise<DistillPdfOcrModelStatus> {
+    return api.get<DistillPdfOcrModelStatus>("distill/ocr/model", {
+      cache: "no-store",
+      ...options,
+    });
+  },
+
+  startOcrModelDownload(options?: Options): Promise<DistillPdfOcrModelStatus> {
+    return api.post<DistillPdfOcrModelStatus>("distill/ocr/model/download", {}, {
+      ...NO_RETRY,
+      ...options,
+    });
+  },
+
+  cancelOcrModelDownload(options?: Options): Promise<DistillPdfOcrModelStatus> {
+    return api.post<DistillPdfOcrModelStatus>("distill/ocr/model/cancel", {}, {
+      ...NO_RETRY,
+      ...options,
+    });
+  },
+
+  getPdfState(materialId: string, options?: Options): Promise<DistillPdfState> {
+    return api.get<DistillPdfState>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf`,
+      { cache: "no-store", retry: 0, ...options },
+    );
+  },
+
+  getPdfPage(
+    materialId: string,
+    pageNumber: number,
+    options?: Options,
+  ): Promise<DistillPdfPageDetail> {
+    return api.get<DistillPdfPageDetail>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf/pages/${pageNumber}`,
+      { cache: "no-store", ...options },
+    );
+  },
+
+  startPdfOcr(
+    materialId: string,
+    params?: DistillPdfStartOcrParams,
+    options?: Options,
+  ): Promise<DistillPdfStartOcrResponse> {
+    return api.post<DistillPdfStartOcrResponse>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf/ocr/start`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  pausePdfOcr(
+    materialId: string,
+    params?: DistillPdfControlParams,
+    options?: Options,
+  ): Promise<DistillPdfState> {
+    return api.post<DistillPdfState>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf/ocr/pause`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  stopPdfOcr(
+    materialId: string,
+    params?: DistillPdfControlParams,
+    options?: Options,
+  ): Promise<DistillPdfState> {
+    return api.post<DistillPdfState>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf/ocr/stop`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  savePdfPageProofread(
+    materialId: string,
+    pageNumber: number,
+    params: DistillPdfProofreadParams,
+    options?: Options,
+  ): Promise<DistillPdfProofreadResponse> {
+    return api.post<DistillPdfProofreadResponse>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf/pages/${pageNumber}/proofread`,
+      {
+        ...params,
+        operationId: params.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  rebuildPdfMaterialText(
+    materialId: string,
+    params?: DistillPdfRebuildParams,
+    options?: Options,
+  ): Promise<DistillPdfRebuildResponse> {
+    return api.post<DistillPdfRebuildResponse>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf/rebuild`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, timeout: false, ...options },
+    );
+  },
+
+  attachPdfOriginal(
+    materialId: string,
+    baseRevision: number,
+    file: File,
+    options?: Options,
+  ): Promise<DistillPdfAttachOriginalResponse> {
+    const formData = new FormData();
+    formData.append("baseRevision", String(baseRevision));
+    formData.append("file", file, file.name);
+    return api.postMultipart<DistillPdfAttachOriginalResponse>(
+      `distill/materials/${encodeURIComponent(materialId)}/pdf/original?baseRevision=${encodeURIComponent(String(baseRevision))}`,
+      formData,
+      { ...NO_RETRY, timeout: false, ...options },
+    );
+  },
+
+  // ---- AI Selection ----
+
+  async listSelectionWorks(
+    styleId: string,
+    options?: Options,
+  ): Promise<DistillSelectionState[]> {
+    const raw = await api.get<{ works?: DistillSelectionState[] }>(
+      `distill/styles/${encodeURIComponent(styleId)}/selection`,
+      { cache: "no-store", ...options },
+    );
+    return Array.isArray(raw?.works) ? raw.works : [];
+  },
+
+  previewSelection(
+    request: DistillSelectionStartRequest,
+    options?: Options,
+  ): Promise<DistillSelectionPreview> {
+    return api.post<DistillSelectionPreview>(
+      `distill/styles/${encodeURIComponent(request.styleId)}/selection/preview`,
+      request,
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  startSelection(
+    request: DistillSelectionStartRequest,
+    options?: Options,
+  ): Promise<DistillSelectionState> {
+    return api.post<DistillSelectionState>(
+      `distill/styles/${encodeURIComponent(request.styleId)}/selection`,
+      {
+        ...request,
+        operationId: request.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  getSelectionWork(
+    workId: string,
+    options?: Options,
+  ): Promise<DistillSelectionState> {
+    return api.get<DistillSelectionState>(`distill/selection/${encodeURIComponent(workId)}`, {
+      cache: "no-store",
+      retry: 0,
+      ...options,
+    });
+  },
+
+  reviewSelection(
+    workId: string,
+    action: DistillSelectionReviewAction,
+    options?: Options,
+  ): Promise<DistillSelectionActionResponse> {
+    return api.post<DistillSelectionActionResponse>(
+      `distill/selection/${encodeURIComponent(workId)}/review`,
+      {
+        ...action,
+        operationId: action.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  pauseSelection(
+    workId: string,
+    params?: DistillSelectionControlParams,
+    options?: Options,
+  ): Promise<DistillSelectionActionResponse> {
+    return api.post<DistillSelectionActionResponse>(
+      `distill/selection/${encodeURIComponent(workId)}/pause`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  stopSelection(
+    workId: string,
+    params?: DistillSelectionControlParams,
+    options?: Options,
+  ): Promise<DistillSelectionActionResponse> {
+    return api.post<DistillSelectionActionResponse>(
+      `distill/selection/${encodeURIComponent(workId)}/stop`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  resumeSelection(
+    workId: string,
+    request?: DistillSelectionResumeRequest,
+    options?: Options,
+  ): Promise<DistillSelectionActionResponse> {
+    return api.post<DistillSelectionActionResponse>(
+      `distill/selection/${encodeURIComponent(workId)}/resume`,
+      {
+        ...request,
+        operationId: request?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  updateSelectionQuery(
+    workId: string,
+    request: DistillSelectionUpdateQueryRequest,
+    options?: Options,
+  ): Promise<DistillSelectionActionResponse> {
+    return api.post<DistillSelectionActionResponse>(
+      `distill/selection/${encodeURIComponent(workId)}/search`,
+      {
+        ...request,
+        operationId: request.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  proceedSelection(
+    workId: string,
+    request?: DistillSelectionProceedRequest,
+    options?: Options,
+  ): Promise<DistillSelectionActionResponse> {
+    return api.post<DistillSelectionActionResponse>(
+      `distill/selection/${encodeURIComponent(workId)}/proceed`,
+      {
+        ...request,
+        operationId: request?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  inspectSelectionReuse(
+    workId: string,
+    options?: Options,
+  ): Promise<DistillSelectionReuseReport> {
+    return api.get<DistillSelectionReuseReport>(
+      `distill/selection/${encodeURIComponent(workId)}/reuse`,
+      { cache: "no-store", ...options },
+    );
+  },
+
+  reuseSelection(
+    workId: string,
+    request: DistillSelectionReuseRequest,
+    options?: Options,
+  ): Promise<DistillSelectionState> {
+    return api.post<DistillSelectionState>(
+      `distill/selection/${encodeURIComponent(workId)}/reuse`,
+      {
+        ...request,
+        sourceWorkId: request.sourceWorkId ?? workId,
+        operationId: request.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  readSelectionCandidateText(
+    workId: string,
+    candidateId: string,
+    contextChars = 0,
+    options?: Options,
+  ): Promise<DistillSelectionTextSlice> {
+    const query = contextChars > 0 ? `?contextChars=${encodeURIComponent(String(contextChars))}` : "";
+    return api.get<DistillSelectionTextSlice>(
+      `distill/selection/${encodeURIComponent(workId)}/candidates/${encodeURIComponent(candidateId)}/text${query}`,
+      { cache: "no-store", ...options },
+    );
+  },
+
+  readSelectionAllowedText(
+    workId: string,
+    materialId: string,
+    start: number,
+    end: number,
+    options?: Options,
+  ): Promise<DistillSelectionTextSlice> {
+    return api.get<DistillSelectionTextSlice>(
+      `distill/selection/${encodeURIComponent(workId)}/materials/${encodeURIComponent(materialId)}/text?start=${start}&end=${end}`,
+      { cache: "no-store", ...options },
+    );
+  },
+
+  // ---- AI Refine ----
+
+  estimateRefine(
+    params: DistillRefineEstimateParams,
+    options?: Options,
+  ): Promise<DistillRefineEstimate> {
+    return api.post<DistillRefineEstimate>("distill/refine/estimate", params, {
+      ...NO_RETRY,
+      ...options,
+    });
+  },
+
+  startRefine(
+    params: DistillRefineStartParams,
+    options?: Options,
+  ): Promise<DistillRefineWork> {
+    return api.post<DistillRefineWork>(
+      "distill/refine",
+      {
+        ...params,
+        operationId: params.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  async listRefineWorks(
+    styleId: string,
+    options?: Options & { materialId?: string | null; includeItems?: boolean },
+  ): Promise<DistillRefineWork[]> {
+    const { materialId, includeItems, ...kyOptions } = options ?? {};
+    const params = new URLSearchParams({ styleId });
+    if (materialId) params.set("materialId", materialId);
+    if (includeItems !== undefined) params.set("includeItems", includeItems ? "true" : "false");
+    const raw = await api.get<{ works?: DistillRefineWork[] }>(
+      `distill/refine?${params.toString()}`,
+      { cache: "no-store", ...kyOptions },
+    );
+    return Array.isArray(raw?.works) ? raw.works : [];
+  },
+
+  getRefineWork(
+    workId: string,
+    options?: Options & { includeItems?: boolean },
+  ): Promise<DistillRefineWork> {
+    const { includeItems, ...kyOptions } = options ?? {};
+    const query =
+      includeItems === undefined ? "" : `?includeItems=${includeItems ? "true" : "false"}`;
+    return api.get<DistillRefineWork>(`distill/refine/${encodeURIComponent(workId)}${query}`, {
+      cache: "no-store",
+      retry: 0,
+      ...kyOptions,
+    });
+  },
+
+  pauseRefine(
+    workId: string,
+    params?: DistillRefineControlParams,
+    options?: Options,
+  ): Promise<DistillRefineActionResponse> {
+    return api.post<DistillRefineActionResponse>(
+      `distill/refine/${encodeURIComponent(workId)}/pause`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  stopRefine(
+    workId: string,
+    params?: DistillRefineControlParams,
+    options?: Options,
+  ): Promise<DistillRefineActionResponse> {
+    return api.post<DistillRefineActionResponse>(
+      `distill/refine/${encodeURIComponent(workId)}/stop`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  resumeRefine(
+    workId: string,
+    params?: DistillRefineResumeParams,
+    options?: Options,
+  ): Promise<DistillRefineActionResponse> {
+    return api.post<DistillRefineActionResponse>(
+      `distill/refine/${encodeURIComponent(workId)}/resume`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  applyRefineItem(
+    workId: string,
+    params: DistillRefineItemActionParams,
+    options?: Options,
+  ): Promise<DistillRefineActionResponse> {
+    return api.post<DistillRefineActionResponse>(
+      `distill/refine/${encodeURIComponent(workId)}/item`,
+      {
+        ...params,
+        operationId: params.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  applyRefineBulk(
+    workId: string,
+    params: DistillRefineBulkActionParams,
+    options?: Options,
+  ): Promise<DistillRefineActionResponse> {
+    return api.post<DistillRefineActionResponse>(
+      `distill/refine/${encodeURIComponent(workId)}/bulk`,
+      {
+        ...params,
+        operationId: params.operationId ?? createDistillOperationId(),
+      },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  restoreRefineOriginal(
+    workId: string,
+    params?: DistillRefineRestoreParams,
+    options?: Options,
+  ): Promise<DistillRefineActionResponse> {
+    return api.post<DistillRefineActionResponse>(
+      `distill/refine/${encodeURIComponent(workId)}/restore`,
+      {
+        ...params,
+        operationId: params?.operationId ?? createDistillOperationId(),
+      },
       { ...NO_RETRY, ...options },
     );
   },

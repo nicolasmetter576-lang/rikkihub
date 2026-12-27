@@ -43,9 +43,12 @@ import type {
   DistillWritingStyle,
 } from "@overlay/lib/distill-types";
 import {
-  computeSelectedTextRanges,
-  isMaterialExcerpt,
-} from "./book-contents-dialog";
+  computeEffectiveMaterialRangesForRun,
+  computeParticipatingMaterialsForRun,
+  isMaterialEffectivelyExcerpt,
+  isTaskSamplingActive,
+  sumRangeChars,
+} from "./distill-ranges";
 import { formatDistillApiError } from "./job-banner";
 
 export const DEFAULT_OUTPUT_FORMAT: DistillOutputFormat = {
@@ -965,6 +968,9 @@ export interface DistillDualPreviewPanelProps {
   supplementText?: string;
   styleBlocks?: readonly DistillBlock[] | null;
   activeMaterial?: DistillMaterial | null;
+  activeMaterials?: readonly DistillMaterial[] | null;
+  materialMode?: "combined" | "separate" | "assigned";
+  targetBlockIds?: readonly string[] | null;
   /** Default collapsed to keep Source/Settings steady-state compact; opens on demand. */
   defaultOpen?: boolean;
 }
@@ -998,6 +1004,9 @@ export function DistillDualPreviewPanel({
   supplementText = "",
   styleBlocks = null,
   activeMaterial = null,
+  activeMaterials = null,
+  materialMode = "combined",
+  targetBlockIds = null,
   defaultOpen = false,
 }: DistillDualPreviewPanelProps) {
   const { t, i18n } = useTranslation("distill");
@@ -1026,22 +1035,41 @@ export function DistillDualPreviewPanel({
     [effectiveTemplate, isZh, outputFormatOverride, styleBlocks],
   );
 
-  const materialRanges = React.useMemo(
-    () => (activeMaterial ? computeSelectedTextRanges(activeMaterial.sections) : null),
-    [activeMaterial],
+  const resolvedMaterials = React.useMemo(() => {
+    if (activeMaterials && activeMaterials.length > 0) return activeMaterials;
+    return activeMaterial ? [activeMaterial] : [];
+  }, [activeMaterial, activeMaterials]);
+  const hasMaterials = resolvedMaterials.length > 0;
+  const taskSamplingActive = React.useMemo(
+    () => isTaskSamplingActive(resolvedMaterials),
+    [resolvedMaterials],
+  );
+  const participatingMaterials = React.useMemo(
+    () => computeParticipatingMaterialsForRun(resolvedMaterials, materialMode, targetBlockIds),
+    [materialMode, resolvedMaterials, targetBlockIds],
+  );
+  const primaryMaterial = participatingMaterials[0] ?? resolvedMaterials[0] ?? null;
+
+  const materialEntries = React.useMemo(
+    () =>
+      participatingMaterials
+        .map((mat) => ({
+          material: mat,
+          ranges: computeEffectiveMaterialRangesForRun(mat, taskSamplingActive),
+          isExcerpt: isMaterialEffectivelyExcerpt(mat, taskSamplingActive),
+        }))
+        .filter((entry) => entry.ranges.length > 0),
+    [participatingMaterials, taskSamplingActive],
   );
   const materialIsExcerpt = React.useMemo(
-    () => (activeMaterial ? isMaterialExcerpt(activeMaterial.sections) : false),
-    [activeMaterial],
+    () => taskSamplingActive || materialEntries.some((entry) => entry.isExcerpt),
+    [materialEntries, taskSamplingActive],
   );
   const materialTotalChars = React.useMemo(
-    () =>
-      materialRanges
-        ? materialRanges.reduce((sum, r) => sum + Math.max(0, r.end - r.start), 0)
-        : 0,
-    [materialRanges],
+    () => materialEntries.reduce((sum, entry) => sum + sumRangeChars(entry.ranges), 0),
+    [materialEntries],
   );
-  const materialTruncated = Boolean(activeMaterial && materialTotalChars > BOOK_PREVIEW_MAX_CHARS);
+  const materialTruncated = Boolean(hasMaterials && materialTotalChars > BOOK_PREVIEW_MAX_CHARS);
 
   // Only model-affecting inputs should re-trigger `/api/distill/preview` for target="model".
   // Pure presentation tweaks (headingStyle, separators, spacing) intentionally DO NOT appear here.
@@ -1060,20 +1088,22 @@ export function DistillDualPreviewPanel({
     }));
     return JSON.stringify({
       styleId: styleId ?? null,
-      material: activeMaterial
-        ? {
-            id: activeMaterial.id,
-            revision: activeMaterial.revision,
-            title: activeMaterial.title,
-            textAvailable: activeMaterial.textAvailable,
-            isExcerpt: materialIsExcerpt,
-            ranges: materialRanges,
-          }
+      materials: hasMaterials
+        ? materialEntries.map((entry) => ({
+            id: entry.material.id,
+            revision: entry.material.revision,
+            title: entry.material.title,
+            textAvailable: entry.material.textAvailable,
+            isExcerpt: entry.isExcerpt,
+            ranges: entry.ranges,
+          }))
         : null,
-      sourceText: activeMaterial ? null : sourceText,
-      sourceTitle: activeMaterial ? activeMaterial.title || sourceTitle : (sourceTitle ?? null),
-      extractScopeMode: activeMaterial ? "full" : extractScopeMode,
-      selection: activeMaterial ? null : extractScopeMode === "selection" ? selection : null,
+      taskSamplingActive: hasMaterials ? taskSamplingActive : false,
+      materialMode: hasMaterials ? materialMode : "combined",
+      sourceText: hasMaterials ? null : sourceText,
+      sourceTitle: primaryMaterial ? primaryMaterial.title || sourceTitle : (sourceTitle ?? null),
+      extractScopeMode: hasMaterials ? "full" : extractScopeMode,
+      selection: hasMaterials ? null : extractScopeMode === "selection" ? selection : null,
       extractTargetMode,
       selectedBlockIds: extractTargetMode === "partial" ? (selectedBlockIds ?? []) : null,
       templateId: effectiveTemplate?.id ?? null,
@@ -1085,19 +1115,21 @@ export function DistillDualPreviewPanel({
       supplementText,
     });
   }, [
-    activeMaterial,
     effectiveTemplate,
     extractScopeMode,
     extractTargetMode,
-    materialIsExcerpt,
-    materialRanges,
+    hasMaterials,
+    materialEntries,
+    materialMode,
     outputFormatOverride,
+    primaryMaterial,
     selectedBlockIds,
     selection,
     sourceText,
     sourceTitle,
     styleId,
     supplementText,
+    taskSamplingActive,
   ]);
 
   // Ref holds latest full request payload so presentation-only edits don't re-trigger the effect.
@@ -1108,22 +1140,31 @@ export function DistillDualPreviewPanel({
     templateId: effectiveTemplate?.id ?? null,
     template: templateOverride ?? effectiveTemplate ?? null,
     sourceText,
-    sourceTitle: activeMaterial ? activeMaterial.title || sourceTitle || null : (sourceTitle ?? null),
-    selection: activeMaterial ? null : extractScopeMode === "selection" ? selection : null,
-    extractScopeMode: activeMaterial ? "full" : extractScopeMode,
+    sourceTitle: primaryMaterial ? primaryMaterial.title || sourceTitle || null : (sourceTitle ?? null),
+    selection: hasMaterials ? null : extractScopeMode === "selection" ? selection : null,
+    extractScopeMode: hasMaterials ? "full" : extractScopeMode,
     extractTargetMode,
     selectedBlockIds: extractTargetMode === "partial" ? selectedBlockIds : null,
     outputFormatOverride: outputFormatOverride ?? effectiveTemplate?.outputFormat ?? null,
     supplementText,
-    allowSampleSource: activeMaterial ? materialTotalChars === 0 : sourceText.trim().length === 0,
-    isExcerpt: activeMaterial ? materialIsExcerpt : false,
+    allowSampleSource: hasMaterials ? materialTotalChars === 0 : sourceText.trim().length === 0,
+    isExcerpt: hasMaterials ? materialIsExcerpt : false,
+    isSampled: hasMaterials ? taskSamplingActive : false,
   };
   const latestMaterialContextRef = React.useRef({
-    activeMaterial,
-    materialRanges,
+    hasMaterials,
+    resolvedMaterials,
+    materialEntries,
     materialIsExcerpt,
+    taskSamplingActive,
   });
-  latestMaterialContextRef.current = { activeMaterial, materialRanges, materialIsExcerpt };
+  latestMaterialContextRef.current = {
+    hasMaterials,
+    resolvedMaterials,
+    materialEntries,
+    materialIsExcerpt,
+    taskSamplingActive,
+  };
 
   React.useEffect(() => {
     if (!open || target !== "model") return;
@@ -1135,7 +1176,7 @@ export function DistillDualPreviewPanel({
       if (!basePayload || cancelled) return;
 
       const run = async () => {
-        if (matCtx.activeMaterial && !matCtx.activeMaterial.textAvailable) {
+        if (matCtx.hasMaterials && matCtx.resolvedMaterials.some((m) => !m.textAvailable)) {
           setModelPreview(null);
           setModelError(t("book.textUnavailable"));
           setModelLoading(false);
@@ -1145,35 +1186,51 @@ export function DistillDualPreviewPanel({
         setModelError(null);
         try {
           let payload = basePayload;
-          if (matCtx.activeMaterial) {
+          if (matCtx.hasMaterials) {
             let remaining = BOOK_PREVIEW_MAX_CHARS;
-            const chunks: string[] = [];
-            for (const range of matCtx.materialRanges ?? []) {
+            const bookBlocks: string[] = [];
+            const multiple = matCtx.materialEntries.length > 1;
+            for (const entry of matCtx.materialEntries) {
               if (remaining <= 0) break;
-              const sepCost = chunks.length > 0 ? 2 : 0;
-              const budget = remaining - sepCost;
-              if (budget <= 0) break;
-              const sliceEnd = Math.min(range.end, range.start + budget);
-              const rawChunk = await distillApi.readMaterialText(
-                matCtx.activeMaterial.id,
-                range.start,
-                sliceEnd,
-                { signal: controller.signal },
-              );
-              if (cancelled) return;
-              const trimmed = rawChunk.replace(/^\n+|\n+$/g, "");
-              if (trimmed.length > 0) {
-                chunks.push(trimmed);
-                remaining -= sepCost + trimmed.length;
+              const chunks: string[] = [];
+              const header = multiple
+                ? `=== ${entry.material.title || entry.material.fileName} ===\n`
+                : "";
+              const blockSep = bookBlocks.length > 0 ? 2 : 0;
+              if (remaining <= blockSep + header.length) break;
+              remaining -= blockSep + header.length;
+
+              for (const range of entry.ranges) {
+                if (remaining <= 0) break;
+                const sepCost = chunks.length > 0 ? 2 : 0;
+                const budget = remaining - sepCost;
+                if (budget <= 0) break;
+                const sliceEnd = Math.min(range.end, range.start + budget);
+                const rawChunk = await distillApi.readMaterialText(
+                  entry.material.id,
+                  range.start,
+                  sliceEnd,
+                  { signal: controller.signal },
+                );
+                if (cancelled) return;
+                const trimmed = rawChunk.replace(/^\n+|\n+$/g, "");
+                if (trimmed.length > 0) {
+                  chunks.push(trimmed);
+                  remaining -= sepCost + trimmed.length;
+                }
+              }
+              if (chunks.length > 0) {
+                bookBlocks.push(header + chunks.join("\n\n"));
               }
             }
-            const bookText = snapEndForPreview(chunks.join("\n\n"), BOOK_PREVIEW_MAX_CHARS);
+            const bookText = snapEndForPreview(bookBlocks.join("\n\n"), BOOK_PREVIEW_MAX_CHARS);
             payload = {
               ...basePayload,
               sourceText: bookText,
               extractScopeMode: "full",
               selection: null,
               isExcerpt: matCtx.materialIsExcerpt,
+              isSampled: matCtx.taskSamplingActive,
               allowSampleSource: bookText.trim().length === 0,
             };
           }
@@ -1329,7 +1386,7 @@ export function DistillDualPreviewPanel({
                             {t("source.previewSampleBadge")}
                           </Badge>
                         )}
-                        {activeMaterial && !mp?.isSampleSource && materialTruncated && (
+                        {hasMaterials && !mp?.isSampleSource && materialTruncated && (
                           <Badge variant="secondary" className="text-[11px]">
                             {t("source.previewOpeningOnly")}
                           </Badge>

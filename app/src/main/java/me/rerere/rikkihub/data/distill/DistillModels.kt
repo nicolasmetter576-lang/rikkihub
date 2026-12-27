@@ -506,6 +506,20 @@ data class DistillJob(
     val finishedAt: Long? = null,
     /** Empty when the source went out in one request. */
     val batches: List<DistillBatch> = emptyList(),
+    /** Effective multi-material processing mode (`combined` or `assigned`). */
+    val materialMode: String = "combined",
+    /** Optional pre-distill AI selection work ID that supplied the frozen ranges. */
+    val selectionWorkId: String? = null,
+    /** Frozen per-book source coverage and gap summary for multi-source and single-book jobs. */
+    val sources: List<DistillJobSourceCoverage> = emptyList(),
+    /** Target blocks left untouched because no assigned material or AI selection hit covered them. */
+    val uncoveredBlockIds: List<String> = emptyList(),
+    /**
+     * True only when the job completed with confirmed output, full non-excerpt coverage of every
+     * source book, zero parse or pending OCR scan-page gaps, all target blocks covered, and a
+     * verifiable input receipt (`NOT_APPLICABLE` or `VERIFIED_FULL`).
+     */
+    val fullTextCompleted: Boolean = false,
 ) {
     fun toBrief(): DistillJobBrief = DistillJobBrief(
         jobId = id,
@@ -526,7 +540,7 @@ data class DistillJob(
 @Serializable
 data class DistillBatch(
     val id: String,
-    /** 0 reads the book; higher levels condense earlier notes. */
+    /** 0 reads the book; higher levels condense earlier notes; 1000 synthesizes one isolated purpose group. */
     val level: Int,
     val firstTitle: String,
     val lastTitle: String,
@@ -535,6 +549,34 @@ data class DistillBatch(
     val status: DistillBatchStatus,
     val usage: DistillJobUsage = DistillJobUsage(),
     val errorCode: String? = null,
+    val materialId: String? = null,
+    val materialTitle: String? = null,
+    val groupId: String? = null,
+    val blockIds: List<String> = emptyList(),
+)
+
+/** Per-book coverage and gap state computed from frozen job sources and completed batches. */
+@Serializable
+data class DistillJobSourceCoverage(
+    val materialId: String,
+    val materialRevision: Long,
+    val title: String,
+    val orderIndex: Int = 0,
+    val blockIds: List<String> = emptyList(),
+    val samplingMode: String = DistillSampling.MODE_FULL,
+    val isExcerpt: Boolean = false,
+    /** Total UTF-16 chars of non-supplement body text in this book at freeze time. */
+    val totalBodyChars: Int = 0,
+    /** Deduplicated UTF-16 chars scheduled to be read for this book. */
+    val plannedChars: Int = 0,
+    /** Deduplicated union of UTF-16 chars actually read by confirmed completed requests. */
+    val readChars: Int = 0,
+    /** True when the book had missing files, unreadable sections, or empty-section parse issues. */
+    val hasParseGaps: Boolean = false,
+    /** Count of PDF scan pages still pending OCR or retry at freeze time. */
+    val pendingScanPages: Int = 0,
+    /** True only when full non-excerpt body is completely covered with no gaps and verifiable receipt. */
+    val fullBookCovered: Boolean = false,
 )
 
 @Serializable

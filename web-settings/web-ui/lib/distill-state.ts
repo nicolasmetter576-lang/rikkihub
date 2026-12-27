@@ -22,6 +22,16 @@ export const DISTILL_QUERY_KEYS = {
   templates: () => ["distill", "templates"] as const,
   config: () => ["distill", "config"] as const,
   job: (id: string) => ["distill", "job", id] as const,
+  ocrModel: () => ["distill", "ocr", "model"] as const,
+  pdfState: (materialId: string) => ["distill", "pdf", materialId] as const,
+  pdfPage: (materialId: string, pageNumber: number) =>
+    ["distill", "pdf", materialId, "page", pageNumber] as const,
+  selectionList: (styleId: string) => ["distill", "selection", "list", styleId] as const,
+  selectionWork: (workId: string) => ["distill", "selection", "work", workId] as const,
+  selectionReuse: (workId: string) => ["distill", "selection", "reuse", workId] as const,
+  refineList: (styleId: string, materialId?: string | null) =>
+    ["distill", "refine", "list", styleId, materialId ?? ""] as const,
+  refineWork: (workId: string) => ["distill", "refine", "work", workId] as const,
 };
 
 const DRAFT_STYLE_KEY_PREFIX = "distill:draft-style:";

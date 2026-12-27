@@ -1,0 +1,20 @@
+<resources>
+    <string name="distill_selection_review_hide_text">원문 접기</string>
+    <string name="distill_selection_review_context_none">후보만</string>
+    <string name="distill_selection_review_context_chars">앞뒤 %1$d자</string>
+    <string name="distill_selection_review_all_sources">전체 자료</string>
+    <string name="distill_selection_review_start_offset_label">시작 오프셋</string>
+    <string name="distill_selection_review_end_offset_label">끝 오프셋</string>
+    <string name="distill_selection_review_expand_before">앞 확장 %1$d</string>
+    <string name="distill_selection_review_shrink_before">앞 축소 %1$d</string>
+    <string name="distill_selection_review_shrink_after">뒤 축소 %1$d</string>
+    <string name="distill_selection_review_expand_after">뒤 확장 %1$d</string>
+    <string name="distill_selection_review_continued_toast">검토를 확정하고 계속합니다</string>
+    <string name="distill_selection_review_staged_summary">대기 중: 승인 %1$d · 제외 %2$d · 경계 %3$d · 수동 추가 %4$d</string>
+    <string name="distill_selection_review_confirm_remaining_hint">제외되지 않은 나머지 대기 항목을 승인하고 계속합니다.</string>
+    <string name="distill_selection_review_remove_staged">제거</string>
+    <string name="distill_selection_review_round_badge">%1$d라운드</string>
+    <string name="distill_selection_review_prev_window">이전 구간</string>
+    <string name="distill_selection_review_next_window">다음 구간</string>
+    <string name="distill_selection_review_unassigned_source_hint">지정 용도 모드에서 이 자료에 할당된 블록이 없습니다.</string>
+</resources>

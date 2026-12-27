@@ -38,12 +38,14 @@ import {
   extractDistillErrorInfo,
   isDistillJobActive,
 } from "@overlay/lib/distill";
+import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import type {
   DistillBatch,
   DistillBatchStatus,
   DistillJob,
   DistillJobBannerProps,
   DistillJobRetryActionOptions,
+  DistillJobSourceCoverage,
   DistillJobStatus,
   DistillJobUsage,
   DistillReceiptStatus,
@@ -350,6 +352,15 @@ export function resolveDistillErrorMessage(
     case "batch_unconfirmed":
       base = t("job.errorBatchUnconfirmed");
       break;
+    case "ranges_need_review":
+      base = t("job.errorRangesNeedReview");
+      break;
+    case "selection_work_invalid":
+      base = t("job.errorSelectionWorkInvalid");
+      break;
+    case "invalid_material_mode":
+      base = t("job.errorInvalidMaterialMode");
+      break;
     case "http_error":
       base = l(
         t,
@@ -496,6 +507,8 @@ function formatUsageSegments(
 const BATCH_ROW_HEIGHT = 54;
 const BATCH_OVERSCAN = 6;
 const NO_BATCHES: readonly DistillBatch[] = [];
+const NO_SOURCES: readonly DistillJobSourceCoverage[] = [];
+const SYNTHESIS_LEVEL = 1000;
 
 function batchStatusLabel(t: TFunction<"distill">, status: DistillBatchStatus): string {
   switch (status) {
@@ -542,9 +555,11 @@ function formatBatchTitleRange(
 
 function VirtualizedBatchList({
   batches,
+  showMaterialTitle,
   isZh,
 }: {
   batches: readonly DistillBatch[];
+  showMaterialTitle: boolean;
   isZh: boolean;
 }) {
   const { t } = useTranslation("distill");
@@ -582,7 +597,11 @@ function VirtualizedBatchList({
       <div style={{ height: totalHeight, position: "relative" }}>
         {visible.map((batch, offset) => {
           const index = startIndex + offset;
-          const titleRange = formatBatchTitleRange(batch, index, t);
+          const baseRange = formatBatchTitleRange(batch, index, t);
+          const titleRange =
+            showMaterialTitle && batch.materialTitle?.trim()
+              ? `${batch.materialTitle.trim()} · ${baseRange}`
+              : baseRange;
           const usage = formatUsageSegments(t, batch.usage);
           const errorText = batch.errorCode
             ? resolveDistillErrorMessage(t, batch.errorCode, null, "job.errorGeneric", isZh)
@@ -602,11 +621,15 @@ function VirtualizedBatchList({
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  {batch.level > 0 && (
+                  {batch.level >= SYNTHESIS_LEVEL ? (
+                    <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("job.batchSynthesisBadge")}
+                    </Badge>
+                  ) : batch.level > 0 ? (
                     <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
                       {t("job.batchCondenseBadge")}
                     </Badge>
-                  )}
+                  ) : null}
                   <span className="truncate font-medium text-foreground" title={titleRange}>
                     {titleRange}
                   </span>
@@ -660,6 +683,7 @@ export function DistillJobBanner({
   reconnecting,
   bookChaptersChanged = false,
   sourceChanged = false,
+  styleBlocks = null,
   onJobChanged,
   onOpenCandidate,
   onRetryNonStream,
@@ -673,10 +697,13 @@ export function DistillJobBanner({
   const [busyAction, setBusyAction] = React.useState<"pause" | "stop" | "refresh" | null>(null);
   const [outputExpanded, setOutputExpanded] = React.useState(false);
   const [batchesExpanded, setBatchesExpanded] = React.useState(false);
+  const [sourcesExpanded, setSourcesExpanded] = React.useState(false);
   const [unconfirmedDialogMode, setUnconfirmedDialogMode] = React.useState<
     "manual" | "non_stream" | null
   >(null);
   const [unconfirmedDialogCount, setUnconfirmedDialogCount] = React.useState(0);
+  const [unconfirmedDialogIsSingleOrFinal, setUnconfirmedDialogIsSingleOrFinal] =
+    React.useState(false);
   const [submittingRetry, setSubmittingRetry] = React.useState(false);
 
   const [dismissed, setDismissed] = React.useState<string | null>(null);
@@ -702,6 +729,8 @@ export function DistillJobBanner({
   const outputConfirmed = job?.outputConfirmed ?? jobBrief?.outputConfirmed;
 
   const batches = job?.batches && job.batches.length > 0 ? job.batches : NO_BATCHES;
+  const sources = job?.sources && job.sources.length > 0 ? job.sources : NO_SOURCES;
+  const uncoveredBlockIds = job?.uncoveredBlockIds ?? [];
   const isBatched = batches.length > 0;
   const level0Batches = isBatched ? batches.filter((b) => b.level === 0) : NO_BATCHES;
   const higherLevelBatches = isBatched ? batches.filter((b) => b.level > 0) : NO_BATCHES;
@@ -715,16 +744,31 @@ export function DistillJobBanner({
     (sum, b) => sum + (b.status === "unconfirmed" || (!active && b.status === "running") ? 1 : 0),
     0,
   );
+  const isFinalOrSingleUnconfirmed = needsConfirm && (!isBatched || unconfirmedCount === 0);
   const batchProgressPercent = totalLevel0 > 0 ? Math.round((doneLevel0 / totalLevel0) * 100) : 0;
 
   const receiptStatus = normalizeReceiptStatus(
     job?.inputReceiptStatus ?? jobBrief?.inputReceiptStatus,
   );
-  const receiptOk =
-    receiptStatus === null ||
-    receiptStatus === "not_applicable" ||
-    receiptStatus === "verified_full";
-  const showFullProcessed = isBatched && status === "completed" && allLevel0Done && receiptOk;
+  // Strictly respect server-computed `fullTextCompleted` so sampled/excerpted/gapped/unverified runs never claim full completion.
+  const showFullProcessed = status === "completed" && job?.fullTextCompleted === true;
+
+  const uncoveredBlockNames = React.useMemo(() => {
+    if (uncoveredBlockIds.length === 0) return [];
+    const byId = new Map<string, { key?: string | null; title: string }>();
+    for (const block of styleBlocks ?? []) {
+      byId.set(block.id, { key: block.key, title: block.title });
+    }
+    for (const expected of job?.expectedBlocks ?? []) {
+      if (!byId.has(expected.blockId)) {
+        byId.set(expected.blockId, { key: expected.key, title: expected.title });
+      }
+    }
+    return uncoveredBlockIds.map((id) => {
+      const matched = byId.get(id);
+      return matched ? resolveBlockDisplayTitle(matched, t) : id;
+    });
+  }, [job?.expectedBlocks, styleBlocks, t, uncoveredBlockIds]);
 
   const rawFinishCategory = classifyFinishReason(job?.stopReason ?? job?.finishReasonRaw);
   const finishCategory: FinishReasonCategory =
@@ -798,7 +842,6 @@ export function DistillJobBanner({
     Boolean(onUseFinishedBatches) &&
     isBatched &&
     !active &&
-    !sourceChanged &&
     status !== "completed" &&
     status !== "partial" &&
     doneLevel0 > 0 &&
@@ -852,14 +895,15 @@ export function DistillJobBanner({
   ) => {
     const handler = mode === "non_stream" ? onRetryNonStream : onRetryManual;
     if (!handler || submittingRetry) return;
+    const needsBatchUnconfirmedDialog = isBatched && unconfirmedCount > 0;
+    const needsSingleUnconfirmedDialog = isFinalOrSingleUnconfirmed;
     if (
       !options?.resendUnconfirmed &&
       !options?.useFinishedBatches &&
-      !sourceChanged &&
-      isBatched &&
-      unconfirmedCount > 0
+      (needsBatchUnconfirmedDialog || needsSingleUnconfirmedDialog)
     ) {
-      setUnconfirmedDialogCount(unconfirmedCount);
+      setUnconfirmedDialogCount(needsBatchUnconfirmedDialog ? unconfirmedCount : 1);
+      setUnconfirmedDialogIsSingleOrFinal(!needsBatchUnconfirmedDialog);
       setUnconfirmedDialogMode(mode);
       return;
     }
@@ -867,7 +911,9 @@ export function DistillJobBanner({
     try {
       const outcome = await handler(options);
       if (outcome === "batch_unconfirmed") {
-        setUnconfirmedDialogCount(Math.max(1, unconfirmedCount));
+        const hasBatchUnconfirmed = isBatched && unconfirmedCount > 0;
+        setUnconfirmedDialogCount(hasBatchUnconfirmed ? unconfirmedCount : 1);
+        setUnconfirmedDialogIsSingleOrFinal(!hasBatchUnconfirmed);
         setUnconfirmedDialogMode(mode);
       } else {
         setUnconfirmedDialogMode(null);
@@ -977,15 +1023,13 @@ export function DistillJobBanner({
   const showBatchFinishedNoResendNote =
     isBatched &&
     !active &&
-    !bookChaptersChanged &&
-    !sourceChanged &&
     doneLevel0 > 0 &&
     (status === "failed" ||
       status === "stopped" ||
       status === "needs_verification" ||
       status === "truncated");
-  const showChaptersChangedNote =
-    isBatched && !active && bookChaptersChanged && showManualRetry;
+  const showFrozenRetryNote =
+    !active && (bookChaptersChanged || sourceChanged) && showManualRetry;
   const dialogUnconfirmedCount =
     unconfirmedCount > 0 ? unconfirmedCount : Math.max(1, unconfirmedDialogCount);
 
@@ -1120,14 +1164,113 @@ export function DistillJobBanner({
         <p className="text-muted-foreground">{t("job.pauseNote")}</p>
       )}
 
-      {/* Batch resume hints */}
+      {/* Batch resume & frozen-snapshot hints */}
       {showBatchFinishedNoResendNote && (
         <p className="text-muted-foreground">
           {t("job.batchFinishedNoResend", { count: doneLevel0 })}
         </p>
       )}
-      {showChaptersChangedNote && (
-        <p className="text-muted-foreground">{t("job.batchChaptersChangedHint")}</p>
+      {showFrozenRetryNote && (
+        <p className="text-muted-foreground">{t("job.frozenRetryHint")}</p>
+      )}
+
+      {/* Uncovered target blocks notice (assigned mode / AI selection) */}
+      {uncoveredBlockNames.length > 0 && (
+        <div
+          role="status"
+          className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-200"
+        >
+          <Info className="mt-0.5 size-3.5 shrink-0" />
+          <p className="min-w-0 flex-1">
+            {t("job.uncoveredBlocksNotice", { blocks: uncoveredBlockNames.join("、") })}
+          </p>
+        </div>
+      )}
+
+      {/* Per-book source coverage summary */}
+      {sources.length > 0 && (
+        <div className="rounded-md border border-border/70 bg-background/60">
+          <button
+            type="button"
+            aria-expanded={sourcesExpanded}
+            onClick={() => setSourcesExpanded((prev) => !prev)}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent/40"
+          >
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span>{t("job.sourceCoverageTitle")}</span>
+              <span className="font-normal tabular-nums text-muted-foreground">
+                ({sources.filter((s) => s.fullBookCovered).length} / {sources.length})
+              </span>
+            </span>
+            {sourcesExpanded ? (
+              <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+          </button>
+          {sourcesExpanded && (
+            <ul className="divide-y divide-border/40 border-t border-border/60">
+              {sources.map((src) => (
+                <li
+                  key={src.materialId}
+                  className="flex flex-col gap-1 px-2.5 py-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                      {src.title || src.materialId}
+                    </span>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1">
+                      {src.fullBookCovered ? (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-500/40 px-1.5 py-0 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
+                        >
+                          {t("job.sourceCoverageFullBadge")}
+                        </Badge>
+                      ) : src.isExcerpt || src.samplingMode !== "full" ? (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
+                          {t("job.sourceCoverageSampledBadge")}
+                        </Badge>
+                      ) : null}
+                      {src.hasParseGaps && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/50 px-1.5 py-0 text-[10px] font-normal text-amber-700 dark:text-amber-300"
+                        >
+                          {t("job.sourceCoverageParseGapBadge")}
+                        </Badge>
+                      )}
+                      {src.pendingScanPages > 0 && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/50 px-1.5 py-0 text-[10px] font-normal text-amber-700 dark:text-amber-300"
+                        >
+                          {t("job.sourceCoveragePendingOcrBadge", { count: src.pendingScanPages })}
+                        </Badge>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-muted-foreground">
+                    <span>
+                      {t("job.sourceCoverageReadPlanned", {
+                        read: formatCharCount(src.readChars, isZh),
+                        planned: formatCharCount(src.plannedChars, isZh),
+                      })}
+                    </span>
+                    {src.totalBodyChars > 0 && (
+                      <span>
+                        ·{" "}
+                        {t("job.sourceCoverageBody", {
+                          total: formatCharCount(src.totalBodyChars, isZh),
+                        })}
+                      </span>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       {/* Expandable virtualized batch list */}
@@ -1153,7 +1296,13 @@ export function DistillJobBanner({
               <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
             )}
           </button>
-          {batchesExpanded && <VirtualizedBatchList batches={batches} isZh={isZh} />}
+          {batchesExpanded && (
+            <VirtualizedBatchList
+              batches={batches}
+              showMaterialTitle={sources.length > 1}
+              isZh={isZh}
+            />
+          )}
         </div>
       )}
 
@@ -1321,7 +1470,9 @@ export function DistillJobBanner({
           <DialogHeader>
             <DialogTitle>{t("job.batchUnconfirmedTitle")}</DialogTitle>
             <DialogDescription>
-              {t("job.batchUnconfirmedBody", { count: dialogUnconfirmedCount })}
+              {unconfirmedDialogIsSingleOrFinal
+                ? t("job.unconfirmedResendBody")
+                : t("job.batchUnconfirmedBody", { count: dialogUnconfirmedCount })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
@@ -1336,7 +1487,7 @@ export function DistillJobBanner({
             >
               {t("job.batchUnconfirmedResend")}
             </Button>
-            {doneLevel0 > 0 && onUseFinishedBatches && (
+            {isBatched && doneLevel0 > 0 && doneLevel0 < totalLevel0 && onUseFinishedBatches && (
               <Button
                 type="button"
                 variant="secondary"

@@ -10,6 +10,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.encodeToJsonElement
@@ -32,11 +33,29 @@ import me.rerere.rikkihub.data.datastore.migration.TAVERN_CONVERSATION_ASSISTANT
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.SQLiteConfiguration
+import me.rerere.rikkihub.data.distill.DistillBatchStatus
+import me.rerere.rikkihub.data.distill.DistillChunkCodec
 import me.rerere.rikkihub.data.distill.DistillCoverFiles
 import me.rerere.rikkihub.data.distill.DistillCoverPin
 import me.rerere.rikkihub.data.distill.DistillCoverStore
+import me.rerere.rikkihub.data.distill.DistillDao
+import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillMaterialFiles
+import me.rerere.rikkihub.data.distill.DistillMaterialPageStatus
 import me.rerere.rikkihub.data.distill.DistillMaterialStore
+import me.rerere.rikkihub.data.distill.DistillRefineCheckpoint
+import me.rerere.rikkihub.data.distill.DistillRefineStatus
+import me.rerere.rikkihub.data.distill.DistillSelectionBatchStatus
+import me.rerere.rikkihub.data.distill.DistillSelectionCheckpoint
+import me.rerere.rikkihub.data.distill.DistillSelectionErrorCodes
+import me.rerere.rikkihub.data.distill.DistillSelectionPhase
+import me.rerere.rikkihub.data.distill.DistillSelectionStatus
+import me.rerere.rikkihub.data.distill.DistillSelectionUnconfirmedKind
+import me.rerere.rikkihub.data.distill.DistillSelectionUnconfirmedStep
+import me.rerere.rikkihub.data.distill.DistillWorkEntity
+import me.rerere.rikkihub.data.distill.DistillWorkKind
+import me.rerere.rikkihub.data.distill.allReferencedMaterialFiles
+import me.rerere.rikkihub.data.distill.inspectSelectionDownstreamReceiptsInTx
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.MediaCreationFiles
 import me.rerere.rikkihub.data.files.ReadingFiles
@@ -50,6 +69,7 @@ import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.ui.theme.fromStorage
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.utils.encodeBuffered
 import org.koin.core.context.GlobalContext
 import java.io.BufferedOutputStream
 import java.io.File
@@ -224,7 +244,7 @@ class BackupManager(
                             DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
                             val copy = openStagedDatabase(snapshot)
                             try {
-                                freezeDistillJobs(copy.openHelper.writableDatabase)
+                                freezeDistillJobs(copy)
                                 detachAgySessions(copy, json, source = database)
                                 conversationCount = copy.conversationDao().countAll()
                                 messageNodeCount = copy.messageNodeDao().countAll()
@@ -235,7 +255,7 @@ class BackupManager(
                                     distillCoverPin = distillCovers.pinForBackup(
                                         copy.distillDao().allReferencedCoverIds().toSet()
                                     )
-                                    materialNames = copy.distillDao().allMaterialFiles().toSet()
+                                    materialNames = copy.distillDao().allReferencedMaterialFiles()
                                     materialPin = distillMaterials.pinForBackup(materialNames)
                                 }
                                 DatabaseBackup.checkpoint(copy.openHelper.writableDatabase)
@@ -264,7 +284,7 @@ class BackupManager(
                     }
                     if (distillMaterials.directory().isDirectory) {
                         distillMaterials.exclusive {
-                            materialNames = database.distillDao().allMaterialFiles().toSet()
+                            materialNames = database.distillDao().allReferencedMaterialFiles()
                             materialPin = distillMaterials.pinForBackup(materialNames)
                         }
                     }
@@ -517,22 +537,423 @@ class BackupManager(
             WorkArchive(room).verifyContents()
             detachAgySessions(room, json)
             WorkLedger(room).freezeOnStart()
-            freezeDistillJobs(db)
+            freezeDistillJobs(room)
             DatabaseBackup.checkpoint(db)
         }
 
-        private fun freezeDistillJobs(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        private val ACTIVE_REFINE_WORK_STATUSES = setOf("QUEUED", "RUNNING", "PAUSING", "STOPPING")
+        private val ACTIVE_SELECTION_WORK_STATUSES = setOf("running", "pausing", "stopping", "handing_off")
+        private val ACTIVE_GENERIC_WORK_STATUSES = setOf("queued", "running", "pausing", "stopping", "handing_off")
+
+        private suspend fun freezeDistillJobs(room: AppDatabase) {
+            val db = room.openHelper.writableDatabase
+            val dao = room.distillDao()
+            val now = System.currentTimeMillis()
             db.execSQL(
                 """UPDATE distill_job
                    SET status = 'NEEDS_VERIFICATION',
                        process_token = '',
+                       pause_requested = 0,
+                       stop_requested = 0,
                        output_confirmed = 0,
                        seq = seq + 1,
                        updated_at = ?
                    WHERE status IN ('QUEUED', 'RUNNING', 'PAUSING', 'STOPPING')""",
-                arrayOf(System.currentTimeMillis()),
+                arrayOf(now),
             )
             db.execSQL("UPDATE distill_job SET process_token = '' WHERE process_token <> ''")
+            db.execSQL(
+                """UPDATE distill_batch
+                   SET status = 'UNCONFIRMED',
+                       error_code = COALESCE(NULLIF(error_code, ''), ?),
+                       updated_at = ?
+                   WHERE status = 'RUNNING'""",
+                arrayOf<Any>(DistillErrorCodes.PROCESS_INTERRUPTED, now),
+            )
+            db.execSQL(
+                """UPDATE distill_material_page
+                   SET status = ?,
+                       updated_at = ?
+                   WHERE lower(status) = ?""",
+                arrayOf<Any>(DistillMaterialPageStatus.PENDING, now, DistillMaterialPageStatus.RECOGNIZING),
+            )
+            freezeDistillWorks(room, db, dao, now)
+        }
+
+        private suspend fun freezeDistillWorks(
+            room: AppDatabase,
+            db: androidx.sqlite.db.SupportSQLiteDatabase,
+            dao: DistillDao,
+            now: Long,
+        ) {
+            val works = db.query(
+                """SELECT id, style_id, kind, status, seq, payload_blob_id, updated_at,
+                          process_token, restore_generation, referenced_files_json
+                   FROM distill_work""",
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        add(
+                            DistillWorkEntity(
+                                id = cursor.getString(0),
+                                styleId = cursor.getString(1),
+                                kind = cursor.getString(2),
+                                status = cursor.getString(3),
+                                seq = cursor.getLong(4),
+                                payloadBlobId = cursor.getString(5),
+                                updatedAt = cursor.getLong(6),
+                                processToken = cursor.getString(7),
+                                restoreGeneration = cursor.getString(8),
+                                referencedFilesJson = cursor.getString(9),
+                            ),
+                        )
+                    }
+                }
+            }
+            if (works.isEmpty()) return
+
+            for (row in works) {
+                currentCoroutineContext().ensureActive()
+                room.withTransaction {
+                    when (row.kind) {
+                        DistillWorkKind.REFINE -> freezeRefineWorkInTx(dao, row, now)
+                        DistillWorkKind.SELECTION -> freezeSelectionWorkInTx(dao, row, now)
+                        else -> freezeGenericWorkInTx(dao, row, now)
+                    }
+                }
+            }
+        }
+
+        private suspend fun freezeRefineWorkInTx(
+            dao: DistillDao,
+            row: DistillWorkEntity,
+            now: Long,
+        ) {
+            val rawPayload = DistillChunkCodec.readBlob(dao, row.payloadBlobId)
+            val cp = rawPayload.takeIf { it.isNotBlank() }?.let {
+                runCatching { JsonInstant.decodeFromString<DistillRefineCheckpoint>(it) }.getOrNull()
+            }
+            val rowActive = row.status.uppercase(Locale.ROOT) in ACTIVE_REFINE_WORK_STATUSES
+            if (cp == null) {
+                if (rowActive) {
+                    dao.upsertWork(
+                        row.copy(
+                            status = DistillRefineStatus.NEEDS_VERIFICATION.name,
+                            seq = row.seq + 1L,
+                            updatedAt = now,
+                            processToken = "",
+                        ),
+                    )
+                } else if (row.processToken.isNotEmpty()) {
+                    dao.upsertWork(row.copy(processToken = ""))
+                }
+                return
+            }
+
+            val hasRunningBatch = cp.batches.any { it.status == DistillBatchStatus.RUNNING }
+            if (rowActive || cp.status.isActive || hasRunningBatch) {
+                val nextBatches = cp.batches.map { batch ->
+                    if (batch.status == DistillBatchStatus.RUNNING) {
+                        batch.copy(
+                            status = DistillBatchStatus.UNCONFIRMED,
+                            errorCode = batch.errorCode?.takeIf { it.isNotBlank() } ?: DistillErrorCodes.PROCESS_INTERRUPTED,
+                        )
+                    } else {
+                        batch
+                    }
+                }
+                val hadUnconfirmed = nextBatches.any { it.status == DistillBatchStatus.UNCONFIRMED }
+                val nextStatus = DistillRefineStatus.NEEDS_VERIFICATION
+                val nextError = when {
+                    hadUnconfirmed -> DistillErrorCodes.BATCH_UNCONFIRMED
+                    !cp.errorCode.isNullOrBlank() -> cp.errorCode
+                    else -> DistillErrorCodes.PROCESS_INTERRUPTED
+                }
+                val nextCp = cp.copy(
+                    status = nextStatus,
+                    pauseRequested = false,
+                    stopRequested = false,
+                    processToken = "",
+                    batches = nextBatches,
+                    errorCode = nextError,
+                    updatedAt = now,
+                )
+                val encoded = encodeWorkPayload(DistillRefineCheckpoint.serializer(), nextCp, rawPayload)
+                val newBlobId = DistillChunkCodec.writeBlob(dao, encoded)
+                dao.upsertWork(
+                    row.copy(
+                        status = nextStatus.name,
+                        seq = row.seq + 1L,
+                        payloadBlobId = newBlobId,
+                        updatedAt = now,
+                        processToken = "",
+                    ),
+                )
+                if (row.payloadBlobId != newBlobId) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                }
+            } else {
+                val clearPayloadToken = cp.processToken.isNotEmpty()
+                if (row.processToken.isEmpty() && !clearPayloadToken && row.status == cp.status.name) return
+                var blobId = row.payloadBlobId
+                if (clearPayloadToken) {
+                    val encoded = encodeWorkPayload(
+                        DistillRefineCheckpoint.serializer(),
+                        cp.copy(processToken = ""),
+                        rawPayload,
+                    )
+                    blobId = DistillChunkCodec.writeBlob(dao, encoded)
+                }
+                dao.upsertWork(
+                    row.copy(
+                        status = cp.status.name,
+                        payloadBlobId = blobId,
+                        processToken = "",
+                    ),
+                )
+                if (blobId != row.payloadBlobId) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                }
+            }
+        }
+
+        private suspend fun freezeSelectionWorkInTx(
+            dao: DistillDao,
+            row: DistillWorkEntity,
+            now: Long,
+        ) {
+            val rawPayload = DistillChunkCodec.readBlob(dao, row.payloadBlobId)
+            val cp = rawPayload.takeIf { it.isNotBlank() }?.let {
+                runCatching { JsonInstant.decodeFromString<DistillSelectionCheckpoint>(it) }.getOrNull()
+            }
+            val rowStatusLower = row.status.lowercase(Locale.ROOT)
+            val rowActive = rowStatusLower in ACTIVE_SELECTION_WORK_STATUSES
+            if (cp == null) {
+                if (rowActive) {
+                    val fallbackStatus = if (rowStatusLower == "handing_off") {
+                        DistillSelectionStatus.READY
+                    } else {
+                        DistillSelectionStatus.NEEDS_VERIFICATION
+                    }
+                    dao.upsertWork(
+                        row.copy(
+                            status = fallbackStatus.name.lowercase(Locale.ROOT),
+                            seq = row.seq + 1L,
+                            updatedAt = now,
+                            processToken = "",
+                        ),
+                    )
+                } else if (row.processToken.isNotEmpty() || row.status != rowStatusLower) {
+                    dao.upsertWork(row.copy(status = rowStatusLower, processToken = ""))
+                }
+                return
+            }
+
+            val runningSearch = cp.searchBatches.firstOrNull {
+                it.status == DistillSelectionBatchStatus.RUNNING ||
+                    it.clarifyStatus == DistillSelectionBatchStatus.RUNNING
+            }
+            val runningTurn = cp.distillTurns.firstOrNull { it.status == DistillSelectionBatchStatus.RUNNING }
+
+            // HANDING_OFF happens after AI selection already finished and froze ranges.
+            // Never disguise it as a lost AI model receipt: verify actual downstream receipts
+            // (single & separate, non-soft-deleted styles, matching restoreGeneration) and
+            // settle to HANDED_OFF or READY for manual takeover without auto-resending.
+            if (cp.status == DistillSelectionStatus.HANDING_OFF && runningSearch == null && runningTurn == null) {
+                val expectedGen = row.restoreGeneration.takeIf { it == cp.restoreGeneration }
+                val receipts = if (expectedGen != null && cp.downstreamOperationId.isNotBlank()) {
+                    inspectSelectionDownstreamReceiptsInTx(dao, cp, expectedGen)
+                } else {
+                    null
+                }
+                val nextStatus = if (receipts?.allHandedOff == true) {
+                    DistillSelectionStatus.HANDED_OFF
+                } else {
+                    DistillSelectionStatus.READY
+                }
+                val nextItems = receipts?.items.orEmpty()
+                val nextError = when {
+                    nextStatus == DistillSelectionStatus.HANDED_OFF -> null
+                    receipts?.hasGenerationMismatch == true -> DistillErrorCodes.RESTORE_GENERATION_CHANGED
+                    nextItems.any { it.errorCode != null } -> DistillSelectionErrorCodes.HANDOFF_FAILED
+                    else -> null
+                }
+                val nextCp = cp.copy(
+                    status = nextStatus,
+                    phase = DistillSelectionPhase.DONE,
+                    pauseRequested = false,
+                    stopRequested = false,
+                    processToken = "",
+                    unconfirmedStep = null,
+                    downstreamJobs = nextItems,
+                    errorCode = nextError,
+                    errorHttpStatus = null,
+                    canRetryNonStream = false,
+                    updatedAt = now,
+                )
+                val encoded = encodeWorkPayload(DistillSelectionCheckpoint.serializer(), nextCp, rawPayload)
+                val newBlobId = DistillChunkCodec.writeBlob(dao, encoded)
+                dao.upsertWork(
+                    row.copy(
+                        status = nextStatus.name.lowercase(Locale.ROOT),
+                        seq = row.seq + 1L,
+                        payloadBlobId = newBlobId,
+                        updatedAt = now,
+                        processToken = "",
+                    ),
+                )
+                if (row.payloadBlobId != newBlobId) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                }
+                return
+            }
+
+            if (cp.status.isActive || runningSearch != null || runningTurn != null) {
+                val nextSearchBatches = cp.searchBatches.map { batch ->
+                    if (batch.status == DistillSelectionBatchStatus.RUNNING ||
+                        batch.clarifyStatus == DistillSelectionBatchStatus.RUNNING
+                    ) {
+                        val isClarify = batch.mainSearchDone
+                        batch.copy(
+                            status = DistillSelectionBatchStatus.UNCONFIRMED,
+                            clarifyStatus = if (isClarify) DistillSelectionBatchStatus.UNCONFIRMED else batch.clarifyStatus,
+                            errorCode = batch.errorCode?.takeIf { it.isNotBlank() } ?: DistillErrorCodes.PROCESS_INTERRUPTED,
+                        )
+                    } else {
+                        batch
+                    }
+                }
+                val nextDistillTurns = cp.distillTurns.map { turn ->
+                    if (turn.status == DistillSelectionBatchStatus.RUNNING) {
+                        turn.copy(
+                            status = DistillSelectionBatchStatus.UNCONFIRMED,
+                            errorCode = turn.errorCode?.takeIf { it.isNotBlank() } ?: DistillErrorCodes.PROCESS_INTERRUPTED,
+                        )
+                    } else {
+                        turn
+                    }
+                }
+                val nextUnconfirmedStep = cp.unconfirmedStep ?: when {
+                    runningSearch != null -> {
+                        val sourceTitle = cp.sources.firstOrNull { it.materialId == runningSearch.materialId }?.title
+                        DistillSelectionUnconfirmedStep(
+                            kind = if (runningSearch.mainSearchDone) {
+                                DistillSelectionUnconfirmedKind.SEARCH_CLARIFY
+                            } else {
+                                DistillSelectionUnconfirmedKind.SEARCH_BATCH
+                            },
+                            stepId = runningSearch.id,
+                            materialId = runningSearch.materialId,
+                            materialTitle = sourceTitle,
+                            blockId = runningSearch.blockId,
+                            label = runningSearch.query.ifBlank { sourceTitle.orEmpty() },
+                            errorCode = DistillErrorCodes.PROCESS_INTERRUPTED,
+                        )
+                    }
+                    runningTurn != null -> DistillSelectionUnconfirmedStep(
+                        kind = DistillSelectionUnconfirmedKind.DISTILL_TURN,
+                        stepId = "turn-${runningTurn.turnIndex}",
+                        label = "第 ${runningTurn.turnIndex} 轮取阅",
+                        errorCode = DistillErrorCodes.PROCESS_INTERRUPTED,
+                    )
+                    else -> null
+                }
+                val nextStatus = DistillSelectionStatus.NEEDS_VERIFICATION
+                val nextError = when {
+                    nextUnconfirmedStep != null -> DistillSelectionErrorCodes.UNCONFIRMED_STEP_PENDING
+                    !cp.errorCode.isNullOrBlank() -> cp.errorCode
+                    else -> DistillErrorCodes.PROCESS_INTERRUPTED
+                }
+                val nextCp = cp.copy(
+                    status = nextStatus,
+                    pauseRequested = false,
+                    stopRequested = false,
+                    processToken = "",
+                    searchBatches = nextSearchBatches,
+                    distillTurns = nextDistillTurns,
+                    unconfirmedStep = nextUnconfirmedStep,
+                    errorCode = nextError,
+                    updatedAt = now,
+                )
+                val encoded = encodeWorkPayload(DistillSelectionCheckpoint.serializer(), nextCp, rawPayload)
+                val newBlobId = DistillChunkCodec.writeBlob(dao, encoded)
+                dao.upsertWork(
+                    row.copy(
+                        status = nextStatus.name.lowercase(Locale.ROOT),
+                        seq = row.seq + 1L,
+                        payloadBlobId = newBlobId,
+                        updatedAt = now,
+                        processToken = "",
+                    ),
+                )
+                if (row.payloadBlobId != newBlobId) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                }
+            } else {
+                val alignedRowStatus = cp.status.name.lowercase(Locale.ROOT)
+                val clearPayloadToken = cp.processToken.isNotEmpty()
+                if (row.processToken.isEmpty() && !clearPayloadToken && row.status == alignedRowStatus) return
+                var blobId = row.payloadBlobId
+                if (clearPayloadToken) {
+                    val encoded = encodeWorkPayload(
+                        DistillSelectionCheckpoint.serializer(),
+                        cp.copy(processToken = ""),
+                        rawPayload,
+                    )
+                    blobId = DistillChunkCodec.writeBlob(dao, encoded)
+                }
+                dao.upsertWork(
+                    row.copy(
+                        status = alignedRowStatus,
+                        payloadBlobId = blobId,
+                        processToken = "",
+                    ),
+                )
+                if (blobId != row.payloadBlobId) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                }
+            }
+        }
+
+        private suspend fun freezeGenericWorkInTx(
+            dao: DistillDao,
+            row: DistillWorkEntity,
+            now: Long,
+        ) {
+            if (row.status.lowercase(Locale.ROOT) in ACTIVE_GENERIC_WORK_STATUSES) {
+                val frozenStatus = if (isUppercaseStatus(row.status)) "NEEDS_VERIFICATION" else "needs_verification"
+                dao.upsertWork(
+                    row.copy(
+                        status = frozenStatus,
+                        seq = row.seq + 1L,
+                        updatedAt = now,
+                        processToken = "",
+                    ),
+                )
+            } else if (row.processToken.isNotEmpty()) {
+                dao.upsertWork(row.copy(processToken = ""))
+            }
+        }
+
+        private fun isUppercaseStatus(raw: String): Boolean =
+            raw.isNotEmpty() && raw == raw.uppercase(Locale.ROOT) && raw != raw.lowercase(Locale.ROOT)
+
+        private fun <T> encodeWorkPayload(
+            serializer: KSerializer<T>,
+            value: T,
+            originalRaw: String,
+        ): String {
+            val extensions = runCatching {
+                val descriptor = serializer.descriptor
+                JsonInstant.parseToJsonElement(originalRaw).jsonObject.filterKeys {
+                    descriptor.getElementIndex(it) < 0
+                }
+            }.getOrDefault(emptyMap())
+            return if (extensions.isEmpty()) {
+                JsonInstant.encodeBuffered(serializer, value)
+            } else {
+                JsonObject(extensions + JsonInstant.encodeToJsonElement(serializer, value).jsonObject).toString()
+            }
         }
 
         private data class SavedChat(

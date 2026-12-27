@@ -40,6 +40,8 @@ data class DistillPromptRequest(
     val allowSampleSource: Boolean = false,
     /** [sourceText] holds notes from [DistillBatching] instead of the novel itself. */
     val sourceIsNotes: Boolean = false,
+    /** True when [sourceText] consists of sampled or AI-selected excerpts rather than continuous full text. */
+    val isSampledScope: Boolean = false,
 )
 
 /** Fixed 1-to-1 mapping between a run's short code (`1..N`) and an immutable block identity. */
@@ -381,6 +383,7 @@ object DistillPrompt {
             isPartial = isPartial,
             isSelectionScope = request.isSelectionScope,
             sourceIsNotes = request.sourceIsNotes,
+            isSampledScope = request.isSampledScope,
         )
 
         val useSample = request.sourceText.isEmpty() && request.allowSampleSource
@@ -634,6 +637,7 @@ object DistillPrompt {
         isPartial: Boolean,
         isSelectionScope: Boolean,
         sourceIsNotes: Boolean,
+        isSampledScope: Boolean,
     ): String = buildString {
         append("# 文风提炼")
         if (generalPrompt.isNotBlank()) {
@@ -644,6 +648,11 @@ object DistillPrompt {
         if (isSelectionScope) {
             append("\n\n")
             append("本次提供的是原文中选定的片段，请仅依据实际给出的文字提炼文风，不要推测未提供的章节内容。")
+        }
+
+        if (isSampledScope) {
+            append("\n\n")
+            append("其中包含抽样或精选片段，并非连续全文；涉及频率、占比或全书分布等统计类结论时，请明确写为基于样本的估算，不要将局部样本说成全书定论。")
         }
 
         if (isPartial && slots.isNotEmpty()) {

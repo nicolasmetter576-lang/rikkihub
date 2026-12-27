@@ -611,6 +611,7 @@ export default function DistillPage() {
           onBack={openLibrary}
           onTabChange={switchTab}
           onOpenMeta={() => setMetaOpen(true)}
+          onOpenStyle={openStyleWorkspace}
           onStyleCreated={handleStyleCreated}
           onStyleUpdated={handleStyleUpdated}
           onJobStarted={handleJobUpdated}
@@ -660,6 +661,7 @@ interface DistillWorkspaceShellProps {
   onBack: () => void;
   onTabChange: (tab: DistillWorkspaceTab) => void;
   onOpenMeta: () => void;
+  onOpenStyle: (styleId: string, tab?: DistillWorkspaceTab) => void;
   onStyleCreated: (style: DistillStyleDetail) => void;
   onStyleUpdated: (style: DistillStyleDetail) => void;
   onJobStarted: (job: DistillJob) => void;
@@ -685,6 +687,7 @@ function DistillWorkspaceShell({
   onBack,
   onTabChange,
   onOpenMeta,
+  onOpenStyle,
   onStyleCreated,
   onStyleUpdated,
   onJobStarted,
@@ -707,10 +710,11 @@ function DistillWorkspaceShell({
     retry: false,
   });
   const styleMaterials = materialsQuery.data ?? NO_MATERIALS;
-  const activeStyleMaterial = React.useMemo(
-    () => styleMaterials.find((item) => item.active) ?? null,
+  const activeStyleMaterials = React.useMemo(
+    () => styleMaterials.filter((item) => item.active),
     [styleMaterials],
   );
+  const activeStyleMaterial = activeStyleMaterials[0] ?? null;
   const styleSourceChanged = Boolean(
     activeJob &&
       ((activeStyleMaterial &&
@@ -722,6 +726,7 @@ function DistillWorkspaceShell({
   );
   const styleBookChaptersChanged = Boolean(
     activeJob &&
+      activeStyleMaterials.length === 1 &&
       activeStyleMaterial &&
       activeStyleMaterial.id === activeJob.sourceId &&
       activeStyleMaterial.revision !== activeJob.sourceVersion,
@@ -736,86 +741,7 @@ function DistillWorkspaceShell({
       if (!targetJobId || retryingRef.current) return "skipped";
       retryingRef.current = true;
       try {
-        if (style && !options?.useFinishedBatches) {
-          const jobForCheck =
-            activeJob ?? (await distillApi.getJob(targetJobId).catch(() => null));
-          const list = await distillApi.listMaterials(style.id).catch(() => null);
-          const currentMaterial = list?.find((item) => item.active) ?? null;
-          if (
-            jobForCheck &&
-            currentMaterial &&
-            (currentMaterial.id !== jobForCheck.sourceId ||
-              currentMaterial.revision !== jobForCheck.sourceVersion)
-          ) {
-            if (!currentMaterial.textAvailable) {
-              toast.error(t("book.textUnavailable"));
-              return "failed";
-            }
-            if (
-              jobForCheck.batches &&
-              jobForCheck.batches.length > 0 &&
-              currentMaterial.id === jobForCheck.sourceId
-            ) {
-              toast.info(t("job.batchChaptersChangedHint"));
-            }
-            const started = await distillApi.startJob({
-              operationId: createDistillOperationId(),
-              styleId: style.id,
-              baseRevision: style.revision,
-              sourceId: currentMaterial.id,
-              sourceVersion: currentMaterial.revision,
-              extractScopeMode: "full",
-              extractTargetMode: style.extractTargetMode,
-              selectedBlockIds:
-                style.extractTargetMode === "partial" ? (style.selectedBlockIds ?? null) : null,
-              templateId: style.templateId,
-              templateSnapshot: style.templateSnapshot ?? null,
-              outputFormatOverride: style.outputFormat ?? null,
-              supplementText: style.supplementText,
-              modelConfig: forceNonStream
-                ? { ...(style.modelConfig ?? jobForCheck.modelConfig), streamOverride: false }
-                : (style.modelConfig ?? jobForCheck.modelConfig),
-              retryOfJobId: null,
-              batchOptions: { mode: "auto" },
-            });
-            onJobStarted(started);
-            return "started";
-          }
-          if (
-            jobForCheck &&
-            !currentMaterial &&
-            jobForCheck.sourceId &&
-            list?.some((item) => item.id === jobForCheck.sourceId)
-          ) {
-            if (!style.source || !style.source.content.trim()) {
-              toast.error(t("source.emptyInputHint"));
-              return "failed";
-            }
-            const started = await distillApi.startJob({
-              operationId: createDistillOperationId(),
-              styleId: style.id,
-              baseRevision: style.revision,
-              sourceId: style.source.id,
-              sourceVersion: style.source.version,
-              sourceText: style.source.content,
-              selection: style.extractScopeMode === "selection" ? (style.selection ?? null) : null,
-              extractScopeMode: style.extractScopeMode,
-              extractTargetMode: style.extractTargetMode,
-              selectedBlockIds:
-                style.extractTargetMode === "partial" ? (style.selectedBlockIds ?? null) : null,
-              templateId: style.templateId,
-              templateSnapshot: style.templateSnapshot ?? null,
-              outputFormatOverride: style.outputFormat ?? null,
-              supplementText: style.supplementText,
-              modelConfig: forceNonStream
-                ? { ...(style.modelConfig ?? jobForCheck.modelConfig), streamOverride: false }
-                : (style.modelConfig ?? jobForCheck.modelConfig),
-              retryOfJobId: null,
-            });
-            onJobStarted(started);
-            return "started";
-          }
-        }
+        // Retry ALWAYS runs on the prior job's frozen snapshot; never read live books or switch to startJob.
         const retried = await distillApi.retryJob({
           operationId: createDistillOperationId(),
           jobId: targetJobId,
@@ -846,7 +772,7 @@ function DistillWorkspaceShell({
         retryingRef.current = false;
       }
     },
-    [activeJob, activeJobBrief?.jobId, isZh, onJobChanged, onJobStarted, onRefreshStyle, style, t],
+    [activeJob?.id, activeJobBrief?.jobId, isZh, onJobChanged, onJobStarted, onRefreshStyle, t],
   );
 
   return (
@@ -920,6 +846,7 @@ function DistillWorkspaceShell({
               reconnecting={reconnecting}
               bookChaptersChanged={styleBookChaptersChanged}
               sourceChanged={styleSourceChanged}
+              styleBlocks={style?.blocks ?? null}
               onJobChanged={onJobChanged}
               onRetryNonStream={(options) => runOriginalSnapshotRetry(true, options)}
               onRetryManual={(options) => runOriginalSnapshotRetry(false, options)}
@@ -971,6 +898,7 @@ function DistillWorkspaceShell({
               onOpenSettings={() => {
                 void navigate("/settings/distill");
               }}
+              onOpenStyle={onOpenStyle}
               onRefreshStyle={onRefreshStyle}
             />
           ) : (

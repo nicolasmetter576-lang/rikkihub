@@ -223,6 +223,31 @@ internal object DistillEntityCodec {
             runCatching { JsonInstant.decodeFromString<DistillJobUsage>(it) }.getOrNull()
         } ?: DistillJobUsage()
 
+    fun decodeTextRanges(raw: String?): List<DistillTextRange> =
+        raw?.takeIf { it.isNotBlank() }?.let {
+            runCatching { JsonInstant.decodeFromString<List<DistillTextRange>>(it) }.getOrNull()
+        }.orEmpty()
+
+    fun decodeBlockRangesMap(raw: String?): Map<String, List<DistillTextRange>> =
+        raw?.takeIf { it.isNotBlank() }?.let {
+            runCatching { JsonInstant.decodeFromString<Map<String, List<DistillTextRange>>>(it) }.getOrNull()
+        }.orEmpty()
+
+    fun decodeSampling(raw: String?): DistillSampling =
+        raw?.takeIf { it.isNotBlank() }?.let {
+            runCatching { JsonInstant.decodeFromString<DistillSampling>(it) }.getOrNull()
+        } ?: DistillSampling()
+
+    fun decodeMaterialSections(raw: String?): List<DistillMaterialSection> =
+        raw?.takeIf { it.isNotBlank() }?.let {
+            runCatching { JsonInstant.decodeFromString<List<DistillMaterialSection>>(it) }.getOrNull()
+        }.orEmpty()
+
+    fun decodeMaterialIssues(raw: String?): List<DistillMaterialIssue> =
+        raw?.takeIf { it.isNotBlank() }?.let {
+            runCatching { JsonInstant.decodeFromString<List<DistillMaterialIssue>>(it) }.getOrNull()
+        }.orEmpty()
+
     fun parseScopeMode(raw: String): DistillExtractScopeMode =
         runCatching { DistillExtractScopeMode.valueOf(raw) }.getOrDefault(DistillExtractScopeMode.FULL)
 
@@ -351,9 +376,21 @@ internal object DistillEntityCodec {
             createdAt = entity.createdAt,
         )
 
-    suspend fun loadBatches(dao: DistillDao, job: DistillJobEntity): List<DistillBatch> {
+    suspend fun loadBatches(
+        dao: DistillDao,
+        job: DistillJobEntity,
+        groupBlockIdsByGroup: Map<String, List<String>> = emptyMap(),
+    ): List<DistillBatch> {
         val active = parseJobStatus(job.status).isActive
+        val sourcesById = dao.listJobSources(job.id).associateBy { it.materialId }
         return dao.listBatches(job.id).map { row ->
+            val parsedKey = DistillBatchPromptKey.parse(row.promptKey)
+            val matId = parsedKey.materialId ?: row.textFile?.let { tf ->
+                sourcesById.values.firstOrNull { it.textFile == tf }?.materialId
+            }
+            val groupId = parsedKey.groupId.takeIf {
+                parsedKey.kind != DistillBatchPromptKey.KIND_LEGACY || groupBlockIdsByGroup.isNotEmpty()
+            }
             DistillBatch(
                 id = row.id,
                 level = row.level,
@@ -365,6 +402,10 @@ internal object DistillEntityCodec {
                 status = row.batchStatus.takeIf { active || it != DistillBatchStatus.RUNNING } ?: DistillBatchStatus.UNCONFIRMED,
                 usage = decodeJobUsage(row.usageJson),
                 errorCode = row.errorCode,
+                materialId = matId,
+                materialTitle = matId?.let { sourcesById[it]?.title },
+                groupId = groupId,
+                blockIds = groupId?.let { groupBlockIdsByGroup[it] }.orEmpty(),
             )
         }
     }

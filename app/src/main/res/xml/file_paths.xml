@@ -22,6 +22,10 @@
   <external-path
     name="device"
     path="." />
+  <!-- Distill Markdown share exports (DistillMarkdownService). -->
+  <cache-path
+    name="distill_markdown_export"
+    path="distill-markdown-export/" />
   <!-- cache-path root is required: camera captures (ChatAttachmentPicker,
        ShortcutHandlerActivity), chart exports and workspace/device file
        exports (exportToCacheFile → cacheDir) are shared through FileProvider

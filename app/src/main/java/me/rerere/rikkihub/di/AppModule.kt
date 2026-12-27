@@ -591,6 +591,58 @@ val appModule = module {
     }
 
     single {
+        me.rerere.rikkihub.data.distill.DistillMarkdownService(
+            database = get(),
+            store = get(),
+            exportDirectory = java.io.File(
+                get<Context>().cacheDir,
+                me.rerere.rikkihub.data.distill.DistillMarkdownService.EXPORT_DIR_NAME,
+            ),
+        )
+    }
+
+    single {
+        val context = get<Context>()
+        me.rerere.rikkihub.data.distill.DistillPdfService(
+            context = context,
+            appScope = get<AppScope>(),
+            database = get(),
+            materials = get(),
+            materialStore = get(),
+            ocrRuntime = get(),
+            importDirectory = java.io.File(context.cacheDir, "distill-pdf"),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillRefineService(
+            context = get(),
+            appScope = get<AppScope>(),
+            database = get(),
+            settingsStore = get(),
+            providerManager = get(),
+            usageRecorder = get(),
+            materials = get(),
+            materialStore = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillSelectionService(
+            context = get(),
+            appScope = get<AppScope>(),
+            database = get(),
+            settingsStore = get(),
+            providerManager = get(),
+            usageRecorder = get(),
+            materials = get(),
+            materialStore = get(),
+            jobService = get(),
+            templateLoader = get(),
+        )
+    }
+
+    single {
         WebServerManager(
             context = get(),
             appScope = get(),
@@ -649,6 +701,10 @@ val appModule = module {
                     mergeService = get(),
                     appScope = get<AppScope>(),
                     canSweepCovers = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
+                    selectionService = get(),
+                    refineService = get(),
+                    markdownService = get(),
+                    pdfService = get(),
                 )
             },
             boardChanges = merge(

@@ -1,0 +1,20 @@
+<resources>
+    <string name="distill_selection_review_hide_text">收起原文</string>
+    <string name="distill_selection_review_context_none">僅候選</string>
+    <string name="distill_selection_review_context_chars">前後 %1$d 字</string>
+    <string name="distill_selection_review_all_sources">全部材料</string>
+    <string name="distill_selection_review_start_offset_label">起始偏移</string>
+    <string name="distill_selection_review_end_offset_label">結束偏移</string>
+    <string name="distill_selection_review_expand_before">前擴 %1$d</string>
+    <string name="distill_selection_review_shrink_before">前縮 %1$d</string>
+    <string name="distill_selection_review_shrink_after">後縮 %1$d</string>
+    <string name="distill_selection_review_expand_after">後擴 %1$d</string>
+    <string name="distill_selection_review_continued_toast">已確認檢查結果並繼續</string>
+    <string name="distill_selection_review_staged_summary">待提交：通過 %1$d · 排除 %2$d · 調邊 %3$d · 補選 %4$d</string>
+    <string name="distill_selection_review_confirm_remaining_hint">確認後將通過其餘未排除的待檢項並繼續。</string>
+    <string name="distill_selection_review_remove_staged">移除</string>
+    <string name="distill_selection_review_round_badge">第 %1$d 輪</string>
+    <string name="distill_selection_review_prev_window">上一段</string>
+    <string name="distill_selection_review_next_window">下一段</string>
+    <string name="distill_selection_review_unassigned_source_hint">該材料在指定用途模式下未分配類塊，無法補選。</string>
+</resources>

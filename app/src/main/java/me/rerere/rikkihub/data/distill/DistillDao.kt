@@ -6,6 +6,51 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.utils.JsonInstant
+
+internal const val DISTILL_OP_DOMAIN_JOB = "distill_job"
+internal const val DISTILL_OP_PREFIX_JOB = "distill_job:"
+internal const val DISTILL_OP_DOMAIN_JOB_RETRY = "distill_job_retry"
+internal const val DISTILL_OP_PREFIX_JOB_RETRY = "distill_job_retry:"
+
+internal fun distillJobBasisOperationId(jobId: String): String = "$DISTILL_OP_PREFIX_JOB$jobId"
+
+internal fun distillJobRetryOperationId(jobId: String): String = "$DISTILL_OP_PREFIX_JOB_RETRY$jobId"
+
+private const val NOT_SUPERSEDED_BY_RETRY_SQL =
+    "NOT EXISTS (" +
+        "SELECT 1 FROM distill_operation r " +
+        "JOIN distill_job succ ON succ.id = r.fingerprint " +
+        "WHERE r.domain = '$DISTILL_OP_DOMAIN_JOB_RETRY' " +
+        "AND r.target_id = j.id " +
+        "AND r.status = 'APPLIED' " +
+        "AND succ.style_id = j.style_id " +
+        "AND succ.id != j.id" +
+        ")"
+
+private const val ATTENTION_JOBS_QUERY =
+    "SELECT j.* FROM distill_job j " +
+        "JOIN distill_style s ON s.id = j.style_id " +
+        "WHERE s.deleted_at IS NULL " +
+        "AND j.status IN ('QUEUED','RUNNING','PAUSING','PAUSED','STOPPING','NEEDS_VERIFICATION') " +
+        "AND (" +
+        "j.status IN ('QUEUED','RUNNING','PAUSING','STOPPING') " +
+        "OR $NOT_SUPERSEDED_BY_RETRY_SQL" +
+        ") " +
+        "ORDER BY j.updated_at DESC, j.rowid DESC"
+
+private const val ATTENTION_JOBS_FOR_STYLE_QUERY =
+    "SELECT j.* FROM distill_job j " +
+        "JOIN distill_style s ON s.id = j.style_id " +
+        "WHERE s.deleted_at IS NULL " +
+        "AND j.style_id = :styleId " +
+        "AND j.status IN ('QUEUED','RUNNING','PAUSING','PAUSED','STOPPING','NEEDS_VERIFICATION') " +
+        "AND (" +
+        "j.status IN ('QUEUED','RUNNING','PAUSING','STOPPING') " +
+        "OR $NOT_SUPERSEDED_BY_RETRY_SQL" +
+        ") " +
+        "ORDER BY j.updated_at DESC, j.rowid DESC"
 
 @Dao
 interface DistillDao {
@@ -69,7 +114,10 @@ interface DistillDao {
             "OR EXISTS(SELECT 1 FROM distill_batch WHERE output_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_candidate WHERE raw_text_blob_id = :blobId OR payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_operation WHERE payload_blob_id = :blobId) " +
-            "OR EXISTS(SELECT 1 FROM distill_draft_recovery WHERE payload_blob_id = :blobId)"
+            "OR EXISTS(SELECT 1 FROM distill_draft_recovery WHERE payload_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_material WHERE pre_refine_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_job_source WHERE sections_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_work WHERE payload_blob_id = :blobId)"
     )
     suspend fun isBlobReferenced(blobId: String): Boolean
 
@@ -186,8 +234,14 @@ interface DistillDao {
     @Query("SELECT * FROM distill_material WHERE id = :materialId AND deleted_at IS NOT NULL")
     suspend fun getDeletedMaterial(materialId: String): DistillMaterialEntity?
 
-    @Query("SELECT * FROM distill_material WHERE style_id = :styleId AND active = 1 AND deleted_at IS NULL LIMIT 1")
+    @Query("SELECT * FROM distill_material WHERE style_id = :styleId AND active = 1 AND deleted_at IS NULL ORDER BY order_index ASC LIMIT 1")
     suspend fun getActiveMaterial(styleId: String): DistillMaterialEntity?
+
+    @Query("SELECT * FROM distill_material WHERE style_id = :styleId AND active = 1 AND deleted_at IS NULL ORDER BY order_index ASC")
+    suspend fun listActiveMaterials(styleId: String): List<DistillMaterialEntity>
+
+    @Query("SELECT * FROM distill_material WHERE style_id = :styleId AND active = 1 AND deleted_at IS NULL ORDER BY order_index ASC")
+    fun observeActiveMaterials(styleId: String): Flow<List<DistillMaterialEntity>>
 
     @Query("SELECT COALESCE(MAX(order_index), -1) + 1 FROM distill_material WHERE style_id = :styleId")
     suspend fun nextMaterialOrder(styleId: String): Int
@@ -198,6 +252,9 @@ interface DistillDao {
     @Update
     suspend fun updateMaterial(material: DistillMaterialEntity)
 
+    @Query("UPDATE distill_material SET order_index = :orderIndex, updated_at = :updatedAt WHERE id = :materialId")
+    suspend fun updateMaterialOrder(materialId: String, orderIndex: Int, updatedAt: Long)
+
     @Query("UPDATE distill_material SET active = 0, updated_at = :now WHERE style_id = :styleId AND active = 1 AND deleted_at IS NULL")
     suspend fun deactivateMaterials(styleId: String, now: Long)
 
@@ -207,11 +264,22 @@ interface DistillDao {
     @Query("UPDATE distill_material SET deleted_at = :deletedAt, updated_at = :now WHERE id = :materialId AND (deleted_at IS NULL) = (:deletedAt IS NOT NULL)")
     suspend fun setMaterialDeleted(materialId: String, deletedAt: Long?, now: Long): Int
 
+    @Query("SELECT pre_refine_blob_id FROM distill_material WHERE deleted_at IS NOT NULL AND pre_refine_blob_id IS NOT NULL AND pre_refine_blob_id != ''")
+    suspend fun listDeletedMaterialRecoveryBlobs(): List<String>
+
+    @Query("SELECT pre_refine_blob_id FROM distill_material WHERE style_id = :styleId AND pre_refine_blob_id IS NOT NULL AND pre_refine_blob_id != ''")
+    suspend fun listMaterialPreRefineBlobsForStyle(styleId: String): List<String>
+
     @Query("DELETE FROM distill_material WHERE deleted_at IS NOT NULL")
     suspend fun purgeDeletedMaterials()
 
-    @Query("SELECT text_file FROM distill_material UNION SELECT original_file FROM distill_material WHERE original_file IS NOT NULL " +
-            "UNION SELECT text_file FROM distill_batch WHERE text_file IS NOT NULL AND status <> 'DONE'")
+    @Query(
+        "SELECT text_file FROM distill_material WHERE text_file != '' " +
+            "UNION SELECT original_file FROM distill_material WHERE original_file IS NOT NULL AND original_file != '' " +
+            "UNION SELECT pre_refine_text_file FROM distill_material WHERE pre_refine_text_file IS NOT NULL AND pre_refine_text_file != '' " +
+            "UNION SELECT text_file FROM distill_job_source WHERE text_file != '' " +
+            "UNION SELECT text_file FROM distill_batch WHERE text_file IS NOT NULL AND text_file != '' AND status <> 'DONE'"
+    )
     suspend fun allMaterialFiles(): List<String>
 
     @Query("SELECT * FROM distill_material_section WHERE material_id = :materialId ORDER BY section_index")
@@ -229,6 +297,97 @@ interface DistillDao {
 
     @Query("DELETE FROM distill_material_section WHERE material_id = :materialId")
     suspend fun deleteMaterialSections(materialId: String)
+
+    // ---- Material PDF scan pages ----
+
+    @Query("SELECT * FROM distill_material_page WHERE material_id = :materialId ORDER BY page_number ASC")
+    fun observeMaterialPages(materialId: String): Flow<List<DistillMaterialPageEntity>>
+
+    @Query("SELECT * FROM distill_material_page WHERE material_id = :materialId ORDER BY page_number ASC")
+    suspend fun listMaterialPages(materialId: String): List<DistillMaterialPageEntity>
+
+    @Query("SELECT * FROM distill_material_page WHERE material_id = :materialId AND page_number = :pageNumber LIMIT 1")
+    suspend fun getMaterialPage(materialId: String, pageNumber: Int): DistillMaterialPageEntity?
+
+    @Query(
+        "SELECT COUNT(*) FROM distill_material_page WHERE material_id = :materialId " +
+            "AND status IN ('pending', 'recognizing', 'failed')"
+    )
+    suspend fun countPendingMaterialPages(materialId: String): Int
+
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM distill_material_page WHERE material_id = :materialId " +
+            "AND status = 'corrected' AND updated_at > :sinceTimestamp)"
+    )
+    suspend fun hasMaterialPagesUpdatedAfter(materialId: String, sinceTimestamp: Long): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMaterialPages(pages: List<DistillMaterialPageEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMaterialPage(page: DistillMaterialPageEntity)
+
+    @Query("DELETE FROM distill_material_page WHERE material_id = :materialId")
+    suspend fun deleteMaterialPages(materialId: String)
+
+    // ---- Job frozen sources ----
+
+    @Query("SELECT * FROM distill_job_source WHERE job_id = :jobId ORDER BY order_index ASC")
+    suspend fun listJobSources(jobId: String): List<DistillJobSourceEntity>
+
+    @Query(
+        "SELECT js.sections_blob_id FROM distill_job_source js " +
+            "JOIN distill_job j ON j.id = js.job_id " +
+            "WHERE j.style_id = :styleId AND js.sections_blob_id IS NOT NULL AND js.sections_blob_id != ''"
+    )
+    suspend fun listJobSourceSectionBlobsForStyle(styleId: String): List<String>
+
+    @Query("SELECT * FROM distill_job_source WHERE job_id = :jobId AND material_id = :materialId LIMIT 1")
+    suspend fun getJobSource(jobId: String, materialId: String): DistillJobSourceEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertJobSources(sources: List<DistillJobSourceEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertJobSource(source: DistillJobSourceEntity)
+
+    @Query("DELETE FROM distill_job_source WHERE job_id = :jobId")
+    suspend fun deleteJobSources(jobId: String)
+
+    // ---- Pre-distill work checkpoints (AI selection & refine) ----
+
+    @Query("SELECT * FROM distill_work WHERE id = :id LIMIT 1")
+    suspend fun getWork(id: String): DistillWorkEntity?
+
+    @Query("SELECT * FROM distill_work WHERE id = :id LIMIT 1")
+    fun observeWork(id: String): Flow<DistillWorkEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertWork(row: DistillWorkEntity)
+
+    @Query("SELECT * FROM distill_work WHERE style_id = :styleId ORDER BY updated_at DESC")
+    suspend fun listWork(styleId: String): List<DistillWorkEntity>
+
+    @Query("SELECT * FROM distill_work WHERE style_id = :styleId ORDER BY updated_at DESC")
+    fun observeWorkForStyle(styleId: String): Flow<List<DistillWorkEntity>>
+
+    @Query("SELECT * FROM distill_work WHERE style_id = :styleId AND kind = :kind ORDER BY updated_at DESC")
+    suspend fun listWorkByKind(styleId: String, kind: String): List<DistillWorkEntity>
+
+    @Query("SELECT * FROM distill_work WHERE kind = :kind ORDER BY updated_at DESC")
+    suspend fun listAllWorkByKind(kind: String): List<DistillWorkEntity>
+
+    @Query("SELECT * FROM distill_work WHERE style_id = :styleId AND kind = :kind ORDER BY updated_at DESC LIMIT 1")
+    suspend fun latestWorkByKind(styleId: String, kind: String): DistillWorkEntity?
+
+    @Query("DELETE FROM distill_work WHERE id = :id")
+    suspend fun deleteWork(id: String): Int
+
+    @Query("SELECT referenced_files_json FROM distill_work WHERE referenced_files_json != '[]' AND referenced_files_json != ''")
+    suspend fun listWorkReferencedFilesJson(): List<String>
+
+    @Query("SELECT payload_blob_id FROM distill_work WHERE payload_blob_id != ''")
+    suspend fun listWorkPayloadBlobIds(): List<String>
 
     // ---- Batches ----
 
@@ -314,30 +473,34 @@ interface DistillDao {
     @Query("SELECT * FROM distill_job WHERE operation_id = :operationId LIMIT 1")
     suspend fun getJobByOperationId(operationId: String): DistillJobEntity?
 
-    @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC LIMIT 1")
+    @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC, rowid DESC LIMIT 1")
     suspend fun latestJobForStyle(styleId: String): DistillJobEntity?
 
-    @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC")
+    @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC, rowid DESC")
     fun observeJobsForStyle(styleId: String): Flow<List<DistillJobEntity>>
 
-    @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC")
+    @Query("SELECT * FROM distill_job WHERE style_id = :styleId ORDER BY updated_at DESC, rowid DESC")
     suspend fun listJobsForStyle(styleId: String): List<DistillJobEntity>
 
-    @Query(
-        "SELECT j.* FROM distill_job j " +
-            "JOIN distill_style s ON s.id = j.style_id " +
-            "WHERE s.deleted_at IS NULL AND j.status IN ('QUEUED','RUNNING','PAUSING','PAUSED','STOPPING','NEEDS_VERIFICATION') " +
-            "ORDER BY j.updated_at DESC"
-    )
+    @Query(ATTENTION_JOBS_QUERY)
     fun observeAttentionJobs(): Flow<List<DistillJobEntity>>
+
+    @Query(ATTENTION_JOBS_QUERY)
+    suspend fun listAttentionJobs(): List<DistillJobEntity>
+
+    @Query(ATTENTION_JOBS_FOR_STYLE_QUERY)
+    suspend fun listAttentionJobsForStyle(styleId: String): List<DistillJobEntity>
 
     @Query(
         "SELECT j.* FROM distill_job j " +
-            "JOIN distill_style s ON s.id = j.style_id " +
-            "WHERE s.deleted_at IS NULL AND j.status IN ('QUEUED','RUNNING','PAUSING','PAUSED','STOPPING','NEEDS_VERIFICATION') " +
-            "ORDER BY j.updated_at DESC"
+            "WHERE j.style_id IN (:styleIds) " +
+            "AND j.attempt > 1 " +
+            "AND NOT EXISTS (" +
+            "SELECT 1 FROM distill_operation r " +
+            "WHERE r.operation_id = '$DISTILL_OP_PREFIX_JOB_RETRY' || j.id" +
+            ")"
     )
-    suspend fun listAttentionJobs(): List<DistillJobEntity>
+    suspend fun listUnindexedRetryJobsForStyles(styleIds: List<String>): List<DistillJobEntity>
 
     @Query(
         "SELECT * FROM distill_job WHERE status IN ('QUEUED','RUNNING','PAUSING','STOPPING') " +
@@ -417,4 +580,103 @@ interface DistillDao {
 
     @Query("DELETE FROM distill_draft_recovery WHERE style_id = :styleId")
     suspend fun deleteDraftRecoveriesForStyle(styleId: String)
+}
+
+/**
+ * Complete set of [DistillMaterialStore] filenames referenced anywhere in the database, including
+ * live/soft-deleted materials, `.orig` files, pre-refine recovery backups, frozen job sources,
+ * unfinished batches, and files pinned by active/pending `distill_work` checkpoints.
+ */
+suspend fun DistillDao.allReferencedMaterialFiles(): Set<String> {
+    val result = LinkedHashSet<String>(allMaterialFiles())
+    for (raw in listWorkReferencedFilesJson()) {
+        val files = runCatching { JsonInstant.decodeFromString<List<String>>(raw) }.getOrNull().orEmpty()
+        for (name in files) {
+            if (DistillMaterialFiles.isValidName(name)) result.add(name)
+        }
+    }
+    for (blobId in listWorkPayloadBlobIds()) {
+        val payload = DistillChunkCodec.readBlob(this, blobId)
+        for (name in DistillMaterialFiles.extractValidNames(payload)) {
+            result.add(name)
+        }
+    }
+    return result
+}
+
+@Serializable
+private data class DistillJobBasisRetryRef(
+    val retryOfJobId: String? = null,
+)
+
+internal fun DistillJobEntity.isResolvableAttentionJob(): Boolean =
+    status == DistillJobStatus.PAUSED.name || status == DistillJobStatus.NEEDS_VERIFICATION.name
+
+/**
+ * Resolves legacy retry relationships (persisted in `DistillJobFrozenBasis.retryOfJobId` before
+ * indexed `distill_job_retry` markers existed) strictly for styles that currently have un-superseded
+ * `PAUSED` or `NEEDS_VERIFICATION` jobs and unindexed `attempt > 1` rows.
+ */
+internal suspend fun DistillDao.findLegacySupersededJobIdsInTx(
+    candidates: List<DistillJobEntity>,
+    backfillRetryMarkers: Boolean = false,
+): Set<String> {
+    val resolvable = candidates.filter { it.isResolvableAttentionJob() }
+    if (resolvable.isEmpty()) return emptySet()
+
+    val resolvableById = resolvable.associateBy { it.id }
+    val styleIds = resolvable.map { it.styleId }.distinct()
+    val unindexedSuccessors = ArrayList<DistillJobEntity>()
+    for (chunk in styleIds.chunked(500)) {
+        unindexedSuccessors.addAll(listUnindexedRetryJobsForStyles(chunk))
+    }
+    if (unindexedSuccessors.isEmpty()) return emptySet()
+
+    val superseded = HashSet<String>()
+    for (succ in unindexedSuccessors) {
+        val op = getOperation(distillJobBasisOperationId(succ.id)) ?: continue
+        if (op.domain != DISTILL_OP_DOMAIN_JOB || op.payloadBlobId.isBlank()) continue
+        val raw = DistillChunkCodec.readBlob(this, op.payloadBlobId)
+        if (raw.isBlank()) continue
+        val retryOfJobId = runCatching {
+            JsonInstant.decodeFromString<DistillJobBasisRetryRef>(raw).retryOfJobId
+        }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+        if (retryOfJobId == succ.id) continue
+
+        val prior = resolvableById[retryOfJobId] ?: getJob(retryOfJobId)
+        if (prior == null || prior.styleId != succ.styleId) continue
+
+        if (retryOfJobId in resolvableById) {
+            superseded.add(retryOfJobId)
+        }
+        if (backfillRetryMarkers) {
+            upsertOperation(
+                DistillOperationEntity(
+                    operationId = distillJobRetryOperationId(succ.id),
+                    domain = DISTILL_OP_DOMAIN_JOB_RETRY,
+                    targetId = retryOfJobId,
+                    restoreGeneration = succ.restoreGeneration,
+                    settingsRestoreGeneration = "",
+                    fingerprint = succ.id,
+                    status = DistillOperationStatus.APPLIED.name,
+                    payloadBlobId = "",
+                    createdAt = succ.createdAt,
+                    updatedAt = succ.updatedAt,
+                ),
+            )
+        }
+    }
+    return superseded
+}
+
+internal suspend fun DistillDao.listEffectiveAttentionJobsInTx(): List<DistillJobEntity> {
+    val rows = listAttentionJobs()
+    val superseded = findLegacySupersededJobIdsInTx(rows, backfillRetryMarkers = false)
+    return if (superseded.isEmpty()) rows else rows.filterNot { it.id in superseded }
+}
+
+internal suspend fun DistillDao.listEffectiveAttentionJobsForStyleInTx(styleId: String): List<DistillJobEntity> {
+    val rows = listAttentionJobsForStyle(styleId)
+    val superseded = findLegacySupersededJobIdsInTx(rows, backfillRetryMarkers = false)
+    return if (superseded.isEmpty()) rows else rows.filterNot { it.id in superseded }
 }

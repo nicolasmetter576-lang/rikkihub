@@ -6,6 +6,7 @@ internal data class SectionMark(
     val level: Int,
     val offset: Int,
     val kind: BookSectionKind = BookSectionKind.BODY,
+    val startPage: Int? = null,
 )
 
 private const val NUMBER = "[0-9０-９零〇○一二两兩三四五六七八九十百千万廿卅]+"
@@ -80,6 +81,13 @@ internal fun chapterMarks(text: String): List<SectionMark> {
     }
     if (marks.size >= 2) return collapseLeadingContents(text, marks)
     return consecutive(numbered).takeIf { it.size >= 3 }.orEmpty()
+}
+
+/** Checks whether a single trimmed line matches one of the recognized chapter/volume title patterns. */
+internal fun isChapterTitleLine(raw: String): Boolean {
+    if (raw.isEmpty() || raw.length > MAX_TITLE_LINE * 3 || !mayBeTitle(raw, 0, raw.length)) return false
+    val line = cleanTitle(raw.replace(DECORATION, " "))
+    return line.isNotEmpty() && line.length <= MAX_TITLE_LINE && chapterLevel(line) != null
 }
 
 /** Rules out body text by its first character, because matching every line of a long novel takes seconds on a phone. */
@@ -173,6 +181,8 @@ internal fun finishBook(
     author: String = "",
     issues: List<BookIssue> = emptyList(),
     charset: String? = null,
+    pages: List<BookPage> = emptyList(),
+    outlines: List<BookOutline> = emptyList(),
 ): BookText {
     val sections = if (marks.isEmpty()) {
         plainSegments(text, 0, text.length, 1)
@@ -194,7 +204,7 @@ internal fun finishBook(
             nextGarbled = text.indexOf('\uFFFD', section.end)
         }
     }
-    return BookText(format, title, author, text, sections, found.sortedBy { it.offset }, charset)
+    return BookText(format, title, author, text, sections, found.sortedBy { it.offset }, charset, pages, outlines)
 }
 
 /**
@@ -232,7 +242,7 @@ private fun partition(text: String, marks: List<SectionMark>): List<BookSection>
     val all = when {
         leading.offset == 0 -> ordered
         text.substring(0, leading.offset).isBlank() -> listOf(leading.copy(offset = 0)) + ordered.drop(1)
-        else -> listOf(SectionMark("", ordered.minOf { it.level }, 0)) + ordered
+        else -> listOf(SectionMark("", ordered.minOf { it.level }, 0, startPage = if (leading.startPage != null) 1 else null)) + ordered
     }
     val levels = all.map { it.level }.distinct().sorted()
     return all.mapIndexed { index, mark ->
@@ -246,6 +256,7 @@ private fun partition(text: String, marks: List<SectionMark>): List<BookSection>
             start = mark.offset,
             end = end,
             kind = if (supplement) BookSectionKind.SUPPLEMENT else BookSectionKind.BODY,
+            startPage = mark.startPage,
         )
     }
 }
