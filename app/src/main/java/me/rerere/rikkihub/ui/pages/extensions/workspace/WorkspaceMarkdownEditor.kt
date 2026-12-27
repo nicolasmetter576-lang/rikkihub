@@ -12,7 +12,6 @@ import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.material3.TextFieldDefaults
@@ -35,6 +34,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -43,7 +43,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Constraints
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
@@ -94,10 +94,12 @@ import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -227,6 +229,7 @@ internal class ResolvedMarkdownStyles(
 
     companion object {
         val HiddenRuleStyle = SpanStyle(color = Color.Transparent)
+        val TableLineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None)
         val HiddenTableStyle = SpanStyle(
             color = Color.Transparent,
             background = Color.Transparent,
@@ -1014,8 +1017,8 @@ internal fun WorkspaceMarkdownEditor(
             var hiddenCount = 0
             if (slots.isNotEmpty()) {
                 val arr = IntArray(slots.size * 2)
-                for (i in slots.indices) {
-                    val slot = slots[i]
+                val currentDensity = highlight.density
+                for (slot in slots) {
                     val r = tableCoord.effectiveRange(slot, seq) ?: continue
                     val s = r.first
                     val e = r.last + 1
@@ -1024,6 +1027,31 @@ internal fun WorkspaceMarkdownEditor(
                     arr[hiddenCount * 2] = s
                     arr[hiddenCount * 2 + 1] = e
                     hiddenCount++
+
+                    addStyle(ResolvedMarkdownStyles.HiddenTableStyle, s, e)
+                    var lineCount = 1
+                    for (idx in s until e) if (seq[idx] == '\n') lineCount++
+                    var paraEnd = e
+                    if (paraEnd < length && seq[paraEnd] == '\r') paraEnd++
+                    if (paraEnd < length && seq[paraEnd] == '\n') paraEnd++
+                    val effectiveHeightPx = if (slot.measuredHeightPx >= lineCount + 2) {
+                        slot.measuredHeightPx
+                    } else {
+                        with(currentDensity) { (34.dp * (lineCount - 1) + 8.dp).roundToPx() }
+                    }
+                    // Each styled paragraph has one line plus its newlines, including a trailing
+                    // empty line. Reserve the rounding remainder on the header alone.
+                    val headerEnd = seq.indexOf('\n', s).takeIf { it in s + 1 until e } ?: e
+                    val lines = lineCount + (if (headerEnd < paraEnd) 1 else 0) + (if (paraEnd > e) 1 else 0)
+                    val lineHeight = effectiveHeightPx / lines
+                    val basePx = with(currentDensity) { highlight.baseSize.toPx() }
+                    fun reserveLines(start: Int, end: Int, pixels: Int) {
+                        // Android rounds up. Use em so system font scaling isn't applied a second time.
+                        val height = ((pixels - 0.5f) / basePx).em
+                        addStyle(ParagraphStyle(lineHeight = height, lineHeightStyle = ResolvedMarkdownStyles.TableLineHeightStyle), start, end)
+                    }
+                    reserveLines(s, headerEnd, lineHeight + effectiveHeightPx % lines)
+                    if (headerEnd < paraEnd) reserveLines(headerEnd, paraEnd, lineHeight)
                 }
                 if (hiddenCount > 0) hiddenRanges = arr
             }
@@ -1111,30 +1139,6 @@ internal fun WorkspaceMarkdownEditor(
                     if (s in 0 until e) addStyleSkippingHidden(ResolvedMarkdownStyles.HiddenRuleStyle, s, e)
                 }
             }
-            if (hiddenRanges != null) {
-                val currentDensity = highlight.density
-                for (i in slots.indices) {
-                    val slot = slots[i]
-                    val r = tableCoord.effectiveRange(slot, seq) ?: continue
-                    val s = r.first
-                    val e = r.last + 1
-                    if (s < 0 || e > length || s >= e) continue
-                    if (s > 0 && seq[s - 1] != '\n') continue
-                    addStyle(ResolvedMarkdownStyles.HiddenTableStyle, s, e)
-                    var lineCount = 1
-                    for (idx in s until e) if (seq[idx] == '\n') lineCount++
-                    var paraEnd = e
-                    if (paraEnd < length && seq[paraEnd] == '\r') paraEnd++
-                    if (paraEnd < length && seq[paraEnd] == '\n') paraEnd++
-                    val effectiveHeightPx = if (slot.measuredHeightPx > 0) {
-                        slot.measuredHeightPx
-                    } else {
-                        with(currentDensity) { (34.dp * (slot.table.rows.size + 1) + 8.dp).roundToPx() }
-                    }
-                    val lineHeightSp = with(currentDensity) { (effectiveHeightPx.toFloat() / lineCount).toSp() }
-                    addStyle(ParagraphStyle(lineHeight = lineHeightSp), s, paraEnd)
-                }
-            }
         }
     }
 
@@ -1208,7 +1212,13 @@ internal fun WorkspaceMarkdownEditor(
         if (markdown && (oversized || highlight.analysis?.plainFallback == true)) {
             Text(stringResource(R.string.workspace_editor_plain_fallback), style = MaterialTheme.typography.labelSmall)
         }
-        ReadingSurface(scene, Modifier.fillMaxWidth().weight(1f), onViewport = onViewport) {
+        // Give focused cells the editor viewport for keyboard avoidance, even in a multi-screen grid.
+        val tableScroll = if (overlaidSlots.isEmpty()) Modifier else Modifier.scrollable(
+            state = scroll,
+            orientation = Orientation.Vertical,
+            reverseDirection = ScrollableDefaults.reverseDirection(layoutDirection, Orientation.Vertical, false),
+        )
+        ReadingSurface(scene, Modifier.fillMaxWidth().weight(1f).then(tableScroll), onViewport = onViewport) {
             val paper = LocalReadingColors.current
             val colors = MaterialTheme.colorScheme
             val textStyle = rememberWorkspaceEditorTextStyle(MaterialTheme.typography.bodySmall)
@@ -1397,8 +1407,6 @@ internal fun WorkspaceMarkdownEditor(
                 val bottomPad = contentPadding.calculateBottomPadding()
                 val leftPad = contentPadding.calculateLeftPadding(layoutDirection)
                 val rightPad = contentPadding.calculateRightPadding(layoutDirection)
-                val reverseScroll = ScrollableDefaults.reverseDirection(layoutDirection, Orientation.Vertical, false)
-                val fling = ScrollableDefaults.flingBehavior()
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -1420,23 +1428,19 @@ internal fun WorkspaceMarkdownEditor(
                             Box(
                                 Modifier
                                     .fillMaxWidth()
-                                    .offset {
-                                        val currentLayout = layout.result
-                                        val layoutText = currentLayout?.layoutInput?.text
-                                        val resolved = if (layoutText != null) tableCoord.effectiveRange(slot, layoutText) else null
-                                        if (currentLayout == null || layoutText == null || resolved == null || resolved.first !in 0 until layoutText.length) {
-                                            IntOffset(0, -100_000)
-                                        } else {
-                                            val firstLine = currentLayout.getLineForOffset(resolved.first)
-                                            IntOffset(0, (currentLayout.getLineTop(firstLine) - scroll.value).roundToInt())
+                                    .layout { measurable, constraints ->
+                                        // Only the editor clips to the viewport. Measure the complete table
+                                        // and resolve its document position once per layout, not on every scroll.
+                                        val grid = measurable.measure(constraints.copy(maxHeight = Constraints.Infinity))
+                                        val textLayout = layout.result
+                                        val top = textLayout?.let {
+                                            val range = tableCoord.effectiveRange(slot, it.layoutInput.text) ?: return@let null
+                                            it.getLineTop(it.getLineForOffset(range.first)).roundToInt()
+                                        }
+                                        layout(grid.width, constraints.maxHeight) {
+                                            grid.placeRelative(0, if (top == null) -grid.height else top - scroll.value)
                                         }
                                     }
-                                    .scrollable(
-                                        state = scroll,
-                                        orientation = Orientation.Vertical,
-                                        reverseDirection = reverseScroll,
-                                        flingBehavior = fling,
-                                    )
                                     .onSizeChanged { slot.updateMeasuredHeight(it.height) }
                                     .padding(start = indentPad, top = 4.dp, bottom = 4.dp),
                             ) {

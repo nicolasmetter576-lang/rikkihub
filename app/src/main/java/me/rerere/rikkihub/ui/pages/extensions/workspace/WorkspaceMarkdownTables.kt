@@ -51,6 +51,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
@@ -66,6 +67,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import me.rerere.rikkihub.R
 import kotlin.math.max
+import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.isSpecified
 import me.rerere.rikkihub.ui.theme.LocalReadingColors
@@ -466,35 +468,7 @@ private data class CellIntrinsicKey(val raw: String, val header: Boolean)
 private class EditableGridMetrics {
     var colWidths = IntArray(0)
     var rowHeights = IntArray(0)
-    private var cachedStyle: TextStyle? = null
-    private var cachedMaxColPx: Int = -1
-    private val intrinsicCache = HashMap<CellIntrinsicKey, Int>()
-
-    private fun ensureValid(style: TextStyle, maxColPx: Int) {
-        if (cachedStyle != style || cachedMaxColPx != maxColPx) {
-            intrinsicCache.clear()
-            cachedStyle = style
-            cachedMaxColPx = maxColPx
-        } else if (intrinsicCache.size > 4_096) {
-            intrinsicCache.clear()
-        }
-    }
-
-    fun peekIntrinsicWidth(style: TextStyle, maxColPx: Int, raw: String, header: Boolean): Int? {
-        ensureValid(style, maxColPx)
-        return intrinsicCache[CellIntrinsicKey(raw, header)]
-    }
-
-    fun intrinsicWidth(
-        style: TextStyle,
-        maxColPx: Int,
-        raw: String,
-        header: Boolean,
-        compute: () -> Int,
-    ): Int {
-        ensureValid(style, maxColPx)
-        return intrinsicCache.getOrPut(CellIntrinsicKey(raw, header), compute)
-    }
+    val intrinsicWidths = HashMap<CellIntrinsicKey, Int>()
 }
 
 @Composable
@@ -538,9 +512,9 @@ internal fun WorkspaceEditableTable(
     val zebraBg = MaterialTheme.colorScheme.surfaceContainer
     val focusStrokeColor = LocalReadingColors.current?.caret ?: MaterialTheme.colorScheme.primary
     val hScroll = rememberScrollState()
-    val metrics = remember { EditableGridMetrics() }
     val textMeasurer = rememberTextMeasurer()
     val measureStyle = remember(textStyle) { textStyle.copy(color = Color.Unspecified) }
+    val metrics = remember(measureStyle, LocalDensity.current) { EditableGridMetrics() }
     val headerMeasureStyle = remember(measureStyle) { measureStyle.copy(fontWeight = FontWeight.Bold) }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -676,23 +650,28 @@ internal fun WorkspaceEditableTable(
                         metrics.rowHeights = IntArray(0)
                         return@Layout layout(0, 0) {}
                     }
-                    val minColPx = 64.dp.roundToPx()
-                    val maxColPx = 240.dp.roundToPx()
-                    val minRowPx = 34.dp.roundToPx()
                     val cellHorizPadPx = 8.dp.roundToPx() * 2
-
-                    val colWidths = IntArray(columns) { minColPx }
+                    val minReadableColPx = max(64.dp.roundToPx(), (textStyle.fontSize.toPx() * 4).roundToInt() + cellHorizPadPx)
+                    val minRowPx = 34.dp.roundToPx()
+                    val maxScrollColPx = max(240.dp.roundToPx(), minReadableColPx)
+                    // Cap outliers and stop probing a column once its longest cell spans two screens.
+                    val widthLimit = if (viewportMaxWidth == Constraints.Infinity) maxScrollColPx
+                        else max(maxScrollColPx, viewportMaxWidth * 2)
+                    val colWidths = IntArray(columns) { 48.dp.roundToPx() }
+                    val intrinsicWidths = metrics.intrinsicWidths
+                    if (intrinsicWidths.size > WorkspaceMarkdownTables.MAX_CELLS) intrinsicWidths.clear()
                     for (rIdx in 0 until totalRows) {
                         val modelRow = rIdx - 1
                         val isHeader = modelRow < 0
                         for (c in 0 until columns) {
-                            if (colWidths[c] >= maxColPx) continue
+                            if (colWidths[c] >= widthLimit) continue
                             val m = measurables[rIdx * columns + c]
                             val rawCell = WorkspaceMarkdownTables.cellRaw(table, modelRow, c)
-                            val isFocusedHere = !readOnly && focusedCell == (modelRow to c)
+                            val key = CellIntrinsicKey(rawCell, isHeader)
+                            val isFocusedHere = !readOnly && focusedCell != null && focusedCell.first == modelRow && focusedCell.second == c
                             val natural = if (isFocusedHere) {
                                 val liveText = WorkspaceMarkdownTables.unescapeCell(rawCell)
-                                val cachedUnfocused = metrics.peekIntrinsicWidth(measureStyle, maxColPx, rawCell, isHeader)
+                                val cachedUnfocused = intrinsicWidths[key]
                                 if (cachedUnfocused != null && liveText == WorkspaceMarkdownTables.renderCell(rawCell).text) {
                                     cachedUnfocused
                                 } else {
@@ -705,22 +684,32 @@ internal fun WorkspaceEditableTable(
                                     max(cachedUnfocused ?: 0, measuredLive)
                                 }
                             } else {
-                                metrics.intrinsicWidth(measureStyle, maxColPx, rawCell, isHeader) {
-                                    m.maxIntrinsicWidth(maxColPx)
+                                intrinsicWidths.getOrPut(key) {
+                                    m.maxIntrinsicWidth(Constraints.Infinity)
                                 }
                             }
-                            colWidths[c] = max(colWidths[c], natural.coerceAtMost(maxColPx))
+                            colWidths[c] = max(colWidths[c], natural.coerceAtMost(widthLimit))
                         }
                     }
                     val naturalTotal = colWidths.sum()
-                    if (viewportMaxWidth != Constraints.Infinity && viewportMaxWidth > naturalTotal && naturalTotal > 0) {
-                        val extra = viewportMaxWidth - naturalTotal
-                        var distributed = 0
-                        for (c in 0 until columns) {
-                            val add = if (c == columns - 1) extra - distributed
-                            else ((extra.toLong() * colWidths[c]) / naturalTotal).toInt()
-                            colWidths[c] += add
-                            distributed += add
+                    val minimumTotal = colWidths.sumOf { minOf(it, minReadableColPx) }
+                    if (viewportMaxWidth == Constraints.Infinity || minimumTotal > viewportMaxWidth) {
+                        for (c in colWidths.indices) colWidths[c] = minOf(colWidths[c], maxScrollColPx)
+                    } else if (naturalTotal != viewportMaxWidth) {
+                        // When wrapping, protect short labels and give the remaining space to longer
+                        // columns in proportion to their unmet width. Short tables still fill the page.
+                        val shrink = naturalTotal > viewportMaxWidth
+                        val reserved = if (shrink) minimumTotal else 0
+                        val available = viewportMaxWidth - reserved
+                        val demand = naturalTotal - reserved
+                        var cumulative = 0L
+                        var allocated = 0
+                        for (c in colWidths.indices) {
+                            val base = if (shrink) minOf(colWidths[c], minReadableColPx) else 0
+                            cumulative += colWidths[c] - base
+                            val end = (available * cumulative / demand).toInt()
+                            colWidths[c] = base + end - allocated
+                            allocated = end
                         }
                     }
 
@@ -885,7 +874,7 @@ private fun TableCellSlot(
                 BasicTextField(
                     state = cellState,
                     textStyle = style.copy(color = MaterialTheme.colorScheme.onSurface),
-                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
+                    lineLimits = TextFieldLineLimits.MultiLine(),
                     inputTransformation = noNewlineTransform,
                     outputTransformation = cellOutputTransform,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
