@@ -1,0 +1,23 @@
+<resources>
+    <string name="distill_exchange_include_samples">試し読みサンプルを含める</string>
+    <string name="distill_exchange_include_samples_hint">選択したサンプルのタイトルと本文のみ出力します。お題、注釈、ラウンドは含まれません。</string>
+    <string name="distill_exchange_samples_count">試し読みサンプル（%1$d件）</string>
+    <string name="distill_exchange_samples_append_note">既存のサンプルに追記されます。タイトルと本文が同一の項目は重複追加されず、既存のサンプルと既定項目は変更されません。</string>
+    <string name="distill_exchange_sample_empty_error">選択したサンプルの本文は空にできません。</string>
+    <string name="distill_exchange_err_template_in_style">これはテンプレートファイルです。テンプレート設定からインポートしてください。</string>
+    <string name="distill_exchange_template_import">テンプレートをインポート</string>
+    <string name="distill_exchange_template_export">テンプレートをエクスポート</string>
+    <string name="distill_exchange_template_privacy">テンプレート名、詳細度、指示文、ブロック、出力形式のみ含まれます。文体、素材、モデル設定は含まれません。ここでの編集は出力コピーのみに反映されます。</string>
+    <string name="distill_exchange_template_import_note">新しいカスタムテンプレートとして保存されます。同名のテンプレートは上書きされません。</string>
+    <string name="distill_exchange_template_imported_toast">テンプレート「%1$s」をインポートしました</string>
+    <string name="distill_exchange_template_tier_label">詳細度：%1$s</string>
+    <string name="distill_exchange_template_pro_note">プロ版はブロックごとに個別に抽出します。インポート後も維持されます。</string>
+    <string name="distill_exchange_template_tier_override">ブロック詳細度：%1$s</string>
+    <string name="distill_exchange_template_tier_prompts_count">%1$d段階の文面を保持</string>
+    <string name="distill_exchange_template_format_summary">出力形式：%1$s</string>
+    <string name="distill_exchange_template_name_empty">テンプレート名を入力してください。</string>
+    <string name="distill_exchange_err_style_in_template">これは文体ファイルです。文体ライブラリからインポートしてください。</string>
+    <string name="distill_exchange_template_newer">新しい形式のテンプレートファイルです。アプリを更新してからインポートしてください。</string>
+    <string name="distill_exchange_template_invalid">ファイルが破損しているか形式が一致しません。.rikkitemplate.json ファイルを選択してください。</string>
+    <string name="distill_exchange_template_not_found">テンプレートが見つかりません。削除された可能性があります。</string>
+</resources>

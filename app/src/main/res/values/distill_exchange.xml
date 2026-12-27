@@ -1,0 +1,23 @@
+<resources>
+    <string name="distill_exchange_include_samples">Include reading samples</string>
+    <string name="distill_exchange_include_samples_hint">Only the selected sample titles and text are exported. Prompts, notes, and rounds stay excluded.</string>
+    <string name="distill_exchange_samples_count">Reading samples (%1$d)</string>
+    <string name="distill_exchange_samples_append_note">Samples will be appended. Identical title and text are skipped, and existing samples and default stay unchanged.</string>
+    <string name="distill_exchange_sample_empty_error">Included sample text cannot be empty.</string>
+    <string name="distill_exchange_err_template_in_style">This is a template file. Import it from Distill template settings instead.</string>
+    <string name="distill_exchange_template_import">Import template</string>
+    <string name="distill_exchange_template_export">Export template</string>
+    <string name="distill_exchange_template_privacy">Contains only the template name, tier, prompts, blocks, and output format. No styles, materials, or model settings are included. Edits here affect only the exported copy.</string>
+    <string name="distill_exchange_template_import_note">Imported as a new custom template. Existing templates with the same name will not be overwritten.</string>
+    <string name="distill_exchange_template_imported_toast">Imported template “%1$s”</string>
+    <string name="distill_exchange_template_tier_label">Tier: %1$s</string>
+    <string name="distill_exchange_template_pro_note">Professional tier extracts each block separately and stays preserved after import.</string>
+    <string name="distill_exchange_template_tier_override">Block tier: %1$s</string>
+    <string name="distill_exchange_template_tier_prompts_count">%1$d saved tier prompts</string>
+    <string name="distill_exchange_template_format_summary">Output format: %1$s</string>
+    <string name="distill_exchange_template_name_empty">Template name cannot be empty.</string>
+    <string name="distill_exchange_err_style_in_template">This is a style file. Import it from the Style Library instead.</string>
+    <string name="distill_exchange_template_newer">Update the app to import this newer template file version.</string>
+    <string name="distill_exchange_template_invalid">Invalid template file. Choose a .rikkitemplate.json file.</string>
+    <string name="distill_exchange_template_not_found">This template was deleted or is unavailable.</string>
+</resources>

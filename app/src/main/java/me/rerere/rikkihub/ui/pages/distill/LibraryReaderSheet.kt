@@ -24,7 +24,10 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.contextmenu.builder.item
+import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.selection.rememberSelectionState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
@@ -50,6 +53,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,7 +70,12 @@ import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillBlock
+import me.rerere.rikkihub.data.distill.DistillFurnaceInput
+import me.rerere.rikkihub.data.distill.DistillFurnaceInputPart
+import me.rerere.rikkihub.data.distill.DistillFurnaceItemKind
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
+import me.rerere.rikkihub.ui.components.richtext.anchoredSpan
+import me.rerere.rikkihub.ui.components.richtext.withAnchors
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -75,6 +84,8 @@ import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.ReadingScene
 import me.rerere.rikkihub.ui.theme.ReadingSurface
 import me.rerere.rikkihub.ui.theme.amoledOutline
+
+private data object ReaderMenuFurnaceKey
 
 /**
  * Half-screen reading sheet that expands to full screen via the top drag handle or toggle button.
@@ -99,6 +110,7 @@ internal fun LibraryReaderSheet(
     onCopyText: (String) -> Unit,
     onEditStyle: (String) -> Unit,
     onReadSamples: (String) -> Unit,
+    onAddSelectionToFurnace: ((List<DistillFurnaceInput>) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     if (items.isEmpty()) {
@@ -303,6 +315,7 @@ internal fun LibraryReaderSheet(
                             blocks = fullBlocks,
                             browseView = if (fullStyle) DistillBrowseView.Summary else browseView,
                             showAllBlocks = fullStyle || browseView == DistillBrowseView.Summary,
+                            onAddSelectionToFurnace = onAddSelectionToFurnace,
                         )
                     }
                 }
@@ -398,6 +411,7 @@ private fun ReaderStyleContent(
     blocks: List<DistillBlock>,
     browseView: DistillBrowseView,
     showAllBlocks: Boolean,
+    onAddSelectionToFurnace: ((List<DistillFurnaceInput>) -> Unit)? = null,
 ) {
     val visibleBlocks = remember(blocks, browseView, showAllBlocks) {
         if (showAllBlocks) {
@@ -410,8 +424,30 @@ private fun ReaderStyleContent(
             }
         }
     }
+    val selectionState = rememberSelectionState()
+    val addToFurnaceLabel = stringResource(R.string.distill_furnace_add_action)
 
-    SelectionContainer {
+    SelectionContainer(
+        state = selectionState,
+        modifier = if (onAddSelectionToFurnace != null) {
+            Modifier.appendTextContextMenuComponents {
+                if (selectionState.selectedTexts.all { it.text.isBlank() }) return@appendTextContextMenuComponents
+                item(key = ReaderMenuFurnaceKey, label = addToFurnaceLabel) {
+                    val inputs = resolveReaderSelectionFurnaceInputs(
+                        styleId = item.id,
+                        styleName = item.name,
+                        visibleBlocks = visibleBlocks,
+                        selectedTexts = selectionState.selectedTexts,
+                    )
+                    selectionState.clear()
+                    if (inputs.isNotEmpty()) {
+                        onAddSelectionToFurnace(inputs)
+                    }
+                    close()
+                }
+            }
+        } else Modifier,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -434,7 +470,10 @@ private fun ReaderStyleContent(
                     modifier = Modifier.padding(vertical = AppSpacing.md),
                 )
             } else {
-                visibleBlocks.forEach { block ->
+                visibleBlocks.forEachIndexed { idx, block ->
+                    val anchoredBody = remember(block.id, block.content, idx) {
+                        AnnotatedString(block.content).withAnchors(listOf(idx))
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         val fallbackLabel = distillBuiltInBlockLabelRes(block.key)?.let { stringResource(it) }.orEmpty()
                         Text(
@@ -444,7 +483,7 @@ private fun ReaderStyleContent(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = block.content,
+                            text = anchoredBody,
                             style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 26.sp),
                         )
                     }
@@ -452,6 +491,67 @@ private fun ReaderStyleContent(
             }
         }
     }
+}
+
+private fun resolveReaderSelectionFurnaceInputs(
+    styleId: String,
+    styleName: String,
+    visibleBlocks: List<DistillBlock>,
+    selectedTexts: List<AnnotatedString>,
+): List<DistillFurnaceInput> {
+    val nonEmpty = selectedTexts.filter { it.text.isNotBlank() }
+    if (nonEmpty.isEmpty()) return emptyList()
+
+    val spansByBlockIdx = LinkedHashMap<Int, MutableList<Pair<Int, Int>>>()
+    for (part in nonEmpty) {
+        val span = part.anchoredSpan() ?: continue
+        val blockIdx = span.block.firstOrNull() ?: continue
+        val block = visibleBlocks.getOrNull(blockIdx) ?: continue
+        if (span.start in 0 until span.end &&
+            span.end <= block.content.length &&
+            block.content.substring(span.start, span.end) == span.text
+        ) {
+            spansByBlockIdx.getOrPut(blockIdx) { mutableListOf() }.add(span.start to span.end)
+        }
+    }
+
+    val inputs = ArrayList<DistillFurnaceInput>()
+    for ((blockIdx, ranges) in spansByBlockIdx) {
+        val block = visibleBlocks.getOrNull(blockIdx) ?: continue
+        val rawStart = ranges.minOf { it.first }.coerceIn(0, block.content.length)
+        val rawEnd = ranges.maxOf { it.second }.coerceIn(rawStart, block.content.length)
+        if (rawStart >= rawEnd) continue
+        val rawSlice = block.content.substring(rawStart, rawEnd)
+        val trimmed = rawSlice.trim()
+        if (trimmed.isEmpty()) continue
+        val lead = rawSlice.indexOf(trimmed)
+        val start = rawStart + lead
+        val end = start + trimmed.length
+        if (start in 0 until end && end <= block.content.length && block.content.substring(start, end) == trimmed) {
+            inputs.add(
+                DistillFurnaceInput(
+                    kind = DistillFurnaceItemKind.EXCERPT,
+                    styleId = styleId,
+                    blockId = block.id,
+                    start = start,
+                    end = end,
+                    quote = trimmed,
+                ),
+            )
+        }
+    }
+    if (inputs.isNotEmpty()) return inputs
+
+    // Fallback when selection came from unanchored summary text.
+    val fallbackText = nonEmpty.joinToString("\n") { it.text }.trim()
+    if (fallbackText.isEmpty()) return emptyList()
+    return listOf(
+        DistillFurnaceInput(
+            kind = DistillFurnaceItemKind.TEXT,
+            title = styleName,
+            parts = listOf(DistillFurnaceInputPart(text = fallbackText)),
+        ),
+    )
 }
 
 private fun DistillStyleSummary.toFallbackBlocks(): List<DistillBlock> =

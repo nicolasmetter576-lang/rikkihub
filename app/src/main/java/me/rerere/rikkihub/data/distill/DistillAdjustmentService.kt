@@ -143,8 +143,10 @@ class DistillAdjustmentService(
                 for (row in rows) {
                     val status = DistillAdjustmentWorkStatus.fromWire(row.status)
                     val staleProcess = row.processToken != processToken || row.restoreGeneration != currentGen
-                    if (status.isActive && staleProcess) {
-                        val cp = decodeCheckpointInTx(row)
+                    if (!staleProcess) continue
+                    val cp = decodeCheckpointInTx(row)
+                    // 备份冻结只改了行状态，正文里仍是进行中，恢复后会一直显示运行中。
+                    if (status.isActive || cp?.status?.isActive == true) {
                         val nextSeq = row.seq + 1L
                         val nextStatus = DistillAdjustmentWorkStatus.NEEDS_VERIFICATION
                         val updatedBlob = if (cp != null) {

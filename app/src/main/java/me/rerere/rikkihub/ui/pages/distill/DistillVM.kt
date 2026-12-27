@@ -93,6 +93,7 @@ import me.rerere.rikkihub.data.distill.DistillStyleUpdateRequest
 import me.rerere.rikkihub.data.distill.DistillStyleUpdateResult
 import me.rerere.rikkihub.data.distill.DistillTemplate
 import me.rerere.rikkihub.data.distill.DistillTemplateBlock
+import me.rerere.rikkihub.data.distill.DistillTemplateFiles
 import me.rerere.rikkihub.data.distill.DistillTemplateLoader
 import me.rerere.rikkihub.data.distill.DistillTemplateSaveRequest
 import me.rerere.rikkihub.data.distill.DistillTemplateSaveResult
@@ -129,6 +130,7 @@ class DistillVM(
 ) : ViewModel() {
 
     internal val fileSession = StyleFileSession(DistillStyleFiles(repository, coverStore), viewModelScope)
+    internal val templateFileSession = TemplateFileSession(DistillTemplateFiles(repository, templateLoader), viewModelScope)
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val coverDraftPinOwner = "distill_meta_draft_${Uuid.random()}"
 
@@ -1535,6 +1537,12 @@ class DistillVM(
 
     fun clearSelectedBlocks() {
         _uiState.update { it.copy(selectedBlocks = emptyList()) }
+    }
+
+    fun clearMultiSelectAfterFurnaceAdd() {
+        if (_uiState.value.multiSelectActive || _uiState.value.selectedBlocks.isNotEmpty()) {
+            _uiState.update { it.copy(multiSelectActive = false, selectedBlocks = emptyList()) }
+        }
     }
 
     fun saveSelectedBlocksAsStyle(name: String) {

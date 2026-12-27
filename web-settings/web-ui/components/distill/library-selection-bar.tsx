@@ -1,9 +1,10 @@
 import * as React from "react";
-import { ChevronDown, ChevronUp, FolderPlus, GitMerge, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Flame, FolderPlus, GitMerge, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
 import type { DistillSelectionItem } from "@overlay/lib/distill-types";
+import "@overlay/lib/distill-furnace";
 
 export interface LibrarySelectionBarProps {
   selected: readonly DistillSelectionItem[];
@@ -14,6 +15,7 @@ export interface LibrarySelectionBarProps {
   onExit: () => void;
   onSaveCombo: () => void;
   onMerge: () => void;
+  onAddToFurnace?: () => void;
 }
 
 /**
@@ -30,8 +32,10 @@ export function LibrarySelectionBar({
   onExit,
   onSaveCombo,
   onMerge,
+  onAddToFurnace,
 }: LibrarySelectionBarProps) {
   const { t } = useTranslation("distill");
+  const { t: tf } = useTranslation("distillFurnace");
 
   return (
     <section
@@ -116,6 +120,7 @@ export function LibrarySelectionBar({
           </Button>
           <Button
             type="button"
+            variant="outline"
             size="sm"
             className="flex-1 sm:flex-none"
             disabled={selected.length === 0}
@@ -124,6 +129,18 @@ export function LibrarySelectionBar({
             <GitMerge className="size-4" />
             <span>{t("multiselect.merge")}</span>
           </Button>
+          {onAddToFurnace && (
+            <Button
+              type="button"
+              size="sm"
+              className="flex-1 sm:flex-none"
+              disabled={selected.length === 0}
+              onClick={onAddToFurnace}
+            >
+              <Flame className="size-4" />
+              <span>{tf("entry.addToFurnace")}</span>
+            </Button>
+          )}
         </div>
       </div>
     </section>

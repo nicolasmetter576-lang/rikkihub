@@ -5,11 +5,14 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillBlockConflict
 import me.rerere.rikkihub.data.distill.DistillBlockKey
+import me.rerere.rikkihub.data.distill.DistillBlockSelection
 import me.rerere.rikkihub.data.distill.DistillBlockSummary
 import me.rerere.rikkihub.data.distill.DistillCombineBlockSelection
 import me.rerere.rikkihub.data.distill.DistillConfig
 import me.rerere.rikkihub.data.distill.DistillCreateStyleRequest
 import me.rerere.rikkihub.data.distill.DistillFieldConflict
+import me.rerere.rikkihub.data.distill.DistillFurnaceInput
+import me.rerere.rikkihub.data.distill.DistillFurnaceItemKind
 import me.rerere.rikkihub.data.distill.DistillJobBrief
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
 import me.rerere.rikkihub.data.distill.DistillMaterial
@@ -390,4 +393,97 @@ internal data class DistillSeparateRunSummary(
 ) {
     val succeededCount: Int get() = items.count { it.succeeded }
     val failedItems: List<DistillSeparateRunItem> get() = items.filterNot { it.succeeded }
+}
+
+/**
+ * Converts cross-style multi-select items into furnace inputs:
+ * when every enabled non-empty block of a multi-block style is selected, emits one [DistillFurnaceItemKind.STYLE];
+ * otherwise emits individual [DistillFurnaceItemKind.BLOCK] inputs.
+ */
+internal fun buildFurnaceInputsFromSelectedBlocks(
+    selectedBlocks: List<DistillSelectedBlock>,
+    styles: List<DistillStyleSummary>,
+): List<DistillFurnaceInput> {
+    if (selectedBlocks.isEmpty()) return emptyList()
+    val styleById = styles.associateBy { it.id }
+    val grouped = LinkedHashMap<String, MutableList<String>>()
+    for (item in selectedBlocks) {
+        grouped.getOrPut(item.styleId) { mutableListOf() }.add(item.blockId)
+    }
+    val result = ArrayList<DistillFurnaceInput>()
+    for ((styleId, blockIds) in grouped) {
+        val uniqueIds = blockIds.distinct()
+        val style = styleById[styleId]
+        val availableIds = style?.blocks
+            ?.filter { it.enabled && it.hasContent }
+            ?.map { it.id }
+            ?.toSet()
+            .orEmpty()
+        if (availableIds.size > 1 && uniqueIds.toSet() == availableIds) {
+            result.add(DistillFurnaceInput(kind = DistillFurnaceItemKind.STYLE, styleId = styleId))
+        } else {
+            for (blockId in uniqueIds) {
+                result.add(
+                    DistillFurnaceInput(
+                        kind = DistillFurnaceItemKind.BLOCK,
+                        styleId = styleId,
+                        blockId = blockId,
+                    ),
+                )
+            }
+        }
+    }
+    return result
+}
+
+/**
+ * Converts a single- or multi-block editor selection into verified [DistillFurnaceItemKind.EXCERPT]
+ * inputs against the persisted [blocks].
+ */
+internal fun buildFurnaceInputsFromBlockSelection(
+    styleId: String,
+    blocks: List<DistillBlock>,
+    selection: DistillBlockSelection,
+): List<DistillFurnaceInput> {
+    if (selection.isCollapsed || blocks.isEmpty()) return emptyList()
+    val anchorIdx = blocks.indexOfFirst { it.id == selection.anchor.blockId }
+    val focusIdx = blocks.indexOfFirst { it.id == selection.focus.blockId }
+    if (anchorIdx < 0 || focusIdx < 0) return emptyList()
+
+    val (startIdx, startOff, endIdx, endOff) = when {
+        anchorIdx < focusIdx -> listOf(anchorIdx, selection.anchor.offset, focusIdx, selection.focus.offset)
+        anchorIdx > focusIdx -> listOf(focusIdx, selection.focus.offset, anchorIdx, selection.anchor.offset)
+        selection.anchor.offset <= selection.focus.offset ->
+            listOf(anchorIdx, selection.anchor.offset, focusIdx, selection.focus.offset)
+        else -> listOf(focusIdx, selection.focus.offset, anchorIdx, selection.anchor.offset)
+    }
+
+    val inputs = ArrayList<DistillFurnaceInput>()
+    for (i in startIdx..endIdx) {
+        val block = blocks[i]
+        val text = block.content
+        if (text.isEmpty()) continue
+        val rawStart = (if (i == startIdx) startOff else 0).coerceIn(0, text.length)
+        val rawEnd = (if (i == endIdx) endOff else text.length).coerceIn(rawStart, text.length)
+        if (rawStart >= rawEnd) continue
+        val rawSlice = text.substring(rawStart, rawEnd)
+        val trimmed = rawSlice.trim()
+        if (trimmed.isEmpty()) continue
+        val lead = rawSlice.indexOf(trimmed)
+        val s = rawStart + lead
+        val e = s + trimmed.length
+        if (s in 0 until e && e <= text.length && text.substring(s, e) == trimmed) {
+            inputs.add(
+                DistillFurnaceInput(
+                    kind = DistillFurnaceItemKind.EXCERPT,
+                    styleId = styleId,
+                    blockId = block.id,
+                    start = s,
+                    end = e,
+                    quote = trimmed,
+                ),
+            )
+        }
+    }
+    return inputs
 }

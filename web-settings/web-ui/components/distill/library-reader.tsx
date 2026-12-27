@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   FilePenLine,
+  Flame,
   FlaskConical,
   Loader2,
   Maximize2,
@@ -32,6 +33,7 @@ import {
 } from "@overlay/lib/distill-library";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
 import { DISTILL_TRIAL_QUERY_KEYS, distillTrialApi } from "@overlay/lib/distill-trial";
+import { snapUtf16Boundary, type FurnaceInput } from "@overlay/lib/distill-furnace";
 import { TrialSamplesPanel } from "./trial-samples-panel";
 import type {
   DistillBlockFilter,
@@ -55,6 +57,7 @@ export interface LibraryReaderProps {
   onClose: (lastViewedStyleId: string | null) => void;
   onEditStyle: (styleId: string) => void;
   onOpenTrial?: (styleId: string) => void;
+  onAddToFurnace?: (inputs: FurnaceInput[]) => Promise<void> | void;
   onToggleStyleSelection: (style: DistillStyleSummary) => void;
   onToggleBlockSelection: (style: DistillStyleSummary, block: DistillBlockSummary) => void;
 }
@@ -75,14 +78,17 @@ export function LibraryReader({
   onClose,
   onEditStyle,
   onOpenTrial,
+  onAddToFurnace,
   onToggleStyleSelection,
   onToggleBlockSelection,
 }: LibraryReaderProps) {
   const { t } = useTranslation("distill");
+  const { t: tf } = useTranslation("distillFurnace");
   const [snap, setSnap] = React.useState<number | string | null>(SNAP_HALF);
   const [readerTab, setReaderTab] = React.useState<"style" | "samples">("style");
   const [copied, setCopied] = React.useState(false);
   const [selectedSnippet, setSelectedSnippet] = React.useState("");
+  const [selectedExcerpts, setSelectedExcerpts] = React.useState<FurnaceInput[]>([]);
   const touchSwipeRef = React.useRef<{ x: number; y: number; time: number; hadSelection: boolean } | null>(null);
   const bodyRef = React.useRef<HTMLDivElement>(null);
 
@@ -122,6 +128,7 @@ export function LibraryReader({
       setReaderTab("style");
       setCopied(false);
       setSelectedSnippet("");
+      setSelectedExcerpts([]);
     }
   }, [open]);
 
@@ -129,18 +136,76 @@ export function LibraryReader({
     setReaderTab("style");
     setCopied(false);
     setSelectedSnippet("");
+    setSelectedExcerpts([]);
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
   }, [activeStyleId]);
+
+  const computeReaderExcerpts = React.useCallback((): FurnaceInput[] => {
+    if (typeof window === "undefined" || readerTab !== "style") return [];
+    const detail = detailQuery.data;
+    if (!currentStyle || !detail || detail.id !== currentStyle.id) return [];
+    const containerRoot = bodyRef.current;
+    if (!containerRoot) return [];
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return [];
+    const range = sel.getRangeAt(0);
+    if (!containerRoot.contains(range.commonAncestorContainer)) return [];
+
+    const blockNodes = containerRoot.querySelectorAll<HTMLElement>("[data-reader-block-id]");
+    const out: FurnaceInput[] = [];
+    for (const node of blockNodes) {
+      if (!range.intersectsNode(node)) continue;
+      const blockId = node.dataset.readerBlockId;
+      if (!blockId) continue;
+      const block = detail.blocks.find((b) => b.id === blockId);
+      if (!block || !block.content) continue;
+
+      const sub = document.createRange();
+      sub.selectNodeContents(node);
+      if (range.compareBoundaryPoints(Range.START_TO_START, sub) > 0) {
+        sub.setStart(range.startContainer, range.startOffset);
+      }
+      if (range.compareBoundaryPoints(Range.END_TO_END, sub) < 0) {
+        sub.setEnd(range.endContainer, range.endOffset);
+      }
+
+      const preStart = document.createRange();
+      preStart.selectNodeContents(node);
+      preStart.setEnd(sub.startContainer, sub.startOffset);
+      const rawStart = preStart.toString().length;
+
+      const preEnd = document.createRange();
+      preEnd.selectNodeContents(node);
+      preEnd.setEnd(sub.endContainer, sub.endOffset);
+      const rawEnd = preEnd.toString().length;
+
+      const start = snapUtf16Boundary(block.content, rawStart, false);
+      const end = snapUtf16Boundary(block.content, rawEnd, true);
+      if (end <= start) continue;
+      const quote = block.content.slice(start, end);
+      if (!quote.trim()) continue;
+      out.push({
+        kind: "excerpt",
+        styleId: detail.id,
+        blockId: block.id,
+        start,
+        end,
+        quote,
+      });
+    }
+    return out;
+  }, [currentStyle, detailQuery.data, readerTab]);
 
   React.useEffect(() => {
     if (!open || typeof document === "undefined") return;
     const onSelectionChange = () => {
       const text = getSelectedText().trim();
       setSelectedSnippet(text);
+      setSelectedExcerpts(text ? computeReaderExcerpts() : []);
     };
     document.addEventListener("selectionchange", onSelectionChange);
     return () => document.removeEventListener("selectionchange", onSelectionChange);
-  }, [open]);
+  }, [computeReaderExcerpts, open]);
 
   const goPrev = React.useCallback(() => {
     if (!hasPrev) return;
@@ -452,7 +517,10 @@ export function LibraryReader({
                         {block.title}
                       </h3>
                     )}
-                    <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                    <div
+                      data-reader-block-id={block.id}
+                      className="whitespace-pre-wrap [overflow-wrap:anywhere]"
+                    >
                       {block.content}
                     </div>
                   </section>
@@ -481,6 +549,39 @@ export function LibraryReader({
                       : t("reader.copyAll")}
               </span>
             </Button>
+
+            {currentStyle && onAddToFurnace && readerTab === "style" && (
+              <Button
+                type="button"
+                variant={selectedExcerpts.length > 0 ? "default" : "outline"}
+                size="sm"
+                disabled={selectedExcerpts.length === 0 && displayBlocks.length === 0}
+                onClick={() => {
+                  const latestExcerpts = selectedExcerpts.length > 0 ? selectedExcerpts : computeReaderExcerpts();
+                  if (latestExcerpts.length > 0) {
+                    void onAddToFurnace(latestExcerpts);
+                    window.getSelection()?.removeAllRanges();
+                    setSelectedSnippet("");
+                    setSelectedExcerpts([]);
+                    return;
+                  }
+                  if (matchedSummaryBlock) {
+                    void onAddToFurnace([
+                      { kind: "block", styleId: currentStyle.id, blockId: matchedSummaryBlock.id },
+                    ]);
+                  } else {
+                    void onAddToFurnace([{ kind: "style", styleId: currentStyle.id }]);
+                  }
+                }}
+              >
+                <Flame className="size-4" />
+                <span>
+                  {selectedExcerpts.length > 0
+                    ? tf("entry.addSelectionToFurnace")
+                    : tf("entry.addToFurnace")}
+                </span>
+              </Button>
+            )}
 
             {currentStyle && (selectionMode || isSelectedHere) && (
               <Button

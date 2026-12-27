@@ -61,11 +61,12 @@ interface DistillDao {
         "SELECT EXISTS(SELECT 1 FROM distill_style WHERE deleted_at IS NULL) " +
             "OR EXISTS(SELECT 1 FROM distill_source WHERE char_length > 0) " +
             "OR EXISTS(SELECT 1 FROM distill_template WHERE deleted_at IS NULL) " +
-            "OR EXISTS(SELECT 1 FROM distill_trial_task WHERE deleted = 0)"
+            "OR EXISTS(SELECT 1 FROM distill_trial_task WHERE deleted = 0) " +
+            "OR EXISTS(SELECT 1 FROM distill_recipe WHERE deleted_at IS NULL)"
     )
     suspend fun hasLiveData(): Boolean
 
-    @Query("SELECT COUNT(*) FROM distill_style WHERE deleted_at IS NULL")
+    @Query("SELECT COUNT(*) FROM distill_style WHERE deleted_at IS NULL AND unfiled = 0")
     suspend fun countActiveStyles(): Int
 
     @Query("SELECT COUNT(*) FROM distill_template WHERE deleted_at IS NULL")
@@ -127,16 +128,17 @@ interface DistillDao {
             "OR EXISTS(SELECT 1 FROM distill_trial_round WHERE plan_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_trial_piece WHERE output_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_trial_note WHERE payload_blob_id = :blobId) " +
-            "OR EXISTS(SELECT 1 FROM distill_work WHERE payload_blob_id = :blobId)"
+            "OR EXISTS(SELECT 1 FROM distill_work WHERE payload_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_recipe WHERE payload_blob_id = :blobId)"
     )
     suspend fun isBlobReferenced(blobId: String): Boolean
 
     // ---- Styles ----
 
-    @Query("SELECT * FROM distill_style WHERE deleted_at IS NULL ORDER BY updated_at DESC")
+    @Query("SELECT * FROM distill_style WHERE deleted_at IS NULL AND unfiled = 0 ORDER BY updated_at DESC")
     fun observeActiveStyles(): Flow<List<DistillStyleEntity>>
 
-    @Query("SELECT * FROM distill_style WHERE deleted_at IS NULL ORDER BY updated_at DESC")
+    @Query("SELECT * FROM distill_style WHERE deleted_at IS NULL AND unfiled = 0 ORDER BY updated_at DESC")
     suspend fun listActiveStyles(): List<DistillStyleEntity>
 
     @Query("SELECT * FROM distill_style WHERE id = :styleId LIMIT 1")
@@ -145,12 +147,12 @@ interface DistillDao {
     @Query("SELECT * FROM distill_style WHERE id = :styleId LIMIT 1")
     suspend fun getStyle(styleId: String): DistillStyleEntity?
 
-    @Query("SELECT MAX(manual_order) FROM distill_style WHERE deleted_at IS NULL")
+    @Query("SELECT MAX(manual_order) FROM distill_style WHERE deleted_at IS NULL AND unfiled = 0")
     suspend fun maxManualOrder(): Long?
 
     @Query(
         "SELECT DISTINCT s.id FROM distill_style s " +
-            "WHERE s.deleted_at IS NULL AND (" +
+            "WHERE s.deleted_at IS NULL AND s.unfiled = 0 AND (" +
             "instr(lower(s.name), lower(:needle)) > 0 " +
             "OR instr(lower(s.summary), lower(:needle)) > 0 " +
             "OR EXISTS(SELECT 1 FROM distill_block b WHERE b.style_id = s.id AND (" +
@@ -165,7 +167,7 @@ interface DistillDao {
     @Query(
         "SELECT b.* FROM distill_block b " +
             "JOIN distill_style s ON s.id = b.style_id " +
-            "WHERE s.deleted_at IS NULL AND b.content_length > :chunkThreshold"
+            "WHERE s.deleted_at IS NULL AND s.unfiled = 0 AND b.content_length > :chunkThreshold"
     )
     suspend fun listLargeActiveBlocks(chunkThreshold: Int): List<DistillBlockEntity>
 
@@ -175,7 +177,7 @@ interface DistillDao {
     @Update
     suspend fun updateStyle(style: DistillStyleEntity): Int
 
-    @Query("UPDATE distill_style SET manual_order = :manualOrder WHERE id = :styleId AND deleted_at IS NULL")
+    @Query("UPDATE distill_style SET manual_order = :manualOrder WHERE id = :styleId AND deleted_at IS NULL AND unfiled = 0")
     suspend fun updateManualOrder(styleId: String, manualOrder: Long)
 
     @Query("UPDATE distill_style SET deleted_at = :deletedAt, updated_at = :updatedAt WHERE id = :styleId AND deleted_at IS NULL")
@@ -186,6 +188,9 @@ interface DistillDao {
 
     @Query("SELECT * FROM distill_style WHERE deleted_at IS NOT NULL AND deleted_at <= :olderThan")
     suspend fun listExpiredSoftDeletedStyles(olderThan: Long): List<DistillStyleEntity>
+
+    @Query("SELECT * FROM distill_style WHERE unfiled = 1 AND deleted_at IS NOT NULL AND deleted_at <= :olderThan")
+    suspend fun listExpiredUnfiledStyles(olderThan: Long): List<DistillStyleEntity>
 
     @Query("DELETE FROM distill_style WHERE id = :styleId")
     suspend fun hardDeleteStyle(styleId: String)
@@ -398,6 +403,51 @@ interface DistillDao {
 
     @Query("SELECT payload_blob_id FROM distill_work WHERE payload_blob_id != ''")
     suspend fun listWorkPayloadBlobIds(): List<String>
+
+    // ---- Furnace & recipes ----
+
+    @Query("SELECT * FROM distill_recipe WHERE id = :id LIMIT 1")
+    suspend fun getRecipe(id: String): DistillRecipeEntity?
+
+    @Query("SELECT * FROM distill_recipe WHERE id = :id LIMIT 1")
+    fun observeRecipe(id: String): Flow<DistillRecipeEntity?>
+
+    @Query("SELECT * FROM distill_recipe WHERE kind = :kind AND deleted_at IS NULL ORDER BY updated_at DESC")
+    fun observeRecipes(kind: String): Flow<List<DistillRecipeEntity>>
+
+    @Query("SELECT * FROM distill_recipe WHERE kind = :kind AND deleted_at IS NULL ORDER BY updated_at DESC")
+    suspend fun listRecipes(kind: String): List<DistillRecipeEntity>
+
+    /** Includes a just-discarded row, so clearing a furnace leaves none current instead of an older one. */
+    @Query("SELECT * FROM distill_recipe WHERE kind = :kind ORDER BY updated_at DESC LIMIT 1")
+    fun observeLatestRecipe(kind: String): Flow<DistillRecipeEntity?>
+
+    @Query("SELECT * FROM distill_recipe WHERE kind = :kind ORDER BY updated_at DESC LIMIT 1")
+    suspend fun latestRecipe(kind: String): DistillRecipeEntity?
+
+    @Upsert
+    suspend fun putRecipe(row: DistillRecipeEntity)
+
+    @Query("DELETE FROM distill_recipe WHERE id = :id")
+    suspend fun deleteRecipe(id: String)
+
+    @Query("SELECT * FROM distill_recipe WHERE deleted_at IS NOT NULL AND deleted_at <= :olderThan")
+    suspend fun listExpiredRecipes(olderThan: Long): List<DistillRecipeEntity>
+
+    /** Runs filed into the library and deleted there stay listed; their text comes from the run record. */
+    @Query(
+        "SELECT w.* FROM distill_work w JOIN distill_style s ON s.id = w.style_id " +
+            "WHERE w.kind = 'furnace' AND s.furnace_id = :furnaceId " +
+            "AND (s.deleted_at IS NULL OR s.unfiled = 0) ORDER BY w.updated_at DESC"
+    )
+    fun observeFurnaceWork(furnaceId: String): Flow<List<DistillWorkEntity>>
+
+    /** Every run of a furnace, including discarded ones. */
+    @Query(
+        "SELECT w.* FROM distill_work w JOIN distill_style s ON s.id = w.style_id " +
+            "WHERE w.kind = 'furnace' AND s.furnace_id = :furnaceId ORDER BY w.updated_at DESC"
+    )
+    suspend fun listFurnaceWork(furnaceId: String): List<DistillWorkEntity>
 
     // ---- Batches ----
 

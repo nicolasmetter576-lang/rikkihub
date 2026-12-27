@@ -1,0 +1,23 @@
+<resources>
+    <string name="distill_exchange_include_samples">Leseproben einschließen</string>
+    <string name="distill_exchange_include_samples_hint">Exportiert nur Titel und Text der gewählten Proben. Aufgaben, Notizen und Runden bleiben ausgeschlossen.</string>
+    <string name="distill_exchange_samples_count">Leseproben (%1$d)</string>
+    <string name="distill_exchange_samples_append_note">Proben werden angehängt. Einträge mit gleichem Titel und Text werden übersprungen; bestehende Proben und die Standardprobe bleiben unverändert.</string>
+    <string name="distill_exchange_sample_empty_error">Der Text einer gewählten Leseprobe darf nicht leer sein.</string>
+    <string name="distill_exchange_err_template_in_style">Das ist eine Vorlagendatei. Importiere sie stattdessen in den Vorlageneinstellungen.</string>
+    <string name="distill_exchange_template_import">Vorlage importieren</string>
+    <string name="distill_exchange_template_export">Vorlage exportieren</string>
+    <string name="distill_exchange_template_privacy">Enthält nur Name, Stufe, Anweisungen, Blöcke und Ausgabeformat. Keine Stile, Materialien oder Modelleinstellungen. Änderungen hier betreffen nur die exportierte Kopie.</string>
+    <string name="distill_exchange_template_import_note">Wird als neue eigene Vorlage gespeichert. Gleichnamige Vorlagen werden nicht überschrieben.</string>
+    <string name="distill_exchange_template_imported_toast">Vorlage „%1$s“ importiert</string>
+    <string name="distill_exchange_template_tier_label">Stufe: %1$s</string>
+    <string name="distill_exchange_template_pro_note">Die Profi-Stufe verarbeitet jeden Block einzeln; dieses Verhalten bleibt nach dem Import erhalten.</string>
+    <string name="distill_exchange_template_tier_override">Blockstufe: %1$s</string>
+    <string name="distill_exchange_template_tier_prompts_count">%1$d gespeicherte Stufentexte</string>
+    <string name="distill_exchange_template_format_summary">Ausgabeformat: %1$s</string>
+    <string name="distill_exchange_template_name_empty">Der Vorlagenname darf nicht leer sein.</string>
+    <string name="distill_exchange_err_style_in_template">Das ist eine Stildatei. Importiere sie stattdessen in der Stilbibliothek.</string>
+    <string name="distill_exchange_template_newer">Aktualisiere die App, um diese neuere Vorlagenversion zu importieren.</string>
+    <string name="distill_exchange_template_invalid">Ungültige Vorlagendatei. Wähle eine .rikkitemplate.json-Datei.</string>
+    <string name="distill_exchange_template_not_found">Diese Vorlage wurde gelöscht oder ist nicht verfügbar.</string>
+</resources>

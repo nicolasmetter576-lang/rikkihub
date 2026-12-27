@@ -46,6 +46,7 @@ import me.rerere.rikkihub.data.distill.DistillCoverPin
 import me.rerere.rikkihub.data.distill.DistillCoverStore
 import me.rerere.rikkihub.data.distill.DistillDao
 import me.rerere.rikkihub.data.distill.DistillErrorCodes
+import me.rerere.rikkihub.data.distill.DistillFurnaceService
 import me.rerere.rikkihub.data.distill.DistillMaterialFiles
 import me.rerere.rikkihub.data.distill.DistillMaterialPageStatus
 import me.rerere.rikkihub.data.distill.DistillMaterialStore
@@ -687,6 +688,7 @@ class BackupManager(
                     when (row.kind) {
                         DistillWorkKind.REFINE -> freezeRefineWorkInTx(dao, row, now)
                         DistillWorkKind.SELECTION -> freezeSelectionWorkInTx(dao, row, now)
+                        DistillWorkKind.FURNACE -> DistillFurnaceService.freezeInTx(dao, row, now)
                         else -> freezeGenericWorkInTx(dao, row, now)
                     }
                 }

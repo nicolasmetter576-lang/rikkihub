@@ -15,11 +15,34 @@ import me.rerere.rikkihub.web.CodedApiException
 private data class StyleFileInput(val fileName: String, val text: String, val unassigned: String)
 
 internal fun Route.distillStyleFileRoutes(services: WebDistillServices) {
-    val files = DistillStyleFiles(services.repository, services.coverStore)
+    val files = DistillStyleFiles(services.repository, services.coverStore) { styleId ->
+        services.trialService?.library(styleId)?.samples?.filterNot { it.deleted }.orEmpty()
+    }
     get("/styles/{id}/file") {
         val query = call.request.queryParameters
         val styleId = call.parameters["id"].orEmpty()
-        call.respond(styleFileAction { files.export(styleId, query["format"] == "complete", query["blockId"]) })
+        val includeSamples = query["includeSamples"] == "true"
+        val sampleIds = if (query.contains("sampleIds")) {
+            query.getAll("sampleIds")
+                .orEmpty()
+                .flatMap { it.split(',') }
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+                .toSet()
+        } else {
+            null
+        }
+        call.respond(
+            styleFileAction {
+                files.export(
+                    styleId = styleId,
+                    complete = query["format"] == "complete",
+                    blockId = query["blockId"],
+                    includeSamples = includeSamples,
+                    sampleIds = sampleIds,
+                )
+            },
+        )
     }
     post("/files/preview") {
         val input = call.receive<StyleFileInput>()
@@ -34,6 +57,8 @@ internal fun Route.distillStyleFileRoutes(services: WebDistillServices) {
 
 private inline fun <T> styleFileAction(block: () -> T): T = try {
     block()
+} catch (_: DistillStyleFiles.WrongFileType) {
+    throw CodedApiException(HttpStatusCode.BadRequest, "style_file_is_template", "Selected file is a template file")
 } catch (_: DistillStyleFiles.NewerVersion) {
     throw CodedApiException(HttpStatusCode.BadRequest, "style_file_newer", "Unsupported style file version")
 } catch (_: DistillStyleFiles.EmptyExport) {

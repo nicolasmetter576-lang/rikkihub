@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.utils.encodeBuffered
 import kotlin.uuid.Uuid
 
 /**
@@ -587,6 +588,13 @@ class DistillRepository(
             check(updateStyleInTx(update, checkCoverRevision = false, now = now, gen = generation) is DistillStyleUpdateResult.Applied)
             style.id
         }
+        if (!request.preview.textOnly && file.samples.isNotEmpty()) {
+            importStyleSamplesInTx(
+                styleId = styleId,
+                samples = file.samples,
+                isNewStyle = request.targetId == null,
+            )
+        }
         dao.upsertOperation(
             DistillOperationEntity(
                 operationId = opKey, domain = domain, targetId = styleId, restoreGeneration = generation,
@@ -596,12 +604,101 @@ class DistillRepository(
         styleId
     }
 
+    private suspend fun importStyleSamplesInTx(
+        styleId: String,
+        samples: List<DistillStyleFile.Sample>,
+        isNewStyle: Boolean,
+    ) {
+        if (samples.isEmpty()) return
+        if (isNewStyle) {
+            var defaultAssigned = false
+            samples.forEachIndexed { index, item ->
+                require(item.text.isNotBlank())
+                val isDefault = item.isDefault && !defaultAssigned
+                if (isDefault) defaultAssigned = true
+                val sampleId = Uuid.random().toString()
+                val model = DistillReadingSample(
+                    id = sampleId,
+                    styleId = styleId,
+                    title = item.title,
+                    text = item.text,
+                    orderIndex = index,
+                    isDefault = isDefault,
+                    deleted = false,
+                    revision = 1L,
+                )
+                val blobId = DistillChunkCodec.writeBlob(
+                    dao,
+                    JsonInstant.encodeBuffered(DistillReadingSample.serializer(), model),
+                )
+                dao.putSample(
+                    DistillReadingSampleEntity(
+                        id = sampleId,
+                        styleId = styleId,
+                        bodyBlobId = blobId,
+                        orderIndex = index,
+                        isDefault = isDefault,
+                        revision = 1L,
+                        deleted = false,
+                    ),
+                )
+            }
+            return
+        }
+
+        val existingRows = dao.samples(styleId)
+        val existingActiveRows = existingRows.filterNot { it.deleted }
+        val seen = HashSet<Pair<String, String>>(existingActiveRows.size + samples.size)
+        for (row in existingActiveRows) {
+            val existing = JsonInstant.decodeFromString<DistillReadingSample>(
+                DistillChunkCodec.readBlob(dao, row.bodyBlobId),
+            )
+            seen.add(existing.title to existing.text)
+        }
+        var defaultAssigned = existingActiveRows.any { it.isDefault }
+        var nextOrder = (existingRows.maxOfOrNull { it.orderIndex } ?: -1) + 1
+        for (item in samples) {
+            require(item.text.isNotBlank())
+            if (!seen.add(item.title to item.text)) continue
+            val isDefault = item.isDefault && !defaultAssigned
+            if (isDefault) defaultAssigned = true
+            val sampleId = Uuid.random().toString()
+            val model = DistillReadingSample(
+                id = sampleId,
+                styleId = styleId,
+                title = item.title,
+                text = item.text,
+                orderIndex = nextOrder,
+                isDefault = isDefault,
+                deleted = false,
+                revision = 1L,
+            )
+            val blobId = DistillChunkCodec.writeBlob(
+                dao,
+                JsonInstant.encodeBuffered(DistillReadingSample.serializer(), model),
+            )
+            dao.putSample(
+                DistillReadingSampleEntity(
+                    id = sampleId,
+                    styleId = styleId,
+                    bodyBlobId = blobId,
+                    orderIndex = nextOrder,
+                    isDefault = isDefault,
+                    revision = 1L,
+                    deleted = false,
+                ),
+            )
+            nextOrder++
+        }
+    }
+
     private suspend fun createStyleInTx(
         request: DistillCreateStyleRequest,
         opKey: String,
         opDomain: String,
         gen: String,
         now: Long,
+        furnaceId: String? = null,
     ): DistillStyleDetail {
         val existingOp = operationInGeneration(opKey, gen)
         if (existingOp != null &&
@@ -702,7 +799,7 @@ class DistillRepository(
         val supplementBlobId = request.supplementText.takeIf { it.isNotEmpty() }?.let {
             DistillChunkCodec.writeBlob(dao, it)
         }
-        val manualOrder = (dao.maxManualOrder() ?: 0L) + DISTILL_MANUAL_ORDER_STEP
+        val manualOrder = if (furnaceId != null) 0L else (dao.maxManualOrder() ?: 0L) + DISTILL_MANUAL_ORDER_STEP
         val hasContent = normalizedBlocks.any { it.content.isNotBlank() }
 
         val styleEntity = DistillStyleEntity(
@@ -738,6 +835,8 @@ class DistillRepository(
             deletedAt = null,
             createdAt = now,
             updatedAt = now,
+            unfiled = furnaceId != null,
+            furnaceId = furnaceId,
         )
 
         dao.insertStyle(styleEntity)
@@ -1566,53 +1665,126 @@ class DistillRepository(
     suspend fun purgeExpiredSoftDeletedStyles(olderThanMs: Long): Int = withContext(Dispatchers.IO) {
         database.withTransaction {
             val expired = dao.listExpiredSoftDeletedStyles(olderThanMs)
-            if (expired.isEmpty()) return@withTransaction 0
-            val blobsToCheck = ArrayList<String>()
-            for (style in expired) {
-                style.templateSnapshotBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                style.supplementBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                dao.listBlocks(style.id).forEach { b ->
-                    b.contentBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                dao.listSourcesForStyle(style.id).forEach { s ->
-                    s.contentBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                dao.listMaterialPreRefineBlobsForStyle(style.id).forEach { blobId ->
-                    blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                dao.listVersions(style.id).forEach { v ->
-                    v.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                dao.listJobsForStyle(style.id).forEach { j ->
-                    j.sourceBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                    j.templateSnapshotBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                    j.streamingPreviewBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                    j.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                    dao.listBatches(j.id).forEach { b ->
-                        b.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                    }
-                }
-                dao.listJobSourceSectionBlobsForStyle(style.id).forEach { blobId ->
-                    blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                dao.listWork(style.id).forEach { w ->
-                    w.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                dao.listCandidates(style.id).forEach { c ->
-                    c.rawTextBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                    c.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                dao.listDraftRecoveriesForStyle(style.id).forEach { d ->
-                    d.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
-                }
-                blobsToCheck.addAll(dao.blobsForStyle(style.id))
-                dao.deleteDraftRecoveriesForStyle(style.id)
-                dao.hardDeleteStyle(style.id)
-            }
-            for (blob in blobsToCheck.distinct()) {
-                DistillChunkCodec.deleteBlobIfUnreferenced(dao, blob)
-            }
+            purgeStylesInTx(expired)
             expired.size
+        }
+    }
+
+    private suspend fun purgeStylesInTx(styles: List<DistillStyleEntity>) {
+        val blobsToCheck = ArrayList<String>()
+        for (style in styles) {
+            style.templateSnapshotBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            style.supplementBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            dao.listBlocks(style.id).forEach { b ->
+                b.contentBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            dao.listSourcesForStyle(style.id).forEach { s ->
+                s.contentBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            dao.listMaterialPreRefineBlobsForStyle(style.id).forEach { blobId ->
+                blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            dao.listVersions(style.id).forEach { v ->
+                v.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            dao.listJobsForStyle(style.id).forEach { j ->
+                j.sourceBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                j.templateSnapshotBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                j.streamingPreviewBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                j.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                dao.listBatches(j.id).forEach { b ->
+                    b.outputBlobId?.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                }
+            }
+            dao.listJobSourceSectionBlobsForStyle(style.id).forEach { blobId ->
+                blobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            dao.listWork(style.id).forEach { w ->
+                w.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            dao.listCandidates(style.id).forEach { c ->
+                c.rawTextBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+                c.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            dao.listDraftRecoveriesForStyle(style.id).forEach { d ->
+                d.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
+            }
+            blobsToCheck.addAll(dao.blobsForStyle(style.id))
+            dao.deleteDraftRecoveriesForStyle(style.id)
+            dao.hardDeleteStyle(style.id)
+        }
+        for (blob in blobsToCheck.distinct()) {
+            DistillChunkCodec.deleteBlobIfUnreferenced(dao, blob)
+        }
+    }
+
+    // ---- Furnace runs ----
+
+    /** 建一份未入库的文风，承接一炉的成品。 */
+    internal suspend fun createFurnaceStyleInTx(
+        furnaceId: String,
+        runId: String,
+        request: DistillCreateStyleRequest,
+    ): DistillStyleDetail = createStyleInTx(
+        request = request,
+        opKey = "$DISTILL_OP_STYLE_CREATE:$runId",
+        opDomain = DISTILL_OP_STYLE_CREATE,
+        gen = resolveOperationGeneration(),
+        now = clock(),
+        furnaceId = furnaceId,
+    )
+
+    /** 返回未能写入的类块 id，用户改过的文字不会被覆盖。稿子已删时返回 null。 */
+    internal suspend fun writeFurnaceBlocksInTx(
+        styleId: String,
+        operationId: String,
+        patches: List<DistillBlockPatch>,
+    ): Set<String>? {
+        val request = DistillStyleUpdateRequest(
+            operationId = operationId, styleId = styleId, baseRevision = 0L, blockPatches = patches,
+        )
+        return when (val result = updateStyleInTx(request, checkCoverRevision = false, now = clock(), gen = resolveOperationGeneration())) {
+            is DistillStyleUpdateResult.Applied -> emptySet()
+            is DistillStyleUpdateResult.PartialConflict -> result.blockConflicts.mapTo(HashSet()) { it.blockId }
+            is DistillStyleUpdateResult.NotFound -> null
+        }
+    }
+
+    /** 存下出炉原文，[outputs] 以类块 id 为键，覆盖用户在出炉途中的改动。 */
+    internal suspend fun saveFurnaceVersionInTx(styleId: String, outputs: Map<String, String>) {
+        val row = dao.getStyle(styleId)?.takeIf { it.deletedAt == null } ?: return
+        val detail = buildStyleDetailLocked(row, includeSourceText = false)
+        insertVersionLocked(
+            detail = detail.copy(blocks = detail.blocks.map { it.copy(content = outputs[it.id] ?: it.content) }),
+            name = "", kind = DistillVersionKind.INITIAL_EXTRACT, isFinalized = false, finalizedBlockIds = null,
+            sourceJobId = null, renderedOverride = null, now = clock(),
+        )
+    }
+
+    /** 把一炉存入文风库。已入库时原样返回。 */
+    internal suspend fun fileFurnaceStyle(styleId: String, name: String): DistillStyleDetail? =
+        withContext(Dispatchers.IO) {
+            database.withTransaction {
+                val row = dao.getStyle(styleId)?.takeIf { it.deletedAt == null } ?: return@withTransaction null
+                val filed = if (!row.unfiled) row else row.copy(
+                    name = name.trim().ifEmpty { row.name },
+                    manualOrder = (dao.maxManualOrder() ?: 0L) + DISTILL_MANUAL_ORDER_STEP,
+                    unfiled = false,
+                    revision = row.revision + 1L,
+                    updatedAt = clock(),
+                ).also { dao.updateStyle(it) }
+                buildStyleDetailLocked(filed, includeSourceText = true)
+            }
+        }
+
+    /** 只清理放弃的炉、丹方和未入库的稿，不碰文风库里删除的文风。 */
+    suspend fun purgeFurnaceTrash(olderThanMs: Long) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            purgeStylesInTx(dao.listExpiredUnfiledStyles(olderThanMs))
+            for (row in dao.listExpiredRecipes(olderThanMs)) {
+                dao.deleteRecipe(row.id)
+                DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+            }
         }
     }
 
@@ -2321,6 +2493,7 @@ class DistillRepository(
     ): DistillFinalizeResult = publish(
         styleId, operationId, DISTILL_OP_STYLE_FINALIZE, impactFingerprint, resolutions,
         prepare = { styleRow, _ ->
+            if (styleRow.unfiled) return@publish null
             val detail = buildStyleDetailLocked(styleRow, includeSourceText = false)
             val requestedBlockIds = blockIds?.filter { it.isNotBlank() }?.distinct()
             val normalizedBlockIds = requestedBlockIds?.filter { id -> detail.blocks.any { it.id == id } }
@@ -3830,6 +4003,7 @@ class DistillRepository(
             deletedAt = entity.deletedAt,
             createdAt = entity.createdAt,
             updatedAt = entity.updatedAt,
+            unfiled = entity.unfiled,
         )
     }
 

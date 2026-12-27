@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   CopyPlus,
+  Flame,
   FlaskConical,
   History,
   Loader2,
@@ -54,6 +55,7 @@ import {
 import type {
   DistillCandidateScopeMode,
 } from "@overlay/lib/distill-types";
+import { snapUtf16Boundary, type FurnaceInput } from "@overlay/lib/distill-furnace";
 import { DistillAdjustBanner, DistillAdjustDialog } from "./adjust-dialog";
 import { DistillCandidatePanel } from "./candidate-panel";
 import { DistillBlocksEditor } from "./editor-blocks";
@@ -212,8 +214,12 @@ export function DistillEditorPanel({
   onOpenSourceTab,
   onOpenTrialTab,
   onRefreshStyle,
-}: DistillEditorPaneProps) {
+  onAddToFurnace,
+}: DistillEditorPaneProps & {
+  onAddToFurnace?: (inputs: FurnaceInput[]) => Promise<void> | void;
+}) {
   const { t, i18n } = useTranslation("distill");
+  const { t: tf } = useTranslation("distillFurnace");
   const { publish, review } = useDistillPublication();
   const isZh = i18n.language.toLowerCase().startsWith("zh");
   const queryClient = useQueryClient();
@@ -2044,6 +2050,99 @@ export function DistillEditorPanel({
     [flushSave],
   );
 
+  const handleAddToFurnaceFromEditor = React.useCallback(
+    async (mode: "selection" | "style" | "block", targetBlockId?: string) => {
+      if (!onAddToFurnace) return;
+      const capturedSel = selectionRef.current;
+      const capturedBlocks = blocksRef.current;
+
+      // Always flush unsaved draft first before referencing style/block/offsets on server.
+      const outcome = await flushSave();
+      if (outcome.status === "conflict") {
+        setConflictDialogOpen(true);
+        return;
+      }
+      if (outcome.status === "failed") {
+        toast.error(outcome.message);
+        return;
+      }
+      if (outcome.status !== "confirmed") {
+        return;
+      }
+
+      const confirmedStyle = outcome.style;
+      const confirmedBlocks = outcome.confirmedBlocks;
+      const resolveBlock = (oldId: string) => {
+        const direct = confirmedBlocks.find((b) => b.id === oldId);
+        if (direct) return direct;
+        const oldIdx = capturedBlocks.findIndex((b) => b.id === oldId);
+        return oldIdx >= 0 ? confirmedBlocks[oldIdx] : undefined;
+      };
+
+      if (mode === "style") {
+        await onAddToFurnace([{ kind: "style", styleId: confirmedStyle.id }]);
+        return;
+      }
+
+      if (mode === "block" && targetBlockId) {
+        const resolved = resolveBlock(targetBlockId);
+        if (!resolved || !resolved.content.trim()) return;
+        await onAddToFurnace([
+          { kind: "block", styleId: confirmedStyle.id, blockId: resolved.id },
+        ]);
+        return;
+      }
+
+      if (mode === "selection" && capturedSel) {
+        const anchorBlock = resolveBlock(capturedSel.anchor.blockId);
+        const focusBlock = resolveBlock(capturedSel.focus.blockId);
+        if (!anchorBlock || !focusBlock) return;
+        const anchorIdx = confirmedBlocks.findIndex((b) => b.id === anchorBlock.id);
+        const focusIdx = confirmedBlocks.findIndex((b) => b.id === focusBlock.id);
+        if (anchorIdx < 0 || focusIdx < 0) return;
+
+        const isForward =
+          anchorIdx < focusIdx ||
+          (anchorIdx === focusIdx && capturedSel.anchor.offset <= capturedSel.focus.offset);
+        const startIdx = isForward ? anchorIdx : focusIdx;
+        const endIdx = isForward ? focusIdx : anchorIdx;
+        const startOff = isForward ? capturedSel.anchor.offset : capturedSel.focus.offset;
+        const endOff = isForward ? capturedSel.focus.offset : capturedSel.anchor.offset;
+
+        const inputs: FurnaceInput[] = [];
+        for (let idx = startIdx; idx <= endIdx; idx += 1) {
+          const blk = confirmedBlocks[idx];
+          if (!blk || !blk.content) continue;
+          const rawStart = idx === startIdx ? startOff : 0;
+          const rawEnd = idx === endIdx ? endOff : blk.content.length;
+          const s = snapUtf16Boundary(blk.content, rawStart, false);
+          const e = snapUtf16Boundary(blk.content, rawEnd, true);
+          if (e <= s) continue;
+          const quote = blk.content.slice(s, e);
+          if (!quote.trim()) continue;
+          inputs.push({
+            kind: "excerpt",
+            styleId: confirmedStyle.id,
+            blockId: blk.id,
+            start: s,
+            end: e,
+            quote,
+          });
+        }
+        if (inputs.length > 0) {
+          await onAddToFurnace(inputs);
+        }
+      }
+    },
+    [flushSave, onAddToFurnace],
+  );
+
+  const isUnfiled = Boolean(style?.unfiled);
+  const hasAnyBlockContent = React.useMemo(
+    () => blocks.some((block) => block.content.trim().length > 0),
+    [blocks],
+  );
+
   return (
     <div className="space-y-3" data-testid="distill-editor-panel">
       {review}
@@ -2216,6 +2315,24 @@ export function DistillEditorPanel({
             </Button>
           )}
 
+          {onAddToFurnace && (hasNonEmptySelection || hasAnyBlockContent) && (
+            <Button
+              type="button"
+              variant={hasNonEmptySelection ? "default" : "outline"}
+              size="xs"
+              onClick={() =>
+                void handleAddToFurnaceFromEditor(hasNonEmptySelection ? "selection" : "style")
+              }
+            >
+              <Flame className="size-3.5" />
+              <span>
+                {hasNonEmptySelection
+                  ? tf("entry.addSelectionToFurnace")
+                  : tf("entry.addToFurnace")}
+              </span>
+            </Button>
+          )}
+
           {style && onOpenTrialTab && (
             <Button
               type="button"
@@ -2250,7 +2367,7 @@ export function DistillEditorPanel({
             </Button>
           )}
 
-          {style && (
+          {style && !isUnfiled && (
             <Button
               type="button"
               variant={isFinalizedClean ? "outline" : "default"}
@@ -2267,7 +2384,7 @@ export function DistillEditorPanel({
             </Button>
           )}
 
-          {style?.finalizedVersionId && (
+          {style?.finalizedVersionId && !isUnfiled && (
             <Button
               type="button"
               variant="ghost"
@@ -2292,16 +2409,18 @@ export function DistillEditorPanel({
             <span className="hidden md:inline">{t("editor.copyAll")}</span>
           </Button>
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => void handleReExtractBlock()}
-            title={t("editor.reExtractAll")}
-          >
-            <Sparkles className="size-3.5" />
-            <span className="hidden lg:inline">{t("editor.reExtractAll")}</span>
-          </Button>
+          {!isUnfiled && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => void handleReExtractBlock()}
+              title={t("editor.reExtractAll")}
+            >
+              <Sparkles className="size-3.5" />
+              <span className="hidden lg:inline">{t("editor.reExtractAll")}</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -2436,7 +2555,7 @@ export function DistillEditorPanel({
           blocks={blocks}
           selection={selection}
           selectionSyncVersion={selectionSyncVersion}
-          canFinalizeBlock={Boolean(style)}
+          canFinalizeBlock={Boolean(style && !isUnfiled)}
           onBlockContentChange={handleBlockContentChange}
           onBlockTitleChange={handleBlockTitleChange}
           onBlockToggleEnabled={handleBlockToggleEnabled}
@@ -2444,6 +2563,11 @@ export function DistillEditorPanel({
           onBlockAdd={handleBlockAdd}
           onBlockDelete={handleBlockDelete}
           onAdjustBlock={style ? (blockId) => void openAdjustFlow("block", [blockId]) : undefined}
+          onAddBlockToFurnace={
+            onAddToFurnace
+              ? (blockId) => void handleAddToFurnaceFromEditor("block", blockId)
+              : undefined
+          }
           onReExtractBlock={(blockId) => void handleReExtractBlock(blockId)}
           onFinalizeBlock={(blockId) => void handleFinalize([blockId])}
           onSelectionChange={(nextSel) => {

@@ -105,6 +105,7 @@ internal fun TemplateEditorSheet(
     onClearConflict: () -> Unit,
     onCopyText: (String) -> Unit,
     onDismiss: () -> Unit,
+    onExport: ((DistillTemplate) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val readOnly = template.builtIn
@@ -198,6 +199,15 @@ internal fun TemplateEditorSheet(
                             enabled = !saving,
                             onClick = { onSetDefault(template.id) },
                             modifier = Modifier.testTag("distill_template_set_default"),
+                        )
+                    }
+                    if (onExport != null) {
+                        CliChoiceChip(
+                            label = stringResource(R.string.distill_exchange_template_export),
+                            selected = false,
+                            enabled = !saving && !hasChanges,
+                            onClick = { onExport(template) },
+                            modifier = Modifier.testTag("distill_template_export"),
                         )
                     }
                     if (!readOnly) {

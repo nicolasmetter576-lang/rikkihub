@@ -246,6 +246,19 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 if (it is kotlinx.coroutines.CancellationException) throw it
                 Log.w(TAG, "Distill adjustment startup reconciliation failed", it)
             }
+            runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillFurnaceService>().reconcile()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill furnace startup reconciliation failed", it)
+            }
+            runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillRepository>()
+                    .purgeFurnaceTrash(System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(30))
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill furnace trash cleanup failed", it)
+            }
         }
 
         // 用量统计：订阅类提供商的额度读数在后台记录，有新用量时自动刷新额度

@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.distill
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -10,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -41,6 +44,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Eye
+import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.Settings
@@ -58,6 +62,7 @@ import me.rerere.rikkihub.data.distill.DistillTemplateSaveResult
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -102,6 +107,8 @@ internal fun TemplateSettingsContent(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     habitService: DistillHabitService? = null,
+    onImportTemplate: (() -> Unit)? = null,
+    onExportTemplate: ((DistillTemplate) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -117,6 +124,8 @@ internal fun TemplateSettingsContent(
     var defaultFormatExpanded by remember { mutableStateOf(false) }
     var showHabitReferenceSheet by remember { mutableStateOf(false) }
     var configConflict by remember { mutableStateOf<ConfigConflictState?>(null) }
+    var topMenuExpanded by remember { mutableStateOf(false) }
+    var rowMenuTemplateId by remember { mutableStateOf<String?>(null) }
 
     // Per-field own-write trackers: each only updates the exact field THIS client confirmed writing,
     // so rapid sequential edits on one field never self-conflict AND never impersonate another
@@ -291,6 +300,32 @@ internal fun TemplateSettingsContent(
                             text = stringResource(R.string.distill_library_title),
                             modifier = Modifier.padding(start = 4.dp),
                         )
+                    }
+                    if (onImportTemplate != null) {
+                        Box {
+                            IconButton(
+                                onClick = { topMenuExpanded = true },
+                                modifier = Modifier.testTag("distill_settings_more"),
+                            ) {
+                                Icon(
+                                    HugeIcons.MoreVertical,
+                                    stringResource(R.string.more_options),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = topMenuExpanded,
+                                onDismissRequest = { topMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.distill_exchange_template_import)) },
+                                    onClick = {
+                                        topMenuExpanded = false
+                                        onImportTemplate()
+                                    },
+                                )
+                            }
+                        }
                     }
                 },
             )
@@ -528,11 +563,48 @@ internal fun TemplateSettingsContent(
                                                 )
                                             }
                                         }
-                                        Icon(
-                                            HugeIcons.ArrowRight01,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(15.dp),
-                                        )
+                                        if (onExportTemplate != null) {
+                                            Box {
+                                                IconButton(
+                                                    onClick = { rowMenuTemplateId = template.id },
+                                                    modifier = Modifier
+                                                        .size(28.dp)
+                                                        .testTag("distill_settings_template_more_${template.id}"),
+                                                ) {
+                                                    Icon(
+                                                        HugeIcons.MoreVertical,
+                                                        contentDescription = stringResource(R.string.more_options),
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                                DropdownMenu(
+                                                    expanded = rowMenuTemplateId == template.id,
+                                                    onDismissRequest = { rowMenuTemplateId = null },
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(stringResource(R.string.distill_exchange_template_export)) },
+                                                        onClick = {
+                                                            rowMenuTemplateId = null
+                                                            onExportTemplate(template)
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text(stringResource(R.string.distill_template_duplicate)) },
+                                                        enabled = !templateSaving,
+                                                        onClick = {
+                                                            rowMenuTemplateId = null
+                                                            duplicateAndOpen(template)
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Icon(
+                                                HugeIcons.ArrowRight01,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
                                     }
                                 },
                             )
@@ -750,6 +822,13 @@ internal fun TemplateSettingsContent(
             },
             onClearConflict = { templateConflict = null },
             onCopyText = onCopyText,
+            onExport = onExportTemplate?.let { export ->
+                { tpl ->
+                    templateConflict = null
+                    editingTemplateId = null
+                    export(tpl)
+                }
+            },
             onDismiss = {
                 templateConflict = null
                 editingTemplateId = null

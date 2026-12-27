@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Copy,
   FilePenLine,
+  Flame,
   FlaskConical,
   Download,
   GitMerge,
@@ -32,6 +33,7 @@ import {
 import { cn } from "~/lib/utils";
 import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import { distillCoverUrl, isDistillJobActive, isDistillJobAttention } from "@overlay/lib/distill";
+import "@overlay/lib/distill-furnace";
 import {
   findMatchingBlock,
   formatSourceAttributions,
@@ -74,6 +76,8 @@ export interface LibraryCardProps {
   onExport: (style: DistillStyleSummary) => void;
   onDuplicate: (style: DistillStyleSummary) => void;
   onMerge: (style: DistillStyleSummary) => void;
+  onAddToFurnace?: (style: DistillStyleSummary) => void;
+  onPickBlocksToFurnace?: (style: DistillStyleSummary) => void;
   onDelete: (style: DistillStyleSummary) => void;
   onSelectTag: (tag: string) => void;
   onToggleStyleSelection: (style: DistillStyleSummary) => void;
@@ -112,12 +116,15 @@ export const LibraryCard = React.memo(function LibraryCard({
   onExport,
   onDuplicate,
   onMerge,
+  onAddToFurnace,
+  onPickBlocksToFurnace,
   onDelete,
   onSelectTag,
   onToggleStyleSelection,
   onToggleBlockSelection,
 }: LibraryCardProps) {
   const { t, i18n } = useTranslation("distill");
+  const { t: tf } = useTranslation("distillFurnace");
   const cardRef = React.useRef<HTMLElement>(null);
   const pointerOriginRef = React.useRef<{ x: number; y: number } | null>(null);
   const [blocksPickerOpen, setBlocksPickerOpen] = React.useState(false);
@@ -360,6 +367,18 @@ export const LibraryCard = React.memo(function LibraryCard({
                   <GitMerge className="size-4" />
                   <span>{t("library.merge")}</span>
                 </DropdownMenuItem>
+                {onAddToFurnace && (
+                  <DropdownMenuItem onSelect={() => onAddToFurnace(style)}>
+                    <Flame className="size-4" />
+                    <span>{tf("entry.addToFurnace")}</span>
+                  </DropdownMenuItem>
+                )}
+                {onPickBlocksToFurnace && selectableBlocks.length > 1 && (
+                  <DropdownMenuItem onSelect={() => onPickBlocksToFurnace(style)}>
+                    <Flame className="size-4" />
+                    <span>{tf("entry.pickBlocksForFurnace")}</span>
+                  </DropdownMenuItem>
+                )}
                 {manualSort && onMoveOrder && (
                   <>
                     <DropdownMenuSeparator />

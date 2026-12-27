@@ -1,0 +1,23 @@
+<resources>
+    <string name="distill_exchange_include_samples">Включить образцы чтения</string>
+    <string name="distill_exchange_include_samples_hint">Экспортируются только названия и текст выбранных образцов. Задания, заметки и раунды не включаются.</string>
+    <string name="distill_exchange_samples_count">Образцы чтения (%1$d)</string>
+    <string name="distill_exchange_samples_append_note">Образцы будут добавлены в конец. Совпадающие по названию и тексту пропускаются, существующие образцы и образец по умолчанию не изменяются.</string>
+    <string name="distill_exchange_sample_empty_error">Текст выбранного образца не может быть пустым.</string>
+    <string name="distill_exchange_err_template_in_style">Это файл шаблона. Импортируйте его в настройках шаблонов.</string>
+    <string name="distill_exchange_template_import">Импорт шаблона</string>
+    <string name="distill_exchange_template_export">Экспорт шаблона</string>
+    <string name="distill_exchange_template_privacy">Содержит только название, уровень, инструкции, блоки и формат вывода. Стили, материалы и настройки модели не включаются. Правки здесь затрагивают только экспортируемую копию.</string>
+    <string name="distill_exchange_template_import_note">Будет сохранён как новый пользовательский шаблон. Существующие шаблоны с тем же названием не перезаписываются.</string>
+    <string name="distill_exchange_template_imported_toast">Шаблон «%1$s» импортирован</string>
+    <string name="distill_exchange_template_tier_label">Уровень: %1$s</string>
+    <string name="distill_exchange_template_pro_note">Профессиональный уровень извлекает каждый блок отдельно и сохраняется после импорта.</string>
+    <string name="distill_exchange_template_tier_override">Уровень блока: %1$s</string>
+    <string name="distill_exchange_template_tier_prompts_count">Сохранено текстов уровней: %1$d</string>
+    <string name="distill_exchange_template_format_summary">Формат вывода: %1$s</string>
+    <string name="distill_exchange_template_name_empty">Название шаблона не может быть пустым.</string>
+    <string name="distill_exchange_err_style_in_template">Это файл стиля. Импортируйте его в библиотеке стилей.</string>
+    <string name="distill_exchange_template_newer">Обновите приложение, чтобы импортировать эту более новую версию файла шаблона.</string>
+    <string name="distill_exchange_template_invalid">Неверный или повреждённый файл шаблона. Выберите файл .rikkitemplate.json.</string>
+    <string name="distill_exchange_template_not_found">Шаблон не найден или был удалён.</string>
+</resources>

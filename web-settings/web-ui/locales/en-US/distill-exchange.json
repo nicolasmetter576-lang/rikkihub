@@ -1,0 +1,35 @@
+{
+  "common": {
+    "more": "More actions"
+  },
+  "styleSamples": {
+    "include": "Include reading samples",
+    "hint": "Only the selected sample titles and text are exported. Prompts, notes, and rounds stay excluded.",
+    "sectionTitle": "Reading samples ({{count}})",
+    "defaultBadge": "Default",
+    "appendNote": "Samples will be appended. Identical title and text are skipped, and existing samples and default stay unchanged.",
+    "emptyTextError": "Included sample text cannot be empty.",
+    "titlePlaceholder": "Sample title (optional)",
+    "wrongTemplateFile": "This is a template file. Import it from Distill template settings instead."
+  },
+  "templateFiles": {
+    "import": "Import template",
+    "export": "Export template",
+    "exportCurrent": "Export current template",
+    "download": "Download",
+    "privacy": "Contains only the template name, tier, prompts, blocks, and output format. No styles, materials, or model settings are included. Edits here affect only the exported copy.",
+    "importNote": "Imported as a new custom template. Existing templates with the same name will not be overwritten.",
+    "importedToast": "Imported template \"{{name}}\"",
+    "tierLabel": "Tier: {{tier}}",
+    "proNote": "Professional tier extracts each block separately and stays preserved after import.",
+    "blockTierOverride": "Block tier: {{tier}}",
+    "tierPromptsCount": "{{count}} saved tier prompts",
+    "outputFormatSummary": "Output format: {{summary}}",
+    "nameEmpty": "Template name cannot be empty.",
+    "wrongStyleFile": "This is a style file. Import it from the Style Library instead.",
+    "newer": "Update the app to import this newer template file version.",
+    "invalid": "Invalid template file. Choose a .rikkitemplate.json file.",
+    "notFound": "This template was deleted or is unavailable.",
+    "saveFailed": "Failed to import template. Please try again."
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "common": {
+    "more": "更多操作"
+  },
+  "styleSamples": {
+    "include": "包含试读样文",
+    "hint": "仅包含所选样文的标题与正文，不含题目、批注与轮次。",
+    "sectionTitle": "试读样文（{{count}} 篇）",
+    "defaultBadge": "默认",
+    "appendNote": "将追加到已有样文后，标题与正文相同的不会重复添加，原有样文与默认篇保持不变。",
+    "emptyTextError": "已勾选的试读样文正文不能为空。",
+    "titlePlaceholder": "样文标题（可选）",
+    "wrongTemplateFile": "这是模板文件，请到「设置 → 提炼」的模板管理中导入。"
+  },
+  "templateFiles": {
+    "import": "导入模板",
+    "export": "导出模板",
+    "exportCurrent": "导出当前模板",
+    "download": "下载",
+    "privacy": "仅包含模板名称、档位、提示词、类块与输出格式，不含模型设置、文风或选材。可直接修改导出副本，原模板不变。",
+    "importNote": "将另存为新的自定义模板，不会覆盖同名模板。",
+    "importedToast": "已导入模板「{{name}}」",
+    "tierLabel": "档位：{{tier}}",
+    "proNote": "专业版按类块分别提炼，导入后保持不变。",
+    "blockTierOverride": "本块档位：{{tier}}",
+    "tierPromptsCount": "含 {{count}} 档文字",
+    "outputFormatSummary": "输出格式：{{summary}}",
+    "nameEmpty": "模板名称不能为空。",
+    "wrongStyleFile": "这是文风文件，请到文风库中导入。",
+    "newer": "这个模板文件来自更新版本，请升级应用后再导入。",
+    "invalid": "文件损坏或格式不符，请选择模板文件（.rikkitemplate.json）。",
+    "notFound": "未找到该模板，可能已被删除。",
+    "saveFailed": "导入模板失败，请重试。"
+  }
+}

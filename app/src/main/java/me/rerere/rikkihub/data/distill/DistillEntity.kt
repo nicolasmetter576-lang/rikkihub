@@ -99,6 +99,12 @@ data class DistillStyleEntity(
     val createdAt: Long,
     @ColumnInfo("updated_at")
     val updatedAt: Long,
+    /** 炼丹炉出的稿，尚未存入文风库。 */
+    @ColumnInfo("unfiled", defaultValue = "0")
+    val unfiled: Boolean = false,
+    /** 出自哪一炉，入库后保留。对应 distill_recipe.id，不设外键。 */
+    @ColumnInfo("furnace_id")
+    val furnaceId: String? = null,
 )
 
 @Entity(

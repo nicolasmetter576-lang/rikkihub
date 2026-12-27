@@ -414,6 +414,8 @@ data class DistillStyleDetail(
     val deletedAt: Long? = null,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    /** 炼丹炉出的稿，尚未存入文风库。 */
+    val unfiled: Boolean = false,
 )
 
 @Serializable

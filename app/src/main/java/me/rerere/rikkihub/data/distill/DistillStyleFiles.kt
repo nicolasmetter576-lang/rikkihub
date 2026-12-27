@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkihub.data.files.FileUtils
@@ -24,6 +25,7 @@ internal data class DistillStyleFile(
     val sourceMeta: List<DistillSourceAttribution> = emptyList(),
     val outputFormat: DistillOutputFormat = DistillOutputFormat(),
     val cover: String? = null,
+    val samples: List<Sample> = emptyList(),
 ) {
     @Serializable
     data class Block(
@@ -32,6 +34,13 @@ internal data class DistillStyleFile(
         val key: String? = null,
         val enabled: Boolean = true,
         val formatOverride: DistillBlockFormatOverride? = null,
+    )
+
+    @Serializable
+    data class Sample(
+        val title: String = "",
+        val text: String,
+        val isDefault: Boolean = false,
     )
 
     fun coverBytes(): ByteArray? = cover?.let { data ->
@@ -100,12 +109,20 @@ private val styleFileJson = Json {
 internal class DistillStyleFiles(
     private val repository: DistillRepository,
     private val covers: DistillCoverStore,
+    private val loadSamples: suspend (String) -> List<DistillReadingSample> = { emptyList() },
 ) {
     class NewerVersion : IllegalArgumentException()
     class EmptyExport : IllegalArgumentException()
     class StaleStyle : IllegalStateException()
+    class WrongFileType(val detectedFormat: String) : IllegalArgumentException()
 
-    suspend fun export(styleId: String, complete: Boolean, blockId: String?): DistillStyleExport =
+    suspend fun export(
+        styleId: String,
+        complete: Boolean,
+        blockId: String? = null,
+        includeSamples: Boolean = false,
+        sampleIds: Set<String>? = null,
+    ): DistillStyleExport =
         withContext(Dispatchers.IO) {
             val style = repository.getStyleDetail(styleId, includeSourceText = false) ?: throw StaleStyle()
             val format = style.outputFormat ?: style.templateSnapshot?.outputFormat ?: repository.getConfig().defaultOutputFormat
@@ -114,6 +131,18 @@ internal class DistillStyleFiles(
             if (complete) {
                 val cover = covers.readCoverBytes(style.coverId)?.let {
                     "data:${it.mimeType};base64," + Base64.getEncoder().encodeToString(it.bytes)
+                }
+                val samples = if (includeSamples) {
+                    val active = try {
+                        loadSamples(styleId).filterNot { it.deleted }
+                    } catch (failure: TrialFailure) {
+                        if (failure.code == DistillErrorCodes.STYLE_NOT_FOUND) throw StaleStyle()
+                        throw failure
+                    }
+                    val chosen = if (sampleIds == null) active else active.filter { it.id in sampleIds }
+                    normalizeSamples(chosen.map { DistillStyleFile.Sample(it.title, it.text, it.isDefault) })
+                } else {
+                    emptyList()
                 }
                 return@withContext DistillStyleExport(
                     fileName = name.removeSuffix(".md") + ".rikkistyle.json",
@@ -129,6 +158,7 @@ internal class DistillStyleFiles(
                         blocks = style.blocks.map {
                             DistillStyleFile.Block(it.title, it.content, it.key, it.enabled, it.formatOverride)
                         },
+                        samples = samples,
                     ),
                 )
             }
@@ -179,11 +209,17 @@ internal class DistillStyleFiles(
         require((request.targetId == null) == (request.baseRevision == null))
         val file = request.preview.document
         require(file.format == FORMAT && file.version == VERSION)
-        val hash = DistillEntityCodec.sha256Hex(styleFileJson.encodeToString(request))
+        val normalizedSamples = if (request.preview.textOnly) emptyList() else normalizeSamples(file.samples)
+        val normalizedRequest = if (normalizedSamples == file.samples) {
+            request
+        } else {
+            request.copy(preview = request.preview.copy(document = file.copy(samples = normalizedSamples)))
+        }
+        val hash = DistillEntityCodec.sha256Hex(styleFileJson.encodeToString(normalizedRequest))
         val owner = "style-import:${Uuid.random()}"
         try {
-            val cover = if (request.preview.textOnly) null else file.coverBytes()?.let { covers.saveCoverFromBytes(it, owner) }
-            repository.importStyleFile(request, hash, cover?.coverId)
+            val cover = if (normalizedRequest.preview.textOnly) null else file.coverBytes()?.let { covers.saveCoverFromBytes(it, owner) }
+            repository.importStyleFile(normalizedRequest, hash, cover?.coverId)
         } finally {
             covers.releaseRetained(owner)
         }
@@ -197,20 +233,47 @@ internal class DistillStyleFiles(
 
     companion object {
         const val MAX_FILE_BYTES = 20 * 1024 * 1024
-        private const val FORMAT = "rikkihub.style"
+        internal const val FORMAT = "rikkihub.style"
         private const val VERSION = 1
-        private const val FOOTER_MARKER = "<!-- rikkihub-style-v1 "
+        internal const val FOOTER_MARKER = "<!-- rikkihub-style-v1 "
         private const val FOOTER = "\n\n$FOOTER_MARKER"
         private val heading = Regex("""^#{1,6}[ \t]+""")
         private val number = Regex("""^[0-9]+[.、:：)）][ \t]*""")
 
+        private fun normalizeSamples(samples: List<DistillStyleFile.Sample>): List<DistillStyleFile.Sample> {
+            var defaultAssigned = false
+            return samples.map { sample ->
+                require(sample.text.isNotBlank())
+                val isDefault = sample.isDefault && !defaultAssigned
+                if (isDefault) defaultAssigned = true
+                sample.copy(isDefault = isDefault)
+            }
+        }
+
         fun preview(fileName: String, text: String, unassigned: String): DistillStyleFilePreview {
-            require(text.length <= MAX_FILE_BYTES)
+            require(text.length <= MAX_FILE_BYTES && text.toByteArray(Charsets.UTF_8).size <= MAX_FILE_BYTES)
             val raw = text.removePrefix("\uFEFF")
             require(raw.isNotBlank() && '\u0000' !in raw)
-            if (fileName.endsWith(".json", true) || raw.trimStart().startsWith("{") && raw.contains(FORMAT)) {
-                val tree = styleFileJson.parseToJsonElement(raw).jsonObject
+            val trimmed = raw.trimStart()
+            val parsedJsonObject = if (trimmed.startsWith("{")) {
+                runCatching { styleFileJson.parseToJsonElement(raw).jsonObject }.getOrNull()
+            } else {
+                null
+            }
+            val detectedFormat = (parsedJsonObject?.get("format") as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+            if (detectedFormat == DistillTemplateFiles.FORMAT) {
+                throw WrongFileType(detectedFormat)
+            }
+            if (fileName.endsWith(".json", true) || trimmed.startsWith("{") && raw.contains(FORMAT) ||
+                detectedFormat?.startsWith("rikkihub.") == true
+            ) {
+                val tree = parsedJsonObject ?: styleFileJson.parseToJsonElement(raw).jsonObject
                 val formatEl = tree["format"] as? JsonPrimitive
+                if (formatEl?.isString == true && formatEl.content == DistillTemplateFiles.FORMAT) {
+                    throw WrongFileType(formatEl.content)
+                }
                 require(formatEl?.isString == true && formatEl.content == FORMAT)
                 val versionEl = tree["version"] as? JsonPrimitive
                 require(versionEl != null && !versionEl.isString)
@@ -220,11 +283,16 @@ internal class DistillStyleFiles(
                 val nameEl = tree["name"] as? JsonPrimitive
                 require(nameEl?.isString == true)
                 require(tree["blocks"] is JsonArray)
+                val samplesEl = tree["samples"]
+                if (samplesEl != null && samplesEl !is JsonNull) {
+                    require(samplesEl is JsonArray)
+                }
                 val decoded = styleFileJson.decodeFromJsonElement(DistillStyleFile.serializer(), tree)
                 val file = decoded.copy(
                     blocks = decoded.blocks.map { block ->
                         block.copy(key = block.key?.takeIf(DistillBlockKey::isBuiltIn))
                     },
+                    samples = normalizeSamples(decoded.samples),
                 )
                 file.coverBytes()
                 return DistillStyleFilePreview(file, textOnly = false)

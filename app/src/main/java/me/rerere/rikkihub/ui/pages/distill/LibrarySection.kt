@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -87,6 +88,7 @@ import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Favourite
+import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.InLove
 import me.rerere.hugeicons.stroke.Layout2Column
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
@@ -163,6 +165,11 @@ internal fun LibrarySection(
     onSaveSelectedCombo: (name: String) -> Unit,
     onMergeSelectedBlocks: () -> Unit,
     onScrollAnchorChanged: (DistillScrollAnchor) -> Unit,
+    furnaceItemCount: Int = 0,
+    onOpenFurnace: () -> Unit = {},
+    onAddStyleToFurnace: (DistillStyleSummary, DistillBrowseView) -> Unit = { _, _ -> },
+    onAddWholeStyleToFurnace: (DistillStyleSummary) -> Unit = {},
+    onAddSelectedToFurnace: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showBrowseSheet by remember { mutableStateOf(false) }
@@ -287,16 +294,20 @@ internal fun LibrarySection(
                 state.styles.isEmpty() -> {
                     LibraryEmptyState(
                         isFiltered = false,
+                        furnaceItemCount = furnaceItemCount,
                         onNewDistill = onNewDistill,
                         onNewBlankStyle = onNewBlankStyle,
+                        onOpenFurnace = onOpenFurnace,
                         onResetFilters = onResetFilters,
                     )
                 }
                 state.filteredStyles.isEmpty() -> {
                     LibraryEmptyState(
                         isFiltered = true,
+                        furnaceItemCount = furnaceItemCount,
                         onNewDistill = onNewDistill,
                         onNewBlankStyle = onNewBlankStyle,
+                        onOpenFurnace = onOpenFurnace,
                         onResetFilters = onResetFilters,
                     )
                 }
@@ -352,6 +363,12 @@ internal fun LibrarySection(
                                 onDuplicate = { onDuplicate(item) },
                                 onCopyText = { onCopyCardText(item) },
                                 onMerge = { onMergeStyle(item) },
+                                onAddToFurnace = { onAddStyleToFurnace(item, state.browseView) },
+                                onAddWholeToFurnace = if (state.browseView != DistillBrowseView.Summary &&
+                                    item.matchingBlock(state.browseView)?.hasContent == true
+                                ) {
+                                    { onAddWholeStyleToFurnace(item) }
+                                } else null,
                                 onOpenTrial = onOpenTrial?.let { cb -> { cb(item) } },
                                 onOpenSamples = onOpenSamples?.let { cb -> { cb(item) } },
                                 onDelete = { onDeleteStyle(item) },
@@ -418,6 +435,12 @@ internal fun LibrarySection(
                                 onDuplicate = { onDuplicate(item) },
                                 onCopyText = { onCopyCardText(item) },
                                 onMerge = { onMergeStyle(item) },
+                                onAddToFurnace = { onAddStyleToFurnace(item, state.browseView) },
+                                onAddWholeToFurnace = if (state.browseView != DistillBrowseView.Summary &&
+                                    item.matchingBlock(state.browseView)?.hasContent == true
+                                ) {
+                                    { onAddWholeStyleToFurnace(item) }
+                                } else null,
                                 onOpenTrial = onOpenTrial?.let { cb -> { cb(item) } },
                                 onOpenSamples = onOpenSamples?.let { cb -> { cb(item) } },
                                 onDelete = { onDeleteStyle(item) },
@@ -432,12 +455,13 @@ internal fun LibrarySection(
             }
         }
 
-        // Bottom bar: either normal actions (Multi-select + New distill) or persistent multi-select checklist + actions.
+        // Bottom bar: either normal actions (Multi-select + Furnace + New distill) or persistent multi-select checklist + actions.
         LibraryBottomBar(
             multiSelectActive = state.multiSelectActive,
             selectedBlocks = state.selectedBlocks,
             checklistExpanded = checklistExpanded,
             hasStyles = state.styles.isNotEmpty(),
+            furnaceItemCount = furnaceItemCount,
             onToggleChecklistExpanded = { checklistExpanded = !checklistExpanded },
             onEnterMultiSelect = { onToggleMultiSelect(true) },
             onExitMultiSelect = { onToggleMultiSelect(false) },
@@ -445,6 +469,8 @@ internal fun LibrarySection(
             onClearSelected = onClearSelectedItems,
             onSaveCombo = { showSaveComboDialog = true },
             onMergeSelected = onMergeSelectedBlocks,
+            onAddSelectedToFurnace = onAddSelectedToFurnace,
+            onOpenFurnace = onOpenFurnace,
             onNewDistill = onNewDistill,
         )
     }
@@ -725,6 +751,8 @@ private fun LibraryStyleCard(
     onDuplicate: () -> Unit,
     onCopyText: () -> Unit,
     onMerge: () -> Unit,
+    onAddToFurnace: () -> Unit = {},
+    onAddWholeToFurnace: (() -> Unit)? = null,
     onOpenTrial: (() -> Unit)? = null,
     onOpenSamples: (() -> Unit)? = null,
     onDelete: () -> Unit,
@@ -781,6 +809,8 @@ private fun LibraryStyleCard(
                     onDuplicate = onDuplicate,
                     onCopyText = onCopyText,
                     onMerge = onMerge,
+                    onAddToFurnace = onAddToFurnace,
+                    onAddWholeToFurnace = onAddWholeToFurnace,
                     onOpenTrial = onOpenTrial,
                     onOpenSamples = onOpenSamples,
                     onDelete = onDelete,
@@ -831,6 +861,8 @@ private fun LibraryStyleCard(
                     onDuplicate = onDuplicate,
                     onCopyText = onCopyText,
                     onMerge = onMerge,
+                    onAddToFurnace = onAddToFurnace,
+                    onAddWholeToFurnace = onAddWholeToFurnace,
                     onOpenTrial = onOpenTrial,
                     onOpenSamples = onOpenSamples,
                     onDelete = onDelete,
@@ -868,6 +900,8 @@ private fun LibraryCardTextColumn(
     onDuplicate: () -> Unit,
     onCopyText: () -> Unit,
     onMerge: () -> Unit,
+    onAddToFurnace: () -> Unit = {},
+    onAddWholeToFurnace: (() -> Unit)? = null,
     onOpenTrial: (() -> Unit)? = null,
     onOpenSamples: (() -> Unit)? = null,
     onDelete: () -> Unit,
@@ -1015,6 +1049,24 @@ private fun LibraryCardTextColumn(
                                 onDuplicate()
                             },
                         )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_furnace_add_action)) },
+                            leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(17.dp)) },
+                            onClick = {
+                                onMenuExpandedChange(false)
+                                onAddToFurnace()
+                            },
+                        )
+                        if (onAddWholeToFurnace != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_furnace_add_whole_action)) },
+                                leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(17.dp)) },
+                                onClick = {
+                                    onMenuExpandedChange(false)
+                                    onAddWholeToFurnace()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.distill_action_merge)) },
                             leadingIcon = { Icon(HugeIcons.Link01, null, modifier = Modifier.size(17.dp)) },
@@ -1204,12 +1256,14 @@ private fun LibraryCardTextColumn(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LibraryBottomBar(
     multiSelectActive: Boolean,
     selectedBlocks: List<DistillSelectedBlock>,
     checklistExpanded: Boolean,
     hasStyles: Boolean,
+    furnaceItemCount: Int,
     onToggleChecklistExpanded: () -> Unit,
     onEnterMultiSelect: () -> Unit,
     onExitMultiSelect: () -> Unit,
@@ -1217,6 +1271,8 @@ private fun LibraryBottomBar(
     onClearSelected: () -> Unit,
     onSaveCombo: () -> Unit,
     onMergeSelected: () -> Unit,
+    onAddSelectedToFurnace: () -> Unit,
+    onOpenFurnace: () -> Unit,
     onNewDistill: () -> Unit,
 ) {
     Column(
@@ -1323,66 +1379,125 @@ private fun LibraryBottomBar(
                     }
                 }
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     OutlinedButton(
                         onClick = onSaveCombo,
                         enabled = selectedBlocks.isNotEmpty(),
-                        modifier = Modifier.weight(1f).testTag("distill_multiselect_save_combo"),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_multiselect_save_combo"),
                     ) {
-                        Text(stringResource(R.string.distill_multiselect_save_combo))
+                        Text(
+                            text = stringResource(R.string.distill_multiselect_save_combo),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onAddSelectedToFurnace,
+                        enabled = selectedBlocks.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_multiselect_furnace"),
+                    ) {
+                        Icon(HugeIcons.Fire, null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_furnace_add_action),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
                     }
                     Button(
                         onClick = onMergeSelected,
                         enabled = selectedBlocks.isNotEmpty(),
-                        modifier = Modifier.weight(1f).testTag("distill_multiselect_merge"),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_multiselect_merge"),
                     ) {
-                        Text(stringResource(R.string.distill_multiselect_merge))
+                        Text(
+                            text = stringResource(R.string.distill_multiselect_merge),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
         } else {
-            Row(
+            val furnaceLabel = if (furnaceItemCount > 0) {
+                stringResource(R.string.distill_furnace_entry_count, furnaceItemCount)
+            } else {
+                stringResource(R.string.distill_furnace_title)
+            }
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (hasStyles) {
-                    FilledTonalButton(
-                        onClick = onEnterMultiSelect,
-                        modifier = Modifier.testTag("distill_enter_multiselect"),
+                val narrow = maxWidth < 340.dp
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(if (narrow) 5.dp else 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (hasStyles) {
+                        FilledTonalButton(
+                            onClick = onEnterMultiSelect,
+                            contentPadding = PaddingValues(horizontal = if (narrow) 8.dp else 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("distill_enter_multiselect"),
+                        ) {
+                            if (!narrow) {
+                                Icon(HugeIcons.CheckList, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = stringResource(R.string.distill_multiselect),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onOpenFurnace,
+                        contentPadding = PaddingValues(horizontal = if (narrow) 8.dp else 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_open_furnace"),
                     ) {
-                        Icon(HugeIcons.CheckList, null, modifier = Modifier.size(17.dp))
+                        Icon(HugeIcons.Fire, null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(
-                            text = stringResource(R.string.distill_multiselect),
-                            modifier = Modifier.padding(start = 6.dp),
+                            text = furnaceLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
                         )
                     }
-                }
-                Button(
-                    onClick = onNewDistill,
-                    modifier = Modifier.weight(1f).testTag("distill_new_button"),
-                ) {
-                    Icon(HugeIcons.Add01, null, modifier = Modifier.size(18.dp))
-                    Text(
-                        text = stringResource(R.string.distill_new),
-                        modifier = Modifier.padding(start = 6.dp),
-                    )
+                    Button(
+                        onClick = onNewDistill,
+                        contentPadding = PaddingValues(horizontal = if (narrow) 10.dp else 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f).testTag("distill_new_button"),
+                    ) {
+                        Icon(HugeIcons.Add01, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_new),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LibraryEmptyState(
     isFiltered: Boolean,
+    furnaceItemCount: Int,
     onNewDistill: () -> Unit,
     onNewBlankStyle: () -> Unit,
+    onOpenFurnace: () -> Unit,
     onResetFilters: () -> Unit,
 ) {
     Column(
@@ -1405,9 +1520,22 @@ private fun LibraryEmptyState(
                 Text(stringResource(R.string.distill_filter_reset))
             }
         } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val furnaceLabel = if (furnaceItemCount > 0) {
+                stringResource(R.string.distill_furnace_entry_count, furnaceItemCount)
+            } else {
+                stringResource(R.string.distill_furnace_title)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedButton(onClick = onNewBlankStyle) {
                     Text(stringResource(R.string.distill_new_blank))
+                }
+                OutlinedButton(onClick = onOpenFurnace) {
+                    Icon(HugeIcons.Fire, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(furnaceLabel)
                 }
                 Button(onClick = onNewDistill) {
                     Text(stringResource(R.string.distill_new))

@@ -722,7 +722,7 @@ object DistillPrompt {
         }
     }
 
-    private fun buildBlockWritingStyleNote(
+    internal fun buildBlockWritingStyleNote(
         resolved: ResolvedDistillBlockFormat,
         global: DistillOutputFormat,
     ): String? {
@@ -743,7 +743,7 @@ object DistillPrompt {
         return if (parts.isEmpty()) null else parts.joinToString("\n")
     }
 
-    private fun buildGlobalStyleNotes(global: DistillOutputFormat): List<String> = buildList {
+    internal fun buildGlobalStyleNotes(global: DistillOutputFormat): List<String> = buildList {
         when (global.writingStyle) {
             DistillWritingStyle.COHESIVE_GUIDE ->
                 add("整体体例：未单独指定体例的类块，请使用自然连贯的段落表达，避免生硬罗列条目。")

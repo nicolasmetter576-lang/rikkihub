@@ -12,6 +12,7 @@ import { isDistillAvailable } from "~/lib/runtime-capabilities";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 import { DistillEditorPanel } from "@overlay/components/distill/editor-panel";
+import { FurnacePanel, type FurnacePanelTab } from "@overlay/components/distill/furnace-panel";
 import { DistillJobBanner, formatDistillApiError } from "@overlay/components/distill/job-banner";
 import { LibraryMetaDialog } from "@overlay/components/distill/library-meta-dialog";
 import { LibraryView } from "@overlay/components/distill/library-view";
@@ -29,6 +30,14 @@ import {
   jobToBrief,
 } from "@overlay/lib/distill";
 import { createId } from "@overlay/lib/id";
+import {
+  DISTILL_FURNACE_QUERY_KEYS,
+  distillFurnaceApi,
+  formatFurnaceError,
+  type FurnaceInput,
+  type FurnaceLoaded,
+  type FurnaceNotice,
+} from "@overlay/lib/distill-furnace";
 import {
   DISTILL_QUERY_KEYS,
   getCreatedStyleIdForDraft,
@@ -78,6 +87,7 @@ function pickNewestJobBrief(
 
 export default function DistillPage() {
   const { t } = useTranslation("distill");
+  const { t: tf } = useTranslation("distillFurnace");
   const chatPath = useChatInputStore((state) => state.chatPath);
   const settings = useSettingsStore((state) => state.settings);
   const settingsStatus = useSettingsStore((state) => state.settingsStatus);
@@ -87,12 +97,18 @@ export default function DistillPage() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
 
+  const furnaceParam = searchParams.get("furnace");
+  const runParam = searchParams.get("run");
   const styleParam = searchParams.get("style");
   const draftParam = searchParams.get("draft");
   const viewParam = searchParams.get("view");
   const rawTabParam = searchParams.get("tab");
   const tabParam: DistillWorkspaceTab =
     rawTabParam === "style" ? "style" : rawTabParam === "trial" ? "trial" : "source";
+  const furnaceTabParam: FurnacePanelTab | null =
+    rawTabParam === "materials" || rawTabParam === "run" || rawTabParam === "trial"
+      ? rawTabParam
+      : null;
   const groupParam = searchParams.get("group");
   const roundParam = searchParams.get("round");
   const pieceParam = searchParams.get("piece");
@@ -194,10 +210,21 @@ export default function DistillPage() {
     retry: false,
   });
 
+  const currentFurnaceQuery = useQuery({
+    queryKey: DISTILL_FURNACE_QUERY_KEYS.current(),
+    queryFn: ({ signal }) => distillFurnaceApi.getCurrentFurnace({ signal }),
+    enabled: canDistill,
+    retry: false,
+  });
+
   const styles = stylesQuery.data?.styles ?? NO_STYLES;
   const listActiveJobs = stylesQuery.data?.activeJobs ?? NO_JOBS;
   const templates = templatesQuery.data ?? NO_TEMPLATES;
   const config = configQuery.data ?? null;
+  const currentFurnace = currentFurnaceQuery.data?.furnace ?? null;
+  const furnaceItemCount = currentFurnace?.recipe.items.length ?? 0;
+
+  const [pendingLoadNotices, setPendingLoadNotices] = React.useState<FurnaceNotice[]>([]);
 
   // Empty library opens straight to Source on initial entry; non-empty opens Library.
   const autoOpenedEmptyRef = React.useRef(false);
@@ -211,6 +238,7 @@ export default function DistillPage() {
     }
     if (
       !autoOpenedEmptyRef.current &&
+      !furnaceParam &&
       !styleParam &&
       !draftParam &&
       !viewParam &&
@@ -233,6 +261,7 @@ export default function DistillPage() {
     canDistill,
     draftParam,
     explicitLibrary,
+    furnaceParam,
     setSearchParams,
     styleParam,
     styles.length,
@@ -240,8 +269,10 @@ export default function DistillPage() {
     viewParam,
   ]);
 
-  const activeStyleId = styleParam || mappedStyleFromDraft || null;
-  const inWorkspace = Boolean(activeStyleId) || viewParam === "new" || Boolean(draftParam);
+  const inFurnace = Boolean(furnaceParam);
+  const activeStyleId = !inFurnace ? styleParam || mappedStyleFromDraft || null : null;
+  const inWorkspace =
+    !inFurnace && (Boolean(activeStyleId) || viewParam === "new" || Boolean(draftParam));
   const activeDraftId = activeStyleId ?? draftParam ?? fallbackDraftIdRef.current;
   const activeTab: DistillWorkspaceTab = tabParam;
 
@@ -367,6 +398,8 @@ export default function DistillPage() {
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
+        next.delete("furnace");
+        next.delete("run");
         next.delete("style");
         next.delete("draft");
         next.delete("tab");
@@ -382,6 +415,160 @@ export default function DistillPage() {
     );
   }, [setSearchParams]);
 
+  const openFurnace = React.useCallback(
+    (
+      targetFurnaceId?: string,
+      options?: { runId?: string | null; tab?: FurnacePanelTab | null; replace?: boolean },
+    ) => {
+      setTrackedJobHint(null);
+      setMetaOpen(false);
+      const resolvedId = targetFurnaceId || currentFurnace?.id || "new";
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("style");
+          next.delete("draft");
+          next.delete("view");
+          next.delete("group");
+          next.delete("round");
+          next.delete("piece");
+          next.delete("trialCandidate");
+          next.delete("trialVersion");
+          next.set("furnace", resolvedId);
+          if (options?.runId) next.set("run", options.runId);
+          else next.delete("run");
+          if (options?.tab) next.set("tab", options.tab);
+          else next.delete("tab");
+          return next;
+        },
+        { replace: options?.replace ?? false },
+      );
+    },
+    [currentFurnace?.id, setSearchParams],
+  );
+
+  const handleFurnaceUrlChange = React.useCallback(
+    (nextState: {
+      furnaceId?: string;
+      runId?: string | null;
+      tab?: FurnacePanelTab | null;
+      trialCandidate?: string | null;
+      group?: string | null;
+      round?: string | null;
+      piece?: string | null;
+      replace?: boolean;
+    }) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if ("furnaceId" in nextState && nextState.furnaceId) {
+            next.set("furnace", nextState.furnaceId);
+          }
+          if ("runId" in nextState) {
+            if (nextState.runId) next.set("run", nextState.runId);
+            else next.delete("run");
+          }
+          if ("tab" in nextState) {
+            if (nextState.tab) next.set("tab", nextState.tab);
+            else next.delete("tab");
+          }
+          if ("trialCandidate" in nextState) {
+            if (nextState.trialCandidate) next.set("trialCandidate", nextState.trialCandidate);
+            else next.delete("trialCandidate");
+          }
+          if ("group" in nextState) {
+            if (nextState.group) next.set("group", nextState.group);
+            else next.delete("group");
+          }
+          if ("round" in nextState) {
+            if (nextState.round) next.set("round", nextState.round);
+            else next.delete("round");
+          }
+          if ("piece" in nextState) {
+            if (nextState.piece) next.set("piece", nextState.piece);
+            else next.delete("piece");
+          }
+          if (next.toString() === prev.toString()) return prev;
+          return next;
+        },
+        { replace: nextState.replace ?? true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const handleOpenLoadedFurnace = React.useCallback(
+    (loaded: FurnaceLoaded) => {
+      setPendingLoadNotices(loaded.notices);
+      queryClient.setQueryData(DISTILL_FURNACE_QUERY_KEYS.detail(loaded.furnace.id), loaded.furnace);
+      queryClient.setQueryData(DISTILL_FURNACE_QUERY_KEYS.current(), { furnace: loaded.furnace });
+      openFurnace(loaded.furnace.id, {
+        runId: loaded.furnace.runs[0]?.runId ?? null,
+        tab: "materials",
+        replace: false,
+      });
+    },
+    [openFurnace, queryClient],
+  );
+
+  const handleAddToFurnace = React.useCallback(
+    async (inputs: FurnaceInput[]) => {
+      if (inputs.length === 0) return;
+      try {
+        const added = await distillFurnaceApi.addItems({
+          operationId: createDistillOperationId(),
+          furnaceId: currentFurnace?.id ?? null,
+          inputs,
+        });
+        queryClient.setQueryData(
+          DISTILL_FURNACE_QUERY_KEYS.detail(added.furnace.id),
+          added.furnace,
+        );
+        queryClient.setQueryData(DISTILL_FURNACE_QUERY_KEYS.current(), { furnace: added.furnace });
+        void queryClient.invalidateQueries({ queryKey: DISTILL_FURNACE_QUERY_KEYS.list() });
+
+        const message =
+          inputs.every((i) => i.kind === "excerpt")
+            ? tf("toast.addedExcerpt")
+            : added.itemIds.length === 1
+              ? tf("toast.addedOne", {
+                  name:
+                    added.furnace.recipe.items.find((it) => it.id === added.itemIds[0])?.title ||
+                    tf("items.kindText"),
+                })
+              : tf("toast.addedMany", { count: added.itemIds.length });
+
+        toast.success(message, {
+          duration: 6000,
+          cancel: {
+            label: tf("toast.undo"),
+            onClick: () => {
+              void distillFurnaceApi
+                .removeItems(added.furnace.id, added.itemIds)
+                .then((after) => {
+                  queryClient.setQueryData(DISTILL_FURNACE_QUERY_KEYS.detail(after.id), after);
+                  queryClient.setQueryData(DISTILL_FURNACE_QUERY_KEYS.current(), {
+                    furnace: after,
+                  });
+                  toast.success(tf("toast.undone"));
+                })
+                .catch((undoErr) => {
+                  toast.error(formatFurnaceError(undoErr, tf, tf("toast.undoFailed")));
+                });
+            },
+          },
+          action: {
+            label: tf("toast.goSee"),
+            onClick: () => openFurnace(added.furnace.id),
+          },
+        });
+      } catch (err) {
+        toast.error(formatFurnaceError(err, tf, tf("toast.addFailed")));
+      }
+    },
+    [currentFurnace?.id, openFurnace, queryClient, tf],
+  );
+
   const openNewWorkspace = React.useCallback(
     (tab: DistillWorkspaceTab = "source") => {
       setTrackedJobHint(null);
@@ -390,6 +577,8 @@ export default function DistillPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
+          next.delete("furnace");
+          next.delete("run");
           next.delete("style");
           next.delete("group");
           next.delete("round");
@@ -414,6 +603,8 @@ export default function DistillPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
+          next.delete("furnace");
+          next.delete("run");
           next.delete("view");
           next.delete("draft");
           next.delete("group");
@@ -643,13 +834,35 @@ export default function DistillPage() {
 
   return (
     <>
-      {!inWorkspace ? (
+      {inFurnace && furnaceParam ? (
+        <FurnacePanel
+          furnaceId={furnaceParam}
+          runId={runParam}
+          tab={furnaceTabParam}
+          trialGroupId={groupParam}
+          trialRoundId={roundParam}
+          trialPieceId={pieceParam}
+          trialCandidateId={trialCandidateParam}
+          styles={styles}
+          templates={templates}
+          config={config}
+          initialNotices={pendingLoadNotices}
+          onConsumeInitialNotices={() => setPendingLoadNotices([])}
+          onUrlChange={handleFurnaceUrlChange}
+          onBackToLibrary={openLibrary}
+          onOpenStyle={openStyleWorkspace}
+          onOpenMerge={handleOpenMerge}
+          onStyleUpdated={handleStyleUpdated}
+          onRefreshLibrary={refreshLibrary}
+        />
+      ) : !inWorkspace ? (
         <LibraryView
           chatPath={chatPath}
           styles={styles}
           activeJobs={listActiveJobs}
           loading={stylesQuery.isLoading}
           error={stylesQuery.error}
+          furnaceItemCount={furnaceItemCount}
           mergeTarget={mergeTarget}
           onClearMergeTarget={() => {
             setMergeTarget(null);
@@ -668,6 +881,9 @@ export default function DistillPage() {
           onCreateNew={(tab) => openNewWorkspace(tab ?? "source")}
           onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
           onOpenMerge={handleOpenMerge}
+          onOpenFurnace={() => openFurnace()}
+          onOpenLoadedFurnace={handleOpenLoadedFurnace}
+          onAddToFurnace={handleAddToFurnace}
           onStyleUpdated={handleStyleUpdated}
         />
       ) : (
@@ -703,6 +919,7 @@ export default function DistillPage() {
           onJobStarted={handleJobUpdated}
           onJobChanged={handleJobUpdated}
           onOpenMerge={handleOpenMerge}
+          onAddToFurnace={handleAddToFurnace}
           onRefreshStyle={refreshActiveStyle}
         />
       )}
@@ -765,6 +982,7 @@ interface DistillWorkspaceShellProps {
   onJobStarted: (job: DistillJob) => void;
   onJobChanged: (job: DistillJob) => void;
   onOpenMerge: (sources: DistillMergeSourceSpec[]) => void;
+  onAddToFurnace?: (inputs: FurnaceInput[]) => Promise<void> | void;
   onRefreshStyle: () => Promise<void>;
 }
 
@@ -798,6 +1016,7 @@ function DistillWorkspaceShell({
   onJobStarted,
   onJobChanged,
   onOpenMerge,
+  onAddToFurnace,
   onRefreshStyle,
 }: DistillWorkspaceShellProps) {
   const { t, i18n } = useTranslation("distill");
@@ -903,13 +1122,20 @@ function DistillWorkspaceShell({
           )}
 
           <SettingsSegmented
-            value={tab}
+            value={style?.unfiled && tab === "source" ? "style" : tab}
             onChange={onTabChange}
-            options={[
-              { value: "source", label: t("tabs.source") },
-              { value: "style", label: t("tabs.style") },
-              { value: "trial", label: t("tabs.trial") },
-            ]}
+            options={
+              style?.unfiled
+                ? [
+                    { value: "style", label: t("tabs.style") },
+                    { value: "trial", label: t("tabs.trial") },
+                  ]
+                : [
+                    { value: "source", label: t("tabs.source") },
+                    { value: "style", label: t("tabs.style") },
+                    { value: "trial", label: t("tabs.trial") },
+                  ]
+            }
           />
 
           {style && (
@@ -986,7 +1212,7 @@ function DistillWorkspaceShell({
               <Loader2 className="size-4 motion-safe:animate-spin" />
               <span>{t("common.loading")}</span>
             </p>
-          ) : tab === "source" ? (
+          ) : tab === "source" && !style?.unfiled ? (
             <DistillSourcePanel
               style={style}
               draftId={draftId}
@@ -1033,6 +1259,7 @@ function DistillWorkspaceShell({
               onOpenSourceTab={() => onTabChange("source")}
               onOpenTrialTab={onOpenTrialTab}
               onOpenMerge={onOpenMerge}
+              onAddToFurnace={onAddToFurnace}
               onRefreshStyle={onRefreshStyle}
             />
           )}

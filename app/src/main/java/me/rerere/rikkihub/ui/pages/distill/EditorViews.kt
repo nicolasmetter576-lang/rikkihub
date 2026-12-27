@@ -87,6 +87,7 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.DragDropVertical
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
@@ -583,6 +584,7 @@ internal fun BlocksEditorView(
     controller: EditorSessionController,
     onReExtractBlock: (blockId: String) -> Unit,
     onAdjustBlock: ((blockId: String) -> Unit)? = null,
+    onAddBlockToFurnace: ((blockId: String) -> Unit)? = null,
     onAddBlockClick: () -> Unit,
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -656,6 +658,7 @@ internal fun BlocksEditorView(
                             onMoveUp = { controller.moveBlock(index, index - 1) },
                             onMoveDown = { controller.moveBlock(index, index + 1) },
                             onAdjust = onAdjustBlock?.let { cb -> { cb(block.id) } },
+                            onAddToFurnace = onAddBlockToFurnace?.let { cb -> { cb(block.id) } },
                             onReExtract = { onReExtractBlock(block.id) },
                             onCopy = { if (block.content.isNotEmpty()) onCopyText(block.content) },
                             onDelete = { controller.deleteBlock(block.id) },
@@ -703,6 +706,7 @@ private fun BlockEditorCard(
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onAdjust: (() -> Unit)? = null,
+    onAddToFurnace: (() -> Unit)? = null,
     onReExtract: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
@@ -882,6 +886,16 @@ private fun BlockEditorCard(
                                     onClick = {
                                         menuOpen = false
                                         onCopy()
+                                    },
+                                )
+                            }
+                            if (onAddToFurnace != null && block.content.isNotBlank()) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.distill_furnace_add_action)) },
+                                    leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(16.dp)) },
+                                    onClick = {
+                                        menuOpen = false
+                                        onAddToFurnace()
                                     },
                                 )
                             }

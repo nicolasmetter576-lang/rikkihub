@@ -14,13 +14,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,6 +55,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.Layout2Column
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.MoreVertical
@@ -61,6 +65,8 @@ import me.rerere.hugeicons.stroke.Sorting01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.distill.DistillFurnaceInput
+import me.rerere.rikkihub.data.distill.DistillFurnaceItemKind
 import me.rerere.rikkihub.data.distill.DistillHabitService
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
 import me.rerere.rikkihub.data.distill.DistillPublicationConflict
@@ -93,22 +99,27 @@ internal val LocalRegisterDistillDraftFlusher = staticCompositionLocalOf<Registe
  * single-style Workspace (`原文` / `文风`), and G4 independent Merge sheet.
  */
 @Composable
-fun DistillPage(
+internal fun DistillPage(
     initialStyleId: String? = null,
     initialTab: String? = null,
     targetAssistantId: String? = null,
     targetEntryId: String? = null,
     initialJobId: String? = null,
     vm: DistillVM = koinViewModel(),
+    furnaceVm: DistillFurnaceVM = koinViewModel(),
 ) {
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
     val state by vm.uiState.collectAsStateWithLifecycle()
+    val furnaceState by furnaceVm.uiState.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val versions by vm.activeStyleVersions.collectAsStateWithLifecycle()
     val candidates by vm.activeStyleCandidates.collectAsStateWithLifecycle()
     val adjustmentWorks by vm.activeStyleAdjustmentWorks.collectAsStateWithLifecycle()
     val stylePicker = rememberStyleFilePicker(vm, state.styles)
+    val recipeFileHost = rememberRecipeFileHost(
+        onMessage = { text, isError -> vm.showMessage(text, isError = isError) },
+    )
     val listState = rememberLazyListState()
     val staggeredState = rememberLazyStaggeredGridState()
     val publication by vm.publicationPreview.collectAsStateWithLifecycle()
@@ -211,6 +222,30 @@ fun DistillPage(
         }
     }
 
+    LaunchedEffect(furnaceVm) {
+        furnaceVm.events.collect { event ->
+            when (event) {
+                is DistillFurnaceEvent.Message -> {
+                    toaster.show(
+                        message = event.text,
+                        type = if (event.isError) ToastType.Error else ToastType.Info,
+                        duration = if (event.onAction != null) 6.seconds else 3.seconds,
+                        action = if (event.actionLabel != null && event.onAction != null) {
+                            ToastAction(event.actionLabel, event.onAction)
+                        } else null,
+                    )
+                }
+                is DistillFurnaceEvent.OpenMerge -> {
+                    vm.openMergeForStyle(event.styleId)
+                }
+                is DistillFurnaceEvent.OpenFiledStyle -> {
+                    furnaceVm.closeFurnace()
+                    vm.openStyle(event.styleId, DistillWorkspaceTab.STYLE)
+                }
+            }
+        }
+    }
+
     val targetAssistantName = remember(state.rememberedTargetAssistantId, settings.assistants) {
         val id = state.rememberedTargetAssistantId ?: return@remember null
         settings.assistants.firstOrNull { it.id.toString().equals(id, ignoreCase = true) }?.name
@@ -235,6 +270,7 @@ fun DistillPage(
         when {
             trialRequest != null -> trialRequest = null
             state.mergeRequest != null -> vm.dismissMerge()
+            furnaceState.isOpen -> furnaceVm.closeFurnace()
             state.createConflict != null -> vm.dismissCreateConflict()
             state.metadataDraft != null -> vm.dismissMetadataDraft()
             state.readerStyleId != null -> vm.closeReader()
@@ -251,6 +287,7 @@ fun DistillPage(
 
     val interceptBack = trialRequest != null ||
         state.mergeRequest != null ||
+        furnaceState.isOpen ||
         state.createConflict != null ||
         state.metadataDraft != null ||
         state.readerStyleId != null ||
@@ -261,7 +298,10 @@ fun DistillPage(
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var overflowMenuExpanded by remember { mutableStateOf(false) }
 
-    CompositionLocalProvider(LocalRegisterDistillDraftFlusher provides vm::registerDraftFlusher) {
+    CompositionLocalProvider(
+        LocalRegisterDistillDraftFlusher provides vm::registerDraftFlusher,
+        LocalRecipeFileHost provides recipeFileHost,
+    ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Scaffold(
                 topBar = {
@@ -440,6 +480,27 @@ fun DistillPage(
                                     }
                                 },
                                 actions = {
+                                    // Visible on first-entry empty library (route.styleId == null) and whenever items exist.
+                                    if (route.styleId == null || furnaceState.itemCount > 0) {
+                                        val furnaceLabel = if (furnaceState.itemCount > 0) {
+                                            stringResource(R.string.distill_furnace_entry_count, furnaceState.itemCount)
+                                        } else {
+                                            stringResource(R.string.distill_furnace_title)
+                                        }
+                                        TextButton(
+                                            onClick = { furnaceVm.openFurnace() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.testTag("distill_workspace_furnace"),
+                                        ) {
+                                            Icon(HugeIcons.Fire, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                text = furnaceLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
                                     if (route.styleId != null) {
                                         IconButton(
                                             onClick = { vm.openMetadataById(route.styleId) },
@@ -529,6 +590,48 @@ fun DistillPage(
                                 onSaveSelectedCombo = vm::saveSelectedBlocksAsStyle,
                                 onMergeSelectedBlocks = vm::openMergeForSelectedBlocks,
                                 onScrollAnchorChanged = vm::onScrollAnchorChanged,
+                                furnaceItemCount = furnaceState.itemCount,
+                                onOpenFurnace = { furnaceVm.openFurnace() },
+                                onAddStyleToFurnace = { style, view ->
+                                    val matched = style.matchingBlock(view)?.takeIf { it.hasContent }
+                                    val input = if (view != DistillBrowseView.Summary && matched != null) {
+                                        DistillFurnaceInput(
+                                            kind = DistillFurnaceItemKind.BLOCK,
+                                            styleId = style.id,
+                                            blockId = matched.id,
+                                        )
+                                    } else {
+                                        DistillFurnaceInput(
+                                            kind = DistillFurnaceItemKind.STYLE,
+                                            styleId = style.id,
+                                        )
+                                    }
+                                    furnaceVm.addInputs(listOf(input), showFloatingNotice = true)
+                                },
+                                onAddWholeStyleToFurnace = { style ->
+                                    furnaceVm.addInputs(
+                                        listOf(
+                                            DistillFurnaceInput(
+                                                kind = DistillFurnaceItemKind.STYLE,
+                                                styleId = style.id,
+                                            ),
+                                        ),
+                                        showFloatingNotice = true,
+                                    )
+                                },
+                                onAddSelectedToFurnace = {
+                                    val inputs = buildFurnaceInputsFromSelectedBlocks(
+                                        selectedBlocks = state.selectedBlocks,
+                                        styles = state.styles,
+                                    )
+                                    if (inputs.isNotEmpty()) {
+                                        furnaceVm.addInputs(
+                                            inputs = inputs,
+                                            showFloatingNotice = true,
+                                            onAdded = vm::clearMultiSelectAfterFurnaceAdd,
+                                        )
+                                    }
+                                },
                             )
                         }
                         is DistillRouteView.Workspace -> {
@@ -663,6 +766,9 @@ fun DistillPage(
                                             },
                                             onOpenInfo = { route.styleId?.let(vm::openMetadataById) },
                                             onDraftCreated = vm::onDraftCreated,
+                                            onAddToFurnace = { inputs ->
+                                                furnaceVm.addInputs(inputs, showFloatingNotice = true)
+                                            },
                                             modifier = Modifier.fillMaxSize(),
                                         )
                                     }
@@ -694,6 +800,9 @@ fun DistillPage(
                     onReadSamples = { id ->
                         vm.closeReader()
                         trialRequest = DistillTrialLaunchRequest(id, DistillTrialSection.SAMPLES)
+                    },
+                    onAddSelectionToFurnace = { inputs ->
+                        furnaceVm.addInputs(inputs, showFloatingNotice = true)
                     },
                     onDismiss = vm::closeReader,
                 )
@@ -728,6 +837,42 @@ fun DistillPage(
                 )
             }
 
+            // Phase 4 full-screen Furnace & Recipes overlay (beneath Merge and Trial so both return here).
+            if (furnaceState.isOpen) {
+                DistillFurnaceSheet(
+                    furnaceVm = furnaceVm,
+                    styles = state.styles,
+                    templates = state.templates,
+                    settings = settings,
+                    configDefaultModel = state.config.defaultModel,
+                    onOpenProviders = { navController.navigate(Screen.SettingProvider) },
+                    onOpenTrial = { styleId, candidateId ->
+                        trialRequest = DistillTrialLaunchRequest(
+                            styleId = styleId,
+                            initialSection = DistillTrialSection.TRIALS,
+                            candidateId = candidateId,
+                        )
+                    },
+                    onOpenMerge = { styleId -> vm.openMergeForStyle(styleId) },
+                    onOpenFiledStyle = { styleId ->
+                        furnaceVm.closeFurnace()
+                        vm.openStyle(styleId, DistillWorkspaceTab.STYLE)
+                    },
+                    onPreviewAdjustment = vm::previewAdjustment,
+                    onStartAdjustment = vm::startAdjustment,
+                    onStopAdjustment = vm::stopAdjustment,
+                    onRetryAdjustment = vm::retryAdjustment,
+                    onAdoptCandidate = vm::adoptCandidate,
+                    onUpdateCandidateItem = vm::updateCandidateItem,
+                    onDiscardCandidate = vm::discardCandidate,
+                    onRestoreVersion = vm::restoreVersion,
+                    onCreateStyleCopy = vm::createStyle,
+                    onCopyText = vm::copyPlainText,
+                    onDismiss = furnaceVm::closeFurnace,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
             // G4 independent merge sheet (direct call, no slot registry).
             state.mergeRequest?.let { request ->
                 DistillMergeSheet(
@@ -758,6 +903,17 @@ fun DistillPage(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+
+            // Non-intrusive add-to-furnace notice with Undo + View ("去看看") above Library, Reader & Editor.
+            furnaceState.addedNotice?.let { notice ->
+                FurnaceAddedNoticeBar(
+                    notice = notice,
+                    onUndo = { furnaceVm.undoAdd(notice.furnaceId, notice.itemIds) },
+                    onGoLook = { furnaceVm.openFurnace(DistillFurnaceTab.INPUT) },
+                    onDismiss = furnaceVm::dismissAddedNotice,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            }
         }
     }
 }
@@ -773,6 +929,7 @@ fun DistillSettingsPage(vm: DistillVM = koinViewModel()) {
     val habitService: DistillHabitService = koinInject()
     val state by vm.uiState.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val templatePicker = rememberTemplateFilePicker(vm)
 
     LaunchedEffect(vm) {
         vm.events.collect { event ->
@@ -810,6 +967,8 @@ fun DistillSettingsPage(vm: DistillVM = koinViewModel()) {
             },
             onBack = { navController.popBackStack() },
             habitService = habitService,
+            onImportTemplate = { templatePicker.launch(arrayOf("*/*")) },
+            onExportTemplate = { template -> vm.templateFileSession.export(template.id) },
             modifier = Modifier.fillMaxSize(),
         )
     }

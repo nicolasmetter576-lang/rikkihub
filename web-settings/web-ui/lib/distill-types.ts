@@ -395,6 +395,7 @@ export interface DistillStyleDetail {
   activeJob?: DistillJobBrief | null;
   pendingCandidateCount: number;
   versionCount: number;
+  unfiled?: boolean;
   deletedAt?: number | null;
   createdAt: number;
   updatedAt: number;

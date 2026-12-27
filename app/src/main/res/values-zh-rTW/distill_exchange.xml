@@ -1,0 +1,23 @@
+<resources>
+    <string name="distill_exchange_include_samples">包含試讀樣文</string>
+    <string name="distill_exchange_include_samples_hint">僅包含所選樣文的標題與正文，不含題目、批註與輪次。</string>
+    <string name="distill_exchange_samples_count">試讀樣文（%1$d 篇）</string>
+    <string name="distill_exchange_samples_append_note">將附加到已有樣文後，標題與正文相同的不會重複加入，原有樣文與預設篇維持不變。</string>
+    <string name="distill_exchange_sample_empty_error">已勾選的試讀樣文正文不能為空。</string>
+    <string name="distill_exchange_err_template_in_style">這是範本檔案，請到「設定 → 寫作 → 提煉」的範本管理中匯入。</string>
+    <string name="distill_exchange_template_import">匯入範本</string>
+    <string name="distill_exchange_template_export">匯出範本</string>
+    <string name="distill_exchange_template_privacy">僅包含範本名稱、檔位、提示詞、類塊與輸出格式，不含模型設定、文風或選材。可直接修改匯出副本，原範本不變。</string>
+    <string name="distill_exchange_template_import_note">將另存為新的自訂範本，不會覆蓋同名範本。</string>
+    <string name="distill_exchange_template_imported_toast">已匯入範本「%1$s」</string>
+    <string name="distill_exchange_template_tier_label">檔位：%1$s</string>
+    <string name="distill_exchange_template_pro_note">專業版按類塊分別提煉，匯入後維持不變。</string>
+    <string name="distill_exchange_template_tier_override">本塊檔位：%1$s</string>
+    <string name="distill_exchange_template_tier_prompts_count">含 %1$d 檔文字</string>
+    <string name="distill_exchange_template_format_summary">輸出格式：%1$s</string>
+    <string name="distill_exchange_template_name_empty">範本名稱不能為空。</string>
+    <string name="distill_exchange_err_style_in_template">這是文風檔案，請到文風庫中匯入。</string>
+    <string name="distill_exchange_template_newer">這個範本檔案來自更新版本，請升級應用程式後再匯入。</string>
+    <string name="distill_exchange_template_invalid">檔案損壞或格式不符，請選擇範本檔案（.rikkitemplate.json）。</string>
+    <string name="distill_exchange_template_not_found">找不到該範本，可能已被刪除。</string>
+</resources>

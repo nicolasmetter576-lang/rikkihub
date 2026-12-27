@@ -41,6 +41,7 @@ import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillExtractScopeMode
 import me.rerere.rikkihub.data.distill.DistillExtractTargetMode
 import me.rerere.rikkihub.data.distill.DistillFinalizeResult
+import me.rerere.rikkihub.data.distill.DistillFurnaceService
 import me.rerere.rikkihub.data.distill.DistillHabitService
 import me.rerere.rikkihub.data.distill.DistillJobBrief
 import me.rerere.rikkihub.data.distill.DistillJobControlResult
@@ -109,6 +110,7 @@ import me.rerere.rikkihub.data.distill.DistillTemplate
 import me.rerere.rikkihub.data.distill.DistillTemplateLoader
 import me.rerere.rikkihub.data.distill.DistillTemplateSaveRequest
 import me.rerere.rikkihub.data.distill.DistillTemplateSaveResult
+import me.rerere.rikkihub.data.distill.DistillTextSplitService
 import me.rerere.rikkihub.data.distill.DistillTier
 import me.rerere.rikkihub.data.distill.DistillTrialService
 import me.rerere.rikkihub.data.distill.InvalidDistillCoverException
@@ -136,6 +138,8 @@ class WebDistillServices(
     val trialService: DistillTrialService? = null,
     val habitService: DistillHabitService? = null,
     val adjustmentService: DistillAdjustmentService? = null,
+    val furnaceService: DistillFurnaceService? = null,
+    val splitService: DistillTextSplitService? = null,
 )
 
 /**
@@ -181,6 +185,7 @@ fun Route.distillRoutes(services: WebDistillServices) {
         }
 
         distillStyleFileRoutes(services)
+        distillTemplateFileRoutes(services)
         distillMaterialRoutes(services)
         services.markdownService?.let { distillMarkdownRoutes(it) }
         services.pdfService?.let { distillPdfRoutes(it) }
@@ -189,6 +194,10 @@ fun Route.distillRoutes(services: WebDistillServices) {
         services.trialService?.let { distillTrialRoutes(it) }
         services.habitService?.let { distillHabitRoutes(it) }
         distillAdjustmentRoutes(services)
+        services.furnaceService?.let { furnace ->
+            distillFurnaceRoutes(furnace)
+            services.splitService?.let { distillExchangeRoutes(furnace, it) }
+        }
 
         // ---- Styles & Library ----
 

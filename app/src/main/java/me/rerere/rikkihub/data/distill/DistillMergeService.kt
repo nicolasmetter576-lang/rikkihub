@@ -466,7 +466,7 @@ class DistillMergeService(
         if (following.isNotEmpty() && !database.withTransaction {
                 following.groupBy { it.styleId }.all { (styleId, items) ->
                     val source = dao.getStyle(styleId)
-                    if (source == null || source.deletedAt != null || dao.pendingPublications(styleId).isNotEmpty()) {
+                    if (source == null || source.deletedAt != null || source.unfiled || dao.pendingPublications(styleId).isNotEmpty()) {
                         return@all false
                     }
                     val versions = DistillEntityCodec.decodeStringMap(source.finalizedBlockVersionsJson)
@@ -1518,7 +1518,7 @@ class DistillMergeService(
     /** Must be called inside `database.withTransaction`. */
     private suspend fun loadStyleDetailInTx(styleId: String): DistillStyleDetail? {
         val entity = dao.getStyle(styleId) ?: return null
-        if (entity.deletedAt != null) return null
+        if (entity.deletedAt != null || entity.unfiled) return null
         val blockEntities = dao.listBlocks(styleId)
         val blocks = blockEntities.map { b ->
             DistillBlock(

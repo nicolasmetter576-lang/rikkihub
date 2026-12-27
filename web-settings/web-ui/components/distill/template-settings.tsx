@@ -10,13 +10,16 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   Loader2,
+  MoreVertical,
   Plus,
   RotateCcw,
   Save,
   Star,
   Trash2,
   Undo2,
+  Upload,
 } from "lucide-react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -25,6 +28,12 @@ import { toast } from "sonner";
 import { CliParameters } from "~/components/input/cli-catalog";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
 import {
   Select,
@@ -55,6 +64,7 @@ import {
   distillApi,
   extractDistillConfigConflict,
 } from "@overlay/lib/distill";
+import "@overlay/lib/distill-exchange";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import {
   DISTILL_BUILTIN_BRIEF_ID,
@@ -72,6 +82,7 @@ import {
 import type { ModelChoice, ProviderModel, ReasoningLevel, Settings } from "@overlay/types/settings";
 import { formatDistillApiError } from "./job-banner";
 import { DistillHabitReferencePanel } from "./habit-reference-panel";
+import { TemplateFileDialog } from "./template-file-dialog";
 import {
   DistillBlockFormatOverrideEditor,
   DistillDualPreviewPanel,
@@ -376,10 +387,15 @@ export function DistillTemplateSettings({
   onTemplatesChanged,
 }: DistillSettingsPaneProps) {
   const { t, i18n } = useTranslation("distill");
+  const { t: tExchange } = useTranslation("distillExchange");
   const isZh = i18n.language.startsWith("zh");
   const navigate = useNavigate();
   const location = useLocation();
   const settings = useSettingsStore((state) => state.settings);
+  const templateFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [templateFileAction, setTemplateFileAction] = React.useState<
+    File | DistillTemplate | null
+  >(null);
 
   const [selectedId, setSelectedId] = React.useState<string>("");
   const [dirtyDraftsById, setDirtyDraftsById] = React.useState<Record<string, DistillTemplate>>(
@@ -1379,17 +1395,44 @@ export function DistillTemplateSettings({
             <h2 className="text-base font-semibold">{t("template.title")}</h2>
             <p className="text-xs text-muted-foreground">{t("template.unaffectedNote")}</p>
           </div>
-          {selectedTemplate && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setDuplicateSource(selectedTemplate)}
-            >
-              <Copy className="size-4" />
-              <span>{t("template.duplicate")}</span>
-            </Button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {selectedTemplate && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setDuplicateSource(selectedTemplate)}
+              >
+                <Copy className="size-4" />
+                <span>{t("template.duplicate")}</span>
+              </Button>
+            )}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label={tExchange("common.more")}
+                  title={tExchange("common.more")}
+                >
+                  <MoreVertical className="size-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => templateFileInputRef.current?.click()}>
+                  <Upload className="size-4" />
+                  <span>{tExchange("templateFiles.import")}</span>
+                </DropdownMenuItem>
+                {selectedTemplate && (
+                  <DropdownMenuItem onSelect={() => setTemplateFileAction(selectedTemplate)}>
+                    <Download className="size-4" />
+                    <span>{tExchange("templateFiles.exportCurrent")}</span>
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
         </div>
 
         {restoreUndo && (
@@ -1506,6 +1549,16 @@ export function DistillTemplateSettings({
                       onClick={() => setDuplicateSource(template)}
                     >
                       <Copy className="size-3.5" />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      title={tExchange("templateFiles.export")}
+                      aria-label={tExchange("templateFiles.export")}
+                      onClick={() => setTemplateFileAction(template)}
+                    >
+                      <Download className="size-3.5" />
                     </Button>
                   </div>
                 </li>
@@ -1926,6 +1979,31 @@ export function DistillTemplateSettings({
         loading={deletingTemplate}
         onConfirm={handleDeleteTemplate}
       />
+
+      <input
+        ref={templateFileInputRef}
+        type="file"
+        accept=".json,.rikkitemplate.json,application/json,*/*"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) setTemplateFileAction(file);
+        }}
+      />
+
+      {templateFileAction && (
+        <TemplateFileDialog
+          action={templateFileAction}
+          onClose={() => setTemplateFileAction(null)}
+          onImported={(imported) => {
+            setTemplateFileAction(null);
+            setSelectedId(imported.id);
+            void onTemplatesChanged();
+            toast.success(tExchange("templateFiles.importedToast", { name: imported.name }));
+          }}
+        />
+      )}
     </div>
   );
 }

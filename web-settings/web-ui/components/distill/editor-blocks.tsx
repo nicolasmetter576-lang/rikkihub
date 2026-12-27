@@ -3,11 +3,13 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  Flame,
   Plus,
   Sparkles,
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import "@overlay/lib/distill-furnace";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -41,6 +43,7 @@ export interface DistillBlocksEditorProps {
   onBlockAdd: () => void;
   onBlockDelete: (blockId: string) => void;
   onAdjustBlock?: (blockId: string) => void;
+  onAddBlockToFurnace?: (blockId: string) => void;
   onReExtractBlock: (blockId: string) => void;
   onFinalizeBlock: (blockId: string) => void;
   onSelectionChange: (selection: DistillBlockSelection | null) => void;
@@ -75,6 +78,7 @@ export function DistillBlocksEditor({
   onBlockAdd,
   onBlockDelete,
   onAdjustBlock,
+  onAddBlockToFurnace,
   onReExtractBlock,
   onFinalizeBlock,
   onSelectionChange,
@@ -83,6 +87,7 @@ export function DistillBlocksEditor({
   onRedo,
 }: DistillBlocksEditorProps) {
   const { t, i18n } = useTranslation("distill");
+  const { t: tf } = useTranslation("distillFurnace");
   const isZh = i18n.language.toLowerCase().startsWith("zh");
   const textareaRefs = React.useRef<Map<string, HTMLTextAreaElement>>(new Map());
   const cardRefs = React.useRef<Map<string, HTMLElement>>(new Map());
@@ -245,6 +250,20 @@ export function DistillBlocksEditor({
                   >
                     <Sparkles className="size-3.5 text-primary" />
                     <span className="hidden sm:inline">{isZh ? "AI 调整" : "AI Adjust"}</span>
+                  </Button>
+                )}
+
+                {onAddBlockToFurnace && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={readOnly || block.content.trim().length === 0}
+                    onClick={() => onAddBlockToFurnace(block.id)}
+                    title={tf("entry.addToFurnace")}
+                  >
+                    <Flame className="size-3.5" />
+                    <span className="hidden sm:inline">{tf("entry.addToFurnace")}</span>
                   </Button>
                 )}
 

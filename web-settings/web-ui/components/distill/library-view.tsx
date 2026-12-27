@@ -2,8 +2,10 @@ import * as React from "react";
 import { Link } from "react-router";
 import {
   ArrowLeft,
+  BookMarked,
   CheckSquare,
   Columns2,
+  Flame,
   List,
   Loader2,
   MoreHorizontal,
@@ -21,6 +23,8 @@ import { useDistillPublication } from "./publication";
 import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
+import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -29,7 +33,16 @@ import { StyleFileDialog } from "./style-file-dialog";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
-import { CreateNameDialog, SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import {
+  CreateNameDialog,
+  SettingsDialogContent,
+  SettingsSegmented,
+} from "@overlay/components/settings/settings-ui";
+import {
+  buildFurnaceInputsFromSelection,
+  type FurnaceInput,
+  type FurnaceLoaded,
+} from "@overlay/lib/distill-furnace";
 import {
   createDistillOperationId,
   distillApi,
@@ -44,9 +57,11 @@ import {
   collectLibraryTags,
   distributeMasonryColumns,
   filterAndSortStyles,
+  findMatchingBlock,
   formatStylePlainText,
   readDistillLayout,
   removeSelectionByKey,
+  resolveBlockDisplayTitle,
   restoreLibraryScrollAnchor,
   toggleBlockSelection,
   toggleStyleSelection,
@@ -70,6 +85,7 @@ import { LibraryCard } from "./library-card";
 import { LibraryMetaDialog } from "./library-meta-dialog";
 import { LibraryReader } from "./library-reader";
 import { LibrarySelectionBar } from "./library-selection-bar";
+import { RecipeDialog } from "./recipe-dialog";
 
 export interface LibraryViewProps {
   chatPath: string;
@@ -77,12 +93,16 @@ export interface LibraryViewProps {
   activeJobs: readonly DistillJobBrief[];
   loading: boolean;
   error: unknown;
+  furnaceItemCount?: number;
   mergeTarget?: DistillMergeTargetContext | null;
   onClearMergeTarget?: () => void;
   onRefresh: () => Promise<void>;
   onCreateNew: (tab?: "source" | "style") => void;
   onOpenStyle: (styleId: string, tab?: DistillWorkspaceTab) => void;
   onOpenMerge: (sources: DistillMergeSourceSpec[]) => void;
+  onOpenFurnace?: () => void;
+  onOpenLoadedFurnace?: (loaded: FurnaceLoaded) => void;
+  onAddToFurnace?: (inputs: FurnaceInput[]) => Promise<void> | void;
   onStyleUpdated: (style: DistillStyleDetail) => void;
 }
 
@@ -92,15 +112,20 @@ export function LibraryView({
   activeJobs,
   loading,
   error,
+  furnaceItemCount = 0,
   mergeTarget,
   onClearMergeTarget,
   onRefresh,
   onCreateNew,
   onOpenStyle,
   onOpenMerge,
+  onOpenFurnace,
+  onOpenLoadedFurnace,
+  onAddToFurnace,
   onStyleUpdated,
 }: LibraryViewProps) {
   const { t } = useTranslation("distill");
+  const { t: tf } = useTranslation("distillFurnace");
   const { publish, review } = useDistillPublication();
   const fileInput = React.useRef<HTMLInputElement>(null);
   const [fileAction, setFileAction] = React.useState<File | DistillStyleSummary | null>(null);
@@ -126,6 +151,20 @@ export function LibraryView({
 
   const [readerStyleId, setReaderStyleId] = React.useState<string | null>(null);
   const [editingMetaStyle, setEditingMetaStyle] = React.useState<DistillStyleSummary | null>(null);
+  const [recipesDialogOpen, setRecipesDialogOpen] = React.useState(false);
+  const [pickBlocksStyle, setPickBlocksStyle] = React.useState<DistillStyleSummary | null>(null);
+  const [pickedBlockIds, setPickedBlockIds] = React.useState<string[]>([]);
+
+  React.useEffect(() => {
+    if (!pickBlocksStyle) {
+      setPickedBlockIds([]);
+      return;
+    }
+    const contentIds = pickBlocksStyle.blocks
+      .filter((b) => b.enabled && (b.hasContent || b.preview.trim().length > 0))
+      .map((b) => b.id);
+    setPickedBlockIds(contentIds);
+  }, [pickBlocksStyle]);
 
   const tags = React.useMemo(() => collectLibraryTags(styles), [styles]);
   const blockFilters = React.useMemo(() => collectLibraryBlockFilters(styles, t), [styles, t]);
@@ -482,6 +521,19 @@ export function LibraryView({
       onExport={setFileAction}
       onDuplicate={(item) => void handleDuplicateStyle(item)}
       onMerge={(item) => onOpenMerge([{ styleId: item.id, versionMode: "current", blockIds: null }])}
+      onAddToFurnace={
+        onAddToFurnace
+          ? (item) => {
+              const matched = blockFilter ? findMatchingBlock(item, blockFilter) : undefined;
+              if (matched) {
+                void onAddToFurnace([{ kind: "block", styleId: item.id, blockId: matched.id }]);
+              } else {
+                void onAddToFurnace([{ kind: "style", styleId: item.id }]);
+              }
+            }
+          : undefined
+      }
+      onPickBlocksToFurnace={onAddToFurnace ? (item) => setPickBlocksStyle(item) : undefined}
       onDelete={(item) => void handleDeleteStyle(item)}
       onSelectTag={(tag) => setSelectedTag((current) => (current === tag ? null : tag))}
       onToggleStyleSelection={handleToggleStyleSelection}
@@ -502,6 +554,17 @@ export function LibraryView({
             </Link>
           </Button>
           <h1 className="mr-auto text-sm font-semibold sm:text-base">{t("nav.library")}</h1>
+
+          {onOpenFurnace && (
+            <Button type="button" variant="outline" size="sm" onClick={onOpenFurnace}>
+              <Flame className="size-4 text-primary" />
+              <span>
+                {furnaceItemCount > 0
+                  ? tf("entry.furnaceWithCount", { count: furnaceItemCount })
+                  : tf("entry.furnace")}
+              </span>
+            </Button>
+          )}
 
           <Button
             type="button"
@@ -559,6 +622,12 @@ export function LibraryView({
                 <Upload className="size-4" />
                 {t("styleFiles.import")}
               </DropdownMenuItem>
+              {onOpenLoadedFurnace && (
+                <DropdownMenuItem onSelect={() => setRecipesDialogOpen(true)}>
+                  <BookMarked className="size-4" />
+                  {tf("entry.myRecipes")}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onSelect={() => onCreateNew("style")}>
                 <PenLine className="size-4" />
                 {t("library.newBlank")}
@@ -813,6 +882,16 @@ export function LibraryView({
                   <PenLine className="size-4" />
                   <span>{t("library.emptyActionManual")}</span>
                 </Button>
+                {onOpenFurnace && (
+                  <Button type="button" variant="outline" onClick={onOpenFurnace}>
+                    <Flame className="size-4 text-primary" />
+                    <span>
+                      {furnaceItemCount > 0
+                        ? tf("entry.furnaceWithCount", { count: furnaceItemCount })
+                        : tf("entry.furnace")}
+                    </span>
+                  </Button>
+                )}
               </div>
             </div>
           ) : filteredStyles.length === 0 ? (
@@ -879,6 +958,21 @@ export function LibraryView({
             }
             onOpenMerge(sources);
           }}
+          onAddToFurnace={
+            onAddToFurnace
+              ? () => {
+                  const summariesById = new Map<string, DistillStyleSummary>(
+                    styles.map((summary) => [summary.id, summary]),
+                  );
+                  const inputs = buildFurnaceInputsFromSelection(selectedItems, summariesById);
+                  if (inputs.length === 0) {
+                    toast.error(t("multiselect.emptySelection"));
+                    return;
+                  }
+                  void onAddToFurnace(inputs);
+                }
+              : undefined
+          }
         />
       )}
 
@@ -894,6 +988,7 @@ export function LibraryView({
         onClose={handleCloseReader}
         onEditStyle={(styleId) => onOpenStyle(styleId, "style")}
         onOpenTrial={(styleId) => onOpenStyle(styleId, "trial")}
+        onAddToFurnace={onAddToFurnace}
         onToggleStyleSelection={handleToggleStyleSelection}
         onToggleBlockSelection={handleToggleBlockSelection}
       />
@@ -935,6 +1030,126 @@ export function LibraryView({
         loading={comboSaving}
         onSubmit={handleSaveCombo}
       />
+
+      {/* Pick specific blocks of a style to add to Furnace */}
+      {pickBlocksStyle && onAddToFurnace && (
+        <Dialog open onOpenChange={(open) => { if (!open) setPickBlocksStyle(null); }}>
+          <SettingsDialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{tf("entry.pickBlocksTitle")}</DialogTitle>
+              <DialogDescription>
+                {tf("entry.pickBlocksDesc", {
+                  name: pickBlocksStyle.name.trim() || t("library.untitled"),
+                })}
+              </DialogDescription>
+            </DialogHeader>
+            {(() => {
+              const available = pickBlocksStyle.blocks.filter(
+                (b) => b.enabled && (b.hasContent || b.preview.trim().length > 0),
+              );
+              if (available.length === 0) {
+                return (
+                  <p className="text-sm text-muted-foreground">{tf("entry.noContentBlocks")}</p>
+                );
+              }
+              return (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setPickedBlockIds(available.map((b) => b.id))}
+                    >
+                      {tf("entry.selectAllBlocks")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setPickedBlockIds([])}
+                    >
+                      {tf("entry.clearBlockSelection")}
+                    </Button>
+                  </div>
+                  <div className="max-h-60 space-y-1 overflow-y-auto">
+                    {available.map((block) => {
+                      const checked = pickedBlockIds.includes(block.id);
+                      const label = resolveBlockDisplayTitle(block, t);
+                      return (
+                        <label
+                          key={block.id}
+                          className="flex cursor-pointer items-start gap-2 rounded-md border px-2.5 py-2 text-xs hover:bg-accent/40"
+                        >
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={(val) => {
+                              setPickedBlockIds((prev) =>
+                                val === true
+                                  ? prev.includes(block.id)
+                                    ? prev
+                                    : [...prev, block.id]
+                                  : prev.filter((id) => id !== block.id),
+                              );
+                            }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="font-medium text-foreground">{label}</p>
+                            {block.preview && (
+                              <p className="line-clamp-1 text-[11px] text-muted-foreground">
+                                {block.preview}
+                              </p>
+                            )}
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setPickBlocksStyle(null)}>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                type="button"
+                disabled={pickedBlockIds.length === 0}
+                onClick={() => {
+                  const availableIds = pickBlocksStyle.blocks
+                    .filter((b) => b.enabled && (b.hasContent || b.preview.trim().length > 0))
+                    .map((b) => b.id);
+                  const inputs: FurnaceInput[] =
+                    availableIds.length > 1 &&
+                    availableIds.every((id) => pickedBlockIds.includes(id))
+                      ? [{ kind: "style", styleId: pickBlocksStyle.id }]
+                      : pickedBlockIds.map((blockId) => ({
+                          kind: "block",
+                          styleId: pickBlocksStyle.id,
+                          blockId,
+                        }));
+                  void onAddToFurnace(inputs);
+                  setPickBlocksStyle(null);
+                }}
+              >
+                <Flame className="size-4" />
+                <span>
+                  {tf("entry.pickBlocksSubmit", { count: pickedBlockIds.length })}
+                </span>
+              </Button>
+            </DialogFooter>
+          </SettingsDialogContent>
+        </Dialog>
+      )}
+
+      {/* My Recipes dialog opened from Library overflow menu */}
+      {onOpenLoadedFurnace && (
+        <RecipeDialog
+          open={recipesDialogOpen}
+          onOpenChange={setRecipesDialogOpen}
+          onLoaded={(loaded) => onOpenLoadedFurnace(loaded)}
+        />
+      )}
     </div>
   );
 }

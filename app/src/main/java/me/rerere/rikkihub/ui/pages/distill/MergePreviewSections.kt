@@ -78,6 +78,7 @@ import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.components.ui.SwitchSize
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.tavern.prompt.PromptMarkers
+import kotlin.uuid.Uuid
 
 @Composable
 internal fun assistantDisplayName(assistant: Assistant): String =
@@ -882,7 +883,9 @@ internal fun MergeApplyOutcomeSection(
                             Text(
                                 text = stringResource(
                                     R.string.distill_merge_done_title,
-                                    result.targetAssistantName.ifBlank { result.targetAssistantId.orEmpty() },
+                                    result.targetAssistantName.ifBlank {
+                                        stringResource(assistantNameFallback(result.targetAssistantId?.let(Uuid::parse)))
+                                    },
                                 ),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,

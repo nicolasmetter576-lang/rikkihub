@@ -60,6 +60,7 @@ import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.Copy01
+import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.hugeicons.stroke.MoreVertical
@@ -89,6 +90,8 @@ import me.rerere.rikkihub.data.distill.DistillCreateStyleRequest
 import me.rerere.rikkihub.data.distill.DistillDraftRecovery
 import me.rerere.rikkihub.data.distill.DistillFinalizeResult
 import me.rerere.rikkihub.data.distill.DistillFormatRenderer
+import me.rerere.rikkihub.data.distill.DistillFurnaceInput
+import me.rerere.rikkihub.data.distill.DistillFurnaceItemKind
 import me.rerere.rikkihub.data.distill.DistillOutputFormat
 import me.rerere.rikkihub.data.distill.DistillRestoreResult
 import me.rerere.rikkihub.data.distill.DistillRevisionConflictException
@@ -168,6 +171,7 @@ internal fun DistillEditorSection(
     onOpenTrial: ((styleId: String, candidateId: String?, versionId: String?, section: DistillTrialSection) -> Unit)? = null,
     onOpenInfo: () -> Unit,
     onDraftCreated: (styleId: String) -> Unit,
+    onAddToFurnace: ((List<DistillFurnaceInput>) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -921,9 +925,79 @@ internal fun DistillEditorSection(
                                 }
                             }
                         } else null,
+                        onAddBlockToFurnace = onAddToFurnace?.let { send ->
+                            { blockId ->
+                                runWithPersistedStyle { persisted ->
+                                    send(
+                                        listOf(
+                                            DistillFurnaceInput(
+                                                kind = DistillFurnaceItemKind.BLOCK,
+                                                styleId = persisted.id,
+                                                blockId = blockId,
+                                            ),
+                                        ),
+                                    )
+                                }
+                            }
+                        },
                         onAddBlockClick = { showAddBlockDialog = true },
                         onCopyText = onCopyPlainText,
                         modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        val selectedText = controller.extractSelectedPlainText()
+        val hasSelection = selectedText.isNotEmpty()
+        val isUnfiled = effectiveStyleDetail?.unfiled == true
+        val focusedBlockWithContent = controller.focusedBlockId?.let { fId ->
+            controller.workingBlocks.firstOrNull { it.id == fId && it.content.isNotBlank() }
+        }
+
+        // Contextual zero-idle-footprint selection bar for sending selected prose to the furnace.
+        if (hasSelection && onAddToFurnace != null) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.sm, vertical = 4.dp)
+                    .testTag("distill_editor_selection_furnace_bar"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = selectedText.replace('\n', ' '),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                FilledTonalButton(
+                    onClick = {
+                        val selSnapshot = controller.blockSelection ?: return@FilledTonalButton
+                        runWithPersistedStyle { persisted ->
+                            val inputs = buildFurnaceInputsFromBlockSelection(
+                                styleId = persisted.id,
+                                blocks = persisted.blocks,
+                                selection = selSnapshot,
+                            )
+                            if (inputs.isNotEmpty()) {
+                                onAddToFurnace(inputs)
+                            }
+                        }
+                    },
+                    enabled = !actionBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("distill_editor_selection_furnace_btn"),
+                ) {
+                    Icon(HugeIcons.Fire, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.distill_furnace_add_action),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
                     )
                 }
             }
@@ -936,7 +1010,9 @@ internal fun DistillEditorSection(
             hasFinalized = hasFinalized,
             hasUnfinalizedChanges = effectiveStyleDetail?.hasUnfinalizedChanges == true || controller.hasUnsavedChanges,
             hasStyleOrContent = controller.styleId != null || hasAnyContent,
-            hasSelection = controller.extractSelectedPlainText().isNotEmpty(),
+            hasSelection = hasSelection,
+            hideFinalizeAndSource = isUnfiled,
+            hasFocusedBlockContent = focusedBlockWithContent != null,
             pendingCandidateCount = pendingCandidateCount,
             busy = actionBusy,
             onFinalizeClick = {
@@ -1039,6 +1115,41 @@ internal fun DistillEditorSection(
                 }
             } else null,
             onAddBlock = { showAddBlockDialog = true },
+            onAddWholeToFurnace = onAddToFurnace?.let { send ->
+                {
+                    runWithPersistedStyle { persisted ->
+                        send(
+                            listOf(
+                                DistillFurnaceInput(
+                                    kind = DistillFurnaceItemKind.STYLE,
+                                    styleId = persisted.id,
+                                ),
+                            ),
+                        )
+                    }
+                }
+            },
+            onAddCurrentBlockToFurnace = onAddToFurnace?.let { send ->
+                {
+                    val targetBlockId = controller.focusedBlockId
+                    if (targetBlockId != null) {
+                        runWithPersistedStyle { persisted ->
+                            val exists = persisted.blocks.any { it.id == targetBlockId && it.content.isNotBlank() }
+                            if (exists) {
+                                send(
+                                    listOf(
+                                        DistillFurnaceInput(
+                                            kind = DistillFurnaceItemKind.BLOCK,
+                                            styleId = persisted.id,
+                                            blockId = targetBlockId,
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
             onReExtractAll = {
                 uiScope.launch {
                     flushSerialSave()
@@ -1891,6 +2002,8 @@ private fun EditorBottomBar(
     hasUnfinalizedChanges: Boolean,
     hasStyleOrContent: Boolean,
     hasSelection: Boolean,
+    hideFinalizeAndSource: Boolean = false,
+    hasFocusedBlockContent: Boolean = false,
     pendingCandidateCount: Int,
     busy: Boolean,
     onFinalizeClick: () -> Unit,
@@ -1904,6 +2017,8 @@ private fun EditorBottomBar(
     onOpenSamples: (() -> Unit)? = null,
     onAiAdjust: (() -> Unit)? = null,
     onAddBlock: () -> Unit,
+    onAddWholeToFurnace: (() -> Unit)? = null,
+    onAddCurrentBlockToFurnace: (() -> Unit)? = null,
     onReExtractAll: () -> Unit,
     onOpenInfo: () -> Unit,
 ) {
@@ -1918,36 +2033,38 @@ private fun EditorBottomBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Finalize / status action
-            if (hasFinalized && !hasUnfinalizedChanges) {
-                OutlinedButton(
-                    onClick = onOpenVersions,
-                    enabled = !busy && hasStyleOrContent,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("distill_editor_finalized_pill"),
-                ) {
-                    Icon(HugeIcons.CheckmarkCircle02, null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.distill_status_finalized),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                    )
-                }
-            } else {
-                FilledTonalButton(
-                    onClick = onFinalizeClick,
-                    enabled = !busy && hasStyleOrContent,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("distill_editor_finalize_btn"),
-                ) {
-                    Icon(HugeIcons.Tick01, null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.distill_finalize),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                    )
+            // Finalize / status action (hidden for unfiled furnace styles)
+            if (!hideFinalizeAndSource) {
+                if (hasFinalized && !hasUnfinalizedChanges) {
+                    OutlinedButton(
+                        onClick = onOpenVersions,
+                        enabled = !busy && hasStyleOrContent,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_editor_finalized_pill"),
+                    ) {
+                        Icon(HugeIcons.CheckmarkCircle02, null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_status_finalized),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onFinalizeClick,
+                        enabled = !busy && hasStyleOrContent,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_editor_finalize_btn"),
+                    ) {
+                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_finalize),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 
@@ -2073,13 +2190,34 @@ private fun EditorBottomBar(
                             },
                         )
                     }
-                    if (hasFinalized) {
+                    if (hasFinalized && !hideFinalizeAndSource) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.distill_unfinalize)) },
                             leadingIcon = { Icon(HugeIcons.Cancel01, null, modifier = Modifier.size(16.dp)) },
                             onClick = {
                                 moreExpanded = false
                                 onUnfinalizeClick()
+                            },
+                        )
+                    }
+                    if (onAddWholeToFurnace != null && hasStyleOrContent) {
+                        HorizontalDivider()
+                        if (onAddCurrentBlockToFurnace != null && hasFocusedBlockContent) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_furnace_add_current_block)) },
+                                leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    moreExpanded = false
+                                    onAddCurrentBlockToFurnace()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_furnace_add_action)) },
+                            leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                moreExpanded = false
+                                onAddWholeToFurnace()
                             },
                         )
                     }
@@ -2092,14 +2230,16 @@ private fun EditorBottomBar(
                             onAddBlock()
                         },
                     )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.distill_editor_reextract_all)) },
-                        leadingIcon = { Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(16.dp)) },
-                        onClick = {
-                            moreExpanded = false
-                            onReExtractAll()
-                        },
-                    )
+                    if (!hideFinalizeAndSource) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_editor_reextract_all)) },
+                            leadingIcon = { Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                moreExpanded = false
+                                onReExtractAll()
+                            },
+                        )
+                    }
                     if (hasStyleOrContent) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.distill_action_edit_info)) },

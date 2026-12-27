@@ -322,6 +322,7 @@ object DistillWorkKind {
     const val SELECTION = "selection"
     const val REFINE = "refine"
     const val ADJUSTMENT = "adjustment"
+    const val FURNACE = "furnace"
 }
 
 @Serializable
