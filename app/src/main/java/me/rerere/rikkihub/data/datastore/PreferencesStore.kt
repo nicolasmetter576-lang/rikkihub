@@ -122,6 +122,7 @@ import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV2Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV3Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV4Migration
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.detachDistillLinks
 import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.genericDefaultsFor
 import me.rerere.rikkihub.data.model.mergeCollaborationEdit
@@ -402,10 +403,24 @@ class SettingsStore private constructor(
         // 赞助提醒
         val SPONSOR_ALERT_DISMISSED_AT = intPreferencesKey("sponsor_alert_dismissed_at")
 
+        internal suspend fun detachDistillLinksAfterDatabaseRestore(context: Context) {
+            context.settingsStore.edit { preferences ->
+                val stored = preferences[ASSISTANTS] ?: return@edit
+                val assistants = JsonInstant.decodeFromString<List<Assistant>>(stored)
+                if (assistants.any { a -> a.distillEntrySources.values.any { it.followFinalized } }) {
+                    preferences[ASSISTANTS] = JsonInstant.encodeToString(assistants.map { it.detachDistillLinks(all = true) })
+                    preferences[DISTILL_SETTINGS_RESTORE_GENERATION] = Uuid.random().toString()
+                }
+            }
+        }
+
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, restoredDatabase: Boolean) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
-            val restored = settings.withAssistantDefaults()
+            val normalized = if (restoredDatabase) settings else settings.copy(
+                assistants = settings.assistants.map { it.detachDistillLinks(all = true) },
+            )
+            val restored = normalized.withAssistantDefaults()
             context.settingsStore.edit { preferences ->
                 val ledger = preferences[SETTINGS_MUTATION_LEDGER]?.let { JsonInstant.decodeFromString<SettingsLedger>(it) }
                     ?: SettingsLedger()
@@ -1646,7 +1661,8 @@ class SettingsStore private constructor(
 
         val assistants = settings.assistants
             .distinctByPreservingIdentity { it.id }
-            .mapPreservingIdentity { assistant ->
+            .mapPreservingIdentity { rawAssistant ->
+                val assistant = rawAssistant.detachDistillLinks()
                 val mcpServers = assistant.mcpServers.retainAllPreservingIdentity(validMcpServerIds)
                 val libraryEntryIds = assistant.libraryEntryIds.retainAllPreservingIdentity(validLibraryEntryIds)
                 val lorebookIds = assistant.lorebookIds.retainAllPreservingIdentity(validLorebookIds)

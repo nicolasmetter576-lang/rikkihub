@@ -63,6 +63,7 @@ import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 import {
   createDistillOperationId,
   distillApi,
+  triggerBlobDownload,
   extractDistillErrorInfo,
   extractDistillRefineConflict,
   hasDistillAgyNotices,
@@ -196,21 +197,6 @@ function buildExportFileName(
   if (!stem) stem = "book";
   const suffix = scope === "selected" && isPartialSelection ? "-selected" : "";
   return `${stem}${suffix}.md`;
-}
-
-function triggerBlobDownload(blob: Blob, fileName: string): void {
-  const url = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = fileName;
-    anchor.rel = "noopener";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
-  }
 }
 
 function findProviderAndModel(settings: AppSettings | null, modelId: string | null | undefined) {

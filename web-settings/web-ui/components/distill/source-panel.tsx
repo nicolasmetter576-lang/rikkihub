@@ -107,6 +107,8 @@ import type {
   DistillMultiMaterialMode,
 } from "./distill-extension-contracts";
 import {
+  estimateMultiMaterialManualBatchCount,
+  estimateTokensForRanges,
   computeAllowedRanges,
   computeEffectiveMaterialRangesForRun,
   computeParticipatingMaterialsForRun,
@@ -2308,6 +2310,7 @@ export function DistillSourcePanel({
 
   const [sourceInputMode, setSourceInputMode] = React.useState<"paste" | "book">("paste");
   const [materialMode, setMaterialMode] = React.useState<DistillMultiMaterialMode>("combined");
+  const [consolidate, setConsolidate] = React.useState(true);
   const [batchOptions, setBatchOptions] = React.useState<DistillBatchOptions>({
     mode: "auto",
     tokensPerBatch: null,
@@ -2403,6 +2406,36 @@ export function DistillSourcePanel({
     () => effectiveTargetBlocks.map((block) => block.id),
     [effectiveTargetBlocks],
   );
+
+  const requestEstimate = React.useMemo(() => {
+    if (boundTemplate?.tier !== "professional") return null;
+    const available = materialsCtrl.capacity?.availableTokens;
+    const runs = effectiveMultiMode === "separate" ? activeMaterials.map((m) => [m]) : [activeMaterials];
+    return runs.reduce((total, run) => {
+      let covered = 0;
+      for (const block of effectiveTargetBlocks) {
+        const sources = effectiveMultiMode === "assigned"
+          ? run.filter((m) => m.blockIds?.includes(block.id))
+          : run;
+        if (effectiveMultiMode === "assigned" && !sources.length) continue;
+        covered++;
+        let batches = 0;
+        if (batchOptions.mode === "manual") {
+          batches = estimateMultiMaterialManualBatchCount(
+            sources, batchOptions.tokensPerBatch, batchOptions.chaptersPerBatch, taskSamplingActive,
+          ) ?? 0;
+        } else if (batchOptions.mode === "auto" && available && available > 0) {
+          const tokens = sources.reduce((sum, m) => sum + estimateTokensForRanges(
+            m.sections, computeEffectiveMaterialRangesForRun(m, taskSamplingActive),
+          ), 0);
+          batches = Math.ceil(tokens / available);
+        }
+        total += 1 + (batches > 1 ? batches : 0);
+      }
+      return total + (covered > 1 && consolidate ? 1 : 0);
+    }, 0);
+  }, [activeMaterials, batchOptions, boundTemplate?.tier, consolidate, effectiveMultiMode,
+    effectiveTargetBlocks, materialsCtrl.capacity, taskSamplingActive]);
 
   // In `assigned` mode, empty `blockIds` means unassigned (does NOT participate).
   const assignedAllBlocksUncovered = React.useMemo(() => {
@@ -2842,7 +2875,7 @@ export function DistillSourcePanel({
             supplementText: confirmedStyle.supplementText,
             modelConfig: effectiveModelConfig,
             retryOfJobId: null,
-            batchOptions: effectiveBatchOptions,
+            batchOptions: { ...effectiveBatchOptions, consolidate },
             materials: refs,
             materialMode: wireMaterialMode,
             selectionWorkId,
@@ -2882,12 +2915,13 @@ export function DistillSourcePanel({
           outputFormatOverride:
             confirmedStyle.outputFormat ?? confirmedBoundTemplate?.outputFormat ?? null,
           supplementText: confirmedStyle.supplementText,
+          batchOptions: { mode: "auto", consolidate },
           modelConfig: effectiveModelConfig,
           retryOfJobId: null,
         },
       };
     },
-    [batchOptions, effectiveChoice, isZh, materialMode, settings, t],
+    [batchOptions, consolidate, effectiveChoice, isZh, materialMode, settings, t],
   );
 
   /**
@@ -3323,7 +3357,7 @@ export function DistillSourcePanel({
 
       const isFrozenMaterialJob = Boolean(
         (activeJob?.sources && activeJob.sources.length > 0) ||
-          (activeJob?.batches && activeJob.batches.length > 0) ||
+          activeJob?.batches?.some((batch) => batch.level === 0) ||
           (activeJob?.sourceId &&
             materialsCtrl.materials.some((m) => m.id === activeJob.sourceId)),
       );
@@ -4151,13 +4185,28 @@ export function DistillSourcePanel({
                   <span>{tpl.name}</span>
                   <span className="ml-1.5 text-xs text-muted-foreground">
                     ({tpl.builtIn ? t("template.builtinBadge") : t("template.customBadge")} ·{" "}
-                    {tpl.tier === "detailed" ? t("template.detailed") : t("template.brief")})
+                    {tpl.tier === "professional" ? (isZh ? "专业版" : "Professional") : t(`template.${tpl.tier}`)})
                   </span>
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </SettingsField>
+
+        {requestEstimate !== null && (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            {effectiveTargetBlocks.length > 1 && (
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={consolidate} onChange={(event) => setConsolidate(event.target.checked)} />
+                {isZh ? "统稿" : "Consolidate sections"}
+              </label>
+            )}
+            <span className="text-xs text-muted-foreground">
+              {isZh ? `预计 ${requestEstimate} 次请求，额外分批或合并观察会增加次数`
+                : `About ${requestEstimate} requests. Extra splits or merges may add more.`}
+            </span>
+          </div>
+        )}
 
         {/* Partial block picker (keyed strictly by immutable bound block.id) */}
         {state.extractTargetMode === "partial" && boundTemplate && (

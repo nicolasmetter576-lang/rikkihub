@@ -61,6 +61,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillAgyNotices
 import me.rerere.rikkihub.data.distill.DistillBatch
 import me.rerere.rikkihub.data.distill.DistillBatchExecutor
+import me.rerere.rikkihub.data.distill.DistillTier
 import me.rerere.rikkihub.data.distill.DistillBatchStatus
 import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillJob
@@ -285,10 +286,13 @@ internal fun JobStatusPanel(
 ) {
     val isActive = job.status.isActive
     val isBatchJob = job.batches.isNotEmpty()
-    val level0Batches = remember(job.batches) { job.batches.filter { it.level == 0 } }
-    val totalLevel0 = level0Batches.size
-    val doneLevel0 = remember(level0Batches) { level0Batches.count { it.status == DistillBatchStatus.DONE } }
-    val runningLevel0Index = remember(level0Batches) { level0Batches.indexOfFirst { it.status == DistillBatchStatus.RUNNING } }
+    val professional = job.templateSnapshot?.tier == DistillTier.PROFESSIONAL
+    val progressBatches = remember(job.batches, professional) {
+        if (professional) job.batches else job.batches.filter { it.level == 0 }
+    }
+    val progressTotal = progressBatches.size
+    val progressDone = remember(progressBatches) { progressBatches.count { it.status == DistillBatchStatus.DONE } }
+    val runningBatchIndex = remember(progressBatches) { progressBatches.indexOfFirst { it.status == DistillBatchStatus.RUNNING } }
     val anyCondenseRunning = remember(job.batches) {
         job.batches.any {
             it.level in 1 until DistillBatchExecutor.SYNTHESIS_LEVEL &&
@@ -307,7 +311,7 @@ internal fun JobStatusPanel(
             it.status == DistillBatchStatus.UNCONFIRMED || it.status == DistillBatchStatus.RUNNING
         }
     }
-    val allLevel0Done = totalLevel0 > 0 && doneLevel0 == totalLevel0
+    val allBatchesDone = progressTotal > 0 && progressDone == progressTotal
     val fullTextCompleted = isFullTextEligible && job.fullTextCompleted
     val resolvedBlockTitles = remember(job.templateSnapshot, job.expectedBlocks, blockTitles) {
         buildMap {
@@ -414,18 +418,22 @@ internal fun JobStatusPanel(
                     }
 
                     Column(modifier = Modifier.weight(1f)) {
-                        val batchRunningStage = if (isBatchJob && totalLevel0 > 0) {
+                        val batchRunningStage = if (isBatchJob && progressTotal > 0) {
                             when {
-                                anySynthesisRunning || ((allLevel0Done || job.hasStreamingPreview) && !anyBatchRunning) ->
+                                professional && job.batches.any {
+                                    it.level == DistillBatchExecutor.CONSOLIDATION_LEVEL && it.status == DistillBatchStatus.RUNNING
+                                } -> stringResource(R.string.distill_consolidate)
+                                professional -> stringResource(R.string.distill_requests_done, progressDone, progressTotal)
+                                anySynthesisRunning || ((allBatchesDone || job.hasStreamingPreview) && !anyBatchRunning) ->
                                     stringResource(R.string.distill_batch_stage_writing)
                                 anyCondenseRunning -> stringResource(R.string.distill_batch_stage_condensing)
                                 else -> {
-                                    val currentBatchNo = if (runningLevel0Index >= 0) {
-                                        runningLevel0Index + 1
+                                    val currentBatchNo = if (runningBatchIndex >= 0) {
+                                        runningBatchIndex + 1
                                     } else {
-                                        (doneLevel0 + 1).coerceAtMost(totalLevel0)
+                                        (progressDone + 1).coerceAtMost(progressTotal)
                                     }
-                                    stringResource(R.string.distill_batch_stage_reading, currentBatchNo, totalLevel0)
+                                    stringResource(R.string.distill_batch_stage_reading, currentBatchNo, progressTotal)
                                 }
                             }
                         } else {
@@ -434,12 +442,12 @@ internal fun JobStatusPanel(
                         val statusHeadline = when {
                             isBatchJob && job.status == DistillJobStatus.RUNNING && batchRunningStage != null ->
                                 batchRunningStage
-                            isBatchJob && job.status == DistillJobStatus.PAUSED && totalLevel0 > 0 ->
-                                stringResource(R.string.distill_batch_paused_progress, doneLevel0, totalLevel0)
+                            isBatchJob && job.status == DistillJobStatus.PAUSED && progressTotal > 0 ->
+                                stringResource(R.string.distill_batch_paused_progress, progressDone, progressTotal)
                             fullTextCompleted && (isBatchJob || job.sources.isNotEmpty()) ->
                                 stringResource(R.string.distill_batch_full_completed)
-                            isBatchJob && job.status == DistillJobStatus.PARTIAL && totalLevel0 > 0 ->
-                                stringResource(R.string.distill_batch_partial_summary, doneLevel0, totalLevel0)
+                            isBatchJob && job.status == DistillJobStatus.PARTIAL && progressTotal > 0 ->
+                                stringResource(R.string.distill_batch_partial_summary, progressDone, progressTotal)
                             else -> stringResource(distillJobStatusLabelRes(job.status))
                         }
                         Text(
@@ -488,8 +496,8 @@ internal fun JobStatusPanel(
                     }
                 }
 
-                if (isBatchJob && totalLevel0 > 0 && (isActive || job.status == DistillJobStatus.PAUSED)) {
-                    val progress = (doneLevel0.toFloat() / totalLevel0.toFloat()).coerceIn(0f, 1f)
+                if (isBatchJob && progressTotal > 0 && (isActive || job.status == DistillJobStatus.PAUSED)) {
+                    val progress = (progressDone.toFloat() / progressTotal.toFloat()).coerceIn(0f, 1f)
                     LinearProgressIndicator(
                         progress = { progress },
                         modifier = Modifier
@@ -517,7 +525,7 @@ internal fun JobStatusPanel(
                     )
                 }
 
-                if (isBatchJob && !isActive && doneLevel0 > 0 && job.status != DistillJobStatus.COMPLETED) {
+                if (isBatchJob && !isActive && progressDone > 0 && job.status != DistillJobStatus.COMPLETED) {
                     if (bookChaptersChangedForJob) {
                         Text(
                             text = stringResource(R.string.distill_batch_reuse_hint),
@@ -531,7 +539,7 @@ internal fun JobStatusPanel(
                         job.status == DistillJobStatus.NEEDS_VERIFICATION
                     ) {
                         Text(
-                            text = stringResource(R.string.distill_batch_done_not_resent, doneLevel0),
+                            text = stringResource(R.string.distill_batch_done_not_resent, progressDone),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.testTag("distill_batch_done_not_resent"),
@@ -550,11 +558,11 @@ internal fun JobStatusPanel(
                         isBatchJob && unconfirmedBatchCount > 0 -> stringResource(
                             R.string.distill_mat_job_unconfirmed_batch_hint,
                             unconfirmedBatchCount,
-                            doneLevel0,
+                            progressDone,
                         )
                         isBatchJob -> stringResource(
                             R.string.distill_mat_job_unconfirmed_synthesis_hint,
-                            doneLevel0,
+                            progressDone,
                         )
                         else -> stringResource(R.string.distill_mat_job_unconfirmed_single_hint)
                     }
@@ -663,8 +671,8 @@ internal fun JobStatusPanel(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = if (totalLevel0 > 0) {
-                                    "${stringResource(R.string.distill_batch_view_list)} ($doneLevel0 / $totalLevel0)"
+                                text = if (progressTotal > 0) {
+                                    "${stringResource(R.string.distill_batch_view_list)} ($progressDone / $progressTotal)"
                                 } else {
                                     stringResource(R.string.distill_batch_view_list)
                                 },
@@ -832,8 +840,8 @@ internal fun JobStatusPanel(
                         }
                         if (isBatchJob &&
                             onUseFinishedBatches != null &&
-                            doneLevel0 > 0 &&
-                            doneLevel0 < totalLevel0 &&
+                            progressDone > 0 &&
+                            progressDone < progressTotal &&
                             job.status != DistillJobStatus.COMPLETED &&
                             job.status != DistillJobStatus.PARTIAL
                         ) {
@@ -1275,6 +1283,7 @@ private fun BatchProgressRow(
         showMaterialTitle && batch.level == 0 && it.isNotEmpty() && it != baseTitle
     }
     val rowTitle = when {
+        batch.level == DistillBatchExecutor.CONSOLIDATION_LEVEL -> stringResource(R.string.distill_consolidate)
         batch.level >= DistillBatchExecutor.SYNTHESIS_LEVEL ->
             stringResource(R.string.distill_mat_batch_synthesis_item, baseTitle)
         batch.level > 0 -> stringResource(R.string.distill_batch_condense_item, baseTitle)

@@ -8,6 +8,11 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import me.rerere.rikkihub.data.distill.DistillPublicationConflict
+import me.rerere.rikkihub.data.distill.DistillPublicationPreview
+import me.rerere.rikkihub.data.distill.DistillPublicationRequired
+import me.rerere.rikkihub.data.distill.DistillMergeSourceSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -74,7 +79,15 @@ import me.rerere.rikkihub.data.distill.DistillSourceAttribution
 import me.rerere.rikkihub.data.distill.DistillSourceConflict
 import me.rerere.rikkihub.data.distill.DistillSourcePatch
 import me.rerere.rikkihub.data.distill.DistillStyleAlreadyExistsException
+import me.rerere.rikkihub.data.distill.DistillAdjustmentControlResult
+import me.rerere.rikkihub.data.distill.DistillAdjustmentPreview
+import me.rerere.rikkihub.data.distill.DistillAdjustmentService
+import me.rerere.rikkihub.data.distill.DistillAdjustmentStartRequest
+import me.rerere.rikkihub.data.distill.DistillAdjustmentStartResult
+import me.rerere.rikkihub.data.distill.DistillAdjustmentWork
+import me.rerere.rikkihub.data.distill.DistillCandidateTextSpanEdit
 import me.rerere.rikkihub.data.distill.DistillStyleDetail
+import me.rerere.rikkihub.data.distill.DistillStyleFiles
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
 import me.rerere.rikkihub.data.distill.DistillStyleUpdateRequest
 import me.rerere.rikkihub.data.distill.DistillStyleUpdateResult
@@ -111,9 +124,11 @@ class DistillVM(
     private val coverStore: DistillCoverStore,
     val jobService: DistillJobService,
     val materialService: DistillMaterialService,
+    val adjustmentService: DistillAdjustmentService,
     private val appScope: AppScope,
 ) : ViewModel() {
 
+    internal val fileSession = StyleFileSession(DistillStyleFiles(repository, coverStore), viewModelScope)
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val coverDraftPinOwner = "distill_meta_draft_${Uuid.random()}"
 
@@ -174,6 +189,17 @@ class DistillVM(
             } else {
                 repository.observeCandidates(id)
                     .map { list -> list.filter { it.styleId == id } }
+                    .onStart { emit(emptyList()) }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val activeStyleAdjustmentWorks: StateFlow<List<DistillAdjustmentWork>> = activeStyleIdFlow
+        .flatMapLatest { id ->
+            if (id == null) {
+                flowOf(emptyList())
+            } else {
+                adjustmentService.observeWorks(id)
                     .onStart { emit(emptyList()) }
             }
         }
@@ -1277,13 +1303,112 @@ class DistillVM(
         showMessage(context.getString(R.string.distill_copied_toast))
     }
 
+    private data class PublicationDecision(
+        val confirmed: Boolean,
+        val resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap(),
+    )
+
+    private val pendingPublication = MutableStateFlow<DistillPublicationPreview?>(null)
+    internal val publicationPreview = pendingPublication.asStateFlow()
+    private val _publicationConflicts = MutableStateFlow<List<DistillPublicationConflict>>(emptyList())
+    internal val publicationConflicts = _publicationConflicts.asStateFlow()
+    private val publicationReview = Mutex()
+    private var publicationAnswer: CompletableDeferred<PublicationDecision>? = null
+
+    internal fun answerPublication(
+        confirmed: Boolean,
+        resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap(),
+    ) {
+        publicationAnswer?.complete(PublicationDecision(confirmed, resolutions))
+    }
+
+    fun refreshPublicationConflicts(styleId: String? = null) {
+        viewModelScope.launch {
+            val list = runCatching { repository.listPublicationConflicts(styleId) }.getOrDefault(emptyList())
+            _publicationConflicts.value = list
+        }
+    }
+
+    fun dismissPublicationConflict(operationId: String, styleId: String? = null) {
+        viewModelScope.launch {
+            val ok = runCatching { repository.dismissPublicationConflict(operationId) }.getOrDefault(false)
+            if (ok) {
+                refreshPublicationConflicts(styleId)
+            } else {
+                showMessage(context.getString(R.string.distill_save_failed), isError = true)
+            }
+        }
+    }
+
+    private suspend fun <T> reviewPublication(
+        write: suspend (String?, Map<String, DistillPublicationPreview.Resolution>) -> T,
+    ): T {
+        var fingerprint: String? = null
+        var resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap()
+        while (true) {
+            try {
+                return write(fingerprint, resolutions).also { refreshPublicationConflicts() }
+            } catch (required: DistillPublicationRequired) {
+                publicationReview.withLock {
+                    val decision = CompletableDeferred<PublicationDecision>()
+                    publicationAnswer = decision
+                    pendingPublication.value = required.preview
+                    try {
+                        val answer = decision.await()
+                        if (!answer.confirmed) throw CancellationException("Publication cancelled")
+                        fingerprint = required.preview.fingerprint
+                        resolutions = answer.resolutions
+                    } finally {
+                        pendingPublication.value = null
+                        publicationAnswer = null
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun finalizeMergeSources(sources: List<DistillMergeSourceSpec>): Boolean {
+        if (sources.isEmpty()) return false
+        return try {
+            for (spec in sources) {
+                val detail = repository.getStyleDetail(spec.styleId, includeSourceText = false) ?: return false
+                val alreadyCovered = when {
+                    !detail.finalizedVersionId.isNullOrBlank() -> true
+                    spec.blockIds != null -> spec.blockIds.all { it in detail.finalizedBlockVersions }
+                    else -> detail.finalizedBlockVersions.isNotEmpty()
+                }
+                if (alreadyCovered) continue
+                val res = finalizeStyle(detail, spec.blockIds)
+                if (res !is DistillFinalizeResult.Finalized) {
+                    showMessage(context.getString(R.string.distill_save_failed), isError = true)
+                    return false
+                }
+            }
+            showMessage(context.getString(R.string.distill_version_finalized_toast))
+            true
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            showMessage(context.getString(R.string.distill_save_failed), isError = true)
+            false
+        }
+    }
+
     fun deleteStyle(styleId: String) {
         val styleName = _uiState.value.styles.firstOrNull { it.id == styleId }?.name
             ?.takeIf { it.isNotBlank() }
             ?: context.getString(R.string.distill_untitled)
         pendingCreatedStyleIds.remove(styleId)
         viewModelScope.launch {
-            val result = runCatching { repository.softDeleteStyle(styleId) }.getOrNull()
+            val result = try {
+                reviewPublication { fp, resolutions ->
+                    repository.softDeleteStyle(styleId, impactFingerprint = fp, resolutions = resolutions)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            }
             if (result?.deleted == true) {
                 showMessage(
                     text = context.getString(R.string.distill_deleted_toast, styleName),
@@ -1291,7 +1416,12 @@ class DistillVM(
                     undoLabel = context.getString(R.string.distill_undo),
                     onUndo = {
                         viewModelScope.launch {
-                            val restored = runCatching { repository.restoreSoftDeletedStyle(styleId) }.getOrNull()
+                            val restored = runCatching {
+                                repository.restoreSoftDeletedStyle(
+                                    styleId = styleId,
+                                    deleteOperationId = result.undoOperationId.takeIf { it.isNotBlank() },
+                                )
+                            }.getOrNull()
                             if (restored == null) {
                                 showMessage(context.getString(R.string.distill_save_failed), isError = true)
                             }
@@ -1613,45 +1743,57 @@ class DistillVM(
     suspend fun finalizeStyle(
         style: DistillStyleDetail,
         blockIds: List<String>?,
-    ): DistillFinalizeResult = draftMutex(style.id).withLock {
-        val requestedSet = blockIds?.filterTo(HashSet()) { it.isNotBlank() }.orEmpty()
-        val baseBlockRevisions = if (requestedSet.isNotEmpty()) {
-            style.blocks
-                .filter { it.id in requestedSet }
-                .associate { it.id to it.revision }
-        } else {
-            null
+    ): DistillFinalizeResult = reviewPublication { fingerprint, resolutions ->
+        draftMutex(style.id).withLock {
+            val requestedSet = blockIds?.filterTo(HashSet()) { it.isNotBlank() }.orEmpty()
+            val baseBlockRevisions = if (requestedSet.isNotEmpty()) {
+                style.blocks
+                    .filter { it.id in requestedSet }
+                    .associate { it.id to it.revision }
+            } else {
+                null
+            }
+            repository.finalizeStyle(
+                impactFingerprint = fingerprint,
+                resolutions = resolutions,
+                styleId = style.id,
+                blockIds = blockIds,
+                baseRevision = style.revision,
+                baseBlockRevisions = baseBlockRevisions,
+            )
         }
-        repository.finalizeStyle(
-            styleId = style.id,
-            blockIds = blockIds,
-            baseRevision = style.revision,
-            baseBlockRevisions = baseBlockRevisions,
-        )
     }
 
     suspend fun undoFinalizeStyle(
         finalized: DistillFinalizeResult.Finalized,
-    ): DistillStyleDetail? = draftMutex(finalized.style.id).withLock {
-        repository.undoFinalizeStyle(
-            styleId = finalized.style.id,
-            previousFinalizedVersionId = finalized.previousFinalizedVersionId,
-            previousFinalizedBlockVersions = finalized.previousFinalizedBlockVersions,
-            baseRevision = finalized.style.revision,
-            expectedFinalizedVersionId = finalized.style.finalizedVersionId,
-            expectedFinalizedBlockVersions = finalized.style.finalizedBlockVersions,
-        )
+    ): DistillStyleDetail? = reviewPublication { fingerprint, resolutions ->
+        draftMutex(finalized.style.id).withLock {
+            repository.undoFinalizeStyle(
+                impactFingerprint = fingerprint,
+                resolutions = resolutions,
+                styleId = finalized.style.id,
+                previousFinalizedVersionId = finalized.previousFinalizedVersionId,
+                previousFinalizedBlockVersions = finalized.previousFinalizedBlockVersions,
+                baseRevision = finalized.style.revision,
+                expectedFinalizedVersionId = finalized.style.finalizedVersionId,
+                expectedFinalizedBlockVersions = finalized.style.finalizedBlockVersions,
+            )
+        }
     }
 
     suspend fun unfinalizeStyle(
         style: DistillStyleDetail,
-    ): DistillStyleDetail? = draftMutex(style.id).withLock {
-        repository.unfinalizeStyle(
-            styleId = style.id,
-            baseRevision = style.revision,
-            expectedFinalizedVersionId = style.finalizedVersionId,
-            expectedFinalizedBlockVersions = style.finalizedBlockVersions,
-        )
+    ): DistillStyleDetail? = reviewPublication { fingerprint, resolutions ->
+        draftMutex(style.id).withLock {
+            repository.unfinalizeStyle(
+                impactFingerprint = fingerprint,
+                resolutions = resolutions,
+                styleId = style.id,
+                baseRevision = style.revision,
+                expectedFinalizedVersionId = style.finalizedVersionId,
+                expectedFinalizedBlockVersions = style.finalizedBlockVersions,
+            )
+        }
     }
 
     suspend fun restoreVersion(
@@ -1698,6 +1840,60 @@ class DistillVM(
 
     suspend fun adoptCandidate(request: DistillAdoptCandidateRequest): DistillAdoptResult =
         repository.adoptCandidate(request)
+
+    suspend fun updateCandidateItem(
+        styleId: String,
+        candidateId: String,
+        itemId: String,
+        targetBlockId: String? = null,
+        updateTargetBlockId: Boolean = false,
+        content: String? = null,
+        discarded: Boolean? = null,
+        expectedCandidateRevision: Long? = null,
+        spanEdits: List<DistillCandidateTextSpanEdit>? = null,
+        expandToWholeBlock: Boolean = false,
+    ): DistillCandidate? = repository.updateCandidateItem(
+        styleId = styleId,
+        candidateId = candidateId,
+        itemId = itemId,
+        targetBlockId = targetBlockId,
+        updateTargetBlockId = updateTargetBlockId,
+        content = content,
+        discarded = discarded,
+        expectedCandidateRevision = expectedCandidateRevision,
+        spanEdits = spanEdits,
+        expandToWholeBlock = expandToWholeBlock,
+    )
+
+    suspend fun saveCandidateAsNewStyle(
+        styleId: String,
+        candidateId: String,
+        itemIds: Set<String>? = null,
+        newName: String? = null,
+        expectedCandidateRevision: Long? = null,
+        overrideContents: Map<String, String> = emptyMap(),
+        includeBaseBlocks: Boolean = false,
+    ): DistillStyleDetail? = repository.saveCandidateAsNewStyle(
+        styleId = styleId,
+        candidateId = candidateId,
+        itemIds = itemIds,
+        newName = newName,
+        expectedCandidateRevision = expectedCandidateRevision,
+        overrideContents = overrideContents,
+        includeBaseBlocks = includeBaseBlocks,
+    )
+
+    suspend fun previewAdjustment(request: DistillAdjustmentStartRequest): DistillAdjustmentPreview =
+        adjustmentService.previewAdjustment(request)
+
+    suspend fun startAdjustment(request: DistillAdjustmentStartRequest): DistillAdjustmentStartResult =
+        adjustmentService.startAdjustment(request)
+
+    suspend fun stopAdjustment(workId: String): DistillAdjustmentControlResult =
+        adjustmentService.stopWork(workId)
+
+    suspend fun retryAdjustment(workId: String, nonStream: Boolean = false): DistillAdjustmentControlResult =
+        adjustmentService.retryWork(workId, streamOverride = if (nonStream) false else null)
 
     suspend fun discardCandidate(styleId: String, candidateId: String) {
         runCatching { repository.discardCandidate(styleId, candidateId) }

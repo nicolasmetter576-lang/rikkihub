@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.utils.JsonInstant
@@ -59,7 +60,8 @@ interface DistillDao {
     @Query(
         "SELECT EXISTS(SELECT 1 FROM distill_style WHERE deleted_at IS NULL) " +
             "OR EXISTS(SELECT 1 FROM distill_source WHERE char_length > 0) " +
-            "OR EXISTS(SELECT 1 FROM distill_template WHERE deleted_at IS NULL)"
+            "OR EXISTS(SELECT 1 FROM distill_template WHERE deleted_at IS NULL) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_task WHERE deleted = 0)"
     )
     suspend fun hasLiveData(): Boolean
 
@@ -117,6 +119,14 @@ interface DistillDao {
             "OR EXISTS(SELECT 1 FROM distill_draft_recovery WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_material WHERE pre_refine_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_job_source WHERE sections_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_task WHERE body_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_reading_sample WHERE body_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_group WHERE condition_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_group WHERE adjustment_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_question WHERE input_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_round WHERE plan_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_piece WHERE output_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_trial_note WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_work WHERE payload_blob_id = :blobId)"
     )
     suspend fun isBlobReferenced(blobId: String): Boolean
@@ -549,6 +559,12 @@ interface DistillDao {
     )
     suspend fun listOperations(domain: String, targetId: String?, limit: Int): List<DistillOperationEntity>
 
+    @Query("SELECT * FROM distill_operation WHERE domain = 'distill_publish' AND status = 'PENDING' AND (:styleId IS NULL OR target_id = :styleId)")
+    suspend fun pendingPublications(styleId: String?): List<DistillOperationEntity>
+
+    @Query("SELECT * FROM distill_operation WHERE domain = 'distill_publish' AND status = 'CONFLICT' AND (:styleId IS NULL OR target_id = :styleId) ORDER BY created_at DESC")
+    suspend fun conflictPublications(styleId: String?): List<DistillOperationEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertOperation(operation: DistillOperationEntity)
 
@@ -580,6 +596,79 @@ interface DistillDao {
 
     @Query("DELETE FROM distill_draft_recovery WHERE style_id = :styleId")
     suspend fun deleteDraftRecoveriesForStyle(styleId: String)
+
+    // ---- Trial writing and reading samples ----
+
+    @Query("SELECT * FROM distill_trial_task WHERE style_id IS NULL OR style_id = :styleId ORDER BY rowid")
+    suspend fun tasks(styleId: String): List<DistillTrialTaskEntity>
+
+    @Query("SELECT * FROM distill_trial_task WHERE id = :id")
+    suspend fun task(id: String): DistillTrialTaskEntity?
+
+    @Upsert suspend fun putTask(row: DistillTrialTaskEntity)
+
+    @Query("SELECT * FROM distill_reading_sample WHERE style_id = :styleId ORDER BY order_index, rowid")
+    suspend fun samples(styleId: String): List<DistillReadingSampleEntity>
+
+    @Query("SELECT * FROM distill_reading_sample WHERE id = :id")
+    suspend fun sample(id: String): DistillReadingSampleEntity?
+
+    @Upsert suspend fun putSample(row: DistillReadingSampleEntity)
+
+    @Query("SELECT * FROM distill_trial_group WHERE style_id = :styleId ORDER BY updated_at DESC")
+    suspend fun groups(styleId: String): List<DistillTrialGroupEntity>
+
+    @Query("SELECT * FROM distill_trial_group WHERE id = :id")
+    suspend fun group(id: String): DistillTrialGroupEntity?
+
+    @Query("SELECT * FROM distill_trial_group WHERE status = 'running'")
+    suspend fun runningGroups(): List<DistillTrialGroupEntity>
+
+    @Upsert suspend fun putGroup(row: DistillTrialGroupEntity)
+
+    @Query("SELECT * FROM distill_trial_question WHERE group_id = :groupId ORDER BY ordinal")
+    suspend fun questions(groupId: String): List<DistillTrialQuestionEntity>
+
+    @Insert suspend fun addQuestion(row: DistillTrialQuestionEntity)
+
+    @Query("SELECT * FROM distill_trial_round WHERE group_id = :groupId ORDER BY ordinal")
+    suspend fun rounds(groupId: String): List<DistillTrialRoundEntity>
+
+    @Query("SELECT * FROM distill_trial_round WHERE id = :id")
+    suspend fun round(id: String): DistillTrialRoundEntity?
+
+    @Insert suspend fun addRound(row: DistillTrialRoundEntity)
+
+    @Query("SELECT * FROM distill_trial_piece WHERE id = :id")
+    suspend fun piece(id: String): DistillTrialPieceEntity?
+
+    @Query("SELECT p.* FROM distill_trial_piece p JOIN distill_trial_round r ON r.id = p.round_id WHERE r.group_id = :groupId")
+    suspend fun pieces(groupId: String): List<DistillTrialPieceEntity>
+
+    @Upsert suspend fun putPiece(row: DistillTrialPieceEntity)
+
+    @Query("SELECT * FROM distill_trial_note WHERE piece_id = :pieceId ORDER BY ordinal")
+    suspend fun notes(pieceId: String): List<DistillTrialNoteEntity>
+
+    @Query("DELETE FROM distill_trial_note WHERE piece_id = :pieceId")
+    suspend fun clearNotes(pieceId: String)
+
+    @Insert suspend fun addNote(row: DistillTrialNoteEntity)
+
+    @Query("""
+        WITH groups_to_remove AS (SELECT id FROM distill_trial_group WHERE style_id = :styleId),
+             rounds_to_remove AS (SELECT id FROM distill_trial_round WHERE group_id IN (SELECT id FROM groups_to_remove)),
+             pieces_to_remove AS (SELECT * FROM distill_trial_piece WHERE round_id IN (SELECT id FROM rounds_to_remove))
+        SELECT body_blob_id FROM distill_trial_task WHERE style_id = :styleId
+        UNION ALL SELECT body_blob_id FROM distill_reading_sample WHERE style_id = :styleId
+        UNION ALL SELECT condition_blob_id FROM distill_trial_group WHERE style_id = :styleId
+        UNION ALL SELECT adjustment_blob_id FROM distill_trial_group WHERE style_id = :styleId AND adjustment_blob_id IS NOT NULL
+        UNION ALL SELECT input_blob_id FROM distill_trial_question WHERE group_id IN (SELECT id FROM groups_to_remove)
+        UNION ALL SELECT plan_blob_id FROM distill_trial_round WHERE group_id IN (SELECT id FROM groups_to_remove)
+        UNION ALL SELECT output_blob_id FROM pieces_to_remove
+        UNION ALL SELECT payload_blob_id FROM distill_trial_note WHERE piece_id IN (SELECT id FROM pieces_to_remove)
+    """)
+    suspend fun blobsForStyle(styleId: String): List<String>
 }
 
 /**

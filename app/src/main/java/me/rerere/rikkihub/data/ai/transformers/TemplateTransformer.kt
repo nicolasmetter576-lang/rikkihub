@@ -22,7 +22,13 @@ class TemplateTransformer(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        val template = engine.getTemplate(ctx.assistant.id.toString())
+        return render(engine.getTemplate(ctx.assistant.id.toString()), messages)
+    }
+
+    internal fun render(
+        template: io.pebbletemplates.pebble.template.PebbleTemplate,
+        messages: List<UIMessage>,
+    ): List<UIMessage> {
         val timeZone = TimeZone.currentSystemDefault()
         return messages.map { message ->
             if (message.isSynthetic) return@map message

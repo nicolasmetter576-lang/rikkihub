@@ -163,6 +163,7 @@ fun projectSettingsForWeb(settings: Settings, canUseSiwc: Boolean = false): Json
                     settings.workspaceBinding(id),
                     settings.workspaceBindingOperation(id),
                     assistant.distillLiteralFlags(),
+                    assistant.distillEntrySources.filterValues { it.followFinalized }.keys,
                 )
             })
         } ?: projectAssistantListForWeb(settings.assistants, settings)
@@ -190,7 +191,8 @@ private fun projectAssistantTree(
     tree: JsonObject,
     bindingId: String?,
     bindingOperation: String?,
-    distillLiterals: Map<String, Boolean> = emptyMap(),
+    distillLiterals: Map<String, Boolean>,
+    distillFollowing: Set<String>,
 ): JsonObject {
     val projected = projectSettingsTree(JsonObject(
         tree - "promptPreset" - "subagents" - "defaultGenericSubagentEnabled" -
@@ -201,6 +203,9 @@ private fun projectAssistantTree(
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)
         tree["promptPreset"]?.let { put("promptPreset", it) }
+        if (distillFollowing.isNotEmpty()) {
+            put("distillFollowing", JsonArray(distillFollowing.map { JsonPrimitive(it) }))
+        }
         if (distillLiterals.isNotEmpty()) {
             put("distillLiterals", buildJsonObject {
                 for ((entryId, literal) in distillLiterals) put(entryId, JsonPrimitive(literal))
@@ -222,6 +227,7 @@ fun projectAssistantForWeb(
     bindingId,
     bindingOperation,
     assistant.distillLiteralFlags(),
+    assistant.distillEntrySources.filterValues { it.followFinalized }.keys,
 )
 
 fun projectAssistantListForWeb(assistants: List<Assistant>, settings: Settings? = null): JsonArray =

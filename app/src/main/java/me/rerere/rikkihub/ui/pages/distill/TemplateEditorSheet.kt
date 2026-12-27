@@ -66,6 +66,13 @@ import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 
+internal val DistillTier.labelRes: Int
+    get() = when (this) {
+        DistillTier.BRIEF -> R.string.distill_template_brief
+        DistillTier.DETAILED -> R.string.distill_template_detailed
+        DistillTier.PROFESSIONAL -> R.string.distill_template_professional
+    }
+
 private enum class TemplateEditorSectionTab {
     PROMPTS,
     FORMAT,
@@ -140,8 +147,7 @@ internal fun TemplateEditorSheet(
                         Text(
                             text = draft.name.ifBlank {
                                 stringResource(
-                                    if (draft.tier == DistillTier.DETAILED) R.string.distill_template_detailed
-                                    else R.string.distill_template_brief,
+                                    draft.tier.labelRes,
                                 )
                             },
                             style = MaterialTheme.typography.compactSheetTitle,
@@ -657,20 +663,15 @@ private fun TemplateBlockEditorCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_template_brief),
-                        selected = activeTier == DistillTier.BRIEF,
-                        enabled = !readOnly,
-                        onClick = { onTierChange(DistillTier.BRIEF) },
-                        modifier = Modifier.testTag("distill_template_block_tier_brief_${block.id}"),
-                    )
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_template_detailed),
-                        selected = activeTier == DistillTier.DETAILED,
-                        enabled = !readOnly,
-                        onClick = { onTierChange(DistillTier.DETAILED) },
-                        modifier = Modifier.testTag("distill_template_block_tier_detailed_${block.id}"),
-                    )
+                    DistillTier.entries.forEach { tier ->
+                        CliChoiceChip(
+                            label = stringResource(tier.labelRes),
+                            selected = activeTier == tier,
+                            enabled = !readOnly,
+                            onClick = { onTierChange(tier) },
+                            modifier = Modifier.testTag("distill_template_block_tier_${tier.name.lowercase()}_${block.id}"),
+                        )
+                    }
                     CliChoiceChip(
                         label = stringResource(R.string.distill_format_block_override_action),
                         selected = hasFormatOverride,
@@ -795,19 +796,14 @@ private fun RestoreTemplateBaselineDialog(
                     style = MaterialTheme.typography.bodySmall,
                 )
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = selectedTier == DistillTier.BRIEF,
-                        onClick = { selectedTier = DistillTier.BRIEF },
-                        shape = segmentShape(0, 2),
-                    ) {
-                        Text(stringResource(R.string.distill_template_brief))
-                    }
-                    SegmentedButton(
-                        selected = selectedTier == DistillTier.DETAILED,
-                        onClick = { selectedTier = DistillTier.DETAILED },
-                        shape = segmentShape(1, 2),
-                    ) {
-                        Text(stringResource(R.string.distill_template_detailed))
+                    DistillTier.entries.forEachIndexed { index, tier ->
+                        SegmentedButton(
+                            selected = selectedTier == tier,
+                            onClick = { selectedTier = tier },
+                            shape = segmentShape(index, DistillTier.entries.size),
+                        ) {
+                            Text(stringResource(tier.labelRes))
+                        }
                     }
                 }
             }

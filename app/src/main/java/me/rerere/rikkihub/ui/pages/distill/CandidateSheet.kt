@@ -59,15 +59,19 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.distill.DistillAdjustmentEngine
 import me.rerere.rikkihub.data.distill.DistillAdoptConflict
+import me.rerere.rikkihub.data.distill.DistillAdoptConflictKind
 import me.rerere.rikkihub.data.distill.DistillAdoptItemSelection
 import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillCandidate
 import me.rerere.rikkihub.data.distill.DistillCandidateBlockItem
 import me.rerere.rikkihub.data.distill.DistillCandidateMatchKind
 import me.rerere.rikkihub.data.distill.DistillCandidateStatus
+import me.rerere.rikkihub.data.distill.DistillCandidateTextSpanEdit
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
@@ -96,10 +100,13 @@ internal data class CandidateEditableItemState(
     val targetBlockId: String?,
     val createNewBlock: Boolean,
     val newBlockTitle: String,
+    val spanEdits: List<DistillCandidateTextSpanEdit> = emptyList(),
+    val expandedToWholeBlock: Boolean = false,
 )
 
 internal data class CandidateAdoptConflictState(
     val candidateId: String,
+    val candidateRevision: Long = 1L,
     val originalSelections: List<DistillAdoptItemSelection>,
     val conflicts: List<DistillAdoptConflict>,
     val adoptedCount: Int,
@@ -109,9 +116,10 @@ internal data class CandidateAdoptConflictState(
  * Candidate review and selective adoption sheet.
  *
  * Preserves verbatim raw model output, unmatched/unknown headings, duplicate occurrences, extra notes,
- * and missing-block notices. Supports inline hand-editing, three-way comparison (Original / Current /
- * Candidate + line diff), manual block reassignment or new custom block creation, per-block or batch
- * adoption (always saving a backup version first), discarding, and saving as an independent style.
+ * and missing-block notices. Supports selection-mode span-only editing (with explicit expand-to-block),
+ * persisted candidate edits with revision checks, three-way comparison & conflict merge (with reviewed
+ * current-value checks so stale force flags never overwrite concurrent edits), continuing AI adjustment
+ * from a frozen candidate, discarding, and saving as an independent style.
  */
 @Composable
 internal fun CandidateReviewSheet(
@@ -119,11 +127,21 @@ internal fun CandidateReviewSheet(
     currentBlocks: List<DistillBlock>,
     busy: Boolean,
     conflictState: CandidateAdoptConflictState?,
+    initialCandidateId: String? = null,
     onAdoptItems: (
         candidateId: String,
+        candidateRevision: Long,
         selections: List<DistillAdoptItemSelection>,
         forceOverwriteItemIds: Set<String>,
     ) -> Unit,
+    onSaveCandidateItemEdit: ((
+        candidate: DistillCandidate,
+        itemId: String,
+        state: CandidateEditableItemState,
+        expandToWholeBlock: Boolean,
+    ) -> Unit)? = null,
+    onContinueAdjustCandidate: ((candidate: DistillCandidate) -> Unit)? = null,
+    onTrialCandidate: ((candidateId: String) -> Unit)? = null,
     onDiscardCandidate: (candidateId: String) -> Unit,
     onSaveCandidateAsNewStyle: (
         candidate: DistillCandidate,
@@ -140,8 +158,11 @@ internal fun CandidateReviewSheet(
             it.status != DistillCandidateStatus.DISCARDED && it.status != DistillCandidateStatus.ADOPTED
         }
     }
-    var activeCandidateId by remember(openCandidates) {
-        mutableStateOf(openCandidates.firstOrNull()?.id)
+    var activeCandidateId by remember(openCandidates, initialCandidateId) {
+        mutableStateOf(
+            initialCandidateId?.takeIf { id -> openCandidates.any { it.id == id } }
+                ?: openCandidates.firstOrNull()?.id,
+        )
     }
     val activeCandidate = openCandidates.firstOrNull { it.id == activeCandidateId } ?: openCandidates.firstOrNull()
 
@@ -219,7 +240,16 @@ internal fun CandidateReviewSheet(
                     currentBlocks = currentBlocks,
                     busy = busy,
                     onAdoptItems = { selections ->
-                        onAdoptItems(activeCandidate.id, selections, emptySet())
+                        onAdoptItems(activeCandidate.id, activeCandidate.revision, selections, emptySet())
+                    },
+                    onSaveItemEdit = onSaveCandidateItemEdit?.let { cb ->
+                        { itemId, st, expand -> cb(activeCandidate, itemId, st, expand) }
+                    },
+                    onContinueAdjust = onContinueAdjustCandidate?.let { cb ->
+                        { cb(activeCandidate) }
+                    },
+                    onTrial = onTrialCandidate?.let { cb ->
+                        { cb(activeCandidate.id) }
                     },
                     onDiscard = { onDiscardCandidate(activeCandidate.id) },
                     onSaveAsNewStyle = { editedBlocks ->
@@ -240,9 +270,28 @@ internal fun CandidateReviewSheet(
             currentById = currentById,
             busy = busy,
             onKeepMine = onDismissConflict,
-            onUseCandidate = {
-                val forceIds = conflictState.conflicts.mapTo(HashSet()) { it.itemId }
-                onAdoptItems(conflictState.candidateId, conflictState.originalSelections, forceIds)
+            onApplyResolved = { mergedByItemId ->
+                val conflictByItemId = conflictState.conflicts.associateBy { it.itemId }
+                val forceIds = conflictByItemId.keys
+                val resolvedSelections = conflictState.originalSelections.map { sel ->
+                    val cf = conflictByItemId[sel.itemId]
+                    if (cf != null) {
+                        sel.copy(
+                            overrideContent = mergedByItemId[sel.itemId] ?: cf.candidateContent,
+                            overrideSpanEdits = null,
+                            expectedCurrentContent = cf.currentContent,
+                            expectedCurrentBlockRevision = cf.currentBlockRevision,
+                        )
+                    } else {
+                        sel
+                    }
+                }
+                onAdoptItems(
+                    conflictState.candidateId,
+                    conflictState.candidateRevision,
+                    resolvedSelections,
+                    forceIds,
+                )
             },
             onSaveCopy = {
                 val cand = openCandidates.firstOrNull { it.id == conflictState.candidateId }
@@ -263,6 +312,9 @@ private fun CandidateDetailBody(
     currentBlocks: List<DistillBlock>,
     busy: Boolean,
     onAdoptItems: (List<DistillAdoptItemSelection>) -> Unit,
+    onSaveItemEdit: ((itemId: String, state: CandidateEditableItemState, expandToWholeBlock: Boolean) -> Unit)? = null,
+    onContinueAdjust: (() -> Unit)? = null,
+    onTrial: (() -> Unit)? = null,
     onDiscard: () -> Unit,
     onSaveAsNewStyle: (List<DistillBlock>) -> Unit,
     onReExtractMissing: (Set<String>) -> Unit,
@@ -270,7 +322,7 @@ private fun CandidateDetailBody(
     modifier: Modifier = Modifier,
 ) {
     val currentById = remember(currentBlocks) { currentBlocks.associateBy { it.id } }
-    val itemStates = remember(candidate.id, candidate.updatedAt) {
+    val itemStates = remember(candidate.id, candidate.revision, candidate.updatedAt) {
         mutableStateMapOf<String, CandidateEditableItemState>().apply {
             candidate.items.forEach { item ->
                 val cleanMatch = (item.matchKind == DistillCandidateMatchKind.MATCHED ||
@@ -288,24 +340,34 @@ private fun CandidateDetailBody(
                         newBlockTitle = item.heading.ifBlank {
                             item.targetBlockId?.let { currentById[it]?.title }.orEmpty()
                         },
+                        spanEdits = item.spanEdits,
+                        expandedToWholeBlock = item.expandedToWholeBlock,
                     ),
                 )
             }
         }
     }
-    var rawExpanded by remember(candidate.id) { mutableStateOf(false) }
+    var rawExpanded by remember(candidate.id) {
+        mutableStateOf(candidate.adjustmentMeta?.parsePartial == true || candidate.items.isEmpty())
+    }
+
+    fun buildSelectionForItem(item: DistillCandidateBlockItem, st: CandidateEditableItemState): DistillAdoptItemSelection {
+        val isSpanMode = st.spanEdits.isNotEmpty() && !st.expandedToWholeBlock
+        return DistillAdoptItemSelection(
+            itemId = item.itemId,
+            targetBlockId = if (st.createNewBlock) null else st.targetBlockId,
+            overrideContent = if (isSpanMode) null else st.content,
+            overrideTitle = if (st.createNewBlock) st.newBlockTitle.ifBlank { item.heading } else null,
+            createNewBlock = st.createNewBlock,
+            overrideSpanEdits = if (isSpanMode) st.spanEdits else null,
+        )
+    }
 
     val selectedSelections = candidate.items.mapNotNull { item ->
         val st = itemStates[item.itemId] ?: return@mapNotNull null
         if (!st.selected) return@mapNotNull null
         if (st.targetBlockId == null && !st.createNewBlock) return@mapNotNull null
-        DistillAdoptItemSelection(
-            itemId = item.itemId,
-            targetBlockId = if (st.createNewBlock) null else st.targetBlockId,
-            overrideContent = st.content,
-            overrideTitle = if (st.createNewBlock) st.newBlockTitle.ifBlank { item.heading } else null,
-            createNewBlock = st.createNewBlock,
-        )
+        buildSelectionForItem(item, st)
     }
 
     val allAdoptableSelections = candidate.items.mapNotNull { item ->
@@ -313,13 +375,7 @@ private fun CandidateDetailBody(
         if (item.adopted || item.discarded) return@mapNotNull null
         if (item.matchKind == DistillCandidateMatchKind.EXTRA_NOTE && !st.selected) return@mapNotNull null
         if (st.targetBlockId == null && !st.createNewBlock) return@mapNotNull null
-        DistillAdoptItemSelection(
-            itemId = item.itemId,
-            targetBlockId = if (st.createNewBlock) null else st.targetBlockId,
-            overrideContent = st.content,
-            overrideTitle = if (st.createNewBlock) st.newBlockTitle.ifBlank { item.heading } else null,
-            createNewBlock = st.createNewBlock,
-        )
+        buildSelectionForItem(item, st)
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -369,6 +425,13 @@ private fun CandidateDetailBody(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (candidate.adjustmentMeta?.parsePartial == true) {
+                            Text(
+                                text = stringResource(R.string.distill_candidate_parse_partial),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
                             )
                         }
                     }
@@ -504,6 +567,8 @@ private fun CandidateDetailBody(
                     targetBlockId = item.targetBlockId,
                     createNewBlock = false,
                     newBlockTitle = item.heading,
+                    spanEdits = item.spanEdits,
+                    expandedToWholeBlock = item.expandedToWholeBlock,
                 )
                 val targetBlock = editable.targetBlockId?.let { currentById[it] }
                 CandidateItemCard(
@@ -513,17 +578,11 @@ private fun CandidateDetailBody(
                     allCurrentBlocks = currentBlocks,
                     busy = busy,
                     onEditableChange = { next -> itemStates[item.itemId] = next },
+                    onSaveEdit = onSaveItemEdit?.let { cb ->
+                        { expand -> cb(item.itemId, editable, expand) }
+                    },
                     onAdoptSingle = {
-                        val sel = DistillAdoptItemSelection(
-                            itemId = item.itemId,
-                            targetBlockId = if (editable.createNewBlock) null else editable.targetBlockId,
-                            overrideContent = editable.content,
-                            overrideTitle = if (editable.createNewBlock) {
-                                editable.newBlockTitle.ifBlank { item.heading }
-                            } else null,
-                            createNewBlock = editable.createNewBlock,
-                        )
-                        onAdoptItems(listOf(sel))
+                        onAdoptItems(listOf(buildSelectionForItem(item, editable)))
                     },
                     onCopyText = onCopyText,
                 )
@@ -553,6 +612,36 @@ private fun CandidateDetailBody(
                     Icon(HugeIcons.Delete01, null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text(stringResource(R.string.distill_candidate_discard))
+                }
+                if (onTrial != null) {
+                    OutlinedButton(
+                        onClick = onTrial,
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_candidate_trial"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_trial_action),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (onContinueAdjust != null) {
+                    OutlinedButton(
+                        onClick = onContinueAdjust,
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_candidate_continue_adjust"),
+                    ) {
+                        Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_adjust_continue_candidate),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 OutlinedButton(
                     onClick = {
@@ -616,6 +705,7 @@ private fun CandidateItemCard(
     allCurrentBlocks: List<DistillBlock>,
     busy: Boolean,
     onEditableChange: (CandidateEditableItemState) -> Unit,
+    onSaveEdit: ((expandToWholeBlock: Boolean) -> Unit)? = null,
     onAdoptSingle: () -> Unit,
     onCopyText: (String) -> Unit,
 ) {
@@ -827,16 +917,143 @@ private fun CandidateItemCard(
             }
 
             // Tab body
+            val isSelectionSpanMode = editable.spanEdits.isNotEmpty() && !editable.expandedToWholeBlock
+            val isDirtyEdit = editable.content != item.content ||
+                editable.spanEdits != item.spanEdits ||
+                editable.targetBlockId != item.targetBlockId
             when (compareTab) {
                 CandidateCompareTab.CANDIDATE -> {
-                    OutlinedTextField(
-                        value = editable.content,
-                        onValueChange = { onEditableChange(editable.copy(content = it)) },
-                        enabled = !item.adopted && !busy,
-                        minLines = 3,
-                        maxLines = 12,
-                        modifier = Modifier.fillMaxWidth().testTag("distill_candidate_edit_${item.itemId}"),
-                    )
+                    if (isSelectionSpanMode) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.distill_candidate_span_edits_title,
+                                        editable.spanEdits.size,
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        val expanded = editable.copy(expandedToWholeBlock = true)
+                                        onEditableChange(expanded)
+                                        onSaveEdit?.invoke(true)
+                                    },
+                                    enabled = !item.adopted && !busy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.distill_candidate_expand_block),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                            editable.spanEdits.forEachIndexed { idx, span ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small)
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "#${span.partIndex.takeIf { it > 0 } ?: (idx + 1)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                        if (span.replacementText.isEmpty() || span.deleteExplicit) {
+                                            CandidateChipBadge(
+                                                text = stringResource(R.string.distill_candidate_span_delete_badge),
+                                                emphasized = true,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = span.quote,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    OutlinedTextField(
+                                        value = span.replacementText,
+                                        onValueChange = { nextReplacement ->
+                                            val updatedSpans = editable.spanEdits.mapIndexed { i, s ->
+                                                if (i == idx) {
+                                                    s.copy(
+                                                        replacementText = nextReplacement,
+                                                        deleteExplicit = nextReplacement.isEmpty(),
+                                                    )
+                                                } else s
+                                            }
+                                            val recomputed = item.baseContent?.let { base ->
+                                                DistillAdjustmentEngine.applySpanEditsDescending(
+                                                    base,
+                                                    updatedSpans.filter { !it.discarded },
+                                                )
+                                            } ?: editable.content
+                                            onEditableChange(
+                                                editable.copy(
+                                                    spanEdits = updatedSpans,
+                                                    content = recomputed,
+                                                ),
+                                            )
+                                        },
+                                        enabled = !item.adopted && !busy,
+                                        minLines = 1,
+                                        maxLines = 5,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    if (span.reason.isNotBlank()) {
+                                        Text(
+                                            text = stringResource(R.string.distill_candidate_span_reason, span.reason),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = editable.content,
+                            onValueChange = { onEditableChange(editable.copy(content = it)) },
+                            enabled = !item.adopted && !busy,
+                            minLines = 3,
+                            maxLines = 12,
+                            modifier = Modifier.fillMaxWidth().testTag("distill_candidate_edit_${item.itemId}"),
+                        )
+                    }
+                    if (!item.adopted && onSaveEdit != null && isDirtyEdit) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                onClick = { onSaveEdit(false) },
+                                enabled = !busy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("distill_candidate_save_edit_${item.itemId}"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.distill_candidate_save_edit),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
                 }
                 CandidateCompareTab.CURRENT -> {
                     ReadOnlyCompareBox(text = currentTargetBlock?.content.orEmpty())
@@ -935,10 +1152,15 @@ private fun CandidateAdoptConflictDialog(
     currentById: Map<String, DistillBlock>,
     busy: Boolean,
     onKeepMine: () -> Unit,
-    onUseCandidate: () -> Unit,
+    onApplyResolved: (mergedContentByItemId: Map<String, String>) -> Unit,
     onSaveCopy: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val mergedDrafts = remember(state) {
+        mutableStateMapOf<String, String>().apply {
+            state.conflicts.forEach { cf -> put(cf.itemId, cf.candidateContent) }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.distill_candidate_conflict_title)) },
@@ -958,6 +1180,14 @@ private fun CandidateAdoptConflictDialog(
                     val title = block?.title?.ifBlank {
                         distillBuiltInBlockLabelRes(block.key)?.let { stringResource(it) }.orEmpty()
                     } ?: conflict.targetBlockId
+                    val kindHintRes = when (conflict.kind) {
+                        DistillAdoptConflictKind.SPAN_MODIFIED -> R.string.distill_candidate_conflict_span_modified
+                        DistillAdoptConflictKind.AMBIGUOUS_RELOCATION -> R.string.distill_candidate_conflict_ambiguous
+                        DistillAdoptConflictKind.BLOCK_DELETED -> R.string.distill_candidate_conflict_deleted
+                        DistillAdoptConflictKind.BLOCK_CLEARED -> R.string.distill_candidate_conflict_cleared
+                        DistillAdoptConflictKind.STALE_FORCE_TARGET -> R.string.distill_candidate_conflict_stale_force
+                        DistillAdoptConflictKind.CONTENT_DIVERGED -> null
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -971,26 +1201,75 @@ private fun CandidateAdoptConflictDialog(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        if (conflict.baseContent != null) {
+                        if (kindHintRes != null) {
                             Text(
-                                text = stringResource(R.string.distill_candidate_original),
+                                text = stringResource(kindHintRes),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = MaterialTheme.colorScheme.error,
                             )
-                            ReadOnlyCompareBox(conflict.baseContent)
+                        }
+                        if (conflict.spanConflicts.isNotEmpty()) {
+                            conflict.spanConflicts.forEach { sc ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.extraSmall)
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .padding(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = "${stringResource(R.string.distill_candidate_original)}: ${sc.baseQuote}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = "${stringResource(R.string.distill_candidate_current)}: ${sc.currentSnippet.ifEmpty { "—" }}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = "${stringResource(R.string.distill_candidate_proposed)}: ${sc.candidateReplacement.ifEmpty { "—" }}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                }
+                            }
+                        } else {
+                            if (conflict.baseContent != null) {
+                                Text(
+                                    text = stringResource(R.string.distill_candidate_original),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                ReadOnlyCompareBox(conflict.baseContent)
+                            }
+                            Text(
+                                text = stringResource(R.string.distill_candidate_current),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            ReadOnlyCompareBox(conflict.currentContent)
+                            Text(
+                                text = stringResource(R.string.distill_candidate_proposed),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
+                            ReadOnlyCompareBox(conflict.candidateContent)
                         }
                         Text(
-                            text = stringResource(R.string.distill_candidate_current),
+                            text = stringResource(R.string.distill_candidate_conflict_merge_label),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        ReadOnlyCompareBox(conflict.currentContent)
-                        Text(
-                            text = stringResource(R.string.distill_candidate_proposed),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary,
+                        OutlinedTextField(
+                            value = mergedDrafts[conflict.itemId] ?: conflict.candidateContent,
+                            onValueChange = { mergedDrafts[conflict.itemId] = it },
+                            enabled = !busy,
+                            minLines = 2,
+                            maxLines = 6,
+                            modifier = Modifier.fillMaxWidth(),
                         )
-                        ReadOnlyCompareBox(conflict.candidateContent)
                     }
                 }
             }
@@ -1000,8 +1279,8 @@ private fun CandidateAdoptConflictDialog(
                 OutlinedButton(onClick = onSaveCopy, enabled = !busy) {
                     Text(stringResource(R.string.distill_conflict_save_copy))
                 }
-                Button(onClick = onUseCandidate, enabled = !busy) {
-                    Text(stringResource(R.string.distill_candidate_conflict_keep_candidate))
+                Button(onClick = { onApplyResolved(mergedDrafts.toMap()) }, enabled = !busy) {
+                    Text(stringResource(R.string.distill_candidate_conflict_apply_merged))
                 }
             }
         },

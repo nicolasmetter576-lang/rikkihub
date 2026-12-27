@@ -28,9 +28,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import me.rerere.document.book.BookReadException
 import me.rerere.document.book.BookReadFailure
+import me.rerere.rikkihub.data.distill.DistillAdjustmentService
 import me.rerere.rikkihub.data.distill.DistillAdoptCandidateRequest
 import me.rerere.rikkihub.data.distill.DistillAdoptResult
 import me.rerere.rikkihub.data.distill.DistillBatchMode
+import me.rerere.rikkihub.data.distill.DistillCandidateConflictException
 import me.rerere.rikkihub.data.distill.DistillConfigUpdateResult
 import me.rerere.rikkihub.data.distill.DistillCoverFiles
 import me.rerere.rikkihub.data.distill.DistillCoverStore
@@ -39,6 +41,7 @@ import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillExtractScopeMode
 import me.rerere.rikkihub.data.distill.DistillExtractTargetMode
 import me.rerere.rikkihub.data.distill.DistillFinalizeResult
+import me.rerere.rikkihub.data.distill.DistillHabitService
 import me.rerere.rikkihub.data.distill.DistillJobBrief
 import me.rerere.rikkihub.data.distill.DistillJobControlResult
 import me.rerere.rikkihub.data.distill.DistillJobService
@@ -87,6 +90,7 @@ import me.rerere.rikkihub.data.distill.DistillRepository
 import me.rerere.rikkihub.data.distill.DistillRestoreResult
 import me.rerere.rikkihub.data.distill.DistillRetryJobParams
 import me.rerere.rikkihub.data.distill.DistillRevisionConflictException
+import me.rerere.rikkihub.data.distill.DistillPublicationRequired
 import me.rerere.rikkihub.data.distill.DistillSelectionActionResult
 import me.rerere.rikkihub.data.distill.DistillSelectionErrorCodes
 import me.rerere.rikkihub.data.distill.DistillSelectionProceedRequest
@@ -106,6 +110,7 @@ import me.rerere.rikkihub.data.distill.DistillTemplateLoader
 import me.rerere.rikkihub.data.distill.DistillTemplateSaveRequest
 import me.rerere.rikkihub.data.distill.DistillTemplateSaveResult
 import me.rerere.rikkihub.data.distill.DistillTier
+import me.rerere.rikkihub.data.distill.DistillTrialService
 import me.rerere.rikkihub.data.distill.InvalidDistillCoverException
 import me.rerere.rikkihub.data.mutation.MutationActor
 import me.rerere.rikkihub.utils.JsonInstant
@@ -128,6 +133,9 @@ class WebDistillServices(
     val refineService: DistillRefineService? = null,
     val markdownService: DistillMarkdownService? = null,
     val pdfService: DistillPdfService? = null,
+    val trialService: DistillTrialService? = null,
+    val habitService: DistillHabitService? = null,
+    val adjustmentService: DistillAdjustmentService? = null,
 )
 
 /**
@@ -136,6 +144,21 @@ class WebDistillServices(
  */
 fun Route.distillRoutes(services: WebDistillServices) {
     route("/distill") {
+        get("/assistants/{assistant}/links/{entry}") {
+            val source = services.mergeService.linkedEntry(
+                requirePathParam(call, "assistant", "assistant id"),
+                requirePathParam(call, "entry", "entry id"),
+            ) ?: throw NotFoundException("Style link no longer exists")
+            val style = source.styleId?.let { services.repository.getStyleDetail(it, includeSourceText = false) }
+                ?: throw NotFoundException("Style not found")
+            val block = style.blocks.singleOrNull { it.id == source.blockId }
+                ?: throw NotFoundException("Style block not found")
+            call.respond(
+                HttpStatusCode.OK,
+                DistillLinkedBlockWebResponse(style.id, style.name, style.revision, block.id, block.title, block.content),
+            )
+        }
+
         // ---- Covers ----
 
         get("/covers/{id}") {
@@ -157,11 +180,15 @@ fun Route.distillRoutes(services: WebDistillServices) {
             }
         }
 
+        distillStyleFileRoutes(services)
         distillMaterialRoutes(services)
         services.markdownService?.let { distillMarkdownRoutes(it) }
         services.pdfService?.let { distillPdfRoutes(it) }
         services.selectionService?.let { distillSelectionRoutes(it) }
         services.refineService?.let { distillRefineRoutes(it) }
+        services.trialService?.let { distillTrialRoutes(it) }
+        services.habitService?.let { distillHabitRoutes(it) }
+        distillAdjustmentRoutes(services)
 
         // ---- Styles & Library ----
 
@@ -282,11 +309,17 @@ fun Route.distillRoutes(services: WebDistillServices) {
             val styleId = requirePathParam(call, "id", "style id")
             val request = receiveOptionalJson(call) { DistillDeleteStyleWebRequest() }
             if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
-            val result = services.repository.softDeleteStyle(
-                styleId = styleId,
-                operationId = request.operationId,
-            )
-            call.respond(HttpStatusCode.OK, result)
+            try {
+                val result = services.repository.softDeleteStyle(
+                    styleId = styleId,
+                    operationId = request.operationId,
+                    impactFingerprint = request.impactFingerprint,
+                    resolutions = request.resolutions,
+                )
+                call.respond(HttpStatusCode.OK, result)
+            } catch (required: DistillPublicationRequired) {
+                call.respond(HttpStatusCode.Conflict, DistillPublicationWebResponse(required.preview))
+            }
         }
 
         post("/styles/{id}/restore") {
@@ -296,6 +329,7 @@ fun Route.distillRoutes(services: WebDistillServices) {
             val restored = services.repository.restoreSoftDeletedStyle(
                 styleId = styleId,
                 operationId = request.operationId,
+                deleteOperationId = request.undoOperationId,
             ) ?: throw NotFoundException("Distill style not found")
             call.respond(HttpStatusCode.OK, restored)
         }
@@ -486,6 +520,8 @@ fun Route.distillRoutes(services: WebDistillServices) {
             if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
             try {
                 val result: DistillFinalizeResult = services.repository.finalizeStyle(
+                    impactFingerprint = request.impactFingerprint,
+                    resolutions = request.resolutions,
                     styleId = styleId,
                     blockIds = request.blockIds,
                     name = request.name.orEmpty(),
@@ -494,6 +530,8 @@ fun Route.distillRoutes(services: WebDistillServices) {
                     baseBlockRevisions = request.baseBlockRevisions,
                 )
                 call.respond<DistillFinalizeResult>(HttpStatusCode.OK, result)
+            } catch (required: DistillPublicationRequired) {
+                call.respond(HttpStatusCode.Conflict, DistillPublicationWebResponse(required.preview))
             } catch (conflict: DistillRevisionConflictException) {
                 respondRevisionConflict(call, conflict, "Style changed before finalizing")
             }
@@ -505,6 +543,8 @@ fun Route.distillRoutes(services: WebDistillServices) {
             if (request.operationId.isBlank()) throw BadRequestException("Missing operationId")
             try {
                 val updated = services.repository.undoFinalizeStyle(
+                    impactFingerprint = request.impactFingerprint,
+                    resolutions = request.resolutions,
                     styleId = styleId,
                     clearFinalization = request.clearFinalization,
                     previousFinalizedVersionId = request.previousFinalizedVersionId,
@@ -515,9 +555,24 @@ fun Route.distillRoutes(services: WebDistillServices) {
                     expectedFinalizedBlockVersions = request.expectedFinalizedBlockVersions,
                 ) ?: throw NotFoundException("Distill style not found")
                 call.respond(HttpStatusCode.OK, updated)
+            } catch (required: DistillPublicationRequired) {
+                call.respond(HttpStatusCode.Conflict, DistillPublicationWebResponse(required.preview))
             } catch (conflict: DistillRevisionConflictException) {
                 respondRevisionConflict(call, conflict, "Style changed before undoing finalization")
             }
+        }
+
+        get("/styles/{id}/publication-conflicts") {
+            val styleId = requirePathParam(call, "id", "style id")
+            call.respond(HttpStatusCode.OK, services.repository.listPublicationConflicts(styleId))
+        }
+
+        post("/styles/{id}/publication-conflicts/{operationId}/dismiss") {
+            val styleId = requirePathParam(call, "id", "style id")
+            val operationId = requirePathParam(call, "operationId", "operation id")
+            val belongs = services.repository.listPublicationConflicts(styleId).any { it.operationId == operationId }
+            val dismissed = if (belongs) services.repository.dismissPublicationConflict(operationId) else false
+            call.respond(HttpStatusCode.OK, DistillDiscardWebResponse(discarded = dismissed))
         }
 
         // ---- Candidates ----
@@ -540,10 +595,14 @@ fun Route.distillRoutes(services: WebDistillServices) {
             if (request.candidateId.isNotBlank() && request.candidateId != candidateId) {
                 throw BadRequestException("candidateId mismatch")
             }
-            val result: DistillAdoptResult = services.repository.adoptCandidate(
-                request.copy(styleId = styleId, candidateId = candidateId),
-            )
-            call.respond<DistillAdoptResult>(HttpStatusCode.OK, result)
+            try {
+                val result: DistillAdoptResult = services.repository.adoptCandidate(
+                    request.copy(styleId = styleId, candidateId = candidateId),
+                )
+                call.respond<DistillAdoptResult>(HttpStatusCode.OK, result)
+            } catch (conflict: DistillCandidateConflictException) {
+                respondCandidateConflict(call, conflict)
+            }
         }
 
         post("/styles/{id}/candidates/{candidateId}/discard") {
@@ -729,8 +788,10 @@ fun Route.distillRoutes(services: WebDistillServices) {
                             generalPromptOverride = request.generalPromptOverride,
                             outputFormatOverride = request.outputFormatOverride ?: styleDetail?.outputFormat,
                             blockOverrides = request.blockOverrides,
-                            customInstruction = request.supplementText
-                                ?: styleDetail?.supplementText.orEmpty(),
+                            customInstruction = DistillPrompt.instructions(
+                                request.supplementText ?: styleDetail?.supplementText.orEmpty(),
+                                services.repository.getConfig().enabledHabitReference,
+                            ),
                             allowSampleSource = request.allowSampleSource,
                         ),
                         builtIns = builtIns,
@@ -2013,7 +2074,7 @@ private suspend fun resolveTemplateForWeb(
 }
 
 private fun isBuiltInTemplateId(id: String): Boolean =
-    id == DistillTemplate.BUILTIN_BRIEF_ID || id == DistillTemplate.BUILTIN_DETAILED_ID
+    DistillTemplate.isBuiltInId(id)
 
 private fun DistillStyleUpdateResult.appliedField(field: String): Boolean = when (this) {
     is DistillStyleUpdateResult.Applied -> field in appliedFields

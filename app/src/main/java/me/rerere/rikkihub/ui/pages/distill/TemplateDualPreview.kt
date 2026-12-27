@@ -329,8 +329,7 @@ private fun ModelPreviewSection(
             PreviewBadge(
                 text = preview.templateName.ifBlank {
                     stringResource(
-                        if (preview.tier == DistillTier.DETAILED) R.string.distill_template_detailed
-                        else R.string.distill_template_brief,
+                        preview.tier.labelRes,
                     )
                 },
             )

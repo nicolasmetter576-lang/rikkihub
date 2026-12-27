@@ -91,6 +91,7 @@ import me.rerere.hugeicons.stroke.DragDropVertical
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillWholeDocument
@@ -581,6 +582,7 @@ internal fun WholeDocumentEditorView(
 internal fun BlocksEditorView(
     controller: EditorSessionController,
     onReExtractBlock: (blockId: String) -> Unit,
+    onAdjustBlock: ((blockId: String) -> Unit)? = null,
     onAddBlockClick: () -> Unit,
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -653,6 +655,7 @@ internal fun BlocksEditorView(
                             onRename = { renamingBlock = block },
                             onMoveUp = { controller.moveBlock(index, index - 1) },
                             onMoveDown = { controller.moveBlock(index, index + 1) },
+                            onAdjust = onAdjustBlock?.let { cb -> { cb(block.id) } },
                             onReExtract = { onReExtractBlock(block.id) },
                             onCopy = { if (block.content.isNotEmpty()) onCopyText(block.content) },
                             onDelete = { controller.deleteBlock(block.id) },
@@ -699,6 +702,7 @@ private fun BlockEditorCard(
     onRename: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
+    onAdjust: (() -> Unit)? = null,
     onReExtract: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
@@ -833,6 +837,16 @@ private fun BlockEditorCard(
                                     onRename()
                                 },
                             )
+                            if (onAdjust != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.distill_adjust_block_action)) },
+                                    leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
+                                    onClick = {
+                                        menuOpen = false
+                                        onAdjust()
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.distill_editor_reextract_block)) },
                                 leadingIcon = { Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(16.dp)) },

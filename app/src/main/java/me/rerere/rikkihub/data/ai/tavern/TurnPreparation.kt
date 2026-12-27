@@ -33,6 +33,7 @@ import me.rerere.tavern.prompt.AssemblyOptions
 import me.rerere.tavern.prompt.HistoryItem
 import me.rerere.tavern.prompt.PromptAssembler
 import me.rerere.tavern.prompt.PromptEntry
+import me.rerere.tavern.prompt.PromptEntryRange
 import me.rerere.tavern.prompt.PromptLayout
 import me.rerere.tavern.prompt.PromptMarkers
 import me.rerere.tavern.regex.RegexParams
@@ -486,7 +487,15 @@ class PreparedTurn internal constructor(
      *
      * @param rikkihubContext rikkihub 自有段（记忆、工具说明），放在 `rikkihubContext` 标记处，不求宏
      */
-    suspend fun build(messages: List<UIMessage>, rikkihubContext: String): List<UIMessage> {
+    suspend fun build(messages: List<UIMessage>, rikkihubContext: String): List<UIMessage> =
+        build(messages, rikkihubContext, emptySet(), null)
+
+    internal suspend fun build(
+        messages: List<UIMessage>,
+        rikkihubContext: String,
+        trackedAssistantIds: Set<String>,
+        captureRanges: ((List<List<PromptEntryRange>>) -> Unit)?,
+    ): List<UIMessage> {
         val prompted = applyPromptRegexes(attributes.visibleHistory(messages))
         host.history = prompted
         val input = base.copy(
@@ -500,7 +509,13 @@ class PreparedTurn internal constructor(
             },
             rikkihubContext = rikkihubContext,
         )
-        val result = PromptAssembler.assemble(input, host)
+        val tracked = if (trackedAssistantIds.isEmpty()) emptySet() else buildSet {
+            input.layout.entries.forEachIndexed { index, entry ->
+                if (index !in libraryIndices && entry.identifier in trackedAssistantIds && entry.marker != true) add(index)
+            }
+        }
+        val result = PromptAssembler.assemble(input, host, tracked)
+        captureRanges?.invoke(result.items.map { (it as? AssembledItem.Generated)?.entryRanges.orEmpty() })
         if (freehandMode && rikkihubContext.isNotEmpty()) {
             check(result.items.any { it is AssembledItem.Generated && it.role == PromptRole.SYSTEM && rikkihubContext in it.content }) {
                 "助手提示词布局或上下文预算无法容纳 Freehand 说明，请调整后重试。"

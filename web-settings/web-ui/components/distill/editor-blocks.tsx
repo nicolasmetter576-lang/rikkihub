@@ -40,6 +40,7 @@ export interface DistillBlocksEditorProps {
   onBlockMove: (blockId: string, direction: "up" | "down") => void;
   onBlockAdd: () => void;
   onBlockDelete: (blockId: string) => void;
+  onAdjustBlock?: (blockId: string) => void;
   onReExtractBlock: (blockId: string) => void;
   onFinalizeBlock: (blockId: string) => void;
   onSelectionChange: (selection: DistillBlockSelection | null) => void;
@@ -73,6 +74,7 @@ export function DistillBlocksEditor({
   onBlockMove,
   onBlockAdd,
   onBlockDelete,
+  onAdjustBlock,
   onReExtractBlock,
   onFinalizeBlock,
   onSelectionChange,
@@ -231,6 +233,20 @@ export function DistillBlocksEditor({
                 >
                   <ArrowDown className="size-3.5" />
                 </Button>
+
+                {onAdjustBlock && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={readOnly}
+                    onClick={() => onAdjustBlock(block.id)}
+                    title={isZh ? "AI 调整此块" : "AI adjust block"}
+                  >
+                    <Sparkles className="size-3.5 text-primary" />
+                    <span className="hidden sm:inline">{isZh ? "AI 调整" : "AI Adjust"}</span>
+                  </Button>
+                )}
 
                 <Button
                   type="button"

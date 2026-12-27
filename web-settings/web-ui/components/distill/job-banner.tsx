@@ -509,6 +509,7 @@ const BATCH_OVERSCAN = 6;
 const NO_BATCHES: readonly DistillBatch[] = [];
 const NO_SOURCES: readonly DistillJobSourceCoverage[] = [];
 const SYNTHESIS_LEVEL = 1000;
+const CONSOLIDATION_LEVEL = SYNTHESIS_LEVEL + 1;
 
 function batchStatusLabel(t: TFunction<"distill">, status: DistillBatchStatus): string {
   switch (status) {
@@ -597,7 +598,9 @@ function VirtualizedBatchList({
       <div style={{ height: totalHeight, position: "relative" }}>
         {visible.map((batch, offset) => {
           const index = startIndex + offset;
-          const baseRange = formatBatchTitleRange(batch, index, t);
+          const baseRange = batch.level === CONSOLIDATION_LEVEL
+            ? (isZh ? "统稿" : "Consolidate sections")
+            : formatBatchTitleRange(batch, index, t);
           const titleRange =
             showMaterialTitle && batch.materialTitle?.trim()
               ? `${batch.materialTitle.trim()} · ${baseRange}`
@@ -732,12 +735,13 @@ export function DistillJobBanner({
   const sources = job?.sources && job.sources.length > 0 ? job.sources : NO_SOURCES;
   const uncoveredBlockIds = job?.uncoveredBlockIds ?? [];
   const isBatched = batches.length > 0;
-  const level0Batches = isBatched ? batches.filter((b) => b.level === 0) : NO_BATCHES;
+  const professional = job?.templateSnapshot?.tier === "professional";
+  const progressBatches = professional ? batches : batches.filter((b) => b.level === 0);
   const higherLevelBatches = isBatched ? batches.filter((b) => b.level > 0) : NO_BATCHES;
-  const totalLevel0 = level0Batches.length;
-  const doneLevel0 = level0Batches.reduce((sum, b) => sum + (b.status === "done" ? 1 : 0), 0);
-  const allLevel0Done = totalLevel0 > 0 && doneLevel0 === totalLevel0;
-  const runningLevel0Index = level0Batches.findIndex((b) => b.status === "running");
+  const progressTotal = progressBatches.length;
+  const progressDone = progressBatches.reduce((sum, b) => sum + (b.status === "done" ? 1 : 0), 0);
+  const allBatchesDone = progressTotal > 0 && progressDone === progressTotal;
+  const runningBatchIndex = progressBatches.findIndex((b) => b.status === "running");
   const runningHigher = higherLevelBatches.some((b) => b.status === "running");
   const anyBatchRunning = batches.some((b) => b.status === "running");
   const unconfirmedCount = batches.reduce(
@@ -745,7 +749,7 @@ export function DistillJobBanner({
     0,
   );
   const isFinalOrSingleUnconfirmed = needsConfirm && (!isBatched || unconfirmedCount === 0);
-  const batchProgressPercent = totalLevel0 > 0 ? Math.round((doneLevel0 / totalLevel0) * 100) : 0;
+  const batchProgressPercent = progressTotal > 0 ? Math.round((progressDone / progressTotal) * 100) : 0;
 
   const receiptStatus = normalizeReceiptStatus(
     job?.inputReceiptStatus ?? jobBrief?.inputReceiptStatus,
@@ -844,8 +848,8 @@ export function DistillJobBanner({
     !active &&
     status !== "completed" &&
     status !== "partial" &&
-    doneLevel0 > 0 &&
-    doneLevel0 < totalLevel0;
+    progressDone > 0 &&
+    progressDone < progressTotal;
 
   const handleStop = async () => {
     if (busyAction !== null || stopRequested) return;
@@ -970,26 +974,30 @@ export function DistillJobBanner({
   if (reconnecting) {
     primaryLabel = t("job.reconnecting");
   } else if (isBatched && active && status !== "queued" && status !== "stopping") {
-    if (runningHigher) {
+    if (batches.some((b) => b.level === CONSOLIDATION_LEVEL && b.status === "running")) {
+      primaryLabel = isZh ? "正在统稿" : "Consolidating sections";
+    } else if (professional) {
+      primaryLabel = isZh ? `请求已完成 ${progressDone} / ${progressTotal}` : `Requests completed · ${progressDone} of ${progressTotal}`;
+    } else if (runningHigher) {
       primaryLabel = t("job.batchCondensing");
-    } else if (allLevel0Done && !anyBatchRunning) {
+    } else if (allBatchesDone && !anyBatchRunning) {
       primaryLabel = t("job.batchWritingFinal");
     } else if (job?.hasStreamingPreview && !anyBatchRunning) {
       primaryLabel = t("job.batchWritingFinal");
-    } else if (runningLevel0Index >= 0 || !allLevel0Done) {
+    } else if (runningBatchIndex >= 0 || !allBatchesDone) {
       primaryLabel = t("job.batchReading", {
-        current: Math.min(totalLevel0, doneLevel0 + 1),
-        total: totalLevel0,
+        current: Math.min(progressTotal, progressDone + 1),
+        total: progressTotal,
       });
     } else if (higherLevelBatches.some((b) => b.status === "pending")) {
       primaryLabel = t("job.batchCondensing");
     } else {
       primaryLabel = t("job.batchWritingFinal");
     }
-  } else if (isBatched && status === "paused" && totalLevel0 > 0) {
-    primaryLabel = t("job.batchPausedProgress", { done: doneLevel0, total: totalLevel0 });
-  } else if (isBatched && status === "partial" && totalLevel0 > 0) {
-    primaryLabel = t("job.batchPartialProgress", { done: doneLevel0, total: totalLevel0 });
+  } else if (isBatched && status === "paused" && progressTotal > 0) {
+    primaryLabel = t("job.batchPausedProgress", { done: progressDone, total: progressTotal });
+  } else if (isBatched && status === "partial" && progressTotal > 0) {
+    primaryLabel = t("job.batchPartialProgress", { done: progressDone, total: progressTotal });
   } else if (showFullProcessed) {
     primaryLabel = t("job.batchFullCompleted");
   } else if (needsConfirm) {
@@ -1023,7 +1031,7 @@ export function DistillJobBanner({
   const showBatchFinishedNoResendNote =
     isBatched &&
     !active &&
-    doneLevel0 > 0 &&
+    progressDone > 0 &&
     (status === "failed" ||
       status === "stopped" ||
       status === "needs_verification" ||
@@ -1147,7 +1155,7 @@ export function DistillJobBanner({
       </div>
 
       {/* Batch progress bar while running */}
-      {isBatched && active && totalLevel0 > 0 && (
+      {isBatched && active && progressTotal > 0 && (
         <Progress value={batchProgressPercent} className="h-1.5" />
       )}
 
@@ -1167,7 +1175,7 @@ export function DistillJobBanner({
       {/* Batch resume & frozen-snapshot hints */}
       {showBatchFinishedNoResendNote && (
         <p className="text-muted-foreground">
-          {t("job.batchFinishedNoResend", { count: doneLevel0 })}
+          {t("job.batchFinishedNoResend", { count: progressDone })}
         </p>
       )}
       {showFrozenRetryNote && (
@@ -1284,9 +1292,9 @@ export function DistillJobBanner({
           >
             <span className="flex items-center gap-1.5">
               <span>{t("job.batchViewList")}</span>
-              {totalLevel0 > 0 && (
+              {progressTotal > 0 && (
                 <span className="font-normal tabular-nums text-muted-foreground">
-                  ({doneLevel0} / {totalLevel0})
+                  ({progressDone} / {progressTotal})
                 </span>
               )}
             </span>
@@ -1487,7 +1495,7 @@ export function DistillJobBanner({
             >
               {t("job.batchUnconfirmedResend")}
             </Button>
-            {isBatched && doneLevel0 > 0 && doneLevel0 < totalLevel0 && onUseFinishedBatches && (
+            {isBatched && progressDone > 0 && progressDone < progressTotal && onUseFinishedBatches && (
               <Button
                 type="button"
                 variant="secondary"

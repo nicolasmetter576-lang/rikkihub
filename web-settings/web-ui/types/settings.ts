@@ -175,6 +175,7 @@ export interface AssistantProfile {
   enabledSkills?: string[];
   /** Projected by Android when the assistant has distill style copies: entryId -> literal flag (false still marks a distill entry). */
   distillLiterals?: Record<string, boolean>;
+  distillFollowing?: string[];
   [key: string]: unknown;
 }
 

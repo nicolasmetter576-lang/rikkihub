@@ -49,6 +49,7 @@ import me.rerere.rikkihub.data.distill.DistillConfig
 import me.rerere.rikkihub.data.distill.DistillConfigPatch
 import me.rerere.rikkihub.data.distill.DistillConfigUpdateResult
 import me.rerere.rikkihub.data.distill.DistillFieldConflict
+import me.rerere.rikkihub.data.distill.DistillHabitService
 import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillOutputFormat
 import me.rerere.rikkihub.data.distill.DistillTemplate
@@ -100,6 +101,7 @@ internal fun TemplateSettingsContent(
     onOpenLibrary: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    habitService: DistillHabitService? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -113,6 +115,7 @@ internal fun TemplateSettingsContent(
     var templateConflict by remember { mutableStateOf<DistillTemplateSaveResult.Conflict?>(null) }
     var showDefaultFormatPreview by remember { mutableStateOf(false) }
     var defaultFormatExpanded by remember { mutableStateOf(false) }
+    var showHabitReferenceSheet by remember { mutableStateOf(false) }
     var configConflict by remember { mutableStateOf<ConfigConflictState?>(null) }
 
     // Per-field own-write trackers: each only updates the exact field THIS client confirmed writing,
@@ -135,7 +138,7 @@ internal fun TemplateSettingsContent(
 
     val allTemplates = remember(builtIns, state.templates) {
         builtIns.all + state.templates.filterNot {
-            it.builtIn || it.id == DistillTemplate.BUILTIN_BRIEF_ID || it.id == DistillTemplate.BUILTIN_DETAILED_ID
+            it.builtIn || DistillTemplate.isBuiltInId(it.id)
         }
     }
     val editingTemplate = remember(editingTemplateId, allTemplates) {
@@ -388,6 +391,20 @@ internal fun TemplateSettingsContent(
                     }
                 }
 
+                // 1b. Model Habit Reference (optional screening reference for distillation)
+                if (habitService != null) {
+                    item("habit_reference") {
+                        DistillHabitSettingsCard(
+                            config = state.config,
+                            settings = settings,
+                            habitService = habitService,
+                            onOpenSheet = { showHabitReferenceSheet = true },
+                            onShowMessage = onShowMessage,
+                            modifier = Modifier.padding(horizontal = AppSpacing.xxs),
+                        )
+                    }
+                }
+
                 // 2. Templates (Built-in read-only baselines + editable user templates)
                 item("templates") {
                     CardGroup(
@@ -419,6 +436,13 @@ internal fun TemplateSettingsContent(
                                         onClick = { duplicateAndOpen(builtIns.detailed) },
                                         modifier = Modifier.testTag("distill_settings_new_from_detailed"),
                                     )
+                                    CliChoiceChip(
+                                        label = stringResource(R.string.distill_template_new_from_professional),
+                                        selected = false,
+                                        enabled = !templateSaving,
+                                        onClick = { duplicateAndOpen(builtIns.professional) },
+                                        modifier = Modifier.testTag("distill_settings_new_from_professional"),
+                                    )
                                 }
                             }
                         }
@@ -436,6 +460,7 @@ internal fun TemplateSettingsContent(
                                     val displayName = when (template.id) {
                                         DistillTemplate.BUILTIN_BRIEF_ID -> stringResource(R.string.distill_template_brief)
                                         DistillTemplate.BUILTIN_DETAILED_ID -> stringResource(R.string.distill_template_detailed)
+                                        DistillTemplate.BUILTIN_PROFESSIONAL_ID -> stringResource(R.string.distill_template_professional)
                                         else -> template.name
                                     }
                                     Row(
@@ -741,6 +766,18 @@ internal fun TemplateSettingsContent(
             onCopyText = onCopyText,
             onDismiss = { showDefaultFormatPreview = false },
             initialTab = DistillPreviewTab.TO_ASSISTANT,
+        )
+    }
+
+    if (showHabitReferenceSheet && habitService != null) {
+        DistillHabitSettingsSheet(
+            config = state.config,
+            settings = settings,
+            habitService = habitService,
+            onCopyText = onCopyText,
+            onShowMessage = onShowMessage,
+            onOpenProviders = onOpenProviders,
+            onDismiss = { showHabitReferenceSheet = false },
         )
     }
 }

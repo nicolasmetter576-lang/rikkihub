@@ -6,6 +6,7 @@ import {
   Copy,
   CopyPlus,
   FileText,
+  FlaskConical,
   Loader2,
   Plus,
   Scissors,
@@ -35,13 +36,20 @@ import {
   SettingsDialogContent,
 } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
+import {
+  applySpanEditsDescending,
+  distillAdjustApi,
+  extractCandidateConflict,
+} from "@overlay/lib/distill-adjust";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import type {
   DistillAdoptConflict,
+  DistillAdoptConflictKind,
   DistillAdoptItemSelection,
   DistillBlock,
   DistillCandidate,
   DistillCandidateBlockItem,
+  DistillCandidateTextSpanEdit,
   DistillStyleDetail,
 } from "@overlay/lib/distill-types";
 import { createId } from "@overlay/lib/id";
@@ -72,6 +80,9 @@ interface EditableCandidateItem {
   checked: boolean;
   adopted: boolean;
   manual: boolean;
+  spanEdits: DistillCandidateTextSpanEdit[];
+  expandedToWholeBlock: boolean;
+  dirtyEdit: boolean;
 }
 
 function classifyMatchKind(matchKind: string): CandidateBucket {
@@ -129,6 +140,9 @@ function buildEditableItems(
         checked: bucket === "matched" && !item.adopted,
         adopted: item.adopted,
         manual: false,
+        spanEdits: item.spanEdits ?? [],
+        expandedToWholeBlock: Boolean(item.expandedToWholeBlock),
+        dirtyEdit: false,
       };
     });
 }
@@ -137,6 +151,8 @@ export interface DistillCandidatePanelProps {
   open: boolean;
   style: DistillStyleDetail;
   candidates: readonly DistillCandidate[];
+  /** Optional candidate ID to pre-focus when opening the panel. */
+  initialCandidateId?: string | null;
   /** True when showing raw partial output from an interrupted/truncated job without a persisted candidateId. */
   isSyntheticPartial?: boolean;
   currentBlocks: readonly DistillBlock[];
@@ -157,12 +173,15 @@ export interface DistillCandidatePanelProps {
   onCandidateChanged: () => void;
   onCandidateDiscarded: (candidateId: string) => void;
   onReExtractBlock: (blockId: string) => void;
+  onContinueAdjustCandidate?: (candidate: DistillCandidate) => void;
+  onTrialCandidate?: (candidateId: string) => void;
 }
 
 export function DistillCandidatePanel({
   open,
   style,
   candidates,
+  initialCandidateId = null,
   isSyntheticPartial = false,
   currentBlocks,
   baseVersionBlocks,
@@ -175,11 +194,21 @@ export function DistillCandidatePanel({
   onCandidateChanged,
   onCandidateDiscarded,
   onReExtractBlock,
+  onContinueAdjustCandidate,
+  onTrialCandidate,
 }: DistillCandidatePanelProps) {
   const { t, i18n } = useTranslation("distill");
+  const { t: ta } = useTranslation("distillAdjust");
   const isZh = i18n.language.toLowerCase().startsWith("zh");
 
-  const [selectedCandidateId, setSelectedCandidateId] = React.useState<string | null>(null);
+  const [selectedCandidateId, setSelectedCandidateId] = React.useState<string | null>(
+    initialCandidateId,
+  );
+  React.useEffect(() => {
+    if (open && initialCandidateId) {
+      setSelectedCandidateId(initialCandidateId);
+    }
+  }, [initialCandidateId, open]);
   const candidate = React.useMemo(
     () =>
       candidates.find((c) => c.id === selectedCandidateId) ?? candidates[0] ?? null,
@@ -188,6 +217,7 @@ export function DistillCandidatePanel({
 
   const [items, setItems] = React.useState<EditableCandidateItem[]>([]);
   const [adoptConflicts, setAdoptConflicts] = React.useState<DistillAdoptConflict[]>([]);
+  const [conflictMergeDrafts, setConflictMergeDrafts] = React.useState<Record<string, string>>({});
   const [busy, setBusy] = React.useState(false);
   const [saveAsNewOpen, setSaveAsNewOpen] = React.useState(false);
 
@@ -212,7 +242,9 @@ export function DistillCandidatePanel({
   baseVersionBlocksRef.current = baseVersionBlocks;
   const initializedKeyRef = React.useRef<string | null>(null);
 
-  const candidateSessionKey = candidate ? `${candidate.id}:${candidate.attempt}` : "";
+  const candidateSessionKey = candidate
+    ? `${candidate.id}:${candidate.attempt}:${candidate.revision ?? 1}`
+    : "";
   React.useEffect(() => {
     if (!open) {
       initializedKeyRef.current = null;
@@ -229,8 +261,12 @@ export function DistillCandidatePanel({
     );
     setItems(built);
     setAdoptConflicts([]);
+    setConflictMergeDrafts({});
     const hasEditableNonExtra = built.some((item) => item.bucket !== "extra_note");
-    setRawOpen(!hasEditableNonExtra && Boolean(candidate.rawText));
+    setRawOpen(
+      Boolean(candidate.adjustmentMeta?.parsePartial) ||
+        (!hasEditableNonExtra && Boolean(candidate.rawText)),
+    );
     setRawSlice({ start: 0, end: 0 });
     setRawTargetBlockId(currentBlocksRef.current[0]?.id ?? NEW_BLOCK_TARGET);
     setRawNewTitle("");
@@ -329,6 +365,9 @@ export function DistillCandidatePanel({
       checked: false,
       adopted: false,
       manual: true,
+      spanEdits: [],
+      expandedToWholeBlock: false,
+      dirtyEdit: true,
     };
 
     setItems((prev) => {
@@ -372,6 +411,9 @@ export function DistillCandidatePanel({
       checked: true,
       adopted: false,
       manual: true,
+      spanEdits: [],
+      expandedToWholeBlock: false,
+      dirtyEdit: true,
     };
 
     setItems((prev) => [...prev, newItem]);
@@ -462,6 +504,14 @@ export function DistillCandidatePanel({
     toApply: readonly EditableCandidateItem[],
     closeAfter: boolean,
     forceOverwriteItemIds: string[] = [],
+    forceContextByItemId?: Record<
+      string,
+      {
+        overrideContent: string;
+        expectedCurrentContent: string;
+        expectedCurrentBlockRevision?: number | null;
+      }
+    >,
   ) => {
     if (!candidate || toApply.length === 0 || busy) return;
     setBusy(true);
@@ -490,13 +540,25 @@ export function DistillCandidatePanel({
       let hasRemainingConflicts = false;
 
       if (serverBacked.length > 0) {
-        const selections: DistillAdoptItemSelection[] = serverBacked.map((item) => ({
-          itemId: item.serverItemId!,
-          targetBlockId: item.targetBlockId ?? null,
-          overrideContent: item.content,
-          overrideTitle: item.targetBlockId === null ? item.title.trim() || t("blocks.custom") : null,
-          createNewBlock: item.targetBlockId === null,
-        }));
+        const selections: DistillAdoptItemSelection[] = serverBacked.map((item) => {
+          const forceCtx = item.serverItemId ? forceContextByItemId?.[item.serverItemId] : undefined;
+          const isSpanMode = item.spanEdits.length > 0 && !item.expandedToWholeBlock && !forceCtx;
+          return {
+            itemId: item.serverItemId!,
+            targetBlockId: item.targetBlockId ?? null,
+            overrideContent: forceCtx
+              ? forceCtx.overrideContent
+              : isSpanMode
+                ? null
+                : item.content,
+            overrideTitle:
+              item.targetBlockId === null ? item.title.trim() || t("blocks.custom") : null,
+            createNewBlock: item.targetBlockId === null,
+            overrideSpanEdits: isSpanMode ? item.spanEdits : null,
+            expectedCurrentContent: forceCtx?.expectedCurrentContent ?? null,
+            expectedCurrentBlockRevision: forceCtx?.expectedCurrentBlockRevision ?? null,
+          };
+        });
 
         const adoptResult = await distillApi.adoptCandidate(latestStyle.id, {
           operationId: createDistillOperationId(),
@@ -506,6 +568,7 @@ export function DistillCandidatePanel({
           forceOverwriteItemIds:
             forceOverwriteItemIds.length > 0 ? forceOverwriteItemIds : undefined,
           createBackupVersion: true,
+          expectedCandidateRevision: candidate.revision ?? null,
         });
 
         if (adoptResult.type === "not_found") {
@@ -535,9 +598,17 @@ export function DistillCandidatePanel({
 
         if (adoptResult.type === "partial_conflict") {
           setAdoptConflicts(adoptResult.conflicts);
+          setConflictMergeDrafts((prev) => {
+            const next = { ...prev };
+            for (const cf of adoptResult.conflicts) {
+              next[cf.itemId] = cf.candidateContent;
+            }
+            return next;
+          });
           hasRemainingConflicts = hasRemainingConflicts || adoptResult.conflicts.length > 0;
         } else {
           setAdoptConflicts([]);
+          setConflictMergeDrafts({});
         }
       }
 
@@ -579,7 +650,51 @@ export function DistillCandidatePanel({
         onOpenChange(false);
       }
     } catch (error) {
-      toast.error(extractErrorMessage(error, t("editor.saveFailed")));
+      const candConflict = extractCandidateConflict(error);
+      if (candConflict) {
+        toast.error(ta("revisionConflict"));
+        onCandidateChanged();
+      } else {
+        toast.error(extractErrorMessage(error, t("editor.saveFailed")));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveCandidateItemEdit = async (
+    item: EditableCandidateItem,
+    expandToWholeBlock = false,
+  ) => {
+    if (!candidate || !item.serverItemId || isSyntheticPartial || busy) return;
+    setBusy(true);
+    try {
+      const isSpanMode =
+        item.spanEdits.length > 0 && !item.expandedToWholeBlock && !expandToWholeBlock;
+      await distillAdjustApi.editCandidateItem(style.id, candidate.id, {
+        itemId: item.serverItemId,
+        targetBlockId: item.targetBlockId,
+        updateTargetBlockId: true,
+        content: isSpanMode ? null : item.content,
+        expectedCandidateRevision: candidate.revision ?? null,
+        spanEdits: isSpanMode ? item.spanEdits : null,
+        expandToWholeBlock,
+      });
+      updateItem(item.id, (prev) => ({
+        ...prev,
+        expandedToWholeBlock: prev.expandedToWholeBlock || expandToWholeBlock,
+        dirtyEdit: false,
+      }));
+      onCandidateChanged();
+      toast.success(ta("editSaved"));
+    } catch (error) {
+      const candConflict = extractCandidateConflict(error);
+      if (candConflict) {
+        toast.error(ta("revisionConflict"));
+        onCandidateChanged();
+      } else {
+        toast.error(extractErrorMessage(error, t("editor.saveFailed")));
+      }
     } finally {
       setBusy(false);
     }
@@ -588,7 +703,14 @@ export function DistillCandidatePanel({
   const handleForceAdoptConflict = async (conflict: DistillAdoptConflict) => {
     const matched = items.find((item) => item.serverItemId === conflict.itemId);
     if (!matched) return;
-    await applyItemsToCurrentStyle([matched], false, [conflict.itemId]);
+    const mergedText = conflictMergeDrafts[conflict.itemId] ?? conflict.candidateContent;
+    await applyItemsToCurrentStyle([matched], false, [conflict.itemId], {
+      [conflict.itemId]: {
+        overrideContent: mergedText,
+        expectedCurrentContent: conflict.currentContent,
+        expectedCurrentBlockRevision: conflict.currentBlockRevision ?? null,
+      },
+    });
   };
 
   const handleKeepCurrentForConflict = (conflict: DistillAdoptConflict) => {
@@ -605,34 +727,56 @@ export function DistillCandidatePanel({
       newName.trim() || `${style.name || t("library.untitled")} (${t("candidate.badge")})`;
     setBusy(true);
     try {
-      const now = Date.now();
-      const blocksToCreate: DistillBlock[] = chosen.map((item, idx) => {
-        const target = item.targetBlockId ? currentBlockById.get(item.targetBlockId) : null;
-        return {
-          id: createId(),
-          key: target?.key ?? null,
-          title: target
-            ? resolveBlockDisplayTitle(target, t)
-            : item.title.trim() || t("blocks.custom"),
-          enabled: true,
-          content: item.content,
-          orderIndex: idx,
-          revision: 1,
-          updatedAt: now,
-        };
-      });
-
-      const created = await distillApi.createStyle({
-        operationId: createDistillOperationId(),
-        name: trimmedName,
-        blocks: blocksToCreate,
-      });
+      let created: DistillStyleDetail;
+      const allServerBacked = !isSyntheticPartial && chosen.every((item) => item.serverItemId);
+      if (allServerBacked) {
+        const overrideContents: Record<string, string> = {};
+        for (const item of chosen) {
+          if (item.serverItemId) overrideContents[item.serverItemId] = item.content;
+        }
+        created = await distillAdjustApi.saveCandidateAsNewStyle(style.id, candidate.id, {
+          operationId: createDistillOperationId(),
+          itemIds: chosen.map((item) => item.serverItemId!),
+          newName: trimmedName,
+          expectedCandidateRevision: candidate.revision ?? null,
+          overrideContents,
+          includeBaseBlocks: Boolean(candidate.baseBlocks && candidate.baseBlocks.length > 0),
+        });
+      } else {
+        const now = Date.now();
+        const blocksToCreate: DistillBlock[] = chosen.map((item, idx) => {
+          const target = item.targetBlockId ? currentBlockById.get(item.targetBlockId) : null;
+          return {
+            id: createId(),
+            key: target?.key ?? null,
+            title: target
+              ? resolveBlockDisplayTitle(target, t)
+              : item.title.trim() || t("blocks.custom"),
+            enabled: true,
+            content: item.content,
+            orderIndex: idx,
+            revision: 1,
+            updatedAt: now,
+          };
+        });
+        created = await distillApi.createStyle({
+          operationId: createDistillOperationId(),
+          name: trimmedName,
+          blocks: blocksToCreate,
+        });
+      }
       setSaveAsNewOpen(false);
       onOpenChange(false);
       onStyleCreated(created);
       toast.success(t("library.duplicatedToast", { name: created.name || trimmedName }));
     } catch (error) {
-      toast.error(extractErrorMessage(error, t("editor.saveFailed")));
+      const candConflict = extractCandidateConflict(error);
+      if (candConflict) {
+        toast.error(ta("revisionConflict"));
+        onCandidateChanged();
+      } else {
+        toast.error(extractErrorMessage(error, t("editor.saveFailed")));
+      }
     } finally {
       setBusy(false);
     }
@@ -864,29 +1008,134 @@ export function DistillCandidatePanel({
             </div>
           )}
 
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-[11px] font-medium text-primary">
-              {t("candidate.candidateCol")}
-            </span>
-            <Textarea
-              rows={Math.min(10, Math.max(4, item.content.split("\n").length + 1))}
-              value={item.content}
-              disabled={busy || item.adopted}
-              onSelect={(event) => {
-                cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
-              }}
-              onClick={(event) => {
-                cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
-              }}
-              onKeyUp={(event) => {
-                cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
-              }}
-              onChange={(event) => {
-                cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
-                updateItem(item.id, (prev) => ({ ...prev, content: event.target.value }));
-              }}
-              className="text-xs leading-relaxed"
-            />
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-[11px] font-medium text-primary">
+                {item.spanEdits.length > 0 && !item.expandedToWholeBlock
+                  ? ta("spanEditsTitle", { count: item.spanEdits.length })
+                  : t("candidate.candidateCol")}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {item.spanEdits.length > 0 && !item.expandedToWholeBlock && !item.adopted && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-6 px-1.5 text-[11px]"
+                    disabled={busy}
+                    onClick={() => {
+                      updateItem(item.id, (prev) => ({
+                        ...prev,
+                        expandedToWholeBlock: true,
+                        dirtyEdit: true,
+                      }));
+                      if (item.serverItemId && !isSyntheticPartial) {
+                        void handleSaveCandidateItemEdit(item, true);
+                      }
+                    }}
+                  >
+                    {ta("expandBlock")}
+                  </Button>
+                )}
+                {item.serverItemId && !isSyntheticPartial && !item.adopted && item.dirtyEdit && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={busy}
+                    onClick={() => void handleSaveCandidateItemEdit(item, false)}
+                  >
+                    {ta("saveEdit")}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {item.spanEdits.length > 0 && !item.expandedToWholeBlock ? (
+              <div className="space-y-2">
+                {item.spanEdits.map((span, spanIdx) => (
+                  <div
+                    key={span.editId}
+                    className="space-y-1.5 rounded-md border bg-background/80 p-2 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-primary">
+                        #{span.partIndex > 0 ? span.partIndex : spanIdx + 1}
+                      </span>
+                      {(span.replacementText === "" || span.deleteExplicit) && (
+                        <Badge variant="destructive" className="text-[10px]">
+                          {ta("spanDeleteBadge")}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="whitespace-pre-wrap text-muted-foreground">{span.quote}</div>
+                    <Textarea
+                      rows={Math.min(6, Math.max(2, span.replacementText.split("\n").length + 1))}
+                      value={span.replacementText}
+                      disabled={busy || item.adopted}
+                      onChange={(event) => {
+                        const nextReplacement = event.target.value;
+                        updateItem(item.id, (prev) => {
+                          const nextSpans = prev.spanEdits.map((s, i) =>
+                            i === spanIdx
+                              ? {
+                                  ...s,
+                                  replacementText: nextReplacement,
+                                  deleteExplicit: nextReplacement === "",
+                                }
+                              : s,
+                          );
+                          const recomputed =
+                            prev.baseContent !== null
+                              ? (applySpanEditsDescending(
+                                  prev.baseContent,
+                                  nextSpans.filter((s) => !s.discarded),
+                                ) ?? prev.content)
+                              : prev.content;
+                          return {
+                            ...prev,
+                            spanEdits: nextSpans,
+                            content: recomputed,
+                            dirtyEdit: true,
+                          };
+                        });
+                      }}
+                      className="text-xs leading-relaxed"
+                    />
+                    {span.reason && (
+                      <div className="text-[11px] text-muted-foreground">
+                        {ta("spanReason", { reason: span.reason })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <Textarea
+                rows={Math.min(10, Math.max(4, item.content.split("\n").length + 1))}
+                value={item.content}
+                disabled={busy || item.adopted}
+                onSelect={(event) => {
+                  cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
+                }}
+                onClick={(event) => {
+                  cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
+                }}
+                onKeyUp={(event) => {
+                  cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
+                }}
+                onChange={(event) => {
+                  cursorByItemRef.current.set(item.id, event.currentTarget.selectionStart ?? 0);
+                  updateItem(item.id, (prev) => ({
+                    ...prev,
+                    content: event.target.value,
+                    dirtyEdit: true,
+                  }));
+                }}
+                className="text-xs leading-relaxed"
+              />
+            )}
           </div>
         </div>
       </article>
@@ -937,6 +1186,13 @@ export function DistillCandidatePanel({
 
           {candidate && (
             <div className="space-y-4">
+              {candidate.adjustmentMeta?.parsePartial && (
+                <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                  <AlertTriangle className="size-4 shrink-0" />
+                  <span>{ta("parsePartial")}</span>
+                </div>
+              )}
+
               {/* Inline adoption conflict resolver (preserves hand-edited blocks & candidate text) */}
               {adoptConflicts.length > 0 && (
                 <section
@@ -952,13 +1208,37 @@ export function DistillCandidatePanel({
                     const blockTitle = block
                       ? resolveBlockDisplayTitle(block, t)
                       : c.targetBlockId;
+                    const resolveKindLabel = (kind?: DistillAdoptConflictKind) => {
+                      switch (kind) {
+                        case "span_modified":
+                          return ta("conflictSpanModified");
+                        case "ambiguous_relocation":
+                          return ta("conflictAmbiguous");
+                        case "block_deleted":
+                          return ta("conflictDeleted");
+                        case "block_cleared":
+                          return ta("conflictCleared");
+                        case "stale_force_target":
+                          return ta("conflictStaleForce");
+                        default:
+                          return null;
+                      }
+                    };
+                    const kindLabel = resolveKindLabel(c.kind);
                     return (
                       <div
                         key={c.itemId}
                         className="space-y-2 rounded-md border bg-background/90 p-2.5 text-xs"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold">{blockTitle}</span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold">{blockTitle}</span>
+                            {kindLabel && (
+                              <Badge variant="destructive" className="text-[10px]">
+                                {kindLabel}
+                              </Badge>
+                            )}
+                          </div>
                           <div className="flex items-center gap-1.5">
                             <Button
                               type="button"
@@ -975,10 +1255,30 @@ export function DistillCandidatePanel({
                               disabled={busy}
                               onClick={() => void handleForceAdoptConflict(c)}
                             >
-                              {t("candidate.applyBlock")}
+                              {ta("conflictApplyMerged")}
                             </Button>
                           </div>
                         </div>
+                        {c.spanConflicts && c.spanConflicts.length > 0 && (
+                          <div className="space-y-1.5">
+                            {c.spanConflicts.map((sc) => (
+                              <div
+                                key={sc.editId}
+                                className="space-y-1 rounded border bg-muted/30 p-2 text-[11px]"
+                              >
+                                <div className="text-muted-foreground">
+                                  {t("candidate.originalCol")}: {sc.baseQuote}
+                                </div>
+                                <div className="text-amber-700 dark:text-amber-300">
+                                  {t("candidate.currentCol")}: {sc.currentSnippet || "—"}
+                                </div>
+                                <div className="text-primary">
+                                  {t("candidate.candidateCol")}: {sc.candidateReplacement || "—"}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         <div className="grid gap-2 md:grid-cols-3">
                           <div className="rounded border bg-muted/35 p-2">
                             <div className="mb-1 text-[11px] text-muted-foreground">
@@ -1004,6 +1304,23 @@ export function DistillCandidatePanel({
                               {c.candidateContent || "—"}
                             </pre>
                           </div>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-muted-foreground">
+                            {ta("conflictMergeLabel")}
+                          </label>
+                          <Textarea
+                            rows={3}
+                            value={conflictMergeDrafts[c.itemId] ?? c.candidateContent}
+                            disabled={busy}
+                            onChange={(event) =>
+                              setConflictMergeDrafts((prev) => ({
+                                ...prev,
+                                [c.itemId]: event.target.value,
+                              }))
+                            }
+                            className="text-xs leading-relaxed"
+                          />
                         </div>
                       </div>
                     );
@@ -1277,6 +1594,34 @@ export function DistillCandidatePanel({
               <CopyPlus className="size-4" />
               <span>{t("candidate.saveAsNew")}</span>
             </Button>
+
+            {onContinueAdjustCandidate && candidate && !isSyntheticPartial && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => onContinueAdjustCandidate(candidate)}
+              >
+                <Sparkles className="size-4 text-primary" />
+                <span>{ta("continueCandidate")}</span>
+              </Button>
+            )}
+
+            {onTrialCandidate && candidate && !isSyntheticPartial && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => {
+                  const id = candidate.id;
+                  onOpenChange(false);
+                  onTrialCandidate(id);
+                }}
+              >
+                <FlaskConical className="size-4" />
+                <span>{t("candidate.trialCandidate")}</span>
+              </Button>
+            )}
 
             {allUnadoptedAdoptableItems.length > checkedAdoptableItems.length &&
               allUnadoptedAdoptableItems.length > 0 && (

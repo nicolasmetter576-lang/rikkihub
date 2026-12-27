@@ -273,6 +273,7 @@ val repositoryModule = module {
     single {
         val context = get<Context>()
         me.rerere.rikkihub.data.distill.DistillRepository(
+            settingsStore = get(),
             database = get(),
             dao = getOrNull() ?: get<me.rerere.rikkihub.data.db.AppDatabase>().distillDao(),
             restoreGeneration = { me.rerere.rikkihub.data.distill.distillStorageRestoreGeneration(context) },

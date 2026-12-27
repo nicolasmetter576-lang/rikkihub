@@ -7,7 +7,7 @@ import kotlinx.serialization.Serializable
 import java.io.File
 import kotlin.uuid.Uuid
 
-/** Extraction detail tier for the two built-in raw templates and per-block overrides. */
+/** Extraction detail tier for the built-in raw templates and per-block overrides. */
 @Serializable
 enum class DistillTier {
     @SerialName("brief")
@@ -15,10 +15,13 @@ enum class DistillTier {
 
     @SerialName("detailed")
     DETAILED,
+
+    @SerialName("professional")
+    PROFESSIONAL,
 }
 
 /**
- * Fixed semantic keys shared across both built-in tiers in canonical order.
+ * Fixed semantic keys shared across built-in tiers in canonical order.
  * Custom user-created blocks keep `key = null` and identify themselves solely by immutable `id`.
  */
 object DistillBlockKey {
@@ -362,51 +365,61 @@ data class DistillTemplate(
     companion object {
         const val BUILTIN_BRIEF_ID = "builtin_brief"
         const val BUILTIN_DETAILED_ID = "builtin_detailed"
+        const val BUILTIN_PROFESSIONAL_ID = "builtin_professional"
         const val BUILTIN_BRIEF_NAME = "简洁版"
         const val BUILTIN_DETAILED_NAME = "详细版"
+        const val BUILTIN_PROFESSIONAL_NAME = "专业版"
         const val ASSET_BRIEF_PATH = "distill/brief.md"
         const val ASSET_DETAILED_PATH = "distill/detailed.md"
+        const val ASSET_PROFESSIONAL_PATH = "distill/professional.md"
+
+        fun isBuiltInId(id: String?): Boolean = DistillTier.entries.any { builtInIdFor(it) == id }
 
         fun builtInIdFor(tier: DistillTier): String = when (tier) {
             DistillTier.BRIEF -> BUILTIN_BRIEF_ID
             DistillTier.DETAILED -> BUILTIN_DETAILED_ID
+            DistillTier.PROFESSIONAL -> BUILTIN_PROFESSIONAL_ID
         }
 
         fun builtInNameFor(tier: DistillTier): String = when (tier) {
             DistillTier.BRIEF -> BUILTIN_BRIEF_NAME
             DistillTier.DETAILED -> BUILTIN_DETAILED_NAME
+            DistillTier.PROFESSIONAL -> BUILTIN_PROFESSIONAL_NAME
         }
 
         fun assetPathFor(tier: DistillTier): String = when (tier) {
             DistillTier.BRIEF -> ASSET_BRIEF_PATH
             DistillTier.DETAILED -> ASSET_DETAILED_PATH
+            DistillTier.PROFESSIONAL -> ASSET_PROFESSIONAL_PATH
         }
     }
 }
 
-/** Pair of read-only built-in templates loaded from the verbatim APK Markdown assets. */
+/** Read-only built-in templates loaded from the verbatim APK Markdown assets. */
 data class DistillBuiltInTemplates(
     val brief: DistillTemplate,
     val detailed: DistillTemplate,
+    val professional: DistillTemplate,
 ) {
     val all: List<DistillTemplate>
-        get() = listOf(brief, detailed)
+        get() = listOf(brief, detailed, professional)
 
     fun forTier(tier: DistillTier): DistillTemplate = when (tier) {
         DistillTier.BRIEF -> brief
         DistillTier.DETAILED -> detailed
+        DistillTier.PROFESSIONAL -> professional
     }
 
     fun findById(id: String): DistillTemplate? = when (id) {
         DistillTemplate.BUILTIN_BRIEF_ID -> brief
         DistillTemplate.BUILTIN_DETAILED_ID -> detailed
+        DistillTemplate.BUILTIN_PROFESSIONAL_ID -> professional
         else -> null
     }
 }
 
 /**
- * Loads and parses the two trusted built-in raw Markdown assets (`distill/brief.md` and
- * `distill/detailed.md`) into read-only [DistillTemplate] baselines.
+ * Loads and parses the trusted built-in Markdown assets into read-only [DistillTemplate] baselines.
  *
  * Accepts a composable asset reader so Android (`Context`/`AssetManager`) and pure JVM callers
  * (`File` or raw strings) share the exact same parser.
@@ -432,6 +445,7 @@ class DistillTemplateLoader(
             val loaded = DistillBuiltInTemplates(
                 brief = parseBuiltInMarkdown(DistillTier.BRIEF, briefRaw),
                 detailed = parseBuiltInMarkdown(DistillTier.DETAILED, detailedRaw),
+                professional = parseBuiltInMarkdown(DistillTier.PROFESSIONAL, readAsset(DistillTemplate.ASSET_PROFESSIONAL_PATH)),
             )
             cached = loaded
             loaded
@@ -459,7 +473,7 @@ class DistillTemplateLoader(
     fun listAllTemplates(userTemplates: List<DistillTemplate>): List<DistillTemplate> {
         val builtIns = loadBuiltIns()
         return builtIns.all + userTemplates.filterNot {
-            it.builtIn || it.id == DistillTemplate.BUILTIN_BRIEF_ID || it.id == DistillTemplate.BUILTIN_DETAILED_ID
+            it.builtIn || DistillTemplate.isBuiltInId(it.id)
         }
     }
 
@@ -487,10 +501,12 @@ class DistillTemplateLoader(
         fun fromRawMarkdown(
             briefMarkdown: String,
             detailedMarkdown: String,
+            professionalMarkdown: String,
         ): DistillTemplateLoader = DistillTemplateLoader { path ->
             when (path) {
                 DistillTemplate.ASSET_BRIEF_PATH -> briefMarkdown
                 DistillTemplate.ASSET_DETAILED_PATH -> detailedMarkdown
+                DistillTemplate.ASSET_PROFESSIONAL_PATH -> professionalMarkdown
                 else -> error("Unknown built-in distill template asset: $path")
             }
         }

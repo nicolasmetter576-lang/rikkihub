@@ -205,6 +205,12 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 Log.w(TAG, "Distill export/temp cache cleanup failed", it)
             }
             runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillRepository>().reconcilePublications()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill publication recovery failed", it)
+            }
+            runCatching {
                 get<me.rerere.rikkihub.data.distill.DistillJobService>().reconcileOrphanedJobs()
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
@@ -217,6 +223,12 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 Log.w(TAG, "Distill selection startup reconciliation failed", it)
             }
             runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillTrialService>().reconcile()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill trial startup reconciliation failed", it)
+            }
+            runCatching {
                 get<me.rerere.rikkihub.data.distill.DistillRefineService>().reconcileOrphanedWork()
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
@@ -227,6 +239,12 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
                 Log.w(TAG, "Distill PDF startup reconciliation failed", it)
+            }
+            runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillAdjustmentService>().reconcileOrphanedWorks()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill adjustment startup reconciliation failed", it)
             }
         }
 

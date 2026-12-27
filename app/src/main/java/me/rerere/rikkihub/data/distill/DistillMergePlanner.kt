@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.distill
 
+import kotlinx.serialization.encodeToString
+import me.rerere.rikkihub.utils.JsonInstant
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -48,6 +50,8 @@ internal object DistillMergePlanner {
     }
 
     fun sha256Hex(text: String): String = DistillEntityCodec.sha256Hex(text)
+
+    private fun sourceDigest(source: DistillEntrySource) = sha256Hex(JsonInstant.encodeToString(source))
 
     fun itemKey(styleId: String, blockId: String): String = "$styleId:$blockId"
 
@@ -199,6 +203,8 @@ internal object DistillMergePlanner {
         }
         val visible = assistant.effectivePromptLayoutEntries()
         val slots = visible.map { entry ->
+            val source = assistant.distillEntrySource(entry.identifier)
+            val replaceable = source != null && source.hasProvenance && !isManuallyEdited(entry.content.orEmpty(), source)
             DistillMergeLayoutSlot(
                 identifier = entry.identifier,
                 name = entry.name?.takeIf { it.isNotBlank() } ?: entry.identifier,
@@ -206,6 +212,9 @@ internal object DistillMergePlanner {
                 enabled = entry.enabled,
                 isDistillEntry = assistant.isDistillEntry(entry.identifier),
                 isChatHistory = entry.identifier == PromptMarkers.CHAT_HISTORY,
+                replaceableContent = if (replaceable) entry.content.orEmpty() else null,
+                sourceDigest = source?.let(::sourceDigest),
+                literalText = source?.literalText,
             )
         }
         val allOrder = assistant.promptPreset.layout().entries
@@ -368,6 +377,8 @@ internal object DistillMergePlanner {
                         existingEntryEnabled = layoutEnabledById[existingEntry.identifier] ?: existingEntry.enabled,
                         existingEntryOrderIndex = layoutIndexById[existingEntry.identifier],
                         lastWrittenContent = existingSource.lastWrittenContent,
+                        existingSourceDigest = sourceDigest(existingSource),
+                        followFinalized = existingSource.followFinalized && rb.sourceVersionMode == DistillMergeVersionMode.FINALIZED,
                         currentAssistantContent = currentContent,
                     )
                 } else {
@@ -495,6 +506,27 @@ internal object DistillMergePlanner {
         val choicesByKey = applyRequest.itemChoices.associateBy { it.itemKey }
         val updatedItems = preview.items.map { item ->
             val choice = choicesByKey[item.itemKey] ?: return@map item
+            val follow = item.sourceVersionMode == DistillMergeVersionMode.FINALIZED &&
+                (choice.followFinalized ?: item.followFinalized)
+            if (choice.replaceEntryId != null && (choice.selected ?: item.selected)) {
+                val slot = preview.adjacent.layoutSlots.singleOrNull { it.identifier == choice.replaceEntryId }
+                require(item.action == DistillMergeItemAction.ADD_NEW && slot?.replaceableContent != null) {
+                    "Invalid replacement target"
+                }
+                return@map item.copy(
+                    action = DistillMergeItemAction.UPDATE_EXISTING,
+                    selected = true,
+                    followFinalized = follow,
+                    existingEntryId = slot.identifier,
+                    existingEntryName = slot.name,
+                    existingEntryEnabled = slot.enabled,
+                    existingSourceDigest = slot.sourceDigest,
+                    currentAssistantContent = slot.replaceableContent,
+                    literalText = choice.literalText ?: slot.literalText ?: true,
+                    replacingSource = true,
+                    plannedNewEntryId = null,
+                )
+            }
             when (item.action) {
                 DistillMergeItemAction.PREVIOUSLY_DELETED -> {
                     val resolution = choice.resolution ?: item.resolution
@@ -504,6 +536,7 @@ internal object DistillMergePlanner {
                         selected = selected,
                         resolution = if (selected) DistillMergeConflictResolution.RE_ADD else null,
                         literalText = choice.literalText ?: item.literalText,
+                        followFinalized = follow,
                     )
                 }
                 DistillMergeItemAction.CONFLICT_MANUAL_EDIT -> {
@@ -511,6 +544,7 @@ internal object DistillMergePlanner {
                         selected = choice.selected ?: item.selected,
                         resolution = choice.resolution ?: item.resolution,
                         literalText = choice.literalText ?: item.literalText,
+                        followFinalized = follow,
                     )
                 }
                 else -> {
@@ -518,6 +552,7 @@ internal object DistillMergePlanner {
                         selected = choice.selected ?: item.selected,
                         resolution = choice.resolution ?: item.resolution,
                         literalText = choice.literalText ?: item.literalText,
+                        followFinalized = follow,
                     )
                 }
             }
@@ -603,6 +638,8 @@ internal object DistillMergePlanner {
                         put("selected", item.selected)
                         put("resolution", item.resolution?.name?.let(::JsonPrimitive) ?: JsonNull)
                         put("literalText", item.literalText)
+                        if (item.followFinalized) put("followFinalized", true)
+                        if (item.replacingSource) put("replaceDigest", item.existingSourceDigest)
                         put("entryName", item.entryName)
                         put("plannedNewEntryId", item.plannedNewEntryId?.let(::JsonPrimitive) ?: JsonNull)
                         put("existingEntryId", item.existingEntryId?.let(::JsonPrimitive) ?: JsonNull)
@@ -714,6 +751,7 @@ internal object DistillMergePlanner {
                     styleVersionId = item.sourceVersionId,
                     lastWrittenContent = item.renderedContent,
                     lastWrittenDigest = sha256Hex(item.renderedContent),
+                    followFinalized = item.followFinalized,
                     literalText = item.literalText,
                 )
                 assistant = assistant.copy(
@@ -764,6 +802,11 @@ internal object DistillMergePlanner {
         val initialLayout = latest.promptPreset.layout().entries
         val initialIndexById = initialLayout.withIndex().associate { it.value.identifier to it.index }
         val initialEnabledById = initialLayout.associate { it.identifier to it.enabled }
+
+        val targets = effectivePreview.items.filter { it.selected }.mapNotNull { it.existingEntryId }
+        if (targets.size != targets.toSet().size) {
+            return SettingsApplyPlan.Conflict(emptyList(), "DUPLICATE_TARGET_ENTRY")
+        }
 
         // Phase 1: Re-compare every selected item against latest durable state inside the write lock.
         for (item in effectivePreview.items) {
@@ -858,7 +901,9 @@ internal object DistillMergePlanner {
                     val targetEntry = expectedId?.let { id -> latest.promptPreset.prompts.firstOrNull { it.identifier == id } }
                     val targetSource = expectedId?.let { latest.distillEntrySource(it) }
                     if (targetEntry == null || targetSource == null ||
-                        targetSource.styleId != item.styleId || targetSource.blockId != item.blockId
+                        (item.existingSourceDigest != null && item.existingSourceDigest != sourceDigest(targetSource)) ||
+                        (if (item.replacingSource) liveEntry != null || liveDeleted != null
+                        else targetSource.styleId != item.styleId || targetSource.blockId != item.blockId)
                     ) {
                         conflicts += DistillMergeApplyConflictItem(
                             itemKey = item.itemKey,
@@ -910,7 +955,9 @@ internal object DistillMergePlanner {
                         val targetEntry = expectedId?.let { id -> latest.promptPreset.prompts.firstOrNull { it.identifier == id } }
                         val targetSource = expectedId?.let { latest.distillEntrySource(it) }
                         if (targetEntry == null || targetSource == null ||
-                            targetSource.styleId != item.styleId || targetSource.blockId != item.blockId
+                            (item.existingSourceDigest != null && item.existingSourceDigest != sourceDigest(targetSource)) ||
+                        (if (item.replacingSource) liveEntry != null || liveDeleted != null
+                        else targetSource.styleId != item.styleId || targetSource.blockId != item.blockId)
                         ) {
                             conflicts += DistillMergeApplyConflictItem(
                                 itemKey = item.itemKey,
@@ -992,6 +1039,7 @@ internal object DistillMergePlanner {
                         styleVersionId = item.sourceVersionId,
                         lastWrittenContent = item.renderedContent,
                         lastWrittenDigest = sha256Hex(item.renderedContent),
+                        followFinalized = item.followFinalized,
                         literalText = item.literalText,
                     )
                     assistant = assistant.copy(
@@ -1032,6 +1080,7 @@ internal object DistillMergePlanner {
                         styleVersionId = item.sourceVersionId,
                         lastWrittenContent = item.renderedContent,
                         lastWrittenDigest = sha256Hex(item.renderedContent),
+                        followFinalized = item.followFinalized,
                         literalText = item.literalText,
                     )
                     val deletedKey = distillSourceKey(item.styleId, item.blockId)
@@ -1074,8 +1123,15 @@ internal object DistillMergePlanner {
                     val entryId = item.existingEntryId!!
                     val existing = assistant.promptPreset.prompts.first { it.identifier == entryId }
                     val sourceBefore = assistant.distillEntrySource(entryId)
-                    if (sourceBefore != null && item.literalText != sourceBefore.literalText) {
-                        val sourceAfter = sourceBefore.copy(literalText = item.literalText)
+                    if (sourceBefore != null && (item.literalText != sourceBefore.literalText ||
+                        item.followFinalized != sourceBefore.followFinalized ||
+                        item.followFinalized && sourceBefore.styleVersionId != item.sourceVersionId)
+                    ) {
+                        val sourceAfter = sourceBefore.copy(
+                            literalText = item.literalText,
+                            followFinalized = item.followFinalized,
+                            styleVersionId = item.sourceVersionId,
+                        )
                         assistant = assistant.copy(
                             distillEntrySources = assistant.distillEntrySources + (entryId to sourceAfter),
                         )
@@ -1125,9 +1181,12 @@ internal object DistillMergePlanner {
                     val existing = assistant.promptPreset.prompts.first { it.identifier == entryId }
                     val sourceBefore = assistant.distillEntrySource(entryId)!!
                     val sourceAfter = sourceBefore.copy(
+                        styleId = item.styleId,
+                        blockId = item.blockId,
                         styleVersionId = item.sourceVersionId,
                         lastWrittenContent = item.renderedContent,
                         lastWrittenDigest = sha256Hex(item.renderedContent),
+                        followFinalized = item.followFinalized,
                         literalText = item.literalText,
                     )
                     assistant = assistant.copy(
@@ -1185,6 +1244,7 @@ internal object DistillMergePlanner {
                                 styleVersionId = item.sourceVersionId,
                                 lastWrittenContent = item.renderedContent,
                                 lastWrittenDigest = sha256Hex(item.renderedContent),
+                                followFinalized = item.followFinalized,
                                 literalText = item.literalText,
                             )
                             assistant = assistant.copy(
@@ -1228,6 +1288,7 @@ internal object DistillMergePlanner {
                                 styleVersionId = item.sourceVersionId,
                                 lastWrittenContent = item.renderedContent,
                                 lastWrittenDigest = sha256Hex(item.renderedContent),
+                                followFinalized = item.followFinalized,
                                 literalText = item.literalText,
                             )
                             // Insert new copy at insertion anchor (or right after existing if anchor matches).
@@ -1562,6 +1623,7 @@ internal object DistillMergePlanner {
         val applyReq = payload.applyRequest ?: return emptyList()
         val effective = resolveEffectivePreviewForApply(payload.preview, applyReq)
         val originalLiteralByKey = payload.preview.items.associate { it.itemKey to it.literalText }
+        val originalFollowByKey = payload.preview.items.associate { it.itemKey to it.followFinalized }
         val expectedItems = effective.items.filter { item ->
             item.selected && when (item.action) {
                 DistillMergeItemAction.ADD_NEW,
@@ -1572,8 +1634,10 @@ internal object DistillMergePlanner {
                     item.resolution == DistillMergeConflictResolution.REPLACE_EXISTING ||
                         item.resolution == DistillMergeConflictResolution.KEEP_BOTH
                 DistillMergeItemAction.UNCHANGED ->
-                    originalLiteralByKey[item.itemKey] != null &&
-                        item.literalText != originalLiteralByKey[item.itemKey]
+                    (originalLiteralByKey[item.itemKey] != null &&
+                        item.literalText != originalLiteralByKey[item.itemKey]) ||
+                        (originalFollowByKey[item.itemKey] != null &&
+                            item.followFinalized != originalFollowByKey[item.itemKey])
             }
         }
         if (assistant == null) {
@@ -1634,6 +1698,7 @@ internal object DistillMergePlanner {
                 actualSource.styleId != item.styleId ||
                 actualSource.blockId != item.blockId ||
                 actualSource.styleVersionId != item.sourceVersionId ||
+                actualSource.followFinalized != item.followFinalized ||
                 actualSource.literalText != item.literalText
             ) {
                 reasons += "source_or_literal_changed"

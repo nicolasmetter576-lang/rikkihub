@@ -19,14 +19,15 @@ object PromptAssembler {
     private val START_TAG_REGEX = Regex("<START>", RegexOption.IGNORE_CASE)
     private val LAST_CHAT_MESSAGE_MACRO_REGEX = Regex("\\{\\{lastChatMessage\\}\\}", RegexOption.IGNORE_CASE)
 
-    fun assemble(input: AssemblyInput, host: PromptHost): AssemblyResult =
-        Session(input, host).run()
+    fun assemble(input: AssemblyInput, host: PromptHost, trackedEntries: Set<Int> = emptySet()): AssemblyResult =
+        Session(input, host, trackedEntries).run()
 
     // ==================================================================
 
     private class Session(
         val input: AssemblyInput,
         val host: PromptHost,
+        val trackedEntries: Set<Int>,
     ) {
         val o: AssemblyOptions get() = input.options
         val genType: String get() = input.generationType.wire
@@ -44,6 +45,13 @@ object PromptAssembler {
                 role, content, identifier,
                 if (content.isNotEmpty()) tokensOf(role, content) else 0,
             )
+
+        private fun makeMessage(prompt: P): PromptMessage =
+            makeMessage(prompt.role, prompt.content, prompt.identifier).also { message ->
+                if (trackedEntries.isNotEmpty() && prompt.layoutIndex in trackedEntries) {
+                    message.entryRanges = listOf(PromptEntryRange(prompt.layoutIndex, 0, prompt.content.length))
+                }
+            }
 
         fun substitute(text: String): String = host.substitute(text)
 
@@ -105,7 +113,7 @@ object PromptAssembler {
             val items = chatCompletion.getChat().map { m ->
                 val oi = historyIndexByIdentifier(m.identifier)
                 if (oi != null) AssembledItem.History(oi)
-                else AssembledItem.Generated(m.role, m.content, m.name, m.identifier)
+                else AssembledItem.Generated(m.role, m.content, m.name, m.identifier, m.entryRanges)
             }
 
             // ST:openai.js:2877 assistant_prefill（仅 claude 类来源；continue_prefill 时不单独产出）
@@ -127,6 +135,7 @@ object PromptAssembler {
         private data class PromptSegment(
             val text: String,
             val literal: Boolean,
+            val layoutIndex: Int = -1,
         )
 
         private data class HistoryMsg(
@@ -495,7 +504,7 @@ object PromptAssembler {
                 val prompt = prompts.get(source)!!
                 if (prompt.injectionPosition == InjectionPosition.ABSOLUTE) return
                 val coll = MessageCollection(source)
-                coll.add(makeMessage(prompt.role, prompt.content, prompt.identifier))
+                coll.add(makeMessage(prompt))
                 chatCompletion.add(coll, prompts.index(source))
             }
 
@@ -534,7 +543,7 @@ object PromptAssembler {
                 }
                 if (!p.orderEnabled && p.identifier != PromptMarkers.MAIN) continue
                 val coll = MessageCollection(p.identifier)
-                coll.add(makeMessage(p.role, p.content, p.identifier))
+                coll.add(makeMessage(p))
                 chatCompletion.add(coll, idx)
             }
             if (prompts.has("enhanceDefinitions")) addToChatCompletion("enhanceDefinitions")
@@ -640,7 +649,7 @@ object PromptAssembler {
                         val extensionPrompt = if (order == 100)
                             getExtensionPrompt(extensionPrompts, i, role)
                         else ""
-                        if (roleEntries.none { it.literal || it.segments != null }) {
+                        if (roleEntries.none { it.literal || it.segments != null || it.layoutIndex in trackedEntries }) {
                             val rolePrompts = roleEntries.joinToString("\n") { it.content }
                             val joint = listOf(rolePrompts, extensionPrompt).filter { it.isNotEmpty() }
                                 .joinToString("\n") { it.jsTrim() }
@@ -653,7 +662,7 @@ object PromptAssembler {
                                 if (idx > 0) rawRoleSegments.add(PromptSegment("\n", literal = true))
                                 val segs = p.segments
                                 if (segs != null) rawRoleSegments.addAll(segs)
-                                else rawRoleSegments.add(PromptSegment(p.content, literal = p.literal))
+                                else rawRoleSegments.add(PromptSegment(p.content, literal = p.literal, layoutIndex = p.layoutIndex))
                             }
                             val hasRoleText = rawRoleSegments.any { it.text.isNotEmpty() }
                             val trimmedRole = trimSegmentsJs(rawRoleSegments)
@@ -720,12 +729,16 @@ object PromptAssembler {
             return out
         }
 
-        private fun resolveHistoryContent(chatPrompt: HistoryMsg): String {
+        private fun resolveHistoryContent(chatPrompt: HistoryMsg, ranges: MutableList<PromptEntryRange>?): String {
             val segments = chatPrompt.contentSegments ?: return substitute(chatPrompt.content)
             return buildString {
                 for (segment in segments) {
                     if (segment.text.isEmpty()) continue
+                    val start = length
                     append(if (segment.literal) segment.text else substitute(segment.text))
+                    if (ranges != null && segment.layoutIndex in trackedEntries) {
+                        ranges.add(PromptEntryRange(segment.layoutIndex, start, length))
+                    }
                 }
             }
         }
@@ -826,7 +839,9 @@ object PromptAssembler {
                 val identifier = if (chatPrompt.injected) "injectedHistory" else "chatHistory-${chatPrompt.originalIndex + 1}"
                 // 上游对每条历史消息过 preparePrompt（substituteParams），含注入消息（二次求值，幂等）；
                 // 含字面条目的深度注入组按来源片段分别处理，跳过字面片段的二次求值。
-                val chatMessage = makeMessage(chatPrompt.role, resolveHistoryContent(chatPrompt), identifier)
+                val ranges = if (trackedEntries.isEmpty() || chatPrompt.contentSegments == null) null else mutableListOf<PromptEntryRange>()
+                val chatMessage = makeMessage(chatPrompt.role, resolveHistoryContent(chatPrompt, ranges), identifier)
+                if (ranges != null) chatMessage.entryRanges = ranges
                 chatPrompt.presetTokens?.let { chatMessage.setTokens(it) }
                 val promptName = chatPrompt.name
                 if (namesInCompletion && promptName != null) {

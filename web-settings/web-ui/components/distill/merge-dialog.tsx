@@ -40,6 +40,7 @@ import {
 } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import { useDistillPublication } from "./publication";
 import type {
   DistillActiveMergeRequest,
   DistillConfig,
@@ -51,6 +52,7 @@ import type {
   DistillMergeDialogProps,
   DistillMergeEntryDiff,
   DistillMergeItemAction,
+  DistillMergeLayoutSlot,
   DistillMergePreview,
   DistillMergePreviewItem,
   DistillMergeSourceSpec,
@@ -74,6 +76,8 @@ const MUTATING_OUTCOMES: ReadonlySet<DistillMergeAppliedItemOutcome> = new Set([
 ]);
 
 interface LocalItemChoice {
+  followFinalized?: boolean;
+  replaceEntryId?: string;
   selected: boolean;
   resolution: DistillMergeConflictResolution | null;
   literalText: boolean;
@@ -257,6 +261,7 @@ function mergeLocalItemChoices(
   nextItems: readonly DistillMergePreviewItem[],
   prevChoices: Readonly<Record<string, LocalItemChoice>>,
   prevBaselines: Readonly<Record<string, MergeItemBaseline>>,
+  replaceableSlotIds: ReadonlySet<string>,
 ): Record<string, LocalItemChoice> {
   const merged: Record<string, LocalItemChoice> = {};
   for (const item of nextItems) {
@@ -270,6 +275,12 @@ function mergeLocalItemChoices(
       };
       continue;
     }
+    const preservedFollow =
+      item.sourceVersionMode === "finalized" ? prev.followFinalized : undefined;
+    const preservedReplace =
+      item.action === "add_new" && prev.replaceEntryId && replaceableSlotIds.has(prev.replaceEntryId)
+        ? prev.replaceEntryId
+        : undefined;
     if (item.action === "conflict_manual_edit") {
       const sameConflictContent =
         prevBaseline?.action === "conflict_manual_edit" &&
@@ -283,6 +294,7 @@ function mergeLocalItemChoices(
         selected: prev.selected,
         resolution,
         literalText: prev.literalText,
+        followFinalized: preservedFollow,
       };
     } else if (item.action === "previously_deleted") {
       const explicitlyReAdded =
@@ -293,12 +305,15 @@ function mergeLocalItemChoices(
         selected: explicitlyReAdded,
         resolution: explicitlyReAdded ? "re_add" : null,
         literalText: prev.literalText,
+        followFinalized: preservedFollow,
       };
     } else {
       merged[item.itemKey] = {
         selected: prev.selected,
         resolution: null,
         literalText: prev.literalText,
+        followFinalized: preservedFollow,
+        replaceEntryId: preservedReplace,
       };
     }
   }
@@ -417,8 +432,10 @@ export function DistillMergeDialog({
   const [sourceCacheTick, setSourceCacheTick] = React.useState(0);
 
   const [loading, setLoading] = React.useState(false);
+  const [finalizingFirst, setFinalizingFirst] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
   const [undoing, setUndoing] = React.useState(false);
+  const { publish, review } = useDistillPublication();
   const [errorText, setErrorText] = React.useState<string | null>(null);
   const [commitErrorText, setCommitErrorText] = React.useState<string | null>(null);
   const [lockConflicts, setLockConflicts] = React.useState<DistillMergeApplyConflictItem[]>([]);
@@ -481,7 +498,60 @@ export function DistillMergeDialog({
     });
   }, [queryClient, request, sourceCacheTick]);
 
-  // Initialize dialog session whenever opened with a new merge request.
+  const canFinalizeFirst = React.useMemo(() => {
+    if (!request || request.sources.length === 0) return false;
+    return !request.sources.some((src) => src.versionMode === "version" && src.versionId);
+  }, [request]);
+
+  const handleFinalizeFirst = React.useCallback(async () => {
+    if (!request || finalizingFirst || committing || undoing) return;
+    setFinalizingFirst(true);
+    setErrorText(null);
+    try {
+      for (const src of request.sources) {
+        const detail = await distillApi.getStyle(src.styleId);
+        const alreadyCovered = Boolean(
+          detail.finalizedVersionId ||
+            (src.blockIds && src.blockIds.length > 0
+              ? src.blockIds.every((id) => Boolean(detail.finalizedBlockVersions?.[id]))
+              : Object.keys(detail.finalizedBlockVersions ?? {}).length > 0),
+        );
+        if (alreadyCovered) {
+          queryClient.setQueryData(DISTILL_QUERY_KEYS.style(src.styleId), detail);
+          continue;
+        }
+        const operationId = createDistillOperationId();
+        const res = await publish((impactFingerprint, resolutions) =>
+          distillApi.finalizeStyle(src.styleId, {
+            operationId,
+            impactFingerprint,
+            resolutions,
+            baseRevision: detail.revision,
+            blockIds: src.blockIds ?? undefined,
+          }),
+        );
+        if (!res) return;
+        if (res.type !== "finalized") {
+          toast.error(t("editor.saveFailed"));
+          return;
+        }
+        queryClient.setQueryData(DISTILL_QUERY_KEYS.style(src.styleId), res.style);
+        void queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.versions(src.styleId) });
+      }
+      await queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.styles() });
+      const nextSeq = ++previewReqSeqRef.current;
+      setVersionMode("finalized");
+      setActivePreviewSeq(nextSeq);
+      setBoundPreview(null);
+      setSourceCacheTick((tick) => tick + 1);
+      setPreviewReloadNonce((n) => n + 1);
+      toast.success(t("editor.finalizeSuccess"));
+    } catch (err) {
+      toast.error(extractErrorMessage(err, t("editor.saveFailed")));
+    } finally {
+      setFinalizingFirst(false);
+    }
+  }, [committing, finalizingFirst, publish, queryClient, request, t, undoing]);
   React.useEffect(() => {
     if (!open || !request) {
       initSessionRef.current = null;
@@ -508,7 +578,7 @@ export function DistillMergeDialog({
     setNewIdentity(t("merge.defaultIdentity"));
     newNameTouchedRef.current = false;
     newIdentityTouchedRef.current = false;
-    setVersionMode(request.sources[0]?.versionMode ?? "current");
+    setVersionMode(canSwitchFinalized ? "finalized" : request.sources[0]?.versionMode ?? "current");
     setActivePreviewSeq(nextSeq);
     setBoundPreview(null);
     setRetainedAdjacent(null);
@@ -526,7 +596,7 @@ export function DistillMergeDialog({
     setUndoOpId(null);
     setUndoResult(null);
     setInitializedRequest(request);
-  }, [assistants, open, queryClient, request, t]);
+  }, [assistants, canSwitchFinalized, open, queryClient, request, t]);
 
   // Keep selected existing assistant valid if the assistants list refreshes while open.
   React.useEffect(() => {
@@ -749,10 +819,16 @@ export function DistillMergeDialog({
         if (result.type === "ready" && matchesMergePreview(requestIdentity, result.preview)) {
           const next = result.preview;
           const nextOrder = mergeOrderedItemKeys(next.items, orderedItemKeysRef.current);
+          const replaceableSlotIds = new Set(
+            next.adjacent.layoutSlots
+              .filter((slot) => slot.replaceableContent != null)
+              .map((slot) => slot.identifier),
+          );
           const nextChoices = mergeLocalItemChoices(
             next.items,
             choicesByKeyRef.current,
             itemBaselinesRef.current,
+            replaceableSlotIds,
           );
           const nextBaselines = buildItemBaselines(next.items);
 
@@ -956,6 +1032,7 @@ export function DistillMergeDialog({
   const canCommit = Boolean(
     activePreview &&
       !loading &&
+      !finalizingFirst &&
       !committing &&
       !undoing &&
       !errorText &&
@@ -1044,6 +1121,9 @@ export function DistillMergeDialog({
                   : null
                 : (choice?.resolution ?? item?.resolution ?? null),
             literalText: choice?.literalText ?? item?.literalText ?? true,
+            followFinalized: item?.sourceVersionMode === "finalized" &&
+              (choice?.followFinalized ?? (!item.existingEntryId || item.followFinalized === true)),
+            replaceEntryId: choice?.replaceEntryId,
           };
         }),
       });
@@ -1146,14 +1226,16 @@ export function DistillMergeDialog({
   const showReceipt = applyResult !== null;
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen && (committing || undoing)) return;
-        onOpenChange(nextOpen);
-      }}
-    >
-      <SettingsDialogContent className="flex max-h-[88dvh] flex-col overflow-hidden sm:max-w-2xl">
+    <>
+      {review}
+      <Dialog
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && (committing || undoing || finalizingFirst)) return;
+          onOpenChange(nextOpen);
+        }}
+      >
+        <SettingsDialogContent className="flex max-h-[88dvh] flex-col overflow-hidden sm:max-w-2xl">
         <DialogHeader className="shrink-0">
           <DialogTitle>{t("merge.title")}</DialogTitle>
           {request?.target?.assistantName && !showReceipt && (
@@ -1197,6 +1279,26 @@ export function DistillMergeDialog({
                   />
                 )}
               </div>
+
+              {!canSwitchFinalized && canFinalizeFirst && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs">
+                  <span className="min-w-0 flex-1 text-muted-foreground">
+                    {t("merge.finalizeFirstHint")}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={finalizingFirst || committing || undoing}
+                    onClick={() => void handleFinalizeFirst()}
+                  >
+                    {finalizingFirst && (
+                      <Loader2 className="size-3.5 motion-safe:animate-spin" />
+                    )}
+                    <span>{t("merge.finalizeFirst")}</span>
+                  </Button>
+                </div>
+              )}
 
               {targetMode === "existing" ? (
                 assistants.length === 0 ? (
@@ -1386,6 +1488,12 @@ export function DistillMergeDialog({
                             key={item.itemKey}
                             item={item}
                             choice={choice}
+                            replacements={(activePreview?.adjacent.layoutSlots ?? []).filter((slot) =>
+                              slot.replaceableContent != null && !orderedItems.some((other) =>
+                                other.itemKey !== item.itemKey && choicesByKey[other.itemKey]?.selected &&
+                                (other.existingEntryId === slot.identifier || choicesByKey[other.itemKey]?.replaceEntryId === slot.identifier),
+                              ),
+                            )}
                             index={index}
                             total={orderedItems.length}
                             expanded={Boolean(expandedKeys[item.itemKey])}
@@ -1464,6 +1572,7 @@ export function DistillMergeDialog({
         </DialogFooter>
       </SettingsDialogContent>
     </Dialog>
+    </>
   );
 }
 
@@ -1515,6 +1624,7 @@ function actionBadgeLabel(
 
 function MergePreviewItemRow({
   item,
+  replacements,
   choice,
   index,
   total,
@@ -1526,6 +1636,7 @@ function MergePreviewItemRow({
 }: {
   item: DistillMergePreviewItem;
   choice: LocalItemChoice;
+  replacements: DistillMergeLayoutSlot[];
   index: number;
   total: number;
   expanded: boolean;
@@ -1536,10 +1647,10 @@ function MergePreviewItemRow({
 }) {
   const { t } = useTranslation("distill");
   const badge = actionBadgeLabel(item.action, t);
+  const replacement = replacements.find((slot) => slot.identifier === choice.replaceEntryId);
   const longText = isPreviewItemLong(item.renderedContent);
   const showLiteralSwitch =
     choice.selected &&
-    item.action !== "unchanged" &&
     !(item.action === "conflict_manual_edit" && choice.resolution === "keep_existing");
 
   return (
@@ -1703,6 +1814,41 @@ function MergePreviewItemRow({
         </div>
       )}
 
+      {showLiteralSwitch && item.sourceVersionMode === "finalized" && (
+        <label className="flex items-center justify-between gap-2">
+          {t("merge.follow")}
+          <Switch
+            checked={choice.followFinalized ?? (!item.existingEntryId || item.followFinalized === true)}
+            onCheckedChange={(followFinalized) => onChange({ followFinalized })}
+          />
+        </label>
+      )}
+      {showLiteralSwitch && item.action === "add_new" && replacements.length > 0 && (
+        <div className="space-y-1">
+          <label className="flex items-center justify-between gap-2">
+            {t("merge.replace")}
+            <select
+              className="min-w-0 rounded-md border bg-background px-2 py-1"
+              value={choice.replaceEntryId ?? ""}
+              onChange={(event) => {
+                const selected = replacements.find((slot) => slot.identifier === event.target.value);
+                onChange({ replaceEntryId: selected?.identifier, literalText: selected?.literalText ?? item.literalText });
+              }}
+            >
+              <option value="">{t("merge.actionAdd")}</option>
+              {replacements.map((slot, i) => (
+                <option key={slot.identifier} value={slot.identifier}>{i + 1}. {slot.name}</option>
+              ))}
+            </select>
+          </label>
+          {replacement && (
+            <>
+              <div className="text-muted-foreground">{t("merge.before")}</div>
+              <p className="whitespace-pre-wrap break-words">{replacement.replaceableContent}</p>
+            </>
+          )}
+        </div>
+      )}
       {showLiteralSwitch && (
         <div className="flex items-start justify-between gap-2 border-t pt-2">
           <div className="min-w-0">

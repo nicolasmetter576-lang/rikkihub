@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   FilePenLine,
+  FlaskConical,
   Loader2,
   Maximize2,
   Minimize2,
@@ -30,6 +31,8 @@ import {
   resolveBlockDisplayTitle,
 } from "@overlay/lib/distill-library";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import { DISTILL_TRIAL_QUERY_KEYS, distillTrialApi } from "@overlay/lib/distill-trial";
+import { TrialSamplesPanel } from "./trial-samples-panel";
 import type {
   DistillBlockFilter,
   DistillBlockSummary,
@@ -51,6 +54,7 @@ export interface LibraryReaderProps {
   onNavigate: (styleId: string) => void;
   onClose: (lastViewedStyleId: string | null) => void;
   onEditStyle: (styleId: string) => void;
+  onOpenTrial?: (styleId: string) => void;
   onToggleStyleSelection: (style: DistillStyleSummary) => void;
   onToggleBlockSelection: (style: DistillStyleSummary, block: DistillBlockSummary) => void;
 }
@@ -70,11 +74,13 @@ export function LibraryReader({
   onNavigate,
   onClose,
   onEditStyle,
+  onOpenTrial,
   onToggleStyleSelection,
   onToggleBlockSelection,
 }: LibraryReaderProps) {
   const { t } = useTranslation("distill");
   const [snap, setSnap] = React.useState<number | string | null>(SNAP_HALF);
+  const [readerTab, setReaderTab] = React.useState<"style" | "samples">("style");
   const [copied, setCopied] = React.useState(false);
   const [selectedSnippet, setSelectedSnippet] = React.useState("");
   const touchSwipeRef = React.useRef<{ x: number; y: number; time: number; hadSelection: boolean } | null>(null);
@@ -97,15 +103,30 @@ export function LibraryReader({
     staleTime: 15_000,
   });
 
+  const trialLibraryQuery = useQuery({
+    queryKey: DISTILL_TRIAL_QUERY_KEYS.library(currentStyle?.id ?? ""),
+    queryFn: ({ signal }) => distillTrialApi.getLibrary(currentStyle!.id, { signal }),
+    enabled: open && Boolean(currentStyle?.id),
+    retry: false,
+    staleTime: 15_000,
+  });
+
+  const activeSamples = React.useMemo(
+    () => (trialLibraryQuery.data?.samples ?? []).filter((item) => !item.deleted),
+    [trialLibraryQuery.data?.samples],
+  );
+
   React.useEffect(() => {
     if (open) {
       setSnap(SNAP_HALF);
+      setReaderTab("style");
       setCopied(false);
       setSelectedSnippet("");
     }
   }, [open]);
 
   React.useEffect(() => {
+    setReaderTab("style");
     setCopied(false);
     setSelectedSnippet("");
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
@@ -346,6 +367,37 @@ export function LibraryReader({
             </div>
           </div>
 
+          {activeSamples.length > 0 && (
+            <div className="flex shrink-0 items-center gap-1 border-b px-3 py-1.5 sm:px-4">
+              <button
+                type="button"
+                aria-pressed={readerTab === "style"}
+                onClick={() => setReaderTab("style")}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                  readerTab === "style"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                {t("reader.tabStyle")}
+              </button>
+              <button
+                type="button"
+                aria-pressed={readerTab === "samples"}
+                onClick={() => setReaderTab("samples")}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                  readerTab === "samples"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                {t("reader.tabSamples")} ({activeSamples.length})
+              </button>
+            </div>
+          )}
+
           {/* Reading content surface: inherits ReadingSurface appearance, no Vaul drag interception, text selection first */}
           <ReadingSurface
             scene="preview"
@@ -384,7 +436,13 @@ export function LibraryReader({
                 </div>
               )}
 
-              {displayBlocks.length === 0 && !detailQuery.isFetching ? (
+              {readerTab === "samples" && currentStyle && activeSamples.length > 0 ? (
+                <TrialSamplesPanel
+                  styleId={currentStyle.id}
+                  samples={activeSamples}
+                  readOnly
+                />
+              ) : displayBlocks.length === 0 && !detailQuery.isFetching ? (
                 <p className="text-sm text-muted-foreground">{t("reader.emptyBlock")}</p>
               ) : (
                 displayBlocks.map((block) => (
@@ -445,19 +503,35 @@ export function LibraryReader({
             )}
 
             {currentStyle && (
-              <Button
-                type="button"
-                size="sm"
-                className="ml-auto"
-                onClick={() => {
-                  const id = currentStyle.id;
-                  onClose(id);
-                  onEditStyle(id);
-                }}
-              >
-                <FilePenLine className="size-4" />
-                <span>{t("reader.editStyle")}</span>
-              </Button>
+              <div className="ml-auto flex items-center gap-1.5">
+                {onOpenTrial && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const id = currentStyle.id;
+                      onClose(id);
+                      onOpenTrial(id);
+                    }}
+                  >
+                    <FlaskConical className="size-4" />
+                    <span>{t("reader.trialStyle")}</span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    const id = currentStyle.id;
+                    onClose(id);
+                    onEditStyle(id);
+                  }}
+                >
+                  <FilePenLine className="size-4" />
+                  <span>{t("reader.editStyle")}</span>
+                </Button>
+              </div>
             )}
           </div>
           </div>

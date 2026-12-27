@@ -98,6 +98,7 @@ internal fun LibraryReaderSheet(
     onFullStyleChange: (Boolean) -> Unit,
     onCopyText: (String) -> Unit,
     onEditStyle: (String) -> Unit,
+    onReadSamples: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     if (items.isEmpty()) {
@@ -246,6 +247,9 @@ internal fun LibraryReaderSheet(
                         }
                     }
 
+                    TextButton(onClick = { onReadSamples(currentItem.id) }) {
+                        Text(stringResource(R.string.distill_trial_tab_samples), maxLines = 1)
+                    }
                     IconButton(
                         onClick = { onExpandedChange(!expanded) },
                         modifier = Modifier.testTag("distill_reader_toggle_expand"),

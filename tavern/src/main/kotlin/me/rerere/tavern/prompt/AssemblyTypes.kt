@@ -14,6 +14,9 @@ data class HistoryItem(
     val tokens: Int? = null,
 )
 
+/** UTF-16 range occupied by a tracked layout entry in its final message, after squashing. */
+data class PromptEntryRange(val layoutIndex: Int, val start: Int, val end: Int)
+
 /** 组装输出：要么是新生成的消息，要么映射回输入历史的一条。 */
 sealed interface AssembledItem {
     /** ST `Message` 的落地形态。 */
@@ -22,6 +25,7 @@ sealed interface AssembledItem {
         val content: String,
         val name: String? = null,
         val identifier: String,
+        val entryRanges: List<PromptEntryRange> = emptyList(),
     ) : AssembledItem
 
     /** 对应输入 `history[originalIndex]`，接入层按下标映射回真实消息。 */

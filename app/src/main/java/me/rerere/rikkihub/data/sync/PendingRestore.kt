@@ -50,6 +50,7 @@ internal class PendingRestore(
 
     suspend fun apply(
         prepareDatabase: suspend (File) -> Unit = {},
+        onDatabaseOnlyRestore: suspend () -> Unit = {},
         restoreSettings: suspend (String) -> Unit,
     ): Boolean {
         // Completed restores must never be replayed, even if cleanup was interrupted.
@@ -138,7 +139,11 @@ internal class PendingRestore(
                     if (entry.install) move(source, target)
                 }
             }
-            if (hasSettings) restoreSettings(settings.readText())
+            if (hasSettings) {
+                restoreSettings(settings.readText())
+            } else if (restoredDatabase) {
+                onDatabaseOnlyRestore()
+            }
         } catch (e: Exception) {
             try {
                 rollback(entries)

@@ -17,6 +17,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.ai.provider.defaultTextSessionId
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
@@ -181,7 +182,12 @@ data class DistillResolvedTarget(
     val transport: DistillTransportMode,
     val selectionSnapshot: DistillModelSelection,
     val usedFallbackChatModel: Boolean,
-)
+) {
+    internal fun independentRequest(): DistillResolvedTarget {
+        val session = defaultTextSessionId(params.customHeaders)
+        return copy(params = params.copy(defaultSessionId = session, sessionId = session))
+    }
+}
 
 sealed interface DistillModelResolution {
     data class Ready(val target: DistillResolvedTarget) : DistillModelResolution
@@ -473,6 +479,14 @@ object DistillGeneration {
         )
     }
 
+    internal data class MessageInput(
+        val messages: List<UIMessage>,
+        val sourceMessageId: Uuid,
+        val sourceText: String,
+        val sourcePartIndex: Int = 0,
+        val sourceTextStart: Int = 0,
+    )
+
     /**
      * Execute exactly one distillation request (no automatic retry).
      *
@@ -482,6 +496,25 @@ object DistillGeneration {
     suspend fun executeSingleAttempt(
         target: DistillResolvedTarget,
         assembled: DistillAssembledPrompt,
+        providerManager: ProviderManager,
+        usageRecorder: UsageRecorder?,
+        capture: DistillAttemptCapture = DistillAttemptCapture(),
+        callbacks: DistillStreamCallbacks = object : DistillStreamCallbacks {},
+    ): DistillGenerationOutcome = executeMessages(
+        target = target,
+        assembled = MessageInput(
+            assembled.messages, assembled.sourceMessageId, assembled.sourceText,
+            assembled.sourcePartIndex, assembled.sourceTextStart,
+        ),
+        providerManager = providerManager,
+        usageRecorder = usageRecorder,
+        capture = capture,
+        callbacks = callbacks,
+    )
+
+    internal suspend fun executeMessages(
+        target: DistillResolvedTarget,
+        assembled: MessageInput,
         providerManager: ProviderManager,
         usageRecorder: UsageRecorder?,
         capture: DistillAttemptCapture = DistillAttemptCapture(),
@@ -513,7 +546,7 @@ object DistillGeneration {
     private suspend fun <T : ProviderSetting> executeTyped(
         providerSetting: T,
         target: DistillResolvedTarget,
-        assembled: DistillAssembledPrompt,
+        assembled: MessageInput,
         providerManager: ProviderManager,
         usageRecorder: UsageRecorder?,
         capture: DistillAttemptCapture,

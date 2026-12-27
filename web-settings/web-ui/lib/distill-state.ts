@@ -21,6 +21,7 @@ export const DISTILL_QUERY_KEYS = {
   candidates: (id: string) => ["distill", "candidates", id] as const,
   templates: () => ["distill", "templates"] as const,
   config: () => ["distill", "config"] as const,
+  habitReference: () => ["distill", "habitReference"] as const,
   job: (id: string) => ["distill", "job", id] as const,
   ocrModel: () => ["distill", "ocr", "model"] as const,
   pdfState: (materialId: string) => ["distill", "pdf", materialId] as const,

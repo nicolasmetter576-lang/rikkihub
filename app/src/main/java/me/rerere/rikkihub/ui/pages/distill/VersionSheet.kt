@@ -109,6 +109,7 @@ internal fun VersionHistorySheet(
     onRestoreFull: (versionId: String) -> Unit,
     onRestoreBlocks: (versionId: String, blockIds: List<String>) -> Unit,
     onDuplicateFromVersion: (versionId: String) -> Unit,
+    onTrialVersion: ((versionId: String) -> Unit)? = null,
     onCopyText: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -249,6 +250,12 @@ internal fun VersionHistorySheet(
                         onDuplicateFromVersion = { id ->
                             onDuplicateFromVersion(id)
                             onDismiss()
+                        },
+                        onTrialVersion = onTrialVersion?.let { cb ->
+                            { id ->
+                                onDismiss()
+                                cb(id)
+                            }
                         },
                         onCopyText = onCopyText,
                         modifier = Modifier.weight(1f),
@@ -625,6 +632,7 @@ private fun VersionDetailCompareContent(
     onRestoreFull: (String) -> Unit,
     onRestoreBlocks: (String, List<String>) -> Unit,
     onDuplicateFromVersion: (String) -> Unit,
+    onTrialVersion: ((String) -> Unit)? = null,
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -671,6 +679,19 @@ private fun VersionDetailCompareContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.weight(1f))
+            if (onTrialVersion != null) {
+                TextButton(
+                    onClick = { onTrialVersion(detail.summary.id) },
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(30.dp).testTag("distill_version_trial"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_trial_action),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
             TextButton(
                 onClick = { onDuplicateFromVersion(detail.summary.id) },
                 enabled = !busy,

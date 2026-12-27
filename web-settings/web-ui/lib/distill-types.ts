@@ -26,7 +26,13 @@ export const DISTILL_BUILTIN_DETAILED_ID = "builtin_detailed";
 
 // ---- B: DistillTemplate.kt & DistillFormat.kt & DistillPrompt.kt ----
 
-export type DistillTier = "brief" | "detailed";
+export type DistillTier = "brief" | "detailed" | "professional";
+
+export const DISTILL_TEMPLATE_IDS = {
+  brief: DISTILL_BUILTIN_BRIEF_ID,
+  detailed: DISTILL_BUILTIN_DETAILED_ID,
+  professional: "builtin_professional",
+} as const;
 
 export type DistillWritingStyle =
   | "follow_template"
@@ -430,6 +436,7 @@ export interface DistillVersionDetail {
 export type DistillBatchMode = "auto" | "single" | "manual";
 
 export interface DistillBatchOptions {
+  consolidate?: boolean;
   mode: DistillBatchMode;
   tokensPerBatch?: number | null;
   chaptersPerBatch?: number | null;
@@ -529,6 +536,42 @@ export interface DistillJobSnapshot {
   inCurrentProcess?: boolean;
 }
 
+export type DistillCandidateScopeMode = "full" | "block" | "selection";
+
+export type DistillCandidateSourceMode = "auto" | "prompt_only" | "with_source";
+
+export interface DistillCandidateTextSpanEdit {
+  editId: string;
+  partIndex: number;
+  blockId: string;
+  baseBlockRevision: number;
+  startOffset: number;
+  endOffset: number;
+  quote: string;
+  prefixContext?: string;
+  suffixContext?: string;
+  replacementText: string;
+  reason?: string;
+  applied?: boolean;
+  discarded?: boolean;
+  deleteExplicit?: boolean;
+}
+
+export interface DistillCandidateAdjustmentMeta {
+  workId?: string | null;
+  scopeMode?: DistillCandidateScopeMode;
+  sourceMode?: DistillCandidateSourceMode;
+  instruction?: string;
+  lockedBlockIds?: string[];
+  referencedSources?: string[];
+  sourceNotice?: string | null;
+  modelSelection?: DistillModelSelection | null;
+  sourceCandidateId?: string | null;
+  sourceCandidateRevision?: number | null;
+  parsePartial?: boolean;
+  parseWarnings?: string[];
+}
+
 export interface DistillCandidateBlockItem {
   itemId: string;
   targetBlockId?: string | null;
@@ -539,6 +582,10 @@ export interface DistillCandidateBlockItem {
   matchKind: DistillCandidateMatchKind;
   adopted: boolean;
   discarded: boolean;
+  baseBlockRevision?: number | null;
+  spanEdits?: DistillCandidateTextSpanEdit[];
+  reason?: string;
+  expandedToWholeBlock?: boolean;
 }
 
 export interface DistillCandidate {
@@ -553,8 +600,138 @@ export interface DistillCandidate {
   items: DistillCandidateBlockItem[];
   missingBlockIds: string[];
   templateSnapshot?: DistillTemplate | null;
+  baseBlocks?: DistillBlock[];
+  baseOutputFormat?: DistillOutputFormat | null;
+  revision?: number;
+  scopeMode?: DistillCandidateScopeMode;
+  adjustmentMeta?: DistillCandidateAdjustmentMeta | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface DistillHabitPrompt {
+  id: string;
+  genre: string;
+  title: string;
+  prompt: string;
+}
+
+export interface DistillHabitStatItem {
+  text: string;
+  count: number;
+  sampleCount: number;
+  promptCount?: number;
+}
+
+export interface DistillHabitSentenceStats {
+  sampleCount: number;
+  totalChars: number;
+  avgSampleChars: number;
+  sentenceCount: number;
+  avgSentenceLength: number;
+  shortSentenceRatio: number;
+  longSentenceRatio: number;
+  dialogueRatio: number;
+  paragraphCount: number;
+  avgParagraphLength: number;
+}
+
+export interface DistillHabitStats {
+  sentence: DistillHabitSentenceStats;
+  repeatedWords: DistillHabitStatItem[];
+  repeatedPatterns: DistillHabitStatItem[];
+  summaryText: string;
+}
+
+export interface DistillHabitProfile {
+  key: string;
+  model: DistillModelSelection;
+  samplesPerPrompt: number;
+  promptCount: number;
+  sampleCount: number;
+  summary: string;
+  stats: DistillHabitStats;
+  summaryModel?: DistillModelSelection | null;
+  usage: DistillJobUsage;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DistillHabitConfig {
+  enabled: boolean;
+  activeProfileKey?: string | null;
+  selectedWritingModel?: DistillModelSelection | null;
+  samplesPerPrompt: number;
+  profiles: Record<string, DistillHabitProfile>;
+}
+
+export type DistillHabitRunStatus =
+  | "idle"
+  | "running"
+  | "stopping"
+  | "completed"
+  | "stopped"
+  | "failed";
+
+export type DistillHabitRunStage =
+  | "idle"
+  | "writing"
+  | "analyzing"
+  | "summarizing"
+  | "done";
+
+export interface DistillHabitRunState {
+  runId: string;
+  status: DistillHabitRunStatus;
+  stage: DistillHabitRunStage;
+  profileKey?: string | null;
+  model?: DistillModelSelection | null;
+  samplesPerPrompt: number;
+  totalSamples: number;
+  completedSamples: number;
+  failedSamples: number;
+  usage: DistillJobUsage;
+  errorCode?: string | null;
+  errorHttpStatus?: number | null;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number | null;
+}
+
+export interface DistillHabitSnapshot {
+  config: DistillHabitConfig;
+  prompts: DistillHabitPrompt[];
+  run: DistillHabitRunState;
+  enabledHabitReference: string;
+}
+
+export interface DistillHabitConfigUpdateRequest {
+  enabled?: boolean;
+  updateActiveProfileKey?: boolean;
+  activeProfileKey?: string | null;
+  updateSelectedWritingModel?: boolean;
+  selectedWritingModel?: DistillModelSelection | null;
+  samplesPerPrompt?: number;
+}
+
+export interface DistillHabitConfigActionResponse {
+  config: DistillConfig;
+  snapshot: DistillHabitSnapshot;
+}
+
+export interface DistillHabitGenerateRequest {
+  writingModel?: DistillModelSelection | null;
+  samplesPerPrompt?: number;
+  forceRegenerate?: boolean;
+}
+
+export interface DistillHabitGenerateResponse {
+  started: boolean;
+  reused: boolean;
+  run?: DistillHabitRunState | null;
+  profile?: DistillHabitProfile | null;
+  config?: DistillConfig | null;
+  snapshot: DistillHabitSnapshot;
 }
 
 export interface DistillConfig {
@@ -564,6 +741,7 @@ export interface DistillConfig {
   lastMergeAssistantId?: string | null;
   mobileLibraryColumns: number;
   webLibraryColumns: number;
+  habitReference?: DistillHabitConfig;
   revision: number;
   updatedAt: number;
 }
@@ -767,12 +945,35 @@ export type DistillTemplateSaveResult =
     }
   | { type: "built_in_read_only"; templateId: string };
 
+export type DistillAdoptConflictKind =
+  | "content_diverged"
+  | "span_modified"
+  | "ambiguous_relocation"
+  | "block_deleted"
+  | "block_cleared"
+  | "stale_force_target";
+
+export interface DistillAdoptSpanConflict {
+  editId: string;
+  partIndex: number;
+  startOffset: number;
+  endOffset: number;
+  baseQuote: string;
+  currentSnippet: string;
+  candidateReplacement: string;
+  reason?: string;
+  kind: DistillAdoptConflictKind;
+}
+
 export interface DistillAdoptItemSelection {
   itemId: string;
   targetBlockId?: string | null;
   overrideContent?: string | null;
   overrideTitle?: string | null;
   createNewBlock?: boolean;
+  overrideSpanEdits?: DistillCandidateTextSpanEdit[] | null;
+  expectedCurrentContent?: string | null;
+  expectedCurrentBlockRevision?: number | null;
 }
 
 export interface DistillAdoptCandidateRequest {
@@ -782,6 +983,7 @@ export interface DistillAdoptCandidateRequest {
   selections: DistillAdoptItemSelection[];
   forceOverwriteItemIds?: string[];
   createBackupVersion?: boolean;
+  expectedCandidateRevision?: number | null;
 }
 
 export interface DistillAdoptConflict {
@@ -790,6 +992,9 @@ export interface DistillAdoptConflict {
   baseContent?: string | null;
   currentContent: string;
   candidateContent: string;
+  kind?: DistillAdoptConflictKind;
+  currentBlockRevision?: number | null;
+  spanConflicts?: DistillAdoptSpanConflict[];
 }
 
 export type DistillAdoptResult =
@@ -976,6 +1181,8 @@ export type DistillMergeConflictResolution =
   | "re_add";
 
 export interface DistillMergeItemChoice {
+  followFinalized?: boolean | null;
+  replaceEntryId?: string | null;
   itemKey: string;
   selected?: boolean | null;
   resolution?: DistillMergeConflictResolution | null;
@@ -983,6 +1190,8 @@ export interface DistillMergeItemChoice {
 }
 
 export interface DistillMergeLayoutSlot {
+  replaceableContent?: string | null;
+  literalText?: boolean | null;
   identifier: string;
   name: string;
   isMarker: boolean;
@@ -999,6 +1208,7 @@ export interface DistillMergeAdjacentContext {
 }
 
 export interface DistillMergePreviewItem {
+  followFinalized?: boolean;
   itemKey: string;
   styleId: string;
   styleName: string;
@@ -1215,7 +1425,7 @@ export interface DistillMergeVerificationResult {
 // ---- Web UI navigation, library & downstream H2/H3/H4 surface contracts ----
 
 export type DistillLibraryLayout = "single" | "masonry";
-export type DistillWorkspaceTab = "source" | "style";
+export type DistillWorkspaceTab = "source" | "style" | "trial";
 
 export interface DistillBlockFilter {
   /** Built-in semantic key when filtering across styles by built-in block type. */
@@ -1276,6 +1486,7 @@ export interface DistillEditorPaneProps {
   onStyleCreated: (style: DistillStyleDetail) => void;
   onStyleUpdated: (style: DistillStyleDetail) => void;
   onOpenSourceTab: (focusBlockId?: string) => void;
+  onOpenTrialTab?: (options?: { candidateId?: string | null; versionId?: string | null }) => void;
   onOpenMerge: (sources: DistillMergeSourceSpec[]) => void;
   onRefreshStyle: () => Promise<void>;
 }

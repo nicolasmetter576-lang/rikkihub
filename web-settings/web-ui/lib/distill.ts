@@ -17,6 +17,11 @@ import type {
   DistillDeleteResult,
   DistillFieldConflict,
   DistillFinalizeResult,
+  DistillHabitConfigActionResponse,
+  DistillHabitConfigUpdateRequest,
+  DistillHabitGenerateRequest,
+  DistillHabitGenerateResponse,
+  DistillHabitSnapshot,
   DistillJob,
   DistillJobBrief,
   DistillJobRejectedResponse,
@@ -106,6 +111,21 @@ export const DEFAULT_DISTILL_SAMPLING: DistillSampling = {
   seed: 0,
   ranges: [],
 };
+
+export function triggerBlobDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = fileName;
+    anchor.rel = "noopener";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }
+}
 
 export function createDistillOperationId(): string {
   return createId();
@@ -676,7 +696,12 @@ export const distillApi = {
 
   deleteStyle(
     id: string,
-    body?: { operationId?: string; baseRevision?: number },
+    body?: {
+      operationId?: string;
+      baseRevision?: number;
+      impactFingerprint?: string;
+      resolutions?: Record<string, string>;
+    },
     options?: Options,
   ): Promise<DistillDeleteResult> {
     return api.post<DistillDeleteResult>(
@@ -684,6 +709,8 @@ export const distillApi = {
       {
         operationId: body?.operationId ?? createDistillOperationId(),
         baseRevision: body?.baseRevision,
+        impactFingerprint: body?.impactFingerprint,
+        resolutions: body?.resolutions,
       },
       { ...NO_RETRY, ...options },
     );
@@ -812,7 +839,9 @@ export const distillApi = {
     styleId: string,
     body: {
       operationId?: string;
-      baseRevision: number;
+      impactFingerprint?: string;
+      resolutions?: Record<string, string>;
+      baseRevision?: number;
       blockIds?: string[];
       baseBlockRevisions?: Record<string, number>;
       name?: string;
@@ -830,6 +859,8 @@ export const distillApi = {
     styleId: string,
     body: {
       operationId?: string;
+      impactFingerprint?: string;
+      resolutions?: Record<string, string>;
       baseRevision: number;
       clearFinalization?: boolean;
       previousFinalizedVersionId?: string | null;
@@ -840,6 +871,46 @@ export const distillApi = {
     return api.post<DistillStyleDetail>(
       `distill/styles/${encodeURIComponent(styleId)}/finalize/undo`,
       { ...body, operationId: body.operationId ?? createDistillOperationId() },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  listPublicationConflicts(
+    styleId: string,
+    options?: Options,
+  ): Promise<
+    {
+      operationId: string;
+      styleId: string;
+      domain: string;
+      createdAt: number;
+      items: {
+        assistantId: string;
+        assistantName: string;
+        entryId: string;
+        entryName: string;
+        currentContent?: string | null;
+        currentFollowing: boolean;
+        plannedBefore: string;
+        plannedAfter?: string | null;
+        resolution?: string | null;
+      }[];
+    }[]
+  > {
+    return api.get(`distill/styles/${encodeURIComponent(styleId)}/publication-conflicts`, {
+      cache: "no-store",
+      ...options,
+    });
+  },
+
+  dismissPublicationConflict(
+    styleId: string,
+    operationId: string,
+    options?: Options,
+  ): Promise<{ discarded: boolean }> {
+    return api.post<{ discarded: boolean }>(
+      `distill/styles/${encodeURIComponent(styleId)}/publication-conflicts/${encodeURIComponent(operationId)}/dismiss`,
+      {},
       { ...NO_RETRY, ...options },
     );
   },
@@ -1726,6 +1797,48 @@ export const distillApi = {
         ...params,
         operationId: params?.operationId ?? createDistillOperationId(),
       },
+      { ...NO_RETRY, ...options },
+    );
+  },
+
+  getHabitReference(options?: Options): Promise<DistillHabitSnapshot> {
+    return api.get<DistillHabitSnapshot>("distill/habit-reference", { ...NO_RETRY, ...options });
+  },
+
+  updateHabitReferenceConfig(
+    request: DistillHabitConfigUpdateRequest,
+    options?: Options,
+  ): Promise<DistillHabitConfigActionResponse> {
+    return api.post<DistillHabitConfigActionResponse>("distill/habit-reference/config", request, {
+      ...NO_RETRY,
+      ...options,
+    });
+  },
+
+  generateHabitReference(
+    request: DistillHabitGenerateRequest,
+    options?: Options,
+  ): Promise<DistillHabitGenerateResponse> {
+    return api.post<DistillHabitGenerateResponse>("distill/habit-reference/generate", request, {
+      ...NO_RETRY,
+      ...options,
+    });
+  },
+
+  stopHabitReference(options?: Options): Promise<DistillHabitSnapshot> {
+    return api.post<DistillHabitSnapshot>("distill/habit-reference/stop", {}, {
+      ...NO_RETRY,
+      ...options,
+    });
+  },
+
+  deleteHabitReferenceProfile(
+    profileKey: string,
+    options?: Options,
+  ): Promise<DistillHabitConfigActionResponse> {
+    return api.post<DistillHabitConfigActionResponse>(
+      "distill/habit-reference/profiles/delete",
+      { profileKey },
       { ...NO_RETRY, ...options },
     );
   },

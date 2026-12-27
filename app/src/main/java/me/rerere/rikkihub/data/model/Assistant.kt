@@ -137,6 +137,8 @@ data class DistillEntrySource(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val lastWrittenDigest: String? = null,
     val literalText: Boolean = true,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val followFinalized: Boolean = false,
 ) {
     val hasProvenance: Boolean
         get() = !styleId.isNullOrBlank() && !blockId.isNullOrBlank()
@@ -190,6 +192,17 @@ fun distillSourceKey(styleId: String, blockId: String): String =
     "source:${styleId.length}:$styleId:$blockId"
 
 fun distillDetachedDeletedKey(entryId: String): String = "entry:$entryId"
+
+internal fun Assistant.detachDistillLinks(all: Boolean = false): Assistant {
+    if (distillEntrySources.values.none { it.followFinalized }) return this
+    val entries = promptPreset.prompts.associateBy { it.identifier }
+    val updated = distillEntrySources.mapValues { (id, source) ->
+        if (source.followFinalized && (all || entries[id]?.content.orEmpty() != source.lastWrittenContent)) {
+            source.copy(followFinalized = false)
+        } else source
+    }
+    return if (updated == distillEntrySources) this else copy(distillEntrySources = updated)
+}
 
 fun Assistant.distillEntrySource(entryId: String): DistillEntrySource? = distillEntrySources[entryId]
 
@@ -351,7 +364,7 @@ fun Assistant.reconcileDistillEntriesAfterPresetChange(
         } ?: continue
         val sources = nextSources ?: next.distillEntrySources.toMutableMap().also { nextSources = it }
         val deleted = nextDeleted ?: next.distillDeletedSources.toMutableMap().also { nextDeleted = it }
-        sources[id] = matched.value.previousSource!!
+        sources[id] = matched.value.previousSource!!.copy(followFinalized = false)
         deleted.remove(matched.key)
     }
     return if (nextSources == null) next else next.copy(

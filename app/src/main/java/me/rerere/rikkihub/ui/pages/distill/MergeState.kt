@@ -117,6 +117,8 @@ internal data class DistillMergeSheetState(
     val insertBeforeIdentifier: String? = null,
     val orderedItemKeys: List<String> = emptyList(),
     val itemChoices: Map<String, DistillMergeItemChoice> = emptyMap(),
+    val followByKey: Map<String, Boolean> = emptyMap(),
+    val replaceByKey: Map<String, String> = emptyMap(),
     val itemBaselines: Map<String, MergePreviewItemBaseline> = emptyMap(),
     val activePreviewSeq: Long = 0L,
     val boundPreview: BoundMergePreview? = null,
@@ -164,6 +166,10 @@ internal data class DistillMergeSheetState(
         val currentPreview = verifiedPreview(identity) ?: return emptyList()
         return applyLocalChoices(currentPreview, itemChoices, orderedItemKeys)
     }
+
+    fun follows(item: DistillMergePreviewItem): Boolean =
+        item.sourceVersionMode == DistillMergeVersionMode.FINALIZED &&
+            (followByKey[item.itemKey] ?: (item.existingEntryId == null || item.followFinalized))
 
     fun selectedCount(identity: DistillMergePreviewIdentity): Int =
         effectiveItems(identity).count { it.selected }
@@ -257,6 +263,8 @@ internal data class DistillMergeSheetState(
                     selected = item.selected,
                     resolution = item.resolution,
                     literalText = item.literalText,
+                    followFinalized = follows(item),
+                    replaceEntryId = replaceByKey[item.itemKey],
                 )
             },
         )
@@ -280,6 +288,8 @@ internal data class DistillMergeSheetState(
         selectedAssistantId = fallbackAssistantId,
         insertBeforeIdentifier = null,
         itemChoices = emptyMap(),
+        followByKey = emptyMap(),
+        replaceByKey = emptyMap(),
         itemBaselines = emptyMap(),
         activePreviewSeq = nextSeq,
         boundPreview = null,
@@ -298,6 +308,8 @@ internal data class DistillMergeSheetState(
         selectedAssistantId = nextAssistantId,
         insertBeforeIdentifier = null,
         itemChoices = emptyMap(),
+        followByKey = emptyMap(),
+        replaceByKey = emptyMap(),
         itemBaselines = emptyMap(),
         activePreviewSeq = nextSeq,
         boundPreview = null,
@@ -460,6 +472,17 @@ internal data class DistillMergeSheetState(
         }
         val effective = applyLocalChoices(next, mergedChoices, mergedOrder)
 
+        val nextItemsByKey = next.items.associateBy { it.itemKey }
+        val replaceableSlotIds = next.adjacent.layoutSlots
+            .filter { it.replaceableContent != null }
+            .mapTo(HashSet()) { it.identifier }
+        val preservedFollow = followByKey.filterKeys { key ->
+            nextItemsByKey[key]?.sourceVersionMode == DistillMergeVersionMode.FINALIZED
+        }
+        val preservedReplace = replaceByKey.filter { (key, slotId) ->
+            nextItemsByKey[key]?.action == DistillMergeItemAction.ADD_NEW && slotId in replaceableSlotIds
+        }
+
         return copy(
             boundPreview = BoundMergePreview(
                 requestSeq = requestSeq,
@@ -472,6 +495,8 @@ internal data class DistillMergeSheetState(
             previewError = null,
             orderedItemKeys = mergedOrder,
             itemChoices = mergedChoices,
+            followByKey = preservedFollow,
+            replaceByKey = preservedReplace,
             itemBaselines = nextBaselines,
             newAssistantName = if (newAssistantNameDirty || next.targetMode != DistillMergeTargetMode.CREATE_NEW) {
                 newAssistantName
@@ -836,7 +861,7 @@ internal fun initialMergeSheetState(
         styles = uiState.styles,
         activeStyleDetail = uiState.activeStyleDetail,
     )
-    val initialVersionMode = if (request.preferFinalVersion && hasFinalized) {
+    val initialVersionMode = if (hasFinalized) {
         DistillMergeVersionMode.FINALIZED
     } else {
         DistillMergeVersionMode.CURRENT
@@ -848,6 +873,13 @@ internal fun initialMergeSheetState(
         newAssistantName = firstStyleName,
         versionMode = initialVersionMode,
     )
+}
+
+internal fun mergeSourcesCanFinalizeFirst(request: DistillMergeRequest): Boolean {
+    val specs = request.toMergeSourceSpecs()
+    return specs.isNotEmpty() && specs.none {
+        it.versionMode == DistillMergeVersionMode.SPECIFIC_VERSION && !it.versionId.isNullOrBlank()
+    }
 }
 
 internal fun mergeSourcesHaveFinalizedVersion(

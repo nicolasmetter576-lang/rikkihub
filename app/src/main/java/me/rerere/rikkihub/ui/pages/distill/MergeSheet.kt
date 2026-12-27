@@ -48,9 +48,11 @@ import me.rerere.rikkihub.data.distill.DistillMergeApplyResult
 import me.rerere.rikkihub.data.distill.DistillMergePreviewRequest
 import me.rerere.rikkihub.data.distill.DistillMergePreviewResult
 import me.rerere.rikkihub.data.distill.DistillMergeService
+import me.rerere.rikkihub.data.distill.DistillMergeSourceSpec
 import me.rerere.rikkihub.data.distill.DistillMergeTargetMode
 import me.rerere.rikkihub.data.distill.DistillMergeUndoRequest
 import me.rerere.rikkihub.data.distill.DistillMergeUndoResult
+import me.rerere.rikkihub.data.distill.DistillMergeVersionMode
 import me.rerere.rikkihub.data.mutation.MutationActor
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
@@ -74,6 +76,7 @@ fun DistillMergeSheet(
     modifier: Modifier = Modifier,
     settings: Settings = LocalSettings.current,
     mergeService: DistillMergeService = koinInject(),
+    onFinalizeFirst: (suspend (List<DistillMergeSourceSpec>) -> Boolean)? = null,
     onOpenAssistant: ((assistantId: String) -> Unit)? = null,
 ) {
     val navController = LocalNavController.current
@@ -111,6 +114,7 @@ fun DistillMergeSheet(
             }
             result
         },
+        onFinalizeFirst = onFinalizeFirst,
         onOpenAssistant = { assistantId ->
             finishAndDismiss()
             if (onOpenAssistant != null) {
@@ -137,6 +141,7 @@ internal fun DistillMergeSheetContent(
     onPreview: suspend (DistillMergePreviewRequest) -> DistillMergePreviewResult,
     onApply: suspend (DistillMergeApplyRequest) -> DistillMergeApplyResult,
     onUndo: suspend (DistillMergeUndoRequest) -> DistillMergeUndoResult,
+    onFinalizeFirst: (suspend (List<DistillMergeSourceSpec>) -> Boolean)? = null,
     onOpenAssistant: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -144,6 +149,8 @@ internal fun DistillMergeSheetContent(
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val baseSources = remember(request) { request.toMergeSourceSpecs() }
+    val canFinalizeFirst = remember(request) { mergeSourcesCanFinalizeFirst(request) }
+    var finalizingFirst by remember { mutableStateOf(false) }
     val sourceSnapshots = remember(baseSources, uiState.styles, uiState.activeStyleDetail) {
         buildMergeSourceSnapshots(
             baseSources = baseSources,
@@ -326,9 +333,9 @@ internal fun DistillMergeSheetContent(
     val effectiveItems = state.effectiveItems(currentIdentity)
     val selectedCount = state.selectedCount(currentIdentity)
     val hasUnresolvedConflicts = state.hasUnresolvedConflicts(currentIdentity)
-    val canSubmit = state.canSubmit(currentIdentity)
+    val canSubmit = state.canSubmit(currentIdentity) && !finalizingFirst
     val showStyleNameOnCards = state.showStyleNameOnCards(currentIdentity)
-    val controlsEnabled = !state.applying && !state.undoing && state.applyResult == null
+    val controlsEnabled = !state.applying && !state.undoing && !finalizingFirst && state.applyResult == null
     val selectedExistingAssistant = remember(selectableAssistants, state.selectedAssistantId) {
         val id = state.selectedAssistantId ?: return@remember null
         selectableAssistants.firstOrNull { it.id.toString().equals(id, ignoreCase = true) }
@@ -457,6 +464,32 @@ internal fun DistillMergeSheetContent(
                                     previewLoadNonce++
                                 }
                             },
+                            canFinalizeFirst = canFinalizeFirst,
+                            finalizingFirst = finalizingFirst,
+                            onFinalizeFirst = onFinalizeFirst?.let { finalize ->
+                                {
+                                    if (!finalizingFirst && controlsEnabled) {
+                                        finalizingFirst = true
+                                        scope.launch {
+                                            try {
+                                                val ok = finalize(baseSources)
+                                                if (ok) {
+                                                    val nextSeq = ++latestPreviewSeq
+                                                    state = state.withVersionModeSelected(
+                                                        nextVersionMode = DistillMergeVersionMode.FINALIZED,
+                                                        nextSeq = nextSeq,
+                                                    )
+                                                    previewLoadNonce++
+                                                }
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } finally {
+                                                finalizingFirst = false
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                         )
                     }
 
@@ -575,6 +608,24 @@ internal fun DistillMergeSheetContent(
                                 },
                                 onSelectResolution = { resolution ->
                                     state = state.selectConflictResolution(currentIdentity, item.itemKey, resolution)
+                                },
+                                follow = state.follows(item),
+                                onFollow = { value ->
+                                    state = state.copy(followByKey = state.followByKey + (item.itemKey to value))
+                                },
+                                replaceEntryId = state.replaceByKey[item.itemKey],
+                                replacements = activePreview?.adjacent?.layoutSlots.orEmpty().filter { slot ->
+                                    slot.replaceableContent != null && effectiveItems.none {
+                                        it.selected && it.itemKey != item.itemKey &&
+                                            (it.existingEntryId == slot.identifier || state.replaceByKey[it.itemKey] == slot.identifier)
+                                    }
+                                },
+                                onReplace = { slot ->
+                                    state = state.copy(
+                                        replaceByKey = if (slot == null) state.replaceByKey - item.itemKey
+                                        else state.replaceByKey + (item.itemKey to slot.identifier),
+                                    )
+                                    slot?.literalText?.let { state = state.toggleItemLiteral(currentIdentity, item.itemKey, it) }
                                 },
                                 onToggleLiteral = { literal ->
                                     state = state.toggleItemLiteral(currentIdentity, item.itemKey, literal)

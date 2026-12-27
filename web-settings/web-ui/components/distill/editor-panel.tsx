@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   CopyPlus,
+  FlaskConical,
   History,
   Loader2,
   Redo2,
@@ -16,6 +17,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { PublicationConflictsBanner, useDistillPublication } from "./publication";
 import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
@@ -43,6 +45,16 @@ import {
   type DistillTemplate,
 } from "@overlay/lib/distill-types";
 import { createId } from "@overlay/lib/id";
+import {
+  acceptMonotonicAdjustmentWork,
+  distillAdjustApi,
+  isAdjustmentWorkActive,
+  type DistillAdjustmentWork,
+} from "@overlay/lib/distill-adjust";
+import type {
+  DistillCandidateScopeMode,
+} from "@overlay/lib/distill-types";
+import { DistillAdjustBanner, DistillAdjustDialog } from "./adjust-dialog";
 import { DistillCandidatePanel } from "./candidate-panel";
 import { DistillBlocksEditor } from "./editor-blocks";
 import {
@@ -198,9 +210,11 @@ export function DistillEditorPanel({
   onStyleCreated,
   onStyleUpdated,
   onOpenSourceTab,
+  onOpenTrialTab,
   onRefreshStyle,
 }: DistillEditorPaneProps) {
   const { t, i18n } = useTranslation("distill");
+  const { publish, review } = useDistillPublication();
   const isZh = i18n.language.toLowerCase().startsWith("zh");
   const queryClient = useQueryClient();
 
@@ -248,6 +262,15 @@ export function DistillEditorPanel({
 
   const [versionsOpen, setVersionsOpen] = React.useState(false);
   const [candidateOpen, setCandidateOpen] = React.useState(false);
+  const [focusedCandidateId, setFocusedCandidateId] = React.useState<string | null>(null);
+  const [adjustDialogState, setAdjustDialogState] = React.useState<{
+    open: boolean;
+    scopeMode: DistillCandidateScopeMode;
+    targetBlockIds?: string[];
+    sourceCandidate?: DistillCandidate | null;
+  }>({ open: false, scopeMode: "full" });
+  const [activeAdjustWork, setActiveAdjustWork] = React.useState<DistillAdjustmentWork | null>(null);
+  const [dismissedAdjustWorkId, setDismissedAdjustWorkId] = React.useState<string | null>(null);
   const [finalizing, setFinalizing] = React.useState(false);
   const [dismissedPartialKey, setDismissedPartialKey] = React.useState<string | null>(null);
 
@@ -1493,8 +1516,11 @@ export function DistillEditorPanel({
         }
         const currentStyle = confirmedStyleRef.current ?? styleRef.current;
         if (!currentStyle) return;
-        const updated = await distillApi.undoFinalizeStyle(currentStyle.id, {
-          operationId: createDistillOperationId(),
+        const operationId = createDistillOperationId();
+        const updated = await publish((impactFingerprint, resolutions) => distillApi.undoFinalizeStyle(currentStyle.id, {
+          impactFingerprint,
+          resolutions,
+          operationId,
           baseRevision: currentStyle.revision,
           clearFinalization: previousState === undefined,
           ...(previousState?.previousFinalizedVersionId !== undefined
@@ -1503,7 +1529,8 @@ export function DistillEditorPanel({
           ...(previousState?.previousFinalizedBlockVersions !== undefined
             ? { previousFinalizedBlockVersions: previousState.previousFinalizedBlockVersions }
             : {}),
-        });
+        }));
+        if (!updated) return;
         if (sessionEpochRef.current !== capturedEpoch) {
           onStyleUpdated(updated);
           return;
@@ -1535,7 +1562,7 @@ export function DistillEditorPanel({
         setFinalizing(false);
       }
     },
-    [adoptConfirmedStyleRef, finalizing, handleRevisionConflict, onStyleUpdated, queryClient, t],
+    [adoptConfirmedStyleRef, finalizing, handleRevisionConflict, onStyleUpdated, publish, queryClient, t],
   );
 
   const handleFinalize = React.useCallback(
@@ -1555,11 +1582,15 @@ export function DistillEditorPanel({
           return;
         }
         const latest = outcome.style;
-        const result = await distillApi.finalizeStyle(latest.id, {
-          operationId: createDistillOperationId(),
+        const operationId = createDistillOperationId();
+        const result = await publish((impactFingerprint, resolutions) => distillApi.finalizeStyle(latest.id, {
+          impactFingerprint,
+          resolutions,
+          operationId,
           baseRevision: latest.revision,
           blockIds,
-        });
+        }));
+        if (!result) return;
         if (result.type !== "finalized") {
           toast.error(t("editor.saveFailed"));
           return;
@@ -1609,6 +1640,7 @@ export function DistillEditorPanel({
       flushSave,
       handleRevisionConflict,
       handleUndoFinalize,
+      publish,
       onStyleUpdated,
       queryClient,
       t,
@@ -1942,8 +1974,80 @@ export function DistillEditorPanel({
     style?.finalizedVersionId && (style.hasUnfinalizedChanges || dirty),
   );
 
+  // Load latest active/recent adjustment work for current style and poll monotonically while active.
+  React.useEffect(() => {
+    setActiveAdjustWork(null);
+    setDismissedAdjustWorkId(null);
+    if (!styleId) return;
+    let cancelled = false;
+    void distillAdjustApi
+      .listAdjustments(styleId)
+      .then((works) => {
+        if (cancelled) return;
+        const newest = works.find((w) => isAdjustmentWorkActive(w.status)) ?? null;
+        if (newest) setActiveAdjustWork(newest);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [styleId]);
+
+  React.useEffect(() => {
+    if (!activeAdjustWork || !isAdjustmentWorkActive(activeAdjustWork.status)) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void distillAdjustApi
+        .getWork(activeAdjustWork.workId)
+        .then((next) => {
+          if (cancelled) return;
+          setActiveAdjustWork((prev) => acceptMonotonicAdjustmentWork(prev, next));
+          if (next.status === "completed" && styleId) {
+            void queryClient.invalidateQueries({
+              queryKey: DISTILL_QUERY_KEYS.candidates(styleId),
+            });
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeAdjustWork, queryClient, styleId]);
+
+  const hasNonEmptySelection = Boolean(
+    selection &&
+      (selection.anchor.blockId !== selection.focus.blockId ||
+        selection.anchor.offset !== selection.focus.offset),
+  );
+
+  const openAdjustFlow = React.useCallback(
+    async (
+      scopeMode: DistillCandidateScopeMode,
+      targetBlockIds?: string[],
+      sourceCandidate?: DistillCandidate | null,
+    ) => {
+      const outcome = await flushSave();
+      if (outcome.status === "failed") {
+        toast.error(outcome.message);
+        return;
+      }
+      if (outcome.status === "conflict") return;
+      setAdjustDialogState({
+        open: true,
+        scopeMode,
+        targetBlockIds,
+        sourceCandidate: sourceCandidate ?? null,
+      });
+    },
+    [flushSave],
+  );
+
   return (
     <div className="space-y-3" data-testid="distill-editor-panel">
+      {review}
+      <PublicationConflictsBanner styleId={style?.id} />
       {/* Name input for brand-new manual styles not saved yet */}
       {!style && (
         <SettingsField label={t("source.nameLabel")} hint={t("source.emptyInputHint")}>
@@ -2095,6 +2199,50 @@ export function DistillEditorPanel({
               type="button"
               variant="outline"
               size="xs"
+              onClick={() =>
+                void openAdjustFlow(hasNonEmptySelection ? "selection" : "full")
+              }
+            >
+              <Sparkles className="size-3.5 text-primary" />
+              <span>
+                {hasNonEmptySelection
+                  ? isZh
+                    ? "AI 调整选区"
+                    : "AI Adjust Selection"
+                  : isZh
+                    ? "AI 调整"
+                    : "AI Adjust"}
+              </span>
+            </Button>
+          )}
+
+          {style && onOpenTrialTab && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                void flushSave().then((outcome) => {
+                  if (outcome.status === "failed") {
+                    toast.error(outcome.message);
+                    return;
+                  }
+                  if (outcome.status !== "conflict") {
+                    onOpenTrialTab();
+                  }
+                });
+              }}
+            >
+              <FlaskConical className="size-3.5" />
+              <span>{t("editor.trial")}</span>
+            </Button>
+          )}
+
+          {style && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
               onClick={() => setVersionsOpen(true)}
             >
               <History className="size-3.5" />
@@ -2207,6 +2355,40 @@ export function DistillEditorPanel({
         </div>
       )}
 
+      {/* Active AI adjustment banner */}
+      {activeAdjustWork && activeAdjustWork.workId !== dismissedAdjustWorkId && (
+        <DistillAdjustBanner
+          work={activeAdjustWork}
+          onOpenCandidate={(candId) => {
+            setFocusedCandidateId(candId);
+            setDismissedAdjustWorkId(activeAdjustWork.workId);
+            setCandidateOpen(true);
+            if (styleId) {
+              void queryClient.invalidateQueries({
+                queryKey: DISTILL_QUERY_KEYS.candidates(styleId),
+              });
+            }
+          }}
+          onStop={(wid) => {
+            void distillAdjustApi
+              .stopWork(wid)
+              .then((next) =>
+                setActiveAdjustWork((prev) => acceptMonotonicAdjustmentWork(prev, next)),
+              )
+              .catch((err) => toast.error(extractErrorMessage(err, t("editor.saveFailed"))));
+          }}
+          onRetry={(wid, nonStream) => {
+            void distillAdjustApi
+              .retryWork(wid, nonStream ? false : undefined)
+              .then((next) =>
+                setActiveAdjustWork((prev) => acceptMonotonicAdjustmentWork(prev, next)),
+              )
+              .catch((err) => toast.error(extractErrorMessage(err, t("editor.saveFailed"))));
+          }}
+          onDismiss={() => setDismissedAdjustWorkId(activeAdjustWork.workId)}
+        />
+      )}
+
       {/* Pending candidate notice bar (zero idle footprint when no candidate exists) */}
       {resolvedCandidates && (
         <div
@@ -2261,6 +2443,7 @@ export function DistillEditorPanel({
           onBlockMove={handleBlockMove}
           onBlockAdd={handleBlockAdd}
           onBlockDelete={handleBlockDelete}
+          onAdjustBlock={style ? (blockId) => void openAdjustFlow("block", [blockId]) : undefined}
           onReExtractBlock={(blockId) => void handleReExtractBlock(blockId)}
           onFinalizeBlock={(blockId) => void handleFinalize([blockId])}
           onSelectionChange={(nextSel) => {
@@ -2319,6 +2502,29 @@ export function DistillEditorPanel({
           onStyleUpdated={applyExternalStyleResult}
           onStyleCreated={onStyleCreated}
           onRevisionConflict={handleRevisionConflict}
+          onTrialVersion={
+            onOpenTrialTab ? (versionId) => onOpenTrialTab({ versionId }) : undefined
+          }
+        />
+      )}
+
+      {/* AI Adjustment Dialog */}
+      {style && (
+        <DistillAdjustDialog
+          open={adjustDialogState.open}
+          style={style}
+          initialScopeMode={adjustDialogState.scopeMode}
+          initialSelection={selection}
+          initialTargetBlockIds={adjustDialogState.targetBlockIds}
+          sourceCandidate={adjustDialogState.sourceCandidate ?? null}
+          onOpenChange={(open) =>
+            setAdjustDialogState((prev) => ({ ...prev, open }))
+          }
+          onOpenSourceTab={() => onOpenSourceTab()}
+          onWorkStarted={(work) => {
+            setDismissedAdjustWorkId(null);
+            setActiveAdjustWork(work);
+          }}
         />
       )}
 
@@ -2328,6 +2534,7 @@ export function DistillEditorPanel({
           open={candidateOpen}
           style={style}
           candidates={resolvedCandidates.candidates}
+          initialCandidateId={focusedCandidateId}
           isSyntheticPartial={resolvedCandidates.isSyntheticPartial}
           currentBlocks={blocks}
           baseVersionBlocks={baseVersionDetailQuery.data?.snapshot.blocks ?? null}
@@ -2359,6 +2566,13 @@ export function DistillEditorPanel({
             }
           }}
           onReExtractBlock={(blockId) => void handleReExtractBlock(blockId)}
+          onContinueAdjustCandidate={(cand) => {
+            setCandidateOpen(false);
+            void openAdjustFlow("full", undefined, cand);
+          }}
+          onTrialCandidate={
+            onOpenTrialTab ? (candidateId) => onOpenTrialTab({ candidateId }) : undefined
+          }
         />
       )}
     </div>

@@ -17,6 +17,7 @@ import { LibraryMetaDialog } from "@overlay/components/distill/library-meta-dial
 import { LibraryView } from "@overlay/components/distill/library-view";
 import { DistillMergeDialog } from "@overlay/components/distill/merge-dialog";
 import { DistillSourcePanel } from "@overlay/components/distill/source-panel";
+import { DistillTrialPanel } from "@overlay/components/distill/trial-panel";
 import {
   acceptMonotonicJobBrief,
   acceptMonotonicJobSnapshot,
@@ -89,7 +90,14 @@ export default function DistillPage() {
   const styleParam = searchParams.get("style");
   const draftParam = searchParams.get("draft");
   const viewParam = searchParams.get("view");
-  const tabParam: DistillWorkspaceTab = searchParams.get("tab") === "style" ? "style" : "source";
+  const rawTabParam = searchParams.get("tab");
+  const tabParam: DistillWorkspaceTab =
+    rawTabParam === "style" ? "style" : rawTabParam === "trial" ? "trial" : "source";
+  const groupParam = searchParams.get("group");
+  const roundParam = searchParams.get("round");
+  const pieceParam = searchParams.get("piece");
+  const trialCandidateParam = searchParams.get("trialCandidate");
+  const trialVersionParam = searchParams.get("trialVersion");
   const assistantIdParam = searchParams.get("assistantId");
   const entryIdParam = searchParams.get("entryId");
   const returnToParam = searchParams.get("returnTo");
@@ -362,6 +370,11 @@ export default function DistillPage() {
         next.delete("style");
         next.delete("draft");
         next.delete("tab");
+        next.delete("group");
+        next.delete("round");
+        next.delete("piece");
+        next.delete("trialCandidate");
+        next.delete("trialVersion");
         next.set("view", "library");
         return next;
       },
@@ -378,6 +391,11 @@ export default function DistillPage() {
         (prev) => {
           const next = new URLSearchParams(prev);
           next.delete("style");
+          next.delete("group");
+          next.delete("round");
+          next.delete("piece");
+          next.delete("trialCandidate");
+          next.delete("trialVersion");
           next.set("view", "new");
           next.set("draft", nextDraftId);
           next.set("tab", tab);
@@ -398,6 +416,11 @@ export default function DistillPage() {
           const next = new URLSearchParams(prev);
           next.delete("view");
           next.delete("draft");
+          next.delete("group");
+          next.delete("round");
+          next.delete("piece");
+          next.delete("trialCandidate");
+          next.delete("trialVersion");
           next.set("style", styleId);
           next.set("tab", tab);
           return next;
@@ -414,6 +437,62 @@ export default function DistillPage() {
         (prev) => {
           const next = new URLSearchParams(prev);
           next.set("tab", tab);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const openTrialTab = React.useCallback(
+    (options?: { candidateId?: string | null; versionId?: string | null }) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("tab", "trial");
+          next.delete("group");
+          next.delete("round");
+          next.delete("piece");
+          if (options?.candidateId) next.set("trialCandidate", options.candidateId);
+          else next.delete("trialCandidate");
+          if (options?.versionId) next.set("trialVersion", options.versionId);
+          else next.delete("trialVersion");
+          return next;
+        },
+        { replace: false },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const handleTrialUrlStateChange = React.useCallback(
+    (nextState: {
+      group?: string | null;
+      round?: string | null;
+      piece?: string | null;
+      clearInitialSource?: boolean;
+    }) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if ("group" in nextState) {
+            if (nextState.group) next.set("group", nextState.group);
+            else next.delete("group");
+          }
+          if ("round" in nextState) {
+            if (nextState.round) next.set("round", nextState.round);
+            else next.delete("round");
+          }
+          if ("piece" in nextState) {
+            if (nextState.piece) next.set("piece", nextState.piece);
+            else next.delete("piece");
+          }
+          if (nextState.clearInitialSource) {
+            next.delete("trialCandidate");
+            next.delete("trialVersion");
+          }
+          if (next.toString() === prev.toString()) return prev;
           return next;
         },
         { replace: true },
@@ -608,8 +687,15 @@ export default function DistillPage() {
           isPolling={polling.isPolling}
           reconnecting={polling.reconnecting}
           mergeTarget={mergeTarget}
+          trialGroupId={groupParam}
+          trialRoundId={roundParam}
+          trialPieceId={pieceParam}
+          trialCandidateId={trialCandidateParam}
+          trialVersionId={trialVersionParam}
           onBack={openLibrary}
           onTabChange={switchTab}
+          onOpenTrialTab={openTrialTab}
+          onTrialUrlStateChange={handleTrialUrlStateChange}
           onOpenMeta={() => setMetaOpen(true)}
           onOpenStyle={openStyleWorkspace}
           onStyleCreated={handleStyleCreated}
@@ -658,8 +744,20 @@ interface DistillWorkspaceShellProps {
   isPolling: boolean;
   reconnecting: boolean;
   mergeTarget: DistillMergeTargetContext | null;
+  trialGroupId: string | null;
+  trialRoundId: string | null;
+  trialPieceId: string | null;
+  trialCandidateId: string | null;
+  trialVersionId: string | null;
   onBack: () => void;
   onTabChange: (tab: DistillWorkspaceTab) => void;
+  onOpenTrialTab: (options?: { candidateId?: string | null; versionId?: string | null }) => void;
+  onTrialUrlStateChange: (next: {
+    group?: string | null;
+    round?: string | null;
+    piece?: string | null;
+    clearInitialSource?: boolean;
+  }) => void;
   onOpenMeta: () => void;
   onOpenStyle: (styleId: string, tab?: DistillWorkspaceTab) => void;
   onStyleCreated: (style: DistillStyleDetail) => void;
@@ -684,8 +782,15 @@ function DistillWorkspaceShell({
   isPolling,
   reconnecting,
   mergeTarget,
+  trialGroupId,
+  trialRoundId,
+  trialPieceId,
+  trialCandidateId,
+  trialVersionId,
   onBack,
   onTabChange,
+  onOpenTrialTab,
+  onTrialUrlStateChange,
   onOpenMeta,
   onOpenStyle,
   onStyleCreated,
@@ -803,6 +908,7 @@ function DistillWorkspaceShell({
             options={[
               { value: "source", label: t("tabs.source") },
               { value: "style", label: t("tabs.style") },
+              { value: "trial", label: t("tabs.trial") },
             ]}
           />
 
@@ -901,6 +1007,21 @@ function DistillWorkspaceShell({
               onOpenStyle={onOpenStyle}
               onRefreshStyle={onRefreshStyle}
             />
+          ) : tab === "trial" ? (
+            <DistillTrialPanel
+              style={style}
+              config={config}
+              initialGroupId={trialGroupId}
+              initialRoundId={trialRoundId}
+              initialPieceId={trialPieceId}
+              initialCandidateId={trialCandidateId}
+              initialVersionId={trialVersionId}
+              onUrlStateChange={onTrialUrlStateChange}
+              onOpenStyleTab={() => onTabChange("style")}
+              onStyleUpdated={onStyleUpdated}
+              onStyleCreated={onStyleCreated}
+              onRefreshStyle={onRefreshStyle}
+            />
           ) : (
             <DistillEditorPanel
               style={style}
@@ -910,6 +1031,7 @@ function DistillWorkspaceShell({
               onStyleCreated={onStyleCreated}
               onStyleUpdated={onStyleUpdated}
               onOpenSourceTab={() => onTabChange("source")}
+              onOpenTrialTab={onOpenTrialTab}
               onOpenMerge={onOpenMerge}
               onRefreshStyle={onRefreshStyle}
             />

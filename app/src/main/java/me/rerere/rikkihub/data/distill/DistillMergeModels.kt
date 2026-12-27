@@ -105,6 +105,8 @@ data class DistillMergeItemChoice(
     val selected: Boolean? = null,
     val resolution: DistillMergeConflictResolution? = null,
     val literalText: Boolean? = null,
+    val followFinalized: Boolean? = null,
+    val replaceEntryId: String? = null,
 )
 
 @Serializable
@@ -115,6 +117,9 @@ data class DistillMergeLayoutSlot(
     val enabled: Boolean,
     val isDistillEntry: Boolean = false,
     val isChatHistory: Boolean = false,
+    val replaceableContent: String? = null,
+    val sourceDigest: String? = null,
+    val literalText: Boolean? = null,
 )
 
 @Serializable
@@ -160,6 +165,9 @@ data class DistillMergePreviewItem(
     val currentAssistantContent: String? = null,
     /** Previously deleted tombstone timestamp, if [action] == [DistillMergeItemAction.PREVIOUSLY_DELETED]. */
     val deletedAtMillis: Long? = null,
+    val followFinalized: Boolean = false,
+    val existingSourceDigest: String? = null,
+    val replacingSource: Boolean = false,
 )
 
 @Serializable

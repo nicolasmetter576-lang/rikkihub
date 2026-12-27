@@ -58,7 +58,7 @@ import {
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import {
   DISTILL_BUILTIN_BRIEF_ID,
-  DISTILL_BUILTIN_DETAILED_ID,
+  DISTILL_TEMPLATE_IDS,
   type DistillConfig,
   type DistillConfigPatch,
   type DistillFieldConflict,
@@ -71,6 +71,7 @@ import {
 } from "@overlay/lib/distill-types";
 import type { ModelChoice, ProviderModel, ReasoningLevel, Settings } from "@overlay/types/settings";
 import { formatDistillApiError } from "./job-banner";
+import { DistillHabitReferencePanel } from "./habit-reference-panel";
 import {
   DistillBlockFormatOverrideEditor,
   DistillDualPreviewPanel,
@@ -342,7 +343,7 @@ function switchBlockTier(
     const correspondence = block.key ?? block.mappedKey;
     if (correspondence) {
       const builtInId =
-        nextEffective === "detailed" ? DISTILL_BUILTIN_DETAILED_ID : DISTILL_BUILTIN_BRIEF_ID;
+        DISTILL_TEMPLATE_IDS[nextEffective];
       const builtIn = allTemplates.find((tpl) => tpl.id === builtInId);
       const matched = builtIn?.blocks.find(
         (b) => b.key === correspondence || b.id === correspondence,
@@ -876,9 +877,7 @@ export function DistillTemplateSettings({
     );
     const baselineTemplateId =
       selectedTemplate.baseBuiltInId ??
-      (selectedTemplate.tier === "detailed"
-        ? DISTILL_BUILTIN_DETAILED_ID
-        : DISTILL_BUILTIN_BRIEF_ID);
+      DISTILL_TEMPLATE_IDS[selectedTemplate.tier];
 
     setRestoringTemplate(true);
     try {
@@ -1066,11 +1065,8 @@ export function DistillTemplateSettings({
 
   const defaultOutputFormat = normalizeOutputFormat(effectiveConfig.defaultOutputFormat);
   const defaultTemplateRecord = templates.find((tpl) => tpl.id === effectiveConfig.defaultTemplateId);
-  const defaultBuiltInTier: DistillTier =
-    effectiveConfig.defaultTemplateId === DISTILL_BUILTIN_DETAILED_ID ||
-    defaultTemplateRecord?.tier === "detailed"
-      ? "detailed"
-      : "brief";
+  const defaultBuiltInTier = defaultTemplateRecord?.tier ?? "brief";
+  const professionalLabel = isZh ? "专业版" : "Professional";
   const activeDraft = draft ?? selectedTemplate;
   const isReadOnly = Boolean(activeDraft?.builtIn);
   const activeTemplateBase = selectedTemplate
@@ -1335,15 +1331,13 @@ export function DistillTemplateSettings({
               value={defaultBuiltInTier}
               onChange={(tier) =>
                 void applyConfig({
-                  defaultTemplateId:
-                    tier === "detailed"
-                      ? DISTILL_BUILTIN_DETAILED_ID
-                      : DISTILL_BUILTIN_BRIEF_ID,
+                  defaultTemplateId: DISTILL_TEMPLATE_IDS[tier],
                 })
               }
               options={[
                 { value: "brief", label: t("template.brief") },
                 { value: "detailed", label: t("template.detailed") },
+                { value: "professional", label: professionalLabel },
               ]}
             />
           </div>
@@ -1374,6 +1368,9 @@ export function DistillTemplateSettings({
           </div>
         )}
       </section>
+
+      {/* Section 1b: Optional Model Habit Reference */}
+      <DistillHabitReferencePanel config={effectiveConfig} onConfigUpdated={onConfigUpdated} />
 
       {/* Section 2: Templates list & full editor */}
       <section className="space-y-3 rounded-xl border p-3.5">
@@ -1473,7 +1470,7 @@ export function DistillTemplateSettings({
                       {template.builtIn ? t("template.builtinBadge") : t("template.customBadge")}
                     </Badge>
                     <Badge variant="outline" className="text-[11px] font-normal">
-                      {template.tier === "detailed" ? t("template.detailed") : t("template.brief")}
+                      {template.tier === "professional" ? professionalLabel : t(`template.${template.tier}`)}
                     </Badge>
                     {hasUnsaved && (
                       <Badge variant="outline" className="text-[11px] text-amber-700 dark:text-amber-300">
@@ -1550,6 +1547,7 @@ export function DistillTemplateSettings({
                     options={[
                       { value: "brief", label: t("template.brief") },
                       { value: "detailed", label: t("template.detailed") },
+                      { value: "professional", label: professionalLabel },
                     ]}
                   />
                 )}
@@ -1813,6 +1811,7 @@ export function DistillTemplateSettings({
                                   },
                                   { value: "brief", label: t("template.brief") },
                                   { value: "detailed", label: t("template.detailed") },
+                                  { value: "professional", label: professionalLabel },
                                 ]}
                               />
                             </div>

@@ -28,6 +28,7 @@ internal class PromptMessage(
     var name: String? = null,
 ) {
     private var tokens: Int = tokens
+    var entryRanges: List<PromptEntryRange> = emptyList()
 
     fun getTokens(): Int = tokens
 
@@ -158,7 +159,12 @@ internal class ChatCompletion(
             if (message.role == PromptRole.SYSTEM && message.content.isEmpty()) continue
             if (shouldSquash(message)) {
                 if (lastMessage != null && shouldSquash(lastMessage!!)) {
-                    lastMessage!!.setContent(lastMessage!!.content + "\n" + message.content, countMessageTokens)
+                    val previous = lastMessage!!
+                    if (message.entryRanges.isNotEmpty()) {
+                        val offset = previous.content.length + 1
+                        previous.entryRanges += message.entryRanges.map { it.copy(start = it.start + offset, end = it.end + offset) }
+                    }
+                    previous.setContent(previous.content + "\n" + message.content, countMessageTokens)
                 } else {
                     squashed.add(message)
                     lastMessage = message

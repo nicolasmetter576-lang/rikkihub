@@ -128,6 +128,8 @@ import me.rerere.rikkihub.data.distill.DistillTemplateSaveResult
 import me.rerere.rikkihub.data.distill.DistillTextChange
 import me.rerere.rikkihub.data.distill.DistillTextRange
 import me.rerere.rikkihub.data.distill.DistillTextSelection
+import me.rerere.rikkihub.data.distill.DistillBatchMode
+import me.rerere.rikkihub.data.distill.DistillBatchOptions
 import me.rerere.rikkihub.data.distill.DistillTier
 import me.rerere.rikkihub.data.distill.instantiateBlocksFromTemplate
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
@@ -1419,7 +1421,7 @@ internal fun SourcePaneContent(
 
     val allTemplates = remember(builtIns, state.templates) {
         builtIns.all + state.templates.filterNot {
-            it.builtIn || it.id == DistillTemplate.BUILTIN_BRIEF_ID || it.id == DistillTemplate.BUILTIN_DETAILED_ID
+            it.builtIn || DistillTemplate.isBuiltInId(it.id)
         }
     }
 
@@ -2196,6 +2198,7 @@ internal fun SourcePaneContent(
             boundTemplate.blocks
         }
     }
+    var consolidate by androidx.compose.runtime.saveable.rememberSaveable(session.draftId) { mutableStateOf(true) }
     val activeMaterials = bookController.activeMaterials
     val usingBook = activeMaterials.isNotEmpty()
     val isSeparateMode = activeMaterials.size >= 2 &&
@@ -2488,7 +2491,7 @@ internal fun SourcePaneContent(
                 sourceId = firstMat.id,
                 sourceVersion = firstMat.revision,
                 sourceText = null,
-                batchOptions = bookController.effectiveBatchOptions(),
+                batchOptions = bookController.effectiveBatchOptions().copy(consolidate = consolidate),
                 materials = materialRefs,
                 materialMode = wireMaterialMode,
                 selectionWorkId = selectionWorkId,
@@ -2512,6 +2515,7 @@ internal fun SourcePaneContent(
                 sourceId = persistedSource!!.id,
                 sourceVersion = persistedSource.version,
                 sourceText = persistedSource.content,
+                batchOptions = DistillBatchOptions(consolidate = consolidate),
             )
         }
 
@@ -3701,16 +3705,11 @@ internal fun SourcePaneContent(
                                         if (selected) {
                                             CliChoiceChip(
                                                 label = stringResource(
-                                                    if (effectiveTier == DistillTier.DETAILED) R.string.distill_template_detailed
-                                                    else R.string.distill_template_brief,
+                                                    effectiveTier.labelRes,
                                                 ),
                                                 selected = runOverride?.tierOverride != null,
                                                 onClick = {
-                                                    val nextTier = if (effectiveTier == DistillTier.BRIEF) {
-                                                        DistillTier.DETAILED
-                                                    } else {
-                                                        DistillTier.BRIEF
-                                                    }
+                                                    val nextTier = DistillTier.entries[(effectiveTier.ordinal + 1) % DistillTier.entries.size]
                                                     val nextOverride = (runOverride ?: DistillBlockRunOverride(block.id))
                                                         .copy(tierOverride = nextTier)
                                                     session.blockRunOverrides =
@@ -3782,6 +3781,7 @@ internal fun SourcePaneContent(
                                 val label = when (tmpl.id) {
                                     DistillTemplate.BUILTIN_BRIEF_ID -> stringResource(R.string.distill_template_brief)
                                     DistillTemplate.BUILTIN_DETAILED_ID -> stringResource(R.string.distill_template_detailed)
+                                    DistillTemplate.BUILTIN_PROFESSIONAL_ID -> stringResource(R.string.distill_template_professional)
                                     else -> tmpl.name
                                 }
                                 CliChoiceChip(
@@ -3811,6 +3811,56 @@ internal fun SourcePaneContent(
                                     modifier = Modifier.testTag("distill_source_template_${tmpl.id}"),
                                 )
                             }
+                        }
+
+                        if (boundTemplate.tier == DistillTier.PROFESSIONAL) {
+                            val targets = effectiveTargetBlocks.filter { session.targetMode == DistillExtractTargetMode.PARTIAL || it.enabled }
+                            val options = bookController.effectiveBatchOptions()
+                            val requests = remember(
+                                targets, participatingMaterials, isAssignedMode, isSeparateMode, options,
+                                bookController.capacity, bookController.selectionRevisionToken, consolidate,
+                            ) {
+                                val limit = bookController.capacity?.availableTokens?.takeIf { it > 0 }
+                                val counts = participatingMaterials.associateWith { mat ->
+                                    val selected = bookController.selectedSetFor(mat)
+                                    val ranges = effectiveRangesForMaterial(mat, selected, taskSamplingActive = anyActiveSamplingMode)
+                                    val tokens = estimateTokensForRanges(mat, ranges)
+                                    val manual = estimateManualBatchCount(
+                                        mat.sections, selected, options.tokensPerBatch, options.chaptersPerBatch, ranges,
+                                    )
+                                    tokens to (manual ?: 0)
+                                }
+                                val runs = if (isSeparateMode) participatingMaterials.map { listOf(it) } else listOf(participatingMaterials)
+                                runs.sumOf { materials ->
+                                    var covered = 0
+                                    val calls = targets.sumOf { block ->
+                                        val sources = if (isAssignedMode) materials.filter {
+                                            block.id in bookController.effectiveBlockIdsFor(it)
+                                        } else materials
+                                        if (isAssignedMode && sources.isEmpty()) 0 else {
+                                            covered++
+                                            val tokens = sources.sumOf { counts.getValue(it).first.toLong() }
+                                            val batches = when (options.mode) {
+                                                DistillBatchMode.SINGLE -> 0
+                                                DistillBatchMode.MANUAL -> sources.sumOf { counts.getValue(it).second }
+                                                DistillBatchMode.AUTO -> if (limit != null && tokens > limit) {
+                                                    ((tokens + limit - 1) / limit).toInt()
+                                                } else 0
+                                            }
+                                            1 + if (batches > 1) batches else 0
+                                        }
+                                    }
+                                    calls + if (covered > 1 && consolidate) 1 else 0
+                                }
+                            }
+                            if (targets.size > 1) {
+                                CliChoiceChip(
+                                    label = stringResource(R.string.distill_consolidate),
+                                    selected = consolidate,
+                                    onClick = { consolidate = !consolidate },
+                                )
+                            }
+                            Text(stringResource(R.string.distill_request_estimate, requests), style = MaterialTheme.typography.bodySmall)
                         }
 
                         // Compact output format toggle (local instant preview; never auto-runs model)
@@ -4141,7 +4191,7 @@ internal fun SourcePaneContent(
             selectedBlockIds = effectiveSelectedBlockIds,
             outputFormatOverride = session.outputFormat,
             blockRunOverrides = session.blockRunOverrides,
-            customInstruction = session.supplementText,
+            customInstruction = DistillPrompt.instructions(session.supplementText, state.config.enabledHabitReference),
             currentStyleBlocks = matchedStyleDetail?.blocks?.map { it.toFormatInput() }.orEmpty(),
             requiresReExtraction = writingStyleChangedOnExisting,
             onTriggerReExtract = if (canStart) {
@@ -4450,8 +4500,12 @@ internal fun SourcePaneContent(
         val isBatchJob = prompt.job.batches.isNotEmpty()
         val unconfirmedBatchCount = prompt.job.batches
             .count { it.status == DistillBatchStatus.UNCONFIRMED || it.status == DistillBatchStatus.RUNNING }
-        val doneLevel0Count = prompt.job.batches.count { it.level == 0 && it.status == DistillBatchStatus.DONE }
-        val hasUnfinishedLevel0 = prompt.job.batches.any { it.level == 0 && it.status != DistillBatchStatus.DONE }
+        val batches = if (prompt.job.templateSnapshot?.tier == DistillTier.PROFESSIONAL) {
+            prompt.job.batches
+        } else {
+            prompt.job.batches.filter { it.level == 0 }
+        }
+        val doneCount = batches.count { it.status == DistillBatchStatus.DONE }
         val isSynthesisUnconfirmed = isBatchJob && unconfirmedBatchCount == 0
 
         val dialogTitle = when {
@@ -4463,7 +4517,7 @@ internal fun SourcePaneContent(
             !isBatchJob -> stringResource(R.string.distill_mat_job_unconfirmed_single_message)
             isSynthesisUnconfirmed -> stringResource(
                 R.string.distill_mat_job_unconfirmed_synthesis_message,
-                doneLevel0Count,
+                doneCount,
             )
             else -> stringResource(
                 R.string.distill_batch_unconfirmed_message,
@@ -4505,7 +4559,7 @@ internal fun SourcePaneContent(
                     ) {
                         Text(confirmButtonLabel)
                     }
-                    if (doneLevel0Count > 0 && hasUnfinishedLevel0) {
+                    if (doneCount in 1 until batches.size) {
                         OutlinedButton(
                             onClick = {
                                 unconfirmedBatchPrompt = null

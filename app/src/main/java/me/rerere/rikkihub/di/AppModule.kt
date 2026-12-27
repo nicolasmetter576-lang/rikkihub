@@ -615,6 +615,21 @@ val appModule = module {
     }
 
     single {
+        me.rerere.rikkihub.data.distill.DistillTrialService(
+            context = get(),
+            appScope = get<AppScope>(),
+            database = get(),
+            repository = get(),
+            settingsStore = get(),
+            providerManager = get(),
+            usageRecorder = get(),
+            runtime = get(),
+            templates = get(),
+            engine = get(),
+        )
+    }
+
+    single {
         me.rerere.rikkihub.data.distill.DistillRefineService(
             context = get(),
             appScope = get<AppScope>(),
@@ -639,6 +654,30 @@ val appModule = module {
             materialStore = get(),
             jobService = get(),
             templateLoader = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillAdjustmentService(
+            context = get(),
+            appScope = get<AppScope>(),
+            database = get(),
+            repository = get(),
+            settingsStore = get(),
+            providerManager = get(),
+            usageRecorder = get(),
+            materialStore = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillHabitService(
+            context = get(),
+            appScope = get<AppScope>(),
+            repository = get(),
+            settingsStore = get(),
+            providerManager = get(),
+            usageRecorder = get(),
         )
     }
 
@@ -703,8 +742,11 @@ val appModule = module {
                     canSweepCovers = { !backupManager.isBusy && !backupManager.hasPendingRestore() },
                     selectionService = get(),
                     refineService = get(),
+                    trialService = get(),
                     markdownService = get(),
                     pdfService = get(),
+                    habitService = get(),
+                    adjustmentService = get(),
                 )
             },
             boardChanges = merge(

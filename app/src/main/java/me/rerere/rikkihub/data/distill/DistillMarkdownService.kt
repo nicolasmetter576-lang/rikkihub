@@ -218,16 +218,19 @@ class DistillMarkdownService(
         }
     }
 
-    suspend fun exportToShareFile(plan: DistillMarkdownPlan): File = withContext(Dispatchers.IO) {
+    suspend fun exportToShareFile(plan: DistillMarkdownPlan): File =
+        writeShareFile(plan.fileName) { writeTo(plan, it) }
+
+    internal suspend fun writeShareFile(fileName: String, write: suspend (OutputStream) -> Unit): File = withContext(Dispatchers.IO) {
         sweepStaleEntries(STALE_EXPORT_MILLIS)
         val slotDir = File(exportDirectory, Uuid.random().toString())
         check(slotDir.isDirectory || slotDir.mkdirs()) { "Cannot create markdown export directory" }
-        val target = File(slotDir, plan.fileName)
-        val temp = File(slotDir, "${plan.fileName}.part")
+        val target = File(slotDir, fileName)
+        val temp = File(slotDir, "$fileName.part")
         var published = false
         try {
             BufferedOutputStream(FileOutputStream(temp), WRITE_BUFFER_BYTES).use { stream ->
-                writeTo(plan, stream)
+                write(stream)
             }
             check(temp.renameTo(target)) { "Cannot finalize markdown export file" }
             published = true

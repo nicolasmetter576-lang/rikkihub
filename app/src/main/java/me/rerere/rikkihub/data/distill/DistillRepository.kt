@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import me.rerere.rikkihub.data.db.AppDatabase
@@ -32,6 +35,7 @@ class DistillRepository(
     private val dao: DistillDao = database.distillDao(),
     private val restoreGeneration: () -> String = { "" },
     private val clock: () -> Long = System::currentTimeMillis,
+    private val settingsStore: SettingsStore? = null,
 ) {
     private val unreadableGenerationScope: String = "!unreadable:${Uuid.random()}"
 
@@ -491,6 +495,107 @@ class DistillRepository(
             }
         }
 
+    internal suspend fun importStyleFile(
+        request: DistillStyleImport,
+        fingerprint: String,
+        coverId: String?,
+    ): String = database.withTransaction {
+        val generation = resolveOperationGeneration()
+        val domain = "style_import"
+        val opKey = "$domain:${request.operationId}"
+        operationInGeneration(opKey, generation)?.let { receipt ->
+            require(receipt.fingerprint == fingerprint)
+            return@withTransaction receipt.targetId
+        }
+        val now = clock()
+        val file = request.preview.document
+        val blocks = file.blocks.mapIndexed { index, item ->
+            DistillBlock(
+                title = item.title,
+                key = item.key?.takeIf(DistillBlockKey::isBuiltIn),
+                content = item.content,
+                enabled = item.enabled,
+                orderIndex = index,
+                formatOverride = item.formatOverride,
+            )
+        }
+        val styleId = if (request.targetId == null) {
+            createStyleInTx(
+                request = DistillCreateStyleRequest(
+                    name = file.name,
+                    summary = file.summary,
+                    sourceMeta = file.sourceMeta,
+                    tags = file.tags,
+                    coverId = coverId,
+                    blocks = blocks,
+                    outputFormat = if (request.preview.textOnly) null else file.outputFormat,
+                ),
+                opKey = opKey,
+                opDomain = domain,
+                gen = generation,
+                now = now,
+            ).id
+        } else {
+            val row = dao.getStyle(request.targetId)
+            if (row == null || row.deletedAt != null || row.revision != request.baseRevision) {
+                throw DistillStyleFiles.StaleStyle()
+            }
+            val style = buildStyleDetailLocked(row, includeSourceText = false)
+            insertVersionLocked(
+                detail = style, name = "", kind = DistillVersionKind.BEFORE_RESTORE,
+                isFinalized = false, finalizedBlockIds = null, sourceJobId = null, renderedOverride = null, now = now,
+            )
+            // Only unambiguous semantic matches retain local block identity and material assignments.
+            val oldByKey = style.blocks.groupBy { it.key }
+            val incomingCounts = blocks.groupingBy { it.key }.eachCount()
+            val patches = blocks.map { block ->
+                val original = block.key?.takeIf { incomingCounts[it] == 1 }?.let { oldByKey[it]?.singleOrNull() }
+                if (original == null) {
+                    DistillBlockPatch(block.id, DistillBlockPatchAction.ADD, newBlock = block)
+                } else {
+                    DistillBlockPatch(
+                        blockId = original.id,
+                        action = DistillBlockPatchAction.UPDATE,
+                        title = DistillFieldChange(original.title, block.title),
+                        content = DistillFieldChange(original.content, block.content),
+                        enabled = DistillFieldChange(original.enabled, block.enabled),
+                        formatOverride = if (request.preview.textOnly) null else DistillFieldChange(original.formatOverride, block.formatOverride),
+                    )
+                }
+            }
+            val order = patches.map { it.blockId }
+            val validIds = order.toSet()
+            val removed = style.blocks.filterNot { it.id in validIds }
+            val metadata = DistillMetadataPatch(
+                outputFormat = if (request.preview.textOnly) null else DistillFieldChange(style.outputFormat, file.outputFormat),
+                selectedBlockIds = DistillFieldChange(style.selectedBlockIds, style.selectedBlockIds?.filter { it in validIds }),
+            )
+            val update = DistillStyleUpdateRequest(
+                operationId = Uuid.random().toString(),
+                styleId = style.id,
+                baseRevision = style.revision,
+                metadataPatch = if (request.preview.textOnly) metadata else metadata.copy(
+                    name = DistillFieldChange(style.name, file.name),
+                    summary = DistillFieldChange(style.summary, file.summary),
+                    tags = DistillFieldChange(style.tags, file.tags),
+                    sourceMeta = DistillFieldChange(style.sourceMeta, file.sourceMeta),
+                    coverId = DistillFieldChange(style.coverId, coverId),
+                ),
+                blockPatches = removed.map { DistillBlockPatch(it.id, DistillBlockPatchAction.DELETE) } + patches,
+                blockOrderChange = DistillFieldChange(style.blocks.map { it.id }, order),
+            )
+            check(updateStyleInTx(update, checkCoverRevision = false, now = now, gen = generation) is DistillStyleUpdateResult.Applied)
+            style.id
+        }
+        dao.upsertOperation(
+            DistillOperationEntity(
+                operationId = opKey, domain = domain, targetId = styleId, restoreGeneration = generation,
+                fingerprint = fingerprint, status = DistillOperationStatus.APPLIED.name, createdAt = now, updatedAt = now,
+            ),
+        )
+        styleId
+    }
+
     private suspend fun createStyleInTx(
         request: DistillCreateStyleRequest,
         opKey: String,
@@ -672,9 +777,18 @@ class DistillRepository(
         withContext(Dispatchers.IO) {
             val now = clock()
             val gen = resolveOperationGeneration()
-            val opKey = "$DISTILL_OP_STYLE_UPDATE:${request.operationId}"
-
             database.withTransaction {
+                updateStyleInTx(request, checkCoverRevision, now, gen)
+            }
+        }
+
+    private suspend fun updateStyleInTx(
+        request: DistillStyleUpdateRequest,
+        checkCoverRevision: Boolean,
+        now: Long,
+        gen: String,
+    ): DistillStyleUpdateResult {
+        val opKey = "$DISTILL_OP_STYLE_UPDATE:${request.operationId}"
                 val existingOp = operationInGeneration(opKey, gen)
                 if (existingOp != null &&
                     existingOp.restoreGeneration == gen &&
@@ -686,13 +800,13 @@ class DistillRepository(
                         JsonInstant.decodeFromString<DistillStyleUpdateResult>(savedRaw)
                     }.getOrNull()
                     if (saved != null) {
-                        return@withTransaction markUpdateReplayed(saved)
+                        return markUpdateReplayed(saved)
                     }
                 }
 
                 val styleRow = dao.getStyle(request.styleId)
                 if (styleRow == null || styleRow.deletedAt != null) {
-                    return@withTransaction DistillStyleUpdateResult.NotFound(
+                    return DistillStyleUpdateResult.NotFound(
                         styleId = request.styleId,
                         deleted = styleRow?.deletedAt != null,
                     )
@@ -1293,9 +1407,8 @@ class DistillRepository(
                     ),
                     gen = gen,
                 )
-                result
-            }
-        }
+                return result
+    }
 
     suspend fun toggleFavorite(styleId: String): Boolean? = withContext(Dispatchers.IO) {
         val now = clock()
@@ -1332,78 +1445,121 @@ class DistillRepository(
     suspend fun softDeleteStyle(
         styleId: String,
         operationId: String = Uuid.random().toString(),
-    ): DistillDeleteResult = withContext(Dispatchers.IO) {
-        val now = clock()
-        val gen = resolveOperationGeneration()
-        val opKey = "$DISTILL_OP_STYLE_DELETE:$operationId"
-        database.withTransaction {
-            val existingOp = operationInGeneration(opKey, gen)
-            if (existingOp != null && existingOp.restoreGeneration == gen && existingOp.payloadBlobId.isNotBlank()) {
-                val saved = runCatching {
-                    JsonInstant.decodeFromString<DistillDeleteResult>(
-                        DistillChunkCodec.readBlob(dao, existingOp.payloadBlobId)
-                    )
-                }.getOrNull()
-                if (saved != null) return@withTransaction saved
-            }
-            val changed = dao.softDeleteStyle(styleId, deletedAt = now, updatedAt = now) > 0
-            val result = DistillDeleteResult(
-                styleId = styleId,
-                deleted = changed,
-                deletedAt = if (changed) now else null,
-                undoOperationId = if (changed) operationId else "",
+        impactFingerprint: String? = null,
+        resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap(),
+    ): DistillDeleteResult = publish(
+        styleId, operationId, DISTILL_OP_STYLE_DELETE, impactFingerprint, resolutions,
+        prepare = { row, _ ->
+            DistillPublication(
+                styleId, operationId, DISTILL_OP_STYLE_DELETE,
+                row.finalizedVersionId, DistillEntityCodec.decodeStringMap(row.finalizedBlockVersionsJson), null, emptyMap(),
             )
-            val blob = DistillChunkCodec.writeBlob(dao, JsonInstant.encodeToString(result))
-            persistOperationInTx(
-                existingOp = existingOp,
-                nextOp = DistillOperationEntity(
-                    operationId = opKey,
-                    domain = DISTILL_OP_STYLE_DELETE,
-                    targetId = styleId,
-                    restoreGeneration = gen,
-                    status = DistillOperationStatus.APPLIED.name,
-                    payloadBlobId = blob,
-                    createdAt = now,
-                    updatedAt = now,
-                ),
-                gen = gen,
-            )
-            result
-        }
-    }
+        },
+        result = { receipt, _ ->
+            decodeDeleteReceipt(DistillChunkCodec.readBlob(dao, receipt.payloadBlobId)).result
+        },
+    ) ?: DistillDeleteResult(styleId, false)
 
     suspend fun restoreSoftDeletedStyle(
         styleId: String,
         operationId: String = Uuid.random().toString(),
+        deleteOperationId: String? = null,
     ): DistillStyleDetail? = withContext(Dispatchers.IO) {
-        val now = clock()
-        val gen = resolveOperationGeneration()
-        val opKey = "$DISTILL_OP_STYLE_RESTORE:$operationId"
-        database.withTransaction {
-            val existingOp = operationInGeneration(opKey, gen)
-            val row = dao.getStyle(styleId) ?: return@withTransaction null
-            if (existingOp != null) {
-                if (existingOp.targetId != styleId || row.deletedAt != null) return@withTransaction null
-                return@withTransaction buildStyleDetailLocked(row, includeSourceText = true)
+        distillPublicationMutex.withLock {
+            reconcilePublicationsLocked(styleId)
+            val now = clock()
+            val gen = resolveOperationGeneration()
+            val opKey = "$DISTILL_OP_STYLE_RESTORE:$operationId"
+            var detachedToRestore: Pair<String, List<DistillPublication.EntryChange>>? = null
+            var restoredFinalizedVersionId: String? = null
+            var restoredFinalizedBlockVersions: Map<String, String> = emptyMap()
+            val restoredDetail = database.withTransaction {
+                val existingOp = operationInGeneration(opKey, gen)
+                val row = dao.getStyle(styleId) ?: return@withTransaction null
+                if (existingOp != null) {
+                    if (existingOp.targetId != styleId || row.deletedAt != null) return@withTransaction null
+                    return@withTransaction buildStyleDetailLocked(row, includeSourceText = true)
+                }
+                if (row.deletedAt != null) {
+                    dao.restoreSoftDeletedStyle(styleId, updatedAt = now)
+                    val deleteOp = deleteOperationId?.takeIf { it.isNotBlank() }?.let { id ->
+                        dao.getOperation("$DISTILL_OP_STYLE_DELETE:$id")
+                    } ?: dao.listOperations(DISTILL_OP_STYLE_DELETE, styleId, limit = 5)
+                        .firstOrNull { it.restoreGeneration == gen && it.status == DistillOperationStatus.APPLIED.name }
+                    if (deleteOp != null &&
+                        deleteOp.targetId == styleId &&
+                        deleteOp.restoreGeneration == gen &&
+                        deleteOp.payloadBlobId.isNotBlank()
+                    ) {
+                        val decoded = runCatching {
+                            decodeDeleteReceipt(DistillChunkCodec.readBlob(dao, deleteOp.payloadBlobId))
+                        }.getOrNull()
+                        if (decoded != null && decoded.detachedLinks.isNotEmpty()) {
+                            detachedToRestore = decoded.settingsRestoreGeneration to decoded.detachedLinks
+                        }
+                    }
+                }
+                persistOperationInTx(
+                    existingOp = existingOp,
+                    nextOp = DistillOperationEntity(
+                        operationId = opKey,
+                        domain = DISTILL_OP_STYLE_RESTORE,
+                        targetId = styleId,
+                        restoreGeneration = gen,
+                        status = DistillOperationStatus.APPLIED.name,
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                    gen = gen,
+                )
+                val restored = dao.getStyle(styleId) ?: return@withTransaction null
+                restoredFinalizedVersionId = restored.finalizedVersionId
+                restoredFinalizedBlockVersions = DistillEntityCodec.decodeStringMap(restored.finalizedBlockVersionsJson)
+                buildStyleDetailLocked(restored, includeSourceText = true)
+            } ?: return@withLock null
+
+            val store = settingsStore
+            val (expectedSettingsGen, links) = detachedToRestore ?: return@withLock restoredDetail
+            if (store != null && links.isNotEmpty()) {
+                val snapshot = store.readDistillSettingsSnapshot()
+                if (snapshot.settingsRestoreGeneration == expectedSettingsGen && currentRestoreGeneration() == gen) {
+                    val byAssistant = links.groupBy { it.assistantId }
+                    runCatching {
+                        store.mutateForDistill(
+                            operationId = DistillMergePlanner.ledgerOperationId(
+                                DISTILL_OP_STYLE_RESTORE, opKey, gen, snapshot.settingsRestoreGeneration,
+                            ),
+                            requestFingerprint = DistillEntityCodec.sha256Hex(opKey),
+                            expectedSettingsEpoch = snapshot.settingsEpoch,
+                            expectedSettingsRestoreGeneration = snapshot.settingsRestoreGeneration,
+                        ) { current ->
+                            val updatedAssistants = current.assistants.map { assistant ->
+                                val candidates = byAssistant[assistant.id.toString()] ?: return@map assistant
+                                val nextSources = assistant.distillEntrySources.toMutableMap()
+                                var changed = false
+                                for (change in candidates) {
+                                    val blockId = change.source.blockId ?: continue
+                                    val expectedVersion = restoredFinalizedBlockVersions[blockId]
+                                        ?: restoredFinalizedVersionId.takeIf { restoredFinalizedBlockVersions.isEmpty() }
+                                    if (expectedVersion == null || expectedVersion != change.source.styleVersionId) continue
+                                    val entry = assistant.promptPreset.prompts.singleOrNull { it.identifier == change.entryId }
+                                        ?: continue
+                                    if (entry.content.orEmpty() != change.preview.before) continue
+                                    if (nextSources[change.entryId] != change.updatedSource) continue
+                                    nextSources[change.entryId] = change.source
+                                    changed = true
+                                }
+                                if (changed) assistant.copy(distillEntrySources = nextSources) else assistant
+                            }
+                            if (updatedAssistants == current.assistants) current
+                            else current.copy(assistants = updatedAssistants)
+                        }
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                    }
+                }
             }
-            if (row.deletedAt != null) {
-                dao.restoreSoftDeletedStyle(styleId, updatedAt = now)
-            }
-            persistOperationInTx(
-                existingOp = existingOp,
-                nextOp = DistillOperationEntity(
-                    operationId = opKey,
-                    domain = DISTILL_OP_STYLE_RESTORE,
-                    targetId = styleId,
-                    restoreGeneration = gen,
-                    status = DistillOperationStatus.APPLIED.name,
-                    createdAt = now,
-                    updatedAt = now,
-                ),
-                gen = gen,
-            )
-            val restored = dao.getStyle(styleId) ?: return@withTransaction null
-            buildStyleDetailLocked(restored, includeSourceText = true)
+            restoredDetail
         }
     }
 
@@ -1449,6 +1605,7 @@ class DistillRepository(
                 dao.listDraftRecoveriesForStyle(style.id).forEach { d ->
                     d.payloadBlobId.takeIf { it.isNotBlank() }?.let(blobsToCheck::add)
                 }
+                blobsToCheck.addAll(dao.blobsForStyle(style.id))
                 dao.deleteDraftRecoveriesForStyle(style.id)
                 dao.hardDeleteStyle(style.id)
             }
@@ -1731,10 +1888,14 @@ class DistillRepository(
     }
 
     suspend fun getVersionDetail(versionId: String): DistillVersionDetail? = withReadSnapshot {
-        val row = dao.getVersion(versionId) ?: return@withReadSnapshot null
+        getVersionDetailLocked(versionId)
+    }
+
+    private suspend fun getVersionDetailLocked(versionId: String): DistillVersionDetail? {
+        val row = dao.getVersion(versionId) ?: return null
         val raw = DistillChunkCodec.readBlob(dao, row.payloadBlobId)
-        val snapshot = DistillEntityCodec.decodeVersionSnapshotJson(raw) ?: return@withReadSnapshot null
-        DistillVersionDetail(
+        val snapshot = DistillEntityCodec.decodeVersionSnapshotJson(raw) ?: return null
+        return DistillVersionDetail(
             summary = DistillEntityCodec.entityToVersionSummary(row),
             snapshot = snapshot,
         )
@@ -1808,6 +1969,345 @@ class DistillRepository(
         }
     }
 
+    private suspend fun <T> publish(
+        styleId: String,
+        operationId: String,
+        domain: String,
+        impactFingerprint: String?,
+        resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap(),
+        prepare: suspend (DistillStyleEntity, String) -> DistillPublication?,
+        result: suspend (DistillOperationEntity, Boolean) -> T?,
+    ): T? = withContext(Dispatchers.IO) {
+        distillPublicationMutex.withLock {
+            reconcilePublicationsLocked(styleId)
+            val gen = resolveOperationGeneration()
+            val settings = settingsStore?.readDistillSettingsSnapshot()
+            var pending: DistillPublication? = null
+            var pendingCommitFp = ""
+            val local = database.withTransaction {
+                val existing = operationInGeneration("$domain:$operationId", gen)
+                if (existing != null) {
+                    require(existing.targetId == styleId) { "Operation belongs to another style" }
+                    if (existing.fingerprint.isNotEmpty() && impactFingerprint != null) {
+                        require(existing.fingerprint == impactFingerprint) { "Publication preview changed" }
+                    }
+                    return@withTransaction result(existing, true)
+                }
+                val row = dao.getStyle(styleId)?.takeIf { it.deletedAt == null } ?: return@withTransaction null
+                val draft = prepare(row, gen) ?: return@withTransaction null
+                val plan = if (settings == null) draft else draft.planChanges(settings.settings, resolutions) { versionId ->
+                    checkNotNull(getVersionDetailLocked(versionId)?.takeIf { it.summary.styleId == styleId }?.snapshot)
+                }
+                if (plan.changes.isEmpty()) {
+                    return@withTransaction result(
+                        finishPublicationLocked(plan, gen, "", settings?.settingsRestoreGeneration.orEmpty()),
+                        false,
+                    )
+                }
+                val impact = plan.preview()
+                if (impact.fingerprint != impactFingerprint) throw DistillPublicationRequired(impact)
+                check(gen == currentRestoreGeneration())
+                val priorPending = dao.getOperation(plan.pendingKey)
+                check(priorPending == null || priorPending.status != DistillOperationStatus.CONFLICT.name) {
+                    "Pending publication conflict requires review"
+                }
+                val commitFp = plan.commitFingerprint()
+                val now = clock()
+                val oldBlob = priorPending?.payloadBlobId
+                val nextBlob = DistillChunkCodec.writeBlob(dao, JsonInstant.encodeToString(plan))
+                dao.upsertOperation(
+                    DistillOperationEntity(
+                        operationId = plan.pendingKey, domain = DISTILL_PUBLISH, targetId = styleId,
+                        restoreGeneration = gen, settingsRestoreGeneration = checkNotNull(settings).settingsRestoreGeneration,
+                        fingerprint = commitFp, status = DistillOperationStatus.PENDING.name,
+                        payloadBlobId = nextBlob,
+                        createdAt = now, updatedAt = now,
+                    )
+                )
+                if (!oldBlob.isNullOrBlank() && oldBlob != nextBlob) {
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, oldBlob)
+                }
+                pending = plan
+                pendingCommitFp = commitFp
+                null
+            }
+            val plan = pending ?: return@withLock local
+            val snapshot = checkNotNull(settings)
+            val previewFp = checkNotNull(impactFingerprint)
+            val ledgerId = DistillMergePlanner.ledgerOperationId(
+                DISTILL_PUBLISH, plan.operationKey, gen, snapshot.settingsRestoreGeneration,
+            )
+            check(gen == currentRestoreGeneration())
+            try {
+                checkNotNull(settingsStore).mutateForDistill(
+                    operationId = ledgerId,
+                    requestFingerprint = pendingCommitFp,
+                    expectedSettingsEpoch = snapshot.settingsEpoch,
+                    expectedSettingsRestoreGeneration = snapshot.settingsRestoreGeneration,
+                    block = plan::apply,
+                )
+            } catch (aborted: DistillPublicationAborted) {
+                // Settings edit threw before committing; remove the PENDING record and surface a fresh preview.
+                clearPendingPublicationLocked(plan.pendingKey)
+                val freshSettings = checkNotNull(settingsStore).readDistillSettingsSnapshot().settings
+                val freshPreview = database.withTransaction {
+                    val freshRow = dao.getStyle(styleId)?.takeIf { it.deletedAt == null } ?: return@withTransaction null
+                    val freshDraft = prepare(freshRow, gen) ?: return@withTransaction null
+                    freshDraft.planChanges(freshSettings, resolutions) { versionId ->
+                        checkNotNull(getVersionDetailLocked(versionId)?.takeIf { it.summary.styleId == styleId }?.snapshot)
+                    }.takeIf { it.changes.isNotEmpty() }?.preview()
+                }
+                if (freshPreview != null) throw DistillPublicationRequired(freshPreview)
+                throw aborted
+            } catch (conflict: MutationConflictException) {
+                val checkSnap = checkNotNull(settingsStore).readDistillSettingsSnapshot(ledgerId)
+                if (checkSnap.receipt == null) {
+                    clearPendingPublicationLocked(plan.pendingKey)
+                }
+                throw conflict
+            }
+            database.withTransaction {
+                check(currentRestoreGeneration() == gen)
+                result(finishPublicationLocked(plan, gen, previewFp, snapshot.settingsRestoreGeneration), false)
+            }
+        }
+    }
+
+    private suspend fun clearPendingPublicationLocked(pendingKey: String) {
+        database.withTransaction {
+            dao.getOperation(pendingKey)?.let {
+                dao.deleteOperation(it.operationId)
+                DistillChunkCodec.deleteBlobIfUnreferenced(dao, it.payloadBlobId)
+            }
+        }
+    }
+
+    suspend fun reconcilePublications() = withContext(Dispatchers.IO) {
+        distillPublicationMutex.withLock { reconcilePublicationsLocked(null) }
+    }
+
+    /** Caller must already hold [distillPublicationMutex]. */
+    internal suspend fun reconcilePublicationsUnderLock() = reconcilePublicationsLocked(null)
+
+    suspend fun listPublicationConflicts(styleId: String? = null): List<DistillPublicationConflict> =
+        withContext(Dispatchers.IO) {
+            distillPublicationMutex.withLock {
+                reconcilePublicationsLocked(styleId)
+                val rows = database.withTransaction {
+                    dao.conflictPublications(styleId).mapNotNull { row ->
+                        val plan = runCatching {
+                            JsonInstant.decodeFromString<DistillPublication>(
+                                DistillChunkCodec.readBlob(dao, row.payloadBlobId)
+                            )
+                        }.getOrNull() ?: return@mapNotNull null
+                        row to plan
+                    }
+                }
+                if (rows.isEmpty()) return@withLock emptyList()
+                val liveSettings = settingsStore?.readDistillSettingsSnapshot()?.settings
+                rows.map { (row, plan) ->
+                    DistillPublicationConflict(
+                        operationId = row.operationId,
+                        styleId = plan.styleId,
+                        domain = plan.domain,
+                        createdAt = row.createdAt,
+                        items = plan.changes.map { change ->
+                            val assistant = liveSettings?.assistants?.firstOrNull { it.id.toString() == change.assistantId }
+                            val entry = assistant?.promptPreset?.prompts?.singleOrNull { it.identifier == change.entryId }
+                            val liveSource = assistant?.distillEntrySources?.get(change.entryId)
+                            DistillPublicationConflict.Item(
+                                assistantId = change.assistantId,
+                                assistantName = assistant?.name ?: change.preview.assistantName,
+                                entryId = change.entryId,
+                                entryName = entry?.name ?: change.preview.entryName,
+                                currentContent = entry?.content,
+                                currentFollowing = liveSource?.followFinalized == true,
+                                plannedBefore = change.preview.before,
+                                plannedAfter = change.preview.after,
+                                resolution = change.resolution,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
+    suspend fun dismissPublicationConflict(operationId: String): Boolean = withContext(Dispatchers.IO) {
+        distillPublicationMutex.withLock {
+            database.withTransaction {
+                val row = dao.getOperation(operationId)
+                    ?.takeIf { it.domain == DISTILL_PUBLISH && it.status == DistillOperationStatus.CONFLICT.name }
+                    ?: return@withTransaction false
+                dao.deleteOperation(row.operationId)
+                DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                true
+            }
+        }
+    }
+
+    private suspend fun reconcilePublicationsLocked(styleId: String?) {
+        val store = settingsStore ?: return
+        for (row in dao.pendingPublications(styleId)) {
+            val plan = database.withTransaction {
+                runCatching {
+                    JsonInstant.decodeFromString<DistillPublication>(DistillChunkCodec.readBlob(dao, row.payloadBlobId))
+                }.getOrNull()
+            }
+            if (plan == null) {
+                database.withTransaction {
+                    dao.upsertOperation(row.copy(status = DistillOperationStatus.CONFLICT.name, updatedAt = clock()))
+                }
+                continue
+            }
+            val ledgerId = DistillMergePlanner.ledgerOperationId(
+                DISTILL_PUBLISH, plan.operationKey, row.restoreGeneration, row.settingsRestoreGeneration,
+            )
+            val snapshot = store.readDistillSettingsSnapshot(ledgerId)
+            val sameGeneration = readRestoreGenerationOrNull() == row.restoreGeneration &&
+                snapshot.settingsRestoreGeneration == row.settingsRestoreGeneration
+            val applied = sameGeneration && (snapshot.receipt?.requestFingerprint == row.fingerprint ||
+                (plan.changes.isNotEmpty() && plan.changes.all { change ->
+                    isPublicationChangeProvablyApplied(snapshot.settings, change)
+                }))
+            val provablyNotApplied = sameGeneration && snapshot.receipt == null &&
+                plan.changes.isNotEmpty() &&
+                plan.changes.all { change -> isPublicationChangeProvablyUnapplied(snapshot.settings, change) }
+            database.withTransaction {
+                if (applied) {
+                    val alreadyDone = dao.getOperation(plan.operationKey)
+                    if (alreadyDone != null && alreadyDone.restoreGeneration == row.restoreGeneration) {
+                        dao.deleteOperation(row.operationId)
+                        DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                    } else {
+                        val styleRow = dao.getStyle(plan.styleId)
+                        val pointersMatch = styleRow != null &&
+                            styleRow.deletedAt == null &&
+                            styleRow.finalizedVersionId == plan.previousVersion &&
+                            DistillEntityCodec.decodeStringMap(styleRow.finalizedBlockVersionsJson) == plan.previousBlocks
+                        if (pointersMatch) {
+                            finishPublicationLocked(
+                                plan = plan,
+                                generation = row.restoreGeneration,
+                                fingerprint = plan.preview().fingerprint,
+                                settingsRestoreGeneration = row.settingsRestoreGeneration,
+                            )
+                        } else {
+                            dao.upsertOperation(row.copy(status = DistillOperationStatus.CONFLICT.name, updatedAt = clock()))
+                        }
+                    }
+                } else if (provablyNotApplied) {
+                    dao.deleteOperation(row.operationId)
+                    DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
+                } else {
+                    // Evidence insufficient (detached-only action, mixed outcome, or generation changed).
+                    // Never repeat a settings write on recovery.
+                    dao.upsertOperation(row.copy(status = DistillOperationStatus.CONFLICT.name, updatedAt = clock()))
+                }
+            }
+        }
+    }
+
+    private fun isPublicationChangeProvablyApplied(
+        settings: me.rerere.rikkihub.data.datastore.Settings,
+        change: DistillPublication.EntryChange,
+    ): Boolean {
+        val assistant = settings.assistants.firstOrNull { it.id.toString() == change.assistantId } ?: return false
+        if (change.resolution == DistillPublicationPreview.Resolution.KEEP_BOTH) {
+            val copyId = change.copyEntryId ?: return false
+            val copySource = change.copySource ?: return false
+            return assistant.distillEntrySources[change.entryId] == change.updatedSource &&
+                assistant.distillEntrySources[copyId] == copySource &&
+                assistant.promptPreset.prompts.any { it.identifier == copyId && it.content == change.preview.incoming }
+        }
+        return change.versionId != null && change.preview.after != null &&
+            assistant.distillEntrySources[change.entryId] == change.updatedSource &&
+            assistant.promptPreset.prompts.any { it.identifier == change.entryId && it.content == change.preview.after }
+    }
+
+    private fun isPublicationChangeProvablyUnapplied(
+        settings: me.rerere.rikkihub.data.datastore.Settings,
+        change: DistillPublication.EntryChange,
+    ): Boolean {
+        val assistant = settings.assistants.firstOrNull { it.id.toString() == change.assistantId } ?: return false
+        val entry = assistant.promptPreset.prompts.singleOrNull { it.identifier == change.entryId } ?: return false
+        if (entry.content.orEmpty() != change.preview.before) return false
+        if (assistant.distillEntrySources[change.entryId] != change.source) return false
+        if (change.copyEntryId != null && assistant.promptPreset.prompts.any { it.identifier == change.copyEntryId }) {
+            return false
+        }
+        return true
+    }
+
+    private suspend fun finishPublicationLocked(
+        plan: DistillPublication,
+        generation: String,
+        fingerprint: String,
+        settingsRestoreGeneration: String = "",
+    ): DistillOperationEntity {
+        val now = clock()
+        val row = checkNotNull(dao.getStyle(plan.styleId))
+        check(row.deletedAt == null && row.finalizedVersionId == plan.previousVersion &&
+            DistillEntityCodec.decodeStringMap(row.finalizedBlockVersionsJson) == plan.previousBlocks)
+        val payload = if (plan.domain == DISTILL_OP_STYLE_DELETE) {
+            val changed = dao.softDeleteStyle(plan.styleId, deletedAt = now, updatedAt = now) > 0
+            val deleteResult = DistillDeleteResult(
+                plan.styleId, changed, now.takeIf { changed }, if (changed) plan.operationId else "",
+            )
+            JsonInstant.encodeToString(
+                DistillDeleteReceiptPayload(
+                    result = deleteResult,
+                    detachedLinks = if (changed) plan.changes else emptyList(),
+                    settingsRestoreGeneration = settingsRestoreGeneration,
+                )
+            )
+        } else {
+            val saved = if (plan.snapshot != null) {
+                val id = checkNotNull(plan.versionId)
+                insertSnapshotLocked(
+                    plan.styleId, id, plan.versionName, DistillVersionKind.FINALIZED, true, plan.selectedIds,
+                    null, now, plan.snapshot,
+                )
+                JsonInstant.encodeToString(DistillFinalizeReceiptPayload(id, plan.previousVersion, plan.previousBlocks))
+            } else ""
+            val detail = buildStyleDetailLocked(row, includeSourceText = false)
+            val format = detail.outputFormat ?: detail.templateSnapshot?.outputFormat
+                ?: DistillEntityCodec.decodeConfigEntity(dao.getConfig(DEFAULT_CONFIG_KEY)).defaultOutputFormat
+            val effectiveFinalizedMap = if (plan.nextBlocks.isEmpty() && plan.nextVersion != null) {
+                detail.blocks.associate { it.id to plan.nextVersion }
+            } else {
+                plan.nextBlocks
+            }
+            val dirty = computeHasUnfinalizedChangesLocked(detail.blocks, effectiveFinalizedMap, format)
+            dao.updateStyle(
+                row.copy(
+                    revision = row.revision + 1L,
+                    finalizedVersionId = plan.nextVersion,
+                    finalizedBlockVersionsJson = JsonInstant.encodeToString(plan.nextBlocks),
+                    hasUnfinalizedChanges = dirty,
+                    updatedAt = now,
+                )
+            )
+            plan.consumedOperationId?.let { id ->
+                dao.getOperation(id)?.let { previous ->
+                    dao.upsertOperation(previous.copy(status = DistillOperationStatus.SUPERSEDED.name, updatedAt = now))
+                }
+            }
+            saved
+        }
+        val op = DistillOperationEntity(
+            operationId = plan.operationKey, domain = plan.domain, targetId = plan.styleId,
+            restoreGeneration = generation, status = DistillOperationStatus.APPLIED.name, fingerprint = fingerprint,
+            payloadBlobId = if (payload.isEmpty()) "" else DistillChunkCodec.writeBlob(dao, payload),
+            createdAt = now, updatedAt = now,
+        )
+        dao.upsertOperation(op)
+        dao.getOperation(plan.pendingKey)?.let {
+            dao.deleteOperation(it.operationId)
+            DistillChunkCodec.deleteBlobIfUnreferenced(dao, it.payloadBlobId)
+        }
+        return op
+    }
+
     suspend fun finalizeStyle(
         styleId: String,
         blockIds: List<String>? = null,
@@ -1816,48 +2316,16 @@ class DistillRepository(
         operationId: String = Uuid.random().toString(),
         baseRevision: Long? = null,
         baseBlockRevisions: Map<String, Long>? = null,
-    ): DistillFinalizeResult = withContext(Dispatchers.IO) {
-        val now = clock()
-        val gen = resolveOperationGeneration()
-        val opKey = "$DISTILL_OP_STYLE_FINALIZE:$operationId"
-        database.withTransaction {
-            val existingOp = operationInGeneration(opKey, gen)
-            if (existingOp != null &&
-                existingOp.restoreGeneration == gen &&
-                existingOp.payloadBlobId.isNotBlank()
-            ) {
-                val saved = runCatching {
-                    JsonInstant.decodeFromString<DistillFinalizeReceiptPayload>(
-                        DistillChunkCodec.readBlob(dao, existingOp.payloadBlobId)
-                    )
-                }.getOrNull()
-                if (saved != null) {
-                    val styleRow = dao.getStyle(styleId)?.takeIf { it.deletedAt == null }
-                    val versionRow = dao.getVersion(saved.versionId)
-                    val snap = versionRow?.let {
-                        DistillEntityCodec.decodeVersionSnapshotJson(
-                            DistillChunkCodec.readBlob(dao, it.payloadBlobId)
-                        )
-                    }
-                    if (styleRow != null && versionRow != null && snap != null) {
-                        return@withTransaction DistillFinalizeResult.Finalized(
-                            style = buildStyleDetailLocked(styleRow, includeSourceText = true),
-                            version = DistillVersionDetail(DistillEntityCodec.entityToVersionSummary(versionRow), snap),
-                            previousFinalizedVersionId = saved.previousFinalizedVersionId,
-                            previousFinalizedBlockVersions = saved.previousFinalizedBlockVersions,
-                            replayed = true,
-                        )
-                    }
-                }
-            }
-
-            val styleRow = dao.getStyle(styleId)?.takeIf { it.deletedAt == null }
-                ?: return@withTransaction DistillFinalizeResult.NotFound(styleId)
+        impactFingerprint: String? = null,
+        resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap(),
+    ): DistillFinalizeResult = publish(
+        styleId, operationId, DISTILL_OP_STYLE_FINALIZE, impactFingerprint, resolutions,
+        prepare = { styleRow, _ ->
             val detail = buildStyleDetailLocked(styleRow, includeSourceText = false)
             val requestedBlockIds = blockIds?.filter { it.isNotBlank() }?.distinct()
             val normalizedBlockIds = requestedBlockIds?.filter { id -> detail.blocks.any { it.id == id } }
             if (!requestedBlockIds.isNullOrEmpty() && normalizedBlockIds.isNullOrEmpty()) {
-                return@withTransaction DistillFinalizeResult.NotFound(styleId)
+                return@publish null
             }
             val isPerBlock = !normalizedBlockIds.isNullOrEmpty()
             if (baseRevision != null && styleRow.revision != baseRevision) {
@@ -1881,80 +2349,38 @@ class DistillRepository(
                     )
                 }
             }
-            val (versionEntity, snapshot) = insertVersionLocked(
-                detail = detail,
-                name = name.trim(),
-                kind = DistillVersionKind.FINALIZED,
-                isFinalized = true,
-                finalizedBlockIds = if (isPerBlock) normalizedBlockIds else null,
-                sourceJobId = null,
-                renderedOverride = renderedBlockTexts,
-                now = now,
-            )
-
-            val prevFinalizedVersionId = styleRow.finalizedVersionId
-            val prevBlockVersions = DistillEntityCodec.decodeStringMap(styleRow.finalizedBlockVersionsJson)
-            val nextFinalizedVersionId = if (isPerBlock) prevFinalizedVersionId else versionEntity.id
-            val nextBlockVersions = if (isPerBlock) {
-                LinkedHashMap(prevBlockVersions).apply {
-                    normalizedBlockIds!!.forEach { put(it, versionEntity.id) }
-                }
+            val id = Uuid.random().toString()
+            val previous = detail.finalizedBlockVersions
+            val selected = normalizedBlockIds?.takeIf { it.isNotEmpty() }
+            val nextBlocks = if (selected == null) {
+                detail.blocks.associate { it.id to id }
             } else {
-                detail.blocks.associate { it.id to versionEntity.id }
+                val prior = if (previous.isEmpty() && detail.finalizedVersionId != null) {
+                    getVersionDetailLocked(detail.finalizedVersionId)?.snapshot?.blocks.orEmpty()
+                        .associate { it.id to detail.finalizedVersionId }
+                } else previous
+                prior + selected.associateWith { id }
             }
-            val nextHasUnfinalized = if (!isPerBlock) {
-                false
-            } else {
-                computeHasUnfinalizedChangesLocked(detail.blocks, nextBlockVersions, detail.outputFormat)
-            }
-
-            dao.updateStyle(
-                styleRow.copy(
-                    revision = styleRow.revision + 1L,
-                    finalizedVersionId = nextFinalizedVersionId,
-                    finalizedBlockVersionsJson = JsonInstant.encodeToString(nextBlockVersions),
-                    hasUnfinalizedChanges = nextHasUnfinalized,
-                    updatedAt = now,
-                )
+            DistillPublication(
+                styleId, operationId, DISTILL_OP_STYLE_FINALIZE,
+                detail.finalizedVersionId, previous, if (isPerBlock) detail.finalizedVersionId else id, nextBlocks,
+                versionId = id, versionName = name.trim(), selectedIds = selected,
+                snapshot = versionSnapshotLocked(detail, renderedBlockTexts),
             )
-            val receiptBlob = DistillChunkCodec.writeBlob(
-                dao,
-                JsonInstant.encodeToString(
-                    DistillFinalizeReceiptPayload(
-                        versionId = versionEntity.id,
-                        previousFinalizedVersionId = prevFinalizedVersionId,
-                        previousFinalizedBlockVersions = prevBlockVersions,
-                    )
-                ),
+        },
+        result = { receipt, replayed ->
+            val saved = JsonInstant.decodeFromString<DistillFinalizeReceiptPayload>(
+                DistillChunkCodec.readBlob(dao, receipt.payloadBlobId)
             )
-            persistOperationInTx(
-                existingOp = existingOp,
-                nextOp = DistillOperationEntity(
-                    operationId = opKey,
-                    domain = DISTILL_OP_STYLE_FINALIZE,
-                    targetId = styleId,
-                    restoreGeneration = gen,
-                    status = DistillOperationStatus.APPLIED.name,
-                    payloadBlobId = receiptBlob,
-                    createdAt = now,
-                    updatedAt = now,
-                ),
-                gen = gen,
-            )
-            val updatedRow = dao.getStyle(styleId) ?: styleRow
+            val style = dao.getStyle(styleId)?.takeIf { it.deletedAt == null } ?: return@publish null
+            val version = getVersionDetailLocked(saved.versionId) ?: return@publish null
             DistillFinalizeResult.Finalized(
-                style = buildStyleDetailLocked(updatedRow, includeSourceText = true),
-                version = DistillVersionDetail(DistillEntityCodec.entityToVersionSummary(versionEntity), snapshot),
-                previousFinalizedVersionId = prevFinalizedVersionId,
-                previousFinalizedBlockVersions = prevBlockVersions,
+                buildStyleDetailLocked(style, includeSourceText = true), version,
+                saved.previousFinalizedVersionId, saved.previousFinalizedBlockVersions, replayed,
             )
-        }
-    }
+        },
+    ) ?: DistillFinalizeResult.NotFound(styleId)
 
-    /**
-     * Undo the most recent finalization (or restore explicitly provided previous finalization state).
-     * Never writes to assistants.
-     */
     suspend fun undoFinalizeStyle(
         styleId: String,
         previousFinalizedVersionId: String? = null,
@@ -1964,18 +2390,11 @@ class DistillRepository(
         baseRevision: Long? = null,
         expectedFinalizedVersionId: String? = null,
         expectedFinalizedBlockVersions: Map<String, String>? = null,
-    ): DistillStyleDetail? = withContext(Dispatchers.IO) {
-        val now = clock()
-        val gen = resolveOperationGeneration()
-        val opKey = "$DISTILL_OP_STYLE_UNDO_FINALIZE:$operationId"
-        database.withTransaction {
-            val styleRow = dao.getStyle(styleId)?.takeIf { it.deletedAt == null }
-                ?: return@withTransaction null
-            val existingOp = operationInGeneration(opKey, gen)
-            if (existingOp != null && existingOp.restoreGeneration == gen) {
-                return@withTransaction buildStyleDetailLocked(styleRow, includeSourceText = true)
-            }
-
+        impactFingerprint: String? = null,
+        resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap(),
+    ): DistillStyleDetail? = publish(
+        styleId, operationId, DISTILL_OP_STYLE_UNDO_FINALIZE, impactFingerprint, resolutions,
+        prepare = { styleRow, gen ->
             val currentBlockVersions = DistillEntityCodec.decodeStringMap(styleRow.finalizedBlockVersionsJson)
             if (baseRevision != null && styleRow.revision != baseRevision) {
                 val hasExplicitFinalizeBasis = expectedFinalizedVersionId != null || expectedFinalizedBlockVersions != null
@@ -2031,46 +2450,16 @@ class DistillRepository(
                 }
             }
 
-            val blocks = dao.listBlocks(styleId).map { loadBlockLocked(it) }
-            val hasUnfinalized = if (resolvedPrevVersionId == null && resolvedPrevBlockVersions.isEmpty()) {
-                blocks.any { it.content.isNotBlank() }
-            } else {
-                computeHasUnfinalizedChangesLocked(blocks, resolvedPrevBlockVersions, DistillEntityCodec.decodeOutputFormat(styleRow.outputFormatJson))
-            }
-
-            dao.updateStyle(
-                styleRow.copy(
-                    revision = styleRow.revision + 1L,
-                    finalizedVersionId = resolvedPrevVersionId,
-                    finalizedBlockVersionsJson = JsonInstant.encodeToString(resolvedPrevBlockVersions),
-                    hasUnfinalizedChanges = hasUnfinalized,
-                    updatedAt = now,
-                )
+            DistillPublication(
+                styleId, operationId, DISTILL_OP_STYLE_UNDO_FINALIZE,
+                styleRow.finalizedVersionId, currentBlockVersions, resolvedPrevVersionId, resolvedPrevBlockVersions,
+                consumedOperationId = consumedFinalizeOp?.operationId,
             )
-            if (consumedFinalizeOp != null) {
-                dao.upsertOperation(
-                    consumedFinalizeOp.copy(
-                        status = DistillOperationStatus.SUPERSEDED.name,
-                        updatedAt = now,
-                    )
-                )
-            }
-            persistOperationInTx(
-                existingOp = existingOp,
-                nextOp = DistillOperationEntity(
-                    operationId = opKey,
-                    domain = DISTILL_OP_STYLE_UNDO_FINALIZE,
-                    targetId = styleId,
-                    restoreGeneration = gen,
-                    status = DistillOperationStatus.APPLIED.name,
-                    createdAt = now,
-                    updatedAt = now,
-                ),
-                gen = gen,
-            )
-            buildStyleDetailLocked(dao.getStyle(styleId) ?: styleRow, includeSourceText = true)
-        }
-    }
+        },
+        result = { _, _ ->
+            dao.getStyle(styleId)?.takeIf { it.deletedAt == null }?.let { buildStyleDetailLocked(it, true) }
+        },
+    )
 
     suspend fun unfinalizeStyle(
         styleId: String,
@@ -2078,8 +2467,12 @@ class DistillRepository(
         baseRevision: Long? = null,
         expectedFinalizedVersionId: String? = null,
         expectedFinalizedBlockVersions: Map<String, String>? = null,
+        impactFingerprint: String? = null,
+        resolutions: Map<String, DistillPublicationPreview.Resolution> = emptyMap(),
     ): DistillStyleDetail? = undoFinalizeStyle(
         styleId = styleId,
+        impactFingerprint = impactFingerprint,
+        resolutions = resolutions,
         previousFinalizedVersionId = null,
         clearFinalization = true,
         operationId = operationId,
@@ -2403,11 +2796,24 @@ class DistillRepository(
         val now = clock()
         database.withTransaction {
             val prev = dao.getCandidate(candidate.id)
+            val prevRevision = prev?.payloadBlobId
+                ?.takeIf { it.isNotBlank() }
+                ?.let { DistillEntityCodec.decodeCandidatePayloadJson(DistillChunkCodec.readBlob(dao, it)).revision }
+            val nextRevision = if (prevRevision != null) {
+                maxOf(prevRevision + 1L, candidate.revision)
+            } else {
+                candidate.revision.coerceAtLeast(1L)
+            }
             val rawBlob = DistillChunkCodec.writeBlob(dao, candidate.rawText)
             val payload = DistillCandidatePayload(
                 items = candidate.items,
                 missingBlockIds = candidate.missingBlockIds,
                 templateSnapshot = candidate.templateSnapshot,
+                baseBlocks = candidate.baseBlocks,
+                baseOutputFormat = candidate.baseOutputFormat,
+                revision = nextRevision,
+                scopeMode = candidate.scopeMode,
+                adjustmentMeta = candidate.adjustmentMeta,
             )
             val payloadBlob = DistillChunkCodec.writeBlob(
                 dao,
@@ -2435,7 +2841,12 @@ class DistillRepository(
                     DistillChunkCodec.deleteBlobIfUnreferenced(dao, prev.payloadBlobId)
                 }
             }
-            candidate.copy(id = entity.id, createdAt = entity.createdAt, updatedAt = now)
+            candidate.copy(
+                id = entity.id,
+                revision = nextRevision,
+                createdAt = entity.createdAt,
+                updatedAt = now,
+            )
         }
     }
 
@@ -2447,37 +2858,111 @@ class DistillRepository(
         updateTargetBlockId: Boolean = false,
         content: String? = null,
         discarded: Boolean? = null,
+        expectedCandidateRevision: Long? = null,
+        spanEdits: List<DistillCandidateTextSpanEdit>? = null,
+        expandToWholeBlock: Boolean = false,
     ): DistillCandidate? = withContext(Dispatchers.IO) {
         val now = clock()
         database.withTransaction {
             val row = dao.getCandidate(candidateId)?.takeIf { it.styleId == styleId }
                 ?: return@withTransaction null
             val current = loadCandidateLocked(row)
+            if (expectedCandidateRevision != null && current.revision != expectedCandidateRevision) {
+                throw DistillCandidateConflictException(
+                    styleId = styleId,
+                    candidateId = candidateId,
+                    errorCode = DistillAdjustmentErrorCodes.CANDIDATE_REVISION_CONFLICT,
+                    currentCandidate = current,
+                    expectedRevision = expectedCandidateRevision,
+                    currentRevision = current.revision,
+                )
+            }
+            var foundItem = false
             val nextItems = current.items.map { item ->
-                if (item.itemId == itemId) {
-                    item.copy(
-                        targetBlockId = if (updateTargetBlockId) targetBlockId else item.targetBlockId,
-                        content = content ?: item.content,
-                        discarded = discarded ?: item.discarded,
+                if (item.itemId != itemId) return@map item
+                foundItem = true
+                val isSelectionScoped = item.spanEdits.isNotEmpty() && !item.expandedToWholeBlock
+                if (isSelectionScoped && !expandToWholeBlock && spanEdits == null && content != null) {
+                    throw DistillCandidateConflictException(
+                        styleId = styleId,
+                        candidateId = candidateId,
+                        errorCode = DistillAdjustmentErrorCodes.SELECTION_EXPAND_REQUIRED,
+                        currentCandidate = current,
+                        expectedRevision = current.revision,
+                        currentRevision = current.revision,
                     )
-                } else {
-                    item
                 }
+                val nextExpanded = item.expandedToWholeBlock || expandToWholeBlock
+                val nextSpanEdits = when {
+                    expandToWholeBlock -> item.spanEdits
+                    spanEdits != null -> spanEdits
+                    else -> item.spanEdits
+                }
+                val computedContent = when {
+                    expandToWholeBlock -> content ?: item.content
+                    spanEdits != null && !nextExpanded -> {
+                        val base = item.baseContent
+                            ?: item.targetBlockId?.let { tid -> current.baseBlocks.firstOrNull { it.id == tid }?.content }
+                            ?: ""
+                        val activeSpans = spanEdits.filter { !it.discarded }
+                        DistillAdjustmentEngine.applySpanEditsDescending(base, activeSpans)
+                            ?: throw IllegalArgumentException("Overlapping or out-of-bounds span edits")
+                    }
+                    else -> content ?: item.content
+                }
+                val ensuredBaseContent = if (expandToWholeBlock && item.baseContent == null) {
+                    item.targetBlockId?.let { tid -> current.baseBlocks.firstOrNull { it.id == tid }?.content }
+                        ?: item.baseContent
+                } else {
+                    item.baseContent
+                }
+                item.copy(
+                    targetBlockId = if (updateTargetBlockId) targetBlockId else item.targetBlockId,
+                    content = computedContent,
+                    baseContent = ensuredBaseContent,
+                    discarded = discarded ?: item.discarded,
+                    spanEdits = nextSpanEdits,
+                    expandedToWholeBlock = nextExpanded,
+                )
+            }
+            if (!foundItem) return@withTransaction current
+            val nextRevision = current.revision + 1L
+            val allResolved = nextItems.isNotEmpty() && nextItems.all { it.adopted || it.discarded }
+            val nextStatus = when {
+                allResolved && nextItems.any { it.adopted } -> DistillCandidateStatus.ADOPTED
+                allResolved -> DistillCandidateStatus.DISCARDED
+                else -> current.status
             }
             val nextPayload = DistillCandidatePayload(
                 items = nextItems,
                 missingBlockIds = current.missingBlockIds,
                 templateSnapshot = current.templateSnapshot,
+                baseBlocks = current.baseBlocks,
+                baseOutputFormat = current.baseOutputFormat,
+                revision = nextRevision,
+                scopeMode = current.scopeMode,
+                adjustmentMeta = current.adjustmentMeta,
             )
             val newPayloadBlob = DistillChunkCodec.writeBlob(
                 dao,
                 DistillEntityCodec.encodeCandidatePayloadJson(nextPayload),
             )
-            dao.upsertCandidate(row.copy(payloadBlobId = newPayloadBlob, updatedAt = now))
+            dao.upsertCandidate(
+                row.copy(
+                    status = nextStatus.name,
+                    payloadBlobId = newPayloadBlob,
+                    updatedAt = now,
+                ),
+            )
             if (row.payloadBlobId.isNotBlank() && row.payloadBlobId != newPayloadBlob) {
                 DistillChunkCodec.deleteBlobIfUnreferenced(dao, row.payloadBlobId)
             }
-            current.copy(items = nextItems, updatedAt = now)
+            current.copy(
+                status = nextStatus,
+                items = nextItems,
+                revision = nextRevision,
+                updatedAt = now,
+            )
         }
     }
 
@@ -2486,12 +2971,28 @@ class DistillRepository(
             val now = clock()
             val gen = resolveOperationGeneration()
             val opKey = "$DISTILL_OP_CANDIDATE_ADOPT:${request.operationId}"
+            val requestFingerprint = computeAdoptRequestFingerprint(request)
             database.withTransaction {
                 val existingOp = operationInGeneration(opKey, gen)
                 if (existingOp != null &&
                     existingOp.restoreGeneration == gen &&
+                    existingOp.domain == DISTILL_OP_CANDIDATE_ADOPT &&
+                    existingOp.targetId == request.styleId &&
                     existingOp.payloadBlobId.isNotBlank()
                 ) {
+                    if (existingOp.fingerprint.isNotBlank() && existingOp.fingerprint != requestFingerprint) {
+                        val currentCand = dao.getCandidate(request.candidateId)
+                            ?.takeIf { it.styleId == request.styleId }
+                            ?.let { loadCandidateLocked(it) }
+                        throw DistillCandidateConflictException(
+                            styleId = request.styleId,
+                            candidateId = request.candidateId,
+                            errorCode = DistillErrorCodes.OPERATION_CONFLICT,
+                            currentCandidate = currentCand,
+                            expectedRevision = request.expectedCandidateRevision,
+                            currentRevision = currentCand?.revision,
+                        )
+                    }
                     val saved = runCatching {
                         JsonInstant.decodeFromString<DistillAdoptResult>(
                             DistillChunkCodec.readBlob(dao, existingOp.payloadBlobId)
@@ -2500,6 +3001,22 @@ class DistillRepository(
                     if (saved != null) {
                         return@withTransaction markAdoptReplayed(saved)
                     }
+                } else if (existingOp != null &&
+                    existingOp.restoreGeneration == gen &&
+                    existingOp.fingerprint.isNotBlank() &&
+                    existingOp.fingerprint != requestFingerprint
+                ) {
+                    val currentCand = dao.getCandidate(request.candidateId)
+                        ?.takeIf { it.styleId == request.styleId }
+                        ?.let { loadCandidateLocked(it) }
+                    throw DistillCandidateConflictException(
+                        styleId = request.styleId,
+                        candidateId = request.candidateId,
+                        errorCode = DistillErrorCodes.OPERATION_CONFLICT,
+                        currentCandidate = currentCand,
+                        expectedRevision = request.expectedCandidateRevision,
+                        currentRevision = currentCand?.revision,
+                    )
                 }
 
                 val styleRow = dao.getStyle(request.styleId)?.takeIf { it.deletedAt == null }
@@ -2507,48 +3024,62 @@ class DistillRepository(
                 val candRow = dao.getCandidate(request.candidateId)?.takeIf { it.styleId == request.styleId }
                     ?: return@withTransaction DistillAdoptResult.NotFound(request.styleId, request.candidateId)
                 val candidate = loadCandidateLocked(candRow)
+                if (request.expectedCandidateRevision != null &&
+                    candidate.revision != request.expectedCandidateRevision
+                ) {
+                    throw DistillCandidateConflictException(
+                        styleId = request.styleId,
+                        candidateId = request.candidateId,
+                        errorCode = DistillAdjustmentErrorCodes.CANDIDATE_REVISION_CONFLICT,
+                        currentCandidate = candidate,
+                        expectedRevision = request.expectedCandidateRevision,
+                        currentRevision = candidate.revision,
+                    )
+                }
                 val currentDetail = buildStyleDetailLocked(styleRow, includeSourceText = false)
                 val blocks = currentDetail.blocks.toMutableList()
                 val itemsById = candidate.items.associateBy { it.itemId }
 
                 val conflicts = ArrayList<DistillAdoptConflict>()
-                val validSelections = ArrayList<Pair<DistillAdoptItemSelection, DistillCandidateBlockItem>>()
+                val plannedApplies = ArrayList<Triple<DistillAdoptItemSelection, DistillCandidateBlockItem, DistillAdjustmentEngine.AdoptEvaluation.Apply>>()
 
                 for (sel in request.selections) {
                     val item = itemsById[sel.itemId] ?: continue
                     val targetId = sel.targetBlockId ?: item.targetBlockId
-                    val contentToWrite = sel.overrideContent ?: item.content
-                    if (!sel.createNewBlock && targetId != null) {
-                        val existing = blocks.firstOrNull { it.id == targetId }
-                        val baseContent = item.baseContent
-                        val forced = sel.itemId in request.forceOverwriteItemIds
-                        if (existing != null &&
-                            baseContent != null &&
-                            existing.content.isNotBlank() &&
-                            existing.content != baseContent &&
-                            existing.content != contentToWrite &&
-                            !forced
-                        ) {
-                            conflicts.add(
-                                DistillAdoptConflict(
-                                    itemId = sel.itemId,
-                                    targetBlockId = targetId,
-                                    baseContent = baseContent,
-                                    currentContent = existing.content,
-                                    candidateContent = contentToWrite,
-                                )
-                            )
-                            continue
+                    val currentBlock = if (!sel.createNewBlock && targetId != null) {
+                        blocks.firstOrNull { it.id == targetId }
+                    } else {
+                        null
+                    }
+                    val forced = sel.itemId in request.forceOverwriteItemIds
+                    when (
+                        val eval = DistillAdjustmentEngine.evaluateItemAdoption(
+                            selection = sel,
+                            item = item,
+                            candidate = candidate,
+                            currentBlock = currentBlock,
+                            forced = forced,
+                        )
+                    ) {
+                        is DistillAdjustmentEngine.AdoptEvaluation.Apply -> {
+                            plannedApplies.add(Triple(sel, item, eval))
+                        }
+                        is DistillAdjustmentEngine.AdoptEvaluation.Conflict -> {
+                            conflicts.add(eval.conflict)
                         }
                     }
-                    validSelections.add(sel to item)
                 }
 
                 var backupVersionId: String? = null
                 val adoptedItemIds = ArrayList<String>()
+                val appliedSpanIdsByItem = HashMap<String, Set<String>>()
 
-                if (validSelections.isNotEmpty()) {
-                    if (request.createBackupVersion && currentDetail.blocks.any { it.content.isNotBlank() }) {
+                if (plannedApplies.isNotEmpty()) {
+                    val hasActualBlockMutation = plannedApplies.any { (_, _, eval) -> !eval.alreadySatisfied }
+                    if (hasActualBlockMutation &&
+                        request.createBackupVersion &&
+                        currentDetail.blocks.any { it.content.isNotBlank() }
+                    ) {
                         val (backupEntity, _) = insertVersionLocked(
                             detail = currentDetail,
                             name = "",
@@ -2566,88 +3097,108 @@ class DistillRepository(
                     val obsoleteBlobs = ArrayList<String>()
                     val modifiedBlockIds = HashSet<String>()
 
-                    for ((sel, item) in validSelections) {
-                        val contentToWrite = sel.overrideContent ?: item.content
+                    for ((sel, item, eval) in plannedApplies) {
                         val titleToWrite = sel.overrideTitle?.takeIf { it.isNotBlank() }
                             ?: item.heading.ifBlank { item.key?.let(DistillBlockKey::defaultTitle) ?: "" }
                         val targetId = sel.targetBlockId ?: item.targetBlockId
-                        val existingIdx = if (!sel.createNewBlock && targetId != null) {
+                        val existingIdx = if (!eval.createNewBlock && targetId != null) {
                             blocks.indexOfFirst { it.id == targetId }
-                        } else -1
-
-                        if (existingIdx >= 0) {
-                            val existing = blocks[existingIdx]
-                            blocks[existingIdx] = existing.copy(
-                                content = contentToWrite,
-                                title = sel.overrideTitle?.takeIf { it.isNotBlank() } ?: existing.title,
-                                revision = existing.revision + 1L,
-                                updatedAt = now,
-                            )
-                            modifiedBlockIds.add(existing.id)
                         } else {
-                            val newId = Uuid.random().toString()
-                            blocks.add(
-                                DistillBlock(
-                                    id = newId,
-                                    key = if (sel.createNewBlock) null else item.key,
-                                    origin = if (sel.createNewBlock || targetId == null) null
-                                        else DistillBlockOrigin(templateBlockId = targetId),
-                                    title = titleToWrite,
-                                    content = contentToWrite,
-                                    enabled = true,
-                                    orderIndex = blocks.size,
-                                    revision = 1L,
+                            -1
+                        }
+
+                        if (!eval.alreadySatisfied) {
+                            if (existingIdx >= 0) {
+                                val existing = blocks[existingIdx]
+                                blocks[existingIdx] = existing.copy(
+                                    content = eval.contentToWrite,
+                                    title = sel.overrideTitle?.takeIf { it.isNotBlank() } ?: existing.title,
+                                    revision = existing.revision + 1L,
                                     updatedAt = now,
                                 )
-                            )
-                            modifiedBlockIds.add(newId)
+                                modifiedBlockIds.add(existing.id)
+                            } else {
+                                val newId = Uuid.random().toString()
+                                blocks.add(
+                                    DistillBlock(
+                                        id = newId,
+                                        key = if (sel.createNewBlock) null else item.key,
+                                        origin = if (sel.createNewBlock || targetId == null) null
+                                            else DistillBlockOrigin(templateBlockId = targetId),
+                                        title = titleToWrite,
+                                        content = eval.contentToWrite,
+                                        enabled = true,
+                                        orderIndex = blocks.size,
+                                        revision = 1L,
+                                        updatedAt = now,
+                                    )
+                                )
+                                modifiedBlockIds.add(newId)
+                            }
                         }
                         adoptedItemIds.add(sel.itemId)
-                    }
-
-                    val normalizedBlocks = blocks.mapIndexed { idx, b -> b.copy(orderIndex = idx) }
-                    val entities = normalizedBlocks.map { block ->
-                        val prevBlob = oldBlockBlobs[block.id]
-                        val blobId = if (block.id in modifiedBlockIds || prevBlob == null) {
-                            if (!prevBlob.isNullOrBlank()) obsoleteBlobs.add(prevBlob)
-                            DistillChunkCodec.writeBlob(dao, block.content)
-                        } else {
-                            prevBlob
+                        if (eval.appliedSpanEditIds.isNotEmpty()) {
+                            appliedSpanIdsByItem[sel.itemId] = eval.appliedSpanEditIds
                         }
-                        DistillBlockEntity(
-                            id = block.id,
-                            styleId = request.styleId,
-                            blockKey = block.key,
-                            title = block.title,
-                            enabled = block.enabled,
-                            orderIndex = block.orderIndex,
-                            contentBlobId = blobId,
-                            contentLength = block.content.length,
-                            contentPreview = DistillEntityCodec.makeBlockPreview(block.content),
-                            formatOverrideJson = block.formatOverride?.let { JsonInstant.encodeToString(it) },
-                            originJson = block.origin?.let { JsonInstant.encodeToString(it) },
-                            revision = block.revision,
-                            updatedAt = block.updatedAt,
+                    }
+
+                    if (modifiedBlockIds.isNotEmpty()) {
+                        val normalizedBlocks = blocks.mapIndexed { idx, b -> b.copy(orderIndex = idx) }
+                        val entities = normalizedBlocks.map { block ->
+                            val prevBlob = oldBlockBlobs[block.id]
+                            val blobId = if (block.id in modifiedBlockIds || prevBlob == null) {
+                                if (!prevBlob.isNullOrBlank()) obsoleteBlobs.add(prevBlob)
+                                DistillChunkCodec.writeBlob(dao, block.content)
+                            } else {
+                                prevBlob
+                            }
+                            DistillBlockEntity(
+                                id = block.id,
+                                styleId = request.styleId,
+                                blockKey = block.key,
+                                title = block.title,
+                                enabled = block.enabled,
+                                orderIndex = block.orderIndex,
+                                contentBlobId = blobId,
+                                contentLength = block.content.length,
+                                contentPreview = DistillEntityCodec.makeBlockPreview(block.content),
+                                formatOverrideJson = block.formatOverride?.let { JsonInstant.encodeToString(it) },
+                                originJson = block.origin?.let { JsonInstant.encodeToString(it) },
+                                revision = block.revision,
+                                updatedAt = block.updatedAt,
+                            )
+                        }
+                        dao.upsertBlocks(entities)
+
+                        val summaries = normalizedBlocks.map(DistillEntityCodec::toBlockSummary)
+                        val effectiveSummary = DistillEntityCodec.computeEffectiveSummary(styleRow.summary, summaries)
+                        dao.updateStyle(
+                            styleRow.copy(
+                                revision = styleRow.revision + 1L,
+                                effectiveSummary = effectiveSummary,
+                                blockSummariesJson = DistillEntityCodec.encodeBlockSummaries(summaries),
+                                hasStyleContent = normalizedBlocks.any { it.content.isNotBlank() },
+                                hasUnfinalizedChanges = true,
+                                updatedAt = now,
+                            )
                         )
                     }
-                    dao.upsertBlocks(entities)
-
-                    val summaries = normalizedBlocks.map(DistillEntityCodec::toBlockSummary)
-                    val effectiveSummary = DistillEntityCodec.computeEffectiveSummary(styleRow.summary, summaries)
-                    dao.updateStyle(
-                        styleRow.copy(
-                            revision = styleRow.revision + 1L,
-                            effectiveSummary = effectiveSummary,
-                            blockSummariesJson = DistillEntityCodec.encodeBlockSummaries(summaries),
-                            hasStyleContent = normalizedBlocks.any { it.content.isNotBlank() },
-                            hasUnfinalizedChanges = true,
-                            updatedAt = now,
-                        )
-                    )
 
                     val adoptedSet = adoptedItemIds.toSet()
                     val nextItems = candidate.items.map { item ->
-                        if (item.itemId in adoptedSet) item.copy(adopted = true) else item
+                        if (item.itemId !in adoptedSet) {
+                            item
+                        } else {
+                            val appliedSpans = appliedSpanIdsByItem[item.itemId].orEmpty()
+                            val nextSpans = if (appliedSpans.isEmpty()) {
+                                item.spanEdits
+                            } else {
+                                item.spanEdits.map { span ->
+                                    if (span.editId in appliedSpans) span.copy(applied = true) else span
+                                }
+                            }
+                            item.copy(adopted = true, spanEdits = nextSpans)
+                        }
                     }
                     val allResolved = nextItems.all { it.adopted || it.discarded }
                     val nextStatus = if (allResolved) {
@@ -2655,10 +3206,16 @@ class DistillRepository(
                     } else {
                         DistillCandidateStatus.PARTIALLY_ADOPTED
                     }
+                    val nextRevision = candidate.revision + 1L
                     val nextPayload = DistillCandidatePayload(
                         items = nextItems,
                         missingBlockIds = candidate.missingBlockIds,
                         templateSnapshot = candidate.templateSnapshot,
+                        baseBlocks = candidate.baseBlocks,
+                        baseOutputFormat = candidate.baseOutputFormat,
+                        revision = nextRevision,
+                        scopeMode = candidate.scopeMode,
+                        adjustmentMeta = candidate.adjustmentMeta,
                     )
                     val newPayloadBlob = DistillChunkCodec.writeBlob(
                         dao,
@@ -2708,6 +3265,7 @@ class DistillRepository(
                         domain = DISTILL_OP_CANDIDATE_ADOPT,
                         targetId = request.styleId,
                         restoreGeneration = gen,
+                        fingerprint = requestFingerprint,
                         status = if (conflicts.isEmpty()) {
                             DistillOperationStatus.APPLIED.name
                         } else {
@@ -2722,6 +3280,30 @@ class DistillRepository(
                 result
             }
         }
+
+    private fun computeAdoptRequestFingerprint(request: DistillAdoptCandidateRequest): String {
+        val canonical = buildString {
+            append(request.styleId).append('\u0000')
+            append(request.candidateId).append('\u0000')
+            append(request.expectedCandidateRevision?.toString().orEmpty()).append('\u0000')
+            append(request.createBackupVersion).append('\u0000')
+            append(request.forceOverwriteItemIds.sorted().joinToString(",")).append('\u0000')
+            for (sel in request.selections) {
+                append(sel.itemId).append('|')
+                append(sel.targetBlockId.orEmpty()).append('|')
+                append(sel.createNewBlock).append('|')
+                append(sel.overrideTitle.orEmpty()).append('|')
+                append(sel.overrideContent ?: "<null>").append('|')
+                append(sel.expectedCurrentContent ?: "<null>").append('|')
+                append(sel.expectedCurrentBlockRevision?.toString().orEmpty()).append('|')
+                if (sel.overrideSpanEdits != null) {
+                    append(JsonInstant.encodeToString(sel.overrideSpanEdits))
+                }
+                append('\n')
+            }
+        }
+        return DistillEntityCodec.sha256Hex(canonical)
+    }
 
     suspend fun discardCandidate(styleId: String, candidateId: String): Boolean = withContext(Dispatchers.IO) {
         val now = clock()
@@ -2739,6 +3321,9 @@ class DistillRepository(
         itemIds: Set<String>? = null,
         newName: String? = null,
         operationId: String = Uuid.random().toString(),
+        expectedCandidateRevision: Long? = null,
+        overrideContents: Map<String, String> = emptyMap(),
+        includeBaseBlocks: Boolean = false,
     ): DistillStyleDetail? = withContext(Dispatchers.IO) {
         val now = clock()
         val gen = resolveOperationGeneration()
@@ -2760,32 +3345,90 @@ class DistillRepository(
                 ?: return@withTransaction null
             val style = buildStyleDetailLocked(styleRow, includeSourceText = false)
             val candidate = loadCandidateLocked(candRow)
+            if (expectedCandidateRevision != null && candidate.revision != expectedCandidateRevision) {
+                throw DistillCandidateConflictException(
+                    styleId = styleId,
+                    candidateId = candidateId,
+                    errorCode = DistillAdjustmentErrorCodes.CANDIDATE_REVISION_CONFLICT,
+                    currentCandidate = candidate,
+                    expectedRevision = expectedCandidateRevision,
+                    currentRevision = candidate.revision,
+                )
+            }
             val selectedItems = candidate.items.filter { item ->
                 !item.discarded && (itemIds == null || item.itemId in itemIds)
             }
-            if (selectedItems.isEmpty()) return@withTransaction null
-            val blockIdMap = LinkedHashMap<String, String>(selectedItems.size)
-            val blocks = selectedItems.mapIndexed { idx, item ->
-                val targetBlock = item.targetBlockId?.let { tid -> style.blocks.firstOrNull { it.id == tid } }
-                val newId = Uuid.random().toString()
-                if (targetBlock != null) blockIdMap[targetBlock.id] = newId
-                DistillBlock(
-                    id = newId,
-                    key = targetBlock?.key ?: item.key,
-                    title = targetBlock?.title ?: item.heading.ifBlank { item.key?.let(DistillBlockKey::defaultTitle) ?: "" },
-                    content = item.content,
-                    enabled = true,
-                    orderIndex = idx,
-                    formatOverride = targetBlock?.formatOverride,
-                    origin = DistillBlockOrigin(
-                        sourceStyleId = style.id,
-                        sourceStyleName = style.name,
-                        sourceBlockId = targetBlock?.id,
-                    ),
-                    revision = 1L,
-                    updatedAt = now,
-                )
+            if (selectedItems.isEmpty() && !includeBaseBlocks) return@withTransaction null
+            val blockIdMap = LinkedHashMap<String, String>()
+            val baseBlocksSource = candidate.baseBlocks.ifEmpty { style.blocks }
+            val blocks: List<DistillBlock> = if (includeBaseBlocks && baseBlocksSource.isNotEmpty()) {
+                val itemByTargetId = selectedItems
+                    .filter { it.targetBlockId != null }
+                    .associateBy { it.targetBlockId!! }
+                val merged = baseBlocksSource.mapIndexed { idx, baseBlock ->
+                    val matched = itemByTargetId[baseBlock.id]
+                    val newId = Uuid.random().toString()
+                    blockIdMap[baseBlock.id] = newId
+                    val content = matched?.let { overrideContents[it.itemId] ?: it.content } ?: baseBlock.content
+                    baseBlock.copy(
+                        id = newId,
+                        content = content,
+                        orderIndex = idx,
+                        origin = DistillBlockOrigin(
+                            sourceStyleId = style.id,
+                            sourceStyleName = style.name,
+                            sourceBlockId = baseBlock.id,
+                        ),
+                        revision = 1L,
+                        updatedAt = now,
+                    )
+                }.toMutableList()
+                for (item in selectedItems) {
+                    if (item.targetBlockId != null && baseBlocksSource.any { it.id == item.targetBlockId }) continue
+                    val newId = Uuid.random().toString()
+                    merged.add(
+                        DistillBlock(
+                            id = newId,
+                            key = item.key,
+                            title = item.heading.ifBlank { item.key?.let(DistillBlockKey::defaultTitle) ?: "" },
+                            content = overrideContents[item.itemId] ?: item.content,
+                            enabled = true,
+                            orderIndex = merged.size,
+                            origin = DistillBlockOrigin(
+                                sourceStyleId = style.id,
+                                sourceStyleName = style.name,
+                                sourceBlockId = item.targetBlockId,
+                            ),
+                            revision = 1L,
+                            updatedAt = now,
+                        ),
+                    )
+                }
+                merged
+            } else {
+                selectedItems.mapIndexed { idx, item ->
+                    val targetBlock = item.targetBlockId?.let { tid -> baseBlocksSource.firstOrNull { it.id == tid } }
+                    val newId = Uuid.random().toString()
+                    if (targetBlock != null) blockIdMap[targetBlock.id] = newId
+                    DistillBlock(
+                        id = newId,
+                        key = targetBlock?.key ?: item.key,
+                        title = targetBlock?.title ?: item.heading.ifBlank { item.key?.let(DistillBlockKey::defaultTitle) ?: "" },
+                        content = overrideContents[item.itemId] ?: item.content,
+                        enabled = true,
+                        orderIndex = idx,
+                        formatOverride = targetBlock?.formatOverride,
+                        origin = DistillBlockOrigin(
+                            sourceStyleId = style.id,
+                            sourceStyleName = style.name,
+                            sourceBlockId = targetBlock?.id,
+                        ),
+                        revision = 1L,
+                        updatedAt = now,
+                    )
+                }
             }
+            if (blocks.isEmpty()) return@withTransaction null
             val baseTemplateSnap = candidate.templateSnapshot ?: style.templateSnapshot
             val reboundSnapshot = baseTemplateSnap?.let {
                 DistillEntityCodec.rebindTemplateBlockIds(it, blockIdMap)
@@ -2802,7 +3445,7 @@ class DistillRepository(
                     blocks = blocks,
                     templateId = style.templateId,
                     templateSnapshot = reboundSnapshot,
-                    outputFormat = style.outputFormat,
+                    outputFormat = candidate.baseOutputFormat ?: style.outputFormat,
                 ),
                 opKey = opKey,
                 opDomain = DISTILL_OP_STYLE_CREATE,
@@ -3244,6 +3887,11 @@ class DistillRepository(
             items = payload.items,
             missingBlockIds = payload.missingBlockIds,
             templateSnapshot = payload.templateSnapshot,
+            baseBlocks = payload.baseBlocks,
+            baseOutputFormat = payload.baseOutputFormat,
+            revision = payload.revision.coerceAtLeast(1L),
+            scopeMode = payload.scopeMode,
+            adjustmentMeta = payload.adjustmentMeta,
             createdAt = entity.createdAt,
             updatedAt = entity.updatedAt,
         )
@@ -3346,7 +3994,17 @@ class DistillRepository(
         renderedOverride: Map<String, String>?,
         now: Long,
     ): Pair<DistillVersionEntity, DistillVersionSnapshot> {
-        val nextNum = (dao.maxVersionNumber(detail.id) ?: 0) + 1
+        val snapshot = versionSnapshotLocked(detail, renderedOverride)
+        val entity = insertSnapshotLocked(
+            detail.id, Uuid.random().toString(), name, kind, isFinalized, finalizedBlockIds, sourceJobId, now, snapshot,
+        )
+        return entity to snapshot
+    }
+
+    private suspend fun versionSnapshotLocked(
+        detail: DistillStyleDetail,
+        renderedOverride: Map<String, String>?,
+    ): DistillVersionSnapshot {
         val outputFormat = detail.outputFormat
             ?: detail.templateSnapshot?.outputFormat
             ?: DistillEntityCodec.decodeConfigEntity(dao.getConfig(DEFAULT_CONFIG_KEY)).defaultOutputFormat
@@ -3377,7 +4035,7 @@ class DistillRepository(
             }
         }
 
-        val snapshot = DistillVersionSnapshot(
+        return DistillVersionSnapshot(
             name = detail.name,
             summary = detail.summary,
             sourceMeta = detail.sourceMeta,
@@ -3391,25 +4049,39 @@ class DistillRepository(
             sourceId = detail.source?.id,
             sourceVersion = detail.source?.version ?: 0L,
         )
+    }
+
+    private suspend fun insertSnapshotLocked(
+        styleId: String,
+        versionId: String,
+        name: String,
+        kind: DistillVersionKind,
+        isFinalized: Boolean,
+        finalizedBlockIds: List<String>?,
+        sourceJobId: String?,
+        now: Long,
+        snapshot: DistillVersionSnapshot,
+    ): DistillVersionEntity {
+        val nextNum = (dao.maxVersionNumber(styleId) ?: 0) + 1
         val payloadBlobId = DistillChunkCodec.writeBlob(
             dao,
             DistillEntityCodec.encodeVersionSnapshotJson(snapshot),
         )
         val entity = DistillVersionEntity(
-            id = Uuid.random().toString(),
-            styleId = detail.id,
+            id = versionId,
+            styleId = styleId,
             versionNumber = nextNum,
             name = name,
             kind = kind.name,
             isFinalized = isFinalized,
             finalizedBlockIdsJson = finalizedBlockIds?.let { JsonInstant.encodeToString(it) },
-            coverId = detail.coverId,
+            coverId = snapshot.coverId,
             sourceJobId = sourceJobId,
             payloadBlobId = payloadBlobId,
             createdAt = now,
         )
         dao.insertVersion(entity)
-        return entity to snapshot
+        return entity
     }
 
     private suspend fun computeHasUnfinalizedChangesLocked(
@@ -3550,7 +4222,7 @@ class DistillRepository(
     }
 
     private fun isBuiltInTemplateId(id: String): Boolean =
-        id == DistillTemplate.BUILTIN_BRIEF_ID || id == DistillTemplate.BUILTIN_DETAILED_ID
+        DistillTemplate.isBuiltInId(id)
 
     private fun markUpdateReplayed(result: DistillStyleUpdateResult): DistillStyleUpdateResult =
         when (result) {
@@ -3579,6 +4251,17 @@ class DistillRepository(
         val previousFinalizedVersionId: String? = null,
         val previousFinalizedBlockVersions: Map<String, String> = emptyMap(),
     )
+
+    @Serializable
+    private data class DistillDeleteReceiptPayload(
+        val result: DistillDeleteResult,
+        val detachedLinks: List<DistillPublication.EntryChange> = emptyList(),
+        val settingsRestoreGeneration: String = "",
+    )
+
+    private fun decodeDeleteReceipt(raw: String): DistillDeleteReceiptPayload =
+        runCatching { JsonInstant.decodeFromString<DistillDeleteReceiptPayload>(raw) }
+            .getOrElse { DistillDeleteReceiptPayload(JsonInstant.decodeFromString<DistillDeleteResult>(raw)) }
 
     companion object {
         const val DEFAULT_CONFIG_KEY = DISTILL_DEFAULT_CONFIG_KEY

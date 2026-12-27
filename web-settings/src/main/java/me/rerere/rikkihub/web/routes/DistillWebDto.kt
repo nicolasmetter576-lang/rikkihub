@@ -71,6 +71,8 @@ data class DistillDuplicateStyleWebRequest(
 data class DistillDeleteStyleWebRequest(
     val operationId: String = Uuid.random().toString(),
     val baseRevision: Long? = null,
+    val impactFingerprint: String? = null,
+    val resolutions: Map<String, me.rerere.rikkihub.data.distill.DistillPublicationPreview.Resolution> = emptyMap(),
 )
 
 @Serializable
@@ -118,6 +120,8 @@ data class DistillFinalizeWebRequest(
     val blockIds: List<String>? = null,
     val name: String? = null,
     val baseBlockRevisions: Map<String, Long>? = null,
+    val impactFingerprint: String? = null,
+    val resolutions: Map<String, me.rerere.rikkihub.data.distill.DistillPublicationPreview.Resolution> = emptyMap(),
 )
 
 @Serializable
@@ -129,6 +133,8 @@ data class DistillUndoFinalizeWebRequest(
     val previousFinalizedBlockVersions: Map<String, String>? = null,
     val expectedFinalizedVersionId: String? = null,
     val expectedFinalizedBlockVersions: Map<String, String>? = null,
+    val impactFingerprint: String? = null,
+    val resolutions: Map<String, me.rerere.rikkihub.data.distill.DistillPublicationPreview.Resolution> = emptyMap(),
 )
 
 @Serializable
@@ -584,3 +590,21 @@ internal fun parseDistillConfigPatch(patch: JsonObject): DistillConfigPatch {
         webLibraryColumns = webLibraryColumns,
     )
 }
+
+@Serializable
+internal data class DistillPublicationWebResponse(
+    val preview: me.rerere.rikkihub.data.distill.DistillPublicationPreview,
+    val error: String = "Review linked assistant changes",
+    val code: Int = 409,
+    val errorCode: String = "distill_publication_review",
+)
+
+@Serializable
+internal data class DistillLinkedBlockWebResponse(
+    val styleId: String,
+    val styleName: String,
+    val revision: Long,
+    val blockId: String,
+    val title: String,
+    val content: String,
+)

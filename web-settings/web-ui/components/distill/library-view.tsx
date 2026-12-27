@@ -6,6 +6,8 @@ import {
   Columns2,
   List,
   Loader2,
+  MoreHorizontal,
+  Upload,
   PenLine,
   Plus,
   RefreshCw,
@@ -15,10 +17,15 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useDistillPublication } from "./publication";
 import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+} from "~/components/ui/dropdown-menu";
+import { StyleFileDialog } from "./style-file-dialog";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
@@ -57,6 +64,7 @@ import type {
   DistillSelectionItem,
   DistillStyleDetail,
   DistillStyleSummary,
+  DistillWorkspaceTab,
 } from "@overlay/lib/distill-types";
 import { LibraryCard } from "./library-card";
 import { LibraryMetaDialog } from "./library-meta-dialog";
@@ -73,7 +81,7 @@ export interface LibraryViewProps {
   onClearMergeTarget?: () => void;
   onRefresh: () => Promise<void>;
   onCreateNew: (tab?: "source" | "style") => void;
-  onOpenStyle: (styleId: string, tab?: "source" | "style") => void;
+  onOpenStyle: (styleId: string, tab?: DistillWorkspaceTab) => void;
   onOpenMerge: (sources: DistillMergeSourceSpec[]) => void;
   onStyleUpdated: (style: DistillStyleDetail) => void;
 }
@@ -93,6 +101,9 @@ export function LibraryView({
   onStyleUpdated,
 }: LibraryViewProps) {
   const { t } = useTranslation("distill");
+  const { publish, review } = useDistillPublication();
+  const fileInput = React.useRef<HTMLInputElement>(null);
+  const [fileAction, setFileAction] = React.useState<File | DistillStyleSummary | null>(null);
   const scrollContainerRef = React.useRef<HTMLDivElement>(null);
   const pendingAnchorRef = React.useRef<LibraryScrollAnchor | null>(null);
   const measuredHeightsRef = React.useRef<Map<string, number>>(new Map());
@@ -328,7 +339,14 @@ export function LibraryView({
     async (style: DistillStyleSummary) => {
       const displayName = style.name.trim() || t("library.untitled");
       try {
-        const result = await distillApi.deleteStyle(style.id, { baseRevision: style.revision });
+        const result = await publish((impactFingerprint, resolutions) =>
+          distillApi.deleteStyle(style.id, {
+            baseRevision: style.revision,
+            impactFingerprint,
+            resolutions,
+          }),
+        );
+        if (!result) return;
         setSelectedItems((prev) => prev.filter((item) => item.styleId !== style.id));
         await onRefresh();
         toast.success(t("library.deletedToast", { name: displayName }), {
@@ -349,7 +367,7 @@ export function LibraryView({
         toast.error(extractErrorMessage(err, t("common.loadFailed")));
       }
     },
-    [onRefresh, t],
+    [onRefresh, publish, t],
   );
 
   const handleToggleStyleSelection = React.useCallback(
@@ -453,6 +471,7 @@ export function LibraryView({
       onCoverError={handleCoverError}
       onMeasureHeight={handleMeasureHeight}
       onOpenStyle={(id) => onOpenStyle(id, "style")}
+      onOpenTrial={(id) => onOpenStyle(id, "trial")}
       onOpenJob={(id) => onOpenStyle(id, "source")}
       onToggleExpand={handleToggleExpand}
       onOpenReader={handleOpenReader}
@@ -460,6 +479,7 @@ export function LibraryView({
       onToggleFavorite={(item) => void handleToggleFavorite(item)}
       onMoveOrder={(id, dir) => void handleMoveOrder(id, dir)}
       onCopyText={(item) => void handleCopyStyleText(item)}
+      onExport={setFileAction}
       onDuplicate={(item) => void handleDuplicateStyle(item)}
       onMerge={(item) => onOpenMerge([{ styleId: item.id, versionMode: "current", blockIds: null }])}
       onDelete={(item) => void handleDeleteStyle(item)}
@@ -471,6 +491,7 @@ export function LibraryView({
 
   return (
     <div className="rk-management flex h-dvh flex-col overflow-hidden">
+      {review}
       {/* Top navigation bar */}
       <header className="rk-tool-bar shrink-0 border-b">
         <div className="mx-auto flex min-h-12 w-full max-w-[1160px] flex-wrap items-center gap-1.5 px-3 py-1 sm:px-4">
@@ -516,6 +537,34 @@ export function LibraryView({
             </Link>
           </Button>
 
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".json,.md,.markdown,.txt,application/json,text/markdown,text/plain"
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) setFileAction(file);
+              event.target.value = "";
+            }}
+          />
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label={t("library.moreActions")}>
+                <MoreHorizontal className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => fileInput.current?.click()}>
+                <Upload className="size-4" />
+                {t("styleFiles.import")}
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => onCreateNew("style")}>
+                <PenLine className="size-4" />
+                {t("library.newBlank")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button type="button" size="sm" onClick={() => onCreateNew("source")}>
             <Plus className="size-4" />
             <span>{t("library.newDistill")}</span>
@@ -844,10 +893,23 @@ export function LibraryView({
         onNavigate={(nextId) => setReaderStyleId(nextId)}
         onClose={handleCloseReader}
         onEditStyle={(styleId) => onOpenStyle(styleId, "style")}
+        onOpenTrial={(styleId) => onOpenStyle(styleId, "trial")}
         onToggleStyleSelection={handleToggleStyleSelection}
         onToggleBlockSelection={handleToggleBlockSelection}
       />
 
+      {fileAction && (
+        <StyleFileDialog
+          action={fileAction}
+          styles={styles}
+          onClose={() => setFileAction(null)}
+          onImported={(id) => {
+            setFileAction(null);
+            void onRefresh();
+            onOpenStyle(id, "style");
+          }}
+        />
+      )}
       {/* Metadata & vertical cover edit dialog */}
       <LibraryMetaDialog
         style={editingMetaStyle}

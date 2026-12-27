@@ -87,6 +87,13 @@ import me.rerere.rikkihub.data.distill.DistillBlockEntity
 import me.rerere.rikkihub.data.distill.DistillCandidateEntity
 import me.rerere.rikkihub.data.distill.DistillConfigEntity
 import me.rerere.rikkihub.data.distill.DistillDao
+import me.rerere.rikkihub.data.distill.DistillReadingSampleEntity
+import me.rerere.rikkihub.data.distill.DistillTrialTaskEntity
+import me.rerere.rikkihub.data.distill.DistillTrialGroupEntity
+import me.rerere.rikkihub.data.distill.DistillTrialQuestionEntity
+import me.rerere.rikkihub.data.distill.DistillTrialRoundEntity
+import me.rerere.rikkihub.data.distill.DistillTrialPieceEntity
+import me.rerere.rikkihub.data.distill.DistillTrialNoteEntity
 import me.rerere.rikkihub.data.distill.DistillDraftRecoveryEntity
 import me.rerere.rikkihub.data.distill.DistillJobEntity
 import me.rerere.rikkihub.data.distill.DistillJobSourceEntity
@@ -102,7 +109,7 @@ import me.rerere.rikkihub.data.distill.DistillVersionEntity
 import me.rerere.rikkihub.data.distill.DistillWorkEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 66
+internal const val APP_DATABASE_VERSION = 67
 
 @Database(
     entities = [
@@ -172,6 +179,13 @@ internal const val APP_DATABASE_VERSION = 66
         DistillCandidateEntity::class,
         DistillOperationEntity::class,
         DistillDraftRecoveryEntity::class,
+        DistillReadingSampleEntity::class,
+        DistillTrialTaskEntity::class,
+        DistillTrialGroupEntity::class,
+        DistillTrialQuestionEntity::class,
+        DistillTrialRoundEntity::class,
+        DistillTrialPieceEntity::class,
+        DistillTrialNoteEntity::class,
     ],
     version = APP_DATABASE_VERSION,
     autoMigrations = [
@@ -232,6 +246,7 @@ internal const val APP_DATABASE_VERSION = 66
         AutoMigration(from = 63, to = 64),
         AutoMigration(from = 64, to = 65),
         AutoMigration(from = 65, to = 66),
+        AutoMigration(from = 66, to = 67),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)

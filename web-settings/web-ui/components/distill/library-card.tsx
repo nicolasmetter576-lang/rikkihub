@@ -8,6 +8,8 @@ import {
   ChevronUp,
   Copy,
   FilePenLine,
+  FlaskConical,
+  Download,
   GitMerge,
   Loader2,
   MoreHorizontal,
@@ -61,6 +63,7 @@ export interface LibraryCardProps {
   onCoverError: (coverId: string) => void;
   onMeasureHeight?: (styleId: string, height: number) => void;
   onOpenStyle: (styleId: string) => void;
+  onOpenTrial?: (styleId: string) => void;
   onOpenJob: (styleId: string) => void;
   onToggleExpand: (styleId: string) => void;
   onOpenReader: (styleId: string) => void;
@@ -68,6 +71,7 @@ export interface LibraryCardProps {
   onToggleFavorite: (style: DistillStyleSummary) => void;
   onMoveOrder?: (styleId: string, direction: "up" | "down") => void;
   onCopyText: (style: DistillStyleSummary) => void;
+  onExport: (style: DistillStyleSummary) => void;
   onDuplicate: (style: DistillStyleSummary) => void;
   onMerge: (style: DistillStyleSummary) => void;
   onDelete: (style: DistillStyleSummary) => void;
@@ -97,6 +101,7 @@ export const LibraryCard = React.memo(function LibraryCard({
   onCoverError,
   onMeasureHeight,
   onOpenStyle,
+  onOpenTrial,
   onOpenJob,
   onToggleExpand,
   onOpenReader,
@@ -104,6 +109,7 @@ export const LibraryCard = React.memo(function LibraryCard({
   onToggleFavorite,
   onMoveOrder,
   onCopyText,
+  onExport,
   onDuplicate,
   onMerge,
   onDelete,
@@ -328,6 +334,12 @@ export const LibraryCard = React.memo(function LibraryCard({
                   <FilePenLine className="size-4" />
                   <span>{t("library.edit")}</span>
                 </DropdownMenuItem>
+                {onOpenTrial && (
+                  <DropdownMenuItem onSelect={() => onOpenTrial(style.id)}>
+                    <FlaskConical className="size-4" />
+                    <span>{t("library.trial")}</span>
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem onSelect={() => onEditMeta(style)}>
                   <Pencil className="size-4" />
                   <span>{t("library.editInfo")}</span>
@@ -335,6 +347,10 @@ export const LibraryCard = React.memo(function LibraryCard({
                 <DropdownMenuItem onSelect={() => onCopyText(style)}>
                   <Copy className="size-4" />
                   <span>{t("library.copyText")}</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => onExport(style)}>
+                  <Download className="size-4" />
+                  <span>{t("styleFiles.export")}</span>
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => onDuplicate(style)}>
                   <Copy className="size-4" />

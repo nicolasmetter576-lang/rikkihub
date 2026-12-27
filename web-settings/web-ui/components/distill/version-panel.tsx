@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   CopyPlus,
+  FlaskConical,
   GitCompare,
   History,
   Loader2,
@@ -238,6 +239,7 @@ export interface DistillVersionPanelProps {
     details: DistillRevisionConflictDetails,
     context: DistillRevisionConflictContext,
   ) => Promise<void>;
+  onTrialVersion?: (versionId: string) => void;
 }
 
 export function DistillVersionPanel({
@@ -249,6 +251,7 @@ export function DistillVersionPanel({
   onStyleUpdated,
   onStyleCreated,
   onRevisionConflict,
+  onTrialVersion,
 }: DistillVersionPanelProps) {
   const { t, i18n } = useTranslation("distill");
   const isZh = i18n.language.toLowerCase().startsWith("zh");
@@ -649,6 +652,21 @@ export function DistillVersionPanel({
                             <CopyPlus className="size-3.5" />
                             <span>{t("version.duplicateAsStyle")}</span>
                           </Button>
+                          {onTrialVersion && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={Boolean(mutatingId)}
+                              onClick={() => {
+                                onOpenChange(false);
+                                onTrialVersion(version.id);
+                              }}
+                            >
+                              <FlaskConical className="size-3.5" />
+                              <span>{t("version.trialVersion")}</span>
+                            </Button>
+                          )}
                         </div>
                       </li>
                     );
@@ -697,6 +715,21 @@ export function DistillVersionPanel({
                     <CopyPlus className="size-3.5" />
                     <span>{t("version.duplicateAsStyle")}</span>
                   </Button>
+                  {onTrialVersion && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      disabled={Boolean(mutatingId)}
+                      onClick={() => {
+                        onOpenChange(false);
+                        onTrialVersion(comparingSummary.id);
+                      }}
+                    >
+                      <FlaskConical className="size-3.5" />
+                      <span>{t("version.trialVersion")}</span>
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="xs"

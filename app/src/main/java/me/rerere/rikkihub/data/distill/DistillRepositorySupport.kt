@@ -442,7 +442,8 @@ internal object DistillEntityCodec {
             a.defaultModel == b.defaultModel &&
             a.lastMergeAssistantId == b.lastMergeAssistantId &&
             a.mobileLibraryColumns == b.mobileLibraryColumns &&
-            a.webLibraryColumns == b.webLibraryColumns
+            a.webLibraryColumns == b.webLibraryColumns &&
+            a.habitReference == b.habitReference
 
     fun applyConfigPatch(current: DistillConfig, patch: DistillConfigPatch): DistillConfig {
         var next = current

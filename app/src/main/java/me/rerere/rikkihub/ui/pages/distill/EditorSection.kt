@@ -56,6 +56,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Alert02
+import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.Copy01
@@ -63,6 +64,7 @@ import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
+import me.rerere.hugeicons.stroke.QuillWrite01
 import me.rerere.hugeicons.stroke.Redo
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Sparkles
@@ -70,11 +72,19 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.hugeicons.stroke.Undo
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.distill.DistillAdjustmentControlResult
+import me.rerere.rikkihub.data.distill.DistillAdjustmentPreview
+import me.rerere.rikkihub.data.distill.DistillAdjustmentStartRequest
+import me.rerere.rikkihub.data.distill.DistillAdjustmentStartResult
+import me.rerere.rikkihub.data.distill.DistillAdjustmentWork
 import me.rerere.rikkihub.data.distill.DistillAdoptCandidateRequest
 import me.rerere.rikkihub.data.distill.DistillAdoptResult
 import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillCandidate
+import me.rerere.rikkihub.data.distill.DistillCandidateConflictException
+import me.rerere.rikkihub.data.distill.DistillCandidateScopeMode
 import me.rerere.rikkihub.data.distill.DistillCandidateStatus
+import me.rerere.rikkihub.data.distill.DistillCandidateTextSpanEdit
 import me.rerere.rikkihub.data.distill.DistillCreateStyleRequest
 import me.rerere.rikkihub.data.distill.DistillDraftRecovery
 import me.rerere.rikkihub.data.distill.DistillFinalizeResult
@@ -119,6 +129,7 @@ internal fun DistillEditorSection(
     uiState: DistillUiState,
     versions: List<DistillVersionSummary>,
     candidates: List<DistillCandidate>,
+    adjustmentWorks: List<DistillAdjustmentWork> = emptyList(),
     flushScope: CoroutineScope,
     onCreateStyle: suspend (DistillCreateStyleRequest) -> DistillStyleDetail?,
     onUpdateStyle: suspend (DistillStyleUpdateRequest) -> DistillStyleUpdateResult,
@@ -133,11 +144,28 @@ internal fun DistillEditorSection(
     onRestoreVersion: suspend (style: DistillStyleDetail, versionId: String, blockIds: List<String>?) -> DistillRestoreResult,
     onDuplicateFromVersion: suspend (styleId: String, versionId: String) -> DistillStyleDetail?,
     onAdoptCandidate: suspend (DistillAdoptCandidateRequest) -> DistillAdoptResult,
+    onUpdateCandidateItem: (suspend (
+        styleId: String,
+        candidateId: String,
+        itemId: String,
+        targetBlockId: String?,
+        updateTargetBlockId: Boolean,
+        content: String?,
+        discarded: Boolean?,
+        expectedCandidateRevision: Long?,
+        spanEdits: List<DistillCandidateTextSpanEdit>?,
+        expandToWholeBlock: Boolean,
+    ) -> DistillCandidate?)? = null,
+    onPreviewAdjustment: (suspend (DistillAdjustmentStartRequest) -> DistillAdjustmentPreview)? = null,
+    onStartAdjustment: (suspend (DistillAdjustmentStartRequest) -> DistillAdjustmentStartResult)? = null,
+    onStopAdjustment: (suspend (workId: String) -> DistillAdjustmentControlResult)? = null,
+    onRetryAdjustment: (suspend (workId: String, nonStream: Boolean) -> DistillAdjustmentControlResult)? = null,
     onDiscardCandidate: suspend (styleId: String, candidateId: String) -> Unit,
     onCopyPlainText: (String) -> Unit,
     onNotify: (message: String, isError: Boolean, undoLabel: String?, onUndo: (() -> Unit)?) -> Unit,
     onOpenSource: (focusBlockIds: Set<String>) -> Unit,
     onOpenMerge: (DistillMergeRequest) -> Unit,
+    onOpenTrial: ((styleId: String, candidateId: String?, versionId: String?, section: DistillTrialSection) -> Unit)? = null,
     onOpenInfo: () -> Unit,
     onDraftCreated: (styleId: String) -> Unit,
     modifier: Modifier = Modifier,
@@ -162,8 +190,7 @@ internal fun DistillEditorSection(
         when {
             exact != null -> exact
             !uiState.loaded -> null
-            configuredDefaultTemplateId != DistillTemplate.BUILTIN_BRIEF_ID &&
-                configuredDefaultTemplateId != DistillTemplate.BUILTIN_DETAILED_ID -> null
+            !DistillTemplate.isBuiltInId(configuredDefaultTemplateId) -> null
             else -> uiState.templates.firstOrNull { it.id == DistillTemplate.BUILTIN_BRIEF_ID }
                 ?: uiState.templates.firstOrNull()
         }
@@ -271,6 +298,15 @@ internal fun DistillEditorSection(
 
     var showVersionsSheet by remember(draftId) { mutableStateOf(false) }
     var showCandidatesSheet by remember(draftId) { mutableStateOf(false) }
+    var focusedCandidateId by rememberSaveable(draftId) { mutableStateOf<String?>(null) }
+    var adjustSheetRequest by remember(draftId) { mutableStateOf<DistillAdjustSheetRequest?>(null) }
+    var dismissedAdjustWorkId by rememberSaveable(draftId) { mutableStateOf<String?>(null) }
+    val latestAdjustWork = remember(adjustmentWorks, dismissedAdjustWorkId) {
+        adjustmentWorks.firstOrNull { w ->
+            w.status.isActive ||
+                (w.workId != dismissedAdjustWorkId && (w.candidateId != null || w.status.canRetry))
+        }
+    }
     var showConflictSheet by remember(draftId) { mutableStateOf(false) }
     var showAddBlockDialog by remember(draftId) { mutableStateOf(false) }
     var showSaveNamedDialog by remember(draftId) { mutableStateOf(false) }
@@ -805,6 +841,13 @@ internal fun DistillEditorSection(
                     runWithPersistedStyle { showVersionsSheet = true }
                 }
             },
+            onOpenTrial = onOpenTrial?.let { openTrial ->
+                {
+                    runWithPersistedStyle { persisted ->
+                        openTrial(persisted.id, null, null, DistillTrialSection.TRIALS)
+                    }
+                }
+            },
         )
 
         // Progressive-disclosure status banner: zero height when idle/saved!
@@ -825,6 +868,24 @@ internal fun DistillEditorSection(
             onOpenConflict = { showConflictSheet = true },
             onDismissRecovered = { controller.recoveredDraftNotice = false },
         )
+
+        if (latestAdjustWork != null) {
+            DistillAdjustmentStatusBar(
+                work = latestAdjustWork,
+                onOpenCandidate = { candId ->
+                    focusedCandidateId = candId
+                    dismissedAdjustWorkId = latestAdjustWork.workId
+                    showCandidatesSheet = true
+                },
+                onStop = { wid ->
+                    uiScope.launch { onStopAdjustment?.invoke(wid) }
+                },
+                onRetry = { wid, nonStream ->
+                    uiScope.launch { onRetryAdjustment?.invoke(wid, nonStream) }
+                },
+                onDismiss = { dismissedAdjustWorkId = latestAdjustWork.workId },
+            )
+        }
 
         // Main editor surface (Whole continuous buffer or Per-block cards)
         Box(
@@ -849,6 +910,17 @@ internal fun DistillEditorSection(
                                 onOpenSource(setOf(blockId))
                             }
                         },
+                        onAdjustBlock = if (onPreviewAdjustment != null && onStartAdjustment != null) {
+                            { blockId ->
+                                runWithPersistedStyle { persisted ->
+                                    adjustSheetRequest = DistillAdjustSheetRequest(
+                                        style = persisted,
+                                        scopeMode = DistillCandidateScopeMode.BLOCK,
+                                        initialTargetBlockIds = listOf(blockId),
+                                    )
+                                }
+                            }
+                        } else null,
                         onAddBlockClick = { showAddBlockDialog = true },
                         onCopyText = onCopyPlainText,
                         modifier = Modifier.fillMaxSize(),
@@ -939,6 +1011,33 @@ internal fun DistillEditorSection(
                 else if (hasAnyContent) runWithPersistedStyle { showVersionsSheet = true }
             },
             onOpenCandidates = { showCandidatesSheet = true },
+            onOpenTrial = onOpenTrial?.let { openTrial ->
+                {
+                    runWithPersistedStyle { persisted ->
+                        openTrial(persisted.id, null, null, DistillTrialSection.TRIALS)
+                    }
+                }
+            },
+            onOpenSamples = onOpenTrial?.let { openTrial ->
+                {
+                    runWithPersistedStyle { persisted ->
+                        openTrial(persisted.id, null, null, DistillTrialSection.SAMPLES)
+                    }
+                }
+            },
+            onAiAdjust = if (onPreviewAdjustment != null && onStartAdjustment != null) {
+                {
+                    val selSnapshot = controller.blockSelection
+                    val hasSel = controller.extractSelectedPlainText().isNotEmpty() && selSnapshot != null && !selSnapshot.isCollapsed
+                    runWithPersistedStyle { persisted ->
+                        adjustSheetRequest = DistillAdjustSheetRequest(
+                            style = persisted,
+                            scopeMode = if (hasSel) DistillCandidateScopeMode.SELECTION else DistillCandidateScopeMode.FULL,
+                            selection = if (hasSel) selSnapshot else null,
+                        )
+                    }
+                }
+            } else null,
             onAddBlock = { showAddBlockDialog = true },
             onReExtractAll = {
                 uiScope.launch {
@@ -1197,18 +1296,28 @@ internal fun DistillEditorSection(
                     }
                 }
             },
+            onTrialVersion = onOpenTrial?.let { openTrial ->
+                { versionId ->
+                    runWithPersistedStyle { persisted ->
+                        openTrial(persisted.id, null, versionId, DistillTrialSection.TRIALS)
+                    }
+                }
+            },
             onCopyText = onCopyPlainText,
             onDismiss = { showVersionsSheet = false },
         )
     }
 
     if (showCandidatesSheet) {
+        val candidateEditSavedMsg = stringResource(R.string.distill_candidate_edit_saved)
+        val candidateRevConflictMsg = stringResource(R.string.distill_candidate_revision_conflict)
         CandidateReviewSheet(
             candidates = matchedCandidates,
             currentBlocks = controller.workingBlocks,
             busy = actionBusy,
             conflictState = candidateConflict,
-            onAdoptItems = { candidateId, selections, forceIds ->
+            initialCandidateId = focusedCandidateId,
+            onAdoptItems = { candidateId, candidateRevision, selections, forceIds ->
                 runWithPersistedStyle { persisted ->
                     val id = persisted.id
                     val preBlocks = controller.workingBlocks
@@ -1220,74 +1329,135 @@ internal fun DistillEditorSection(
                         selections = selections,
                         forceOverwriteItemIds = forceIds,
                         createBackupVersion = true,
+                        expectedCandidateRevision = candidateRevision,
                     )
-                    when (val res = onAdoptCandidate(req)) {
-                        is DistillAdoptResult.Adopted -> {
-                            candidateConflict = null
-                            controller.applyServerOperationResult(
-                                detail = res.style,
-                                preActionBlocks = preBlocks,
-                                preActionEditSeq = preSeq,
-                                recordUndo = true,
-                            )
-                            val count = res.adoptedItemIds.size.coerceAtLeast(selections.size)
-                            val toastText = context.getString(R.string.distill_candidate_adopted_toast, count)
-                            val backupId = res.backupVersionId
-                            onNotify(
-                                toastText,
-                                false,
-                                if (backupId != null) undoLabel else null,
-                                if (backupId != null) {
-                                    {
-                                        uiScope.launch {
-                                            val undoPreBlocks = controller.workingBlocks
-                                            val undoPreSeq = controller.editSeq
-                                            try {
-                                                val reverted = onRestoreVersion(res.style, backupId, null)
-                                                if (reverted is DistillRestoreResult.Restored) {
-                                                    controller.applyServerOperationResult(
-                                                        detail = reverted.style,
-                                                        preActionBlocks = undoPreBlocks,
-                                                        preActionEditSeq = undoPreSeq,
-                                                        recordUndo = true,
-                                                    )
-                                                } else {
+                    try {
+                        when (val res = onAdoptCandidate(req)) {
+                            is DistillAdoptResult.Adopted -> {
+                                candidateConflict = null
+                                controller.applyServerOperationResult(
+                                    detail = res.style,
+                                    preActionBlocks = preBlocks,
+                                    preActionEditSeq = preSeq,
+                                    recordUndo = true,
+                                )
+                                val count = res.adoptedItemIds.size.coerceAtLeast(selections.size)
+                                val toastText = context.getString(R.string.distill_candidate_adopted_toast, count)
+                                val backupId = res.backupVersionId
+                                onNotify(
+                                    toastText,
+                                    false,
+                                    if (backupId != null) undoLabel else null,
+                                    if (backupId != null) {
+                                        {
+                                            uiScope.launch {
+                                                val undoPreBlocks = controller.workingBlocks
+                                                val undoPreSeq = controller.editSeq
+                                                try {
+                                                    val reverted = onRestoreVersion(res.style, backupId, null)
+                                                    if (reverted is DistillRestoreResult.Restored) {
+                                                        controller.applyServerOperationResult(
+                                                            detail = reverted.style,
+                                                            preActionBlocks = undoPreBlocks,
+                                                            preActionEditSeq = undoPreSeq,
+                                                            recordUndo = true,
+                                                        )
+                                                    } else {
+                                                        onNotify(saveFailedMsg, true, null, null)
+                                                    }
+                                                } catch (cancel: CancellationException) {
+                                                    throw cancel
+                                                } catch (conflict: DistillRevisionConflictException) {
+                                                    conflict.currentStyle?.let(controller::syncFromObservedServer)
+                                                    onNotify(conflictTitleMsg, true, null, null)
+                                                } catch (_: Exception) {
                                                     onNotify(saveFailedMsg, true, null, null)
                                                 }
-                                            } catch (cancel: CancellationException) {
-                                                throw cancel
-                                            } catch (conflict: DistillRevisionConflictException) {
-                                                conflict.currentStyle?.let(controller::syncFromObservedServer)
-                                                onNotify(conflictTitleMsg, true, null, null)
-                                            } catch (_: Exception) {
-                                                onNotify(saveFailedMsg, true, null, null)
                                             }
                                         }
-                                    }
-                                } else null,
-                            )
-                            if (res.candidate.status == DistillCandidateStatus.ADOPTED) {
-                                showCandidatesSheet = false
+                                    } else null,
+                                )
+                                if (res.candidate.status == DistillCandidateStatus.ADOPTED) {
+                                    showCandidatesSheet = false
+                                }
+                            }
+                            is DistillAdoptResult.PartialConflict -> {
+                                controller.applyServerOperationResult(
+                                    detail = res.style,
+                                    preActionBlocks = preBlocks,
+                                    preActionEditSeq = preSeq,
+                                    recordUndo = true,
+                                )
+                                candidateConflict = CandidateAdoptConflictState(
+                                    candidateId = candidateId,
+                                    candidateRevision = res.candidate.revision,
+                                    originalSelections = selections,
+                                    conflicts = res.conflicts,
+                                    adoptedCount = res.adoptedItemIds.size,
+                                )
+                            }
+                            is DistillAdoptResult.NotFound -> {
+                                candidateConflict = null
+                                onNotify(saveFailedMsg, true, null, null)
                             }
                         }
-                        is DistillAdoptResult.PartialConflict -> {
-                            controller.applyServerOperationResult(
-                                detail = res.style,
-                                preActionBlocks = preBlocks,
-                                preActionEditSeq = preSeq,
-                                recordUndo = true,
-                            )
-                            candidateConflict = CandidateAdoptConflictState(
-                                candidateId = candidateId,
-                                originalSelections = selections,
-                                conflicts = res.conflicts,
-                                adoptedCount = res.adoptedItemIds.size,
-                            )
+                    } catch (_: DistillCandidateConflictException) {
+                        candidateConflict = null
+                        onNotify(candidateRevConflictMsg, true, null, null)
+                    }
+                }
+            },
+            onSaveCandidateItemEdit = onUpdateCandidateItem?.let { updater ->
+                { cand, itemId, st, expand ->
+                    val targetStyleId = controller.styleId
+                    if (targetStyleId != null && !actionBusy) {
+                        actionBusy = true
+                        uiScope.launch {
+                            try {
+                                val isSpanMode = st.spanEdits.isNotEmpty() && !st.expandedToWholeBlock && !expand
+                                updater(
+                                    targetStyleId,
+                                    cand.id,
+                                    itemId,
+                                    if (st.createNewBlock) null else st.targetBlockId,
+                                    true,
+                                    if (isSpanMode) null else st.content,
+                                    null,
+                                    cand.revision,
+                                    if (isSpanMode) st.spanEdits else null,
+                                    expand,
+                                )
+                                onNotify(candidateEditSavedMsg, false, null, null)
+                            } catch (_: DistillCandidateConflictException) {
+                                onNotify(candidateRevConflictMsg, true, null, null)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                onNotify(e.message ?: saveFailedMsg, true, null, null)
+                            } finally {
+                                actionBusy = false
+                            }
                         }
-                        is DistillAdoptResult.NotFound -> {
-                            candidateConflict = null
-                            onNotify(saveFailedMsg, true, null, null)
-                        }
+                    }
+                }
+            },
+            onContinueAdjustCandidate = if (onPreviewAdjustment != null && onStartAdjustment != null) {
+                { cand ->
+                    showCandidatesSheet = false
+                    runWithPersistedStyle { persisted ->
+                        adjustSheetRequest = DistillAdjustSheetRequest(
+                            style = persisted,
+                            scopeMode = DistillCandidateScopeMode.FULL,
+                            sourceCandidate = cand,
+                        )
+                    }
+                }
+            } else null,
+            onTrialCandidate = onOpenTrial?.let { openTrial ->
+                { candId ->
+                    showCandidatesSheet = false
+                    runWithPersistedStyle { persisted ->
+                        openTrial(persisted.id, candId, null, DistillTrialSection.TRIALS)
                     }
                 }
             },
@@ -1405,6 +1575,22 @@ internal fun DistillEditorSection(
             onDismiss = { showSaveNamedDialog = false },
         )
     }
+
+    val pendingAdjustReq = adjustSheetRequest
+    if (pendingAdjustReq != null && onPreviewAdjustment != null && onStartAdjustment != null) {
+        DistillAdjustSheet(
+            request = pendingAdjustReq,
+            onPreview = onPreviewAdjustment,
+            onStart = onStartAdjustment,
+            onOpenSource = { onOpenSource(emptySet()) },
+            onStarted = {
+                dismissedAdjustWorkId = null
+                onNotify(context.getString(R.string.distill_adjust_running), false, null, null)
+            },
+            onError = { err -> onNotify(err, true, null, null) },
+            onDismiss = { adjustSheetRequest = null },
+        )
+    }
 }
 
 @Composable
@@ -1419,6 +1605,7 @@ private fun EditorTopToolbar(
     onRedo: () -> Unit,
     onOpenCandidates: () -> Unit,
     onOpenVersions: () -> Unit,
+    onOpenTrial: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -1521,6 +1708,19 @@ private fun EditorTopToolbar(
                     contentDescription = stringResource(R.string.distill_versions),
                     modifier = Modifier.size(17.dp),
                 )
+            }
+            if (onOpenTrial != null) {
+                IconButton(
+                    onClick = onOpenTrial,
+                    enabled = canOpenVersions,
+                    modifier = Modifier.size(32.dp).testTag("distill_editor_trial"),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.QuillWrite01,
+                        contentDescription = stringResource(R.string.distill_trial_title),
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
             }
         }
     }
@@ -1700,6 +1900,9 @@ private fun EditorBottomBar(
     onSaveNamedVersion: () -> Unit,
     onOpenVersions: () -> Unit,
     onOpenCandidates: () -> Unit,
+    onOpenTrial: (() -> Unit)? = null,
+    onOpenSamples: (() -> Unit)? = null,
+    onAiAdjust: (() -> Unit)? = null,
     onAddBlock: () -> Unit,
     onReExtractAll: () -> Unit,
     onOpenInfo: () -> Unit,
@@ -1761,6 +1964,27 @@ private fun EditorBottomBar(
                     ),
                     modifier = Modifier.size(18.dp),
                 )
+            }
+
+            if (onAiAdjust != null) {
+                OutlinedButton(
+                    onClick = onAiAdjust,
+                    enabled = !busy && hasStyleOrContent,
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("distill_editor_ai_adjust"),
+                ) {
+                    Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(
+                            if (hasSelection) R.string.distill_adjust_selection_action
+                            else R.string.distill_adjust_title,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             Spacer(Modifier.weight(1f))
@@ -1827,6 +2051,28 @@ private fun EditorBottomBar(
                             onOpenCandidates()
                         },
                     )
+                    if (onOpenTrial != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_trial_title)) },
+                            leadingIcon = { Icon(HugeIcons.QuillWrite01, null, modifier = Modifier.size(16.dp)) },
+                            enabled = hasStyleOrContent,
+                            onClick = {
+                                moreExpanded = false
+                                onOpenTrial()
+                            },
+                        )
+                    }
+                    if (onOpenSamples != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_trial_tab_samples)) },
+                            leadingIcon = { Icon(HugeIcons.BookOpen01, null, modifier = Modifier.size(16.dp)) },
+                            enabled = hasStyleOrContent,
+                            onClick = {
+                                moreExpanded = false
+                                onOpenSamples()
+                            },
+                        )
+                    }
                     if (hasFinalized) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.distill_unfinalize)) },

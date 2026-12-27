@@ -68,6 +68,7 @@ import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.EntryPlacement
+import me.rerere.rikkihub.data.model.DistillEntrySource
 import me.rerere.rikkihub.data.model.distillEntrySource
 import me.rerere.rikkihub.data.model.placement
 import me.rerere.rikkihub.data.model.withEntryUpdated
@@ -91,6 +92,7 @@ internal data class PromptDraftConflict(
     val isDistillEntry: Boolean = false,
     val literalText: Boolean = false,
     val detectedAtMillis: Long = System.currentTimeMillis(),
+    val linkedSource: DistillEntrySource? = null,
 )
 
 /** 提示词条目正文在写锁中核对后的回执，供 [PromptDrafts] 推进原值及界面通知。 */
@@ -202,15 +204,22 @@ internal fun applyPromptEntryContentEdit(
                     entryMissing = false,
                     isDistillEntry = distillMeta != null,
                     literalText = distillMeta?.literalText == true,
+                    linkedSource = distillMeta?.takeIf { it.followFinalized },
                 ),
                 token = token,
             )
         }
         else -> {
+            val nextSources = if (distillMeta?.followFinalized == true) {
+                current.distillEntrySources + (entryId to distillMeta.copy(followFinalized = false))
+            } else {
+                current.distillEntrySources
+            }
             val updated = current.copy(
                 promptPreset = current.promptPreset.withEntryUpdated(entryId) {
                     it.copy(content = newContent)
                 },
+                distillEntrySources = nextSources,
             )
             updated to PromptWriteReceipt.Committed(
                 entryId = entryId,
@@ -389,8 +398,20 @@ internal class PromptDrafts(
         if (draft.conflict == null && draft.text == draft.original) {
             return
         }
+        val source = lastSyncedAssistant?.distillEntrySource(id)
+        if (draft.conflict == null && source?.followFinalized == true) {
+            val decision = PromptDraftConflict(
+                entryId = id, entryName = draft.entryName, baselineContent = draft.original,
+                latestContent = draft.original, draftContent = draft.text, isDistillEntry = true,
+                literalText = source.literalText, linkedSource = source,
+            )
+            drafts[id] = draft.copy(conflict = decision)
+            onConflictUpdated(decision)
+            return
+        }
         val existingConflict = draft.conflict
         if (existingConflict != null) {
+            if (existingConflict.linkedSource != null) return
             val currentSig = ConflictSignature(
                 latestContent = existingConflict.latestContent,
                 entryMissing = existingConflict.entryMissing,
@@ -622,6 +643,7 @@ internal class PromptDrafts(
         }
 
         if (currentContent == draft.original) {
+            if (draft.conflict?.linkedSource != null && draft.conflict.linkedSource == distillMeta) return
             val hadConflict = draft.conflict != null
             if (draft.text == draft.original) {
                 drafts.remove(id)
@@ -661,6 +683,7 @@ internal class PromptDrafts(
             isDistillEntry = isDistill,
             literalText = literal,
             detectedAtMillis = draft.conflict?.detectedAtMillis ?: System.currentTimeMillis(),
+            linkedSource = distillMeta?.takeIf { it.followFinalized },
         )
         drafts[id] = draft.copy(
             entryName = resolvedName,

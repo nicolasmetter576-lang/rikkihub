@@ -42,6 +42,17 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.OutlinedTextField
+import kotlinx.coroutines.launch
+import me.rerere.rikkihub.data.distill.DistillBlockPatch
+import me.rerere.rikkihub.data.distill.DistillBlockPatchAction
+import me.rerere.rikkihub.data.distill.DistillFieldChange
+import me.rerere.rikkihub.data.distill.DistillRepository
+import me.rerere.rikkihub.data.distill.DistillStyleDetail
+import me.rerere.rikkihub.data.distill.DistillStyleUpdateRequest
+import me.rerere.rikkihub.data.distill.DistillStyleUpdateResult
+import kotlin.uuid.Uuid
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -304,6 +315,7 @@ private fun AssistantPromptContent(
                 if (activeConflicts.isNotEmpty()) {
                     PromptConflictBanner(
                         count = activeConflicts.size,
+                        linked = activeConflicts.all { it.linkedSource != null },
                         onReview = { conflictDialogOpen = true },
                     )
                 }
@@ -376,6 +388,7 @@ private fun AssistantPromptContent(
 @Composable
 private fun PromptConflictBanner(
     count: Int,
+    linked: Boolean,
     onReview: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -396,14 +409,14 @@ private fun PromptConflictBanner(
             Icon(HugeIcons.Alert02, null, Modifier.size(16.dp), tint = colors.error)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = stringResource(R.string.distill_conflict_title) + if (count > 1) " ($count)" else "",
+                    text = stringResource(if (linked) R.string.distill_follow_review else R.string.distill_conflict_title) + if (count > 1) " ($count)" else "",
                     style = MaterialTheme.typography.labelLarge,
                     color = colors.onErrorContainer,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = stringResource(R.string.distill_conflict_desc),
+                    text = stringResource(if (linked) R.string.distill_follow_review_hint else R.string.distill_conflict_desc),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onErrorContainer,
                     maxLines = 2,
@@ -459,6 +472,7 @@ private fun PromptDraftConflictSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = MaterialTheme.colorScheme
+    val linked = conflicts.all { it.linkedSource != null }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -471,11 +485,11 @@ private fun PromptDraftConflictSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = stringResource(R.string.distill_conflict_title),
+                text = stringResource(if (linked) R.string.distill_follow_review else R.string.distill_conflict_title),
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = stringResource(R.string.distill_conflict_desc),
+                text = stringResource(if (linked) R.string.distill_follow_review_hint else R.string.distill_conflict_desc),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
             )
@@ -524,6 +538,9 @@ private fun PromptDraftConflictSheet(
                                 text = conflict.draftContent,
                                 highlighted = true,
                             )
+                            if (conflict.linkedSource != null) {
+                                LinkedSourceEditor(conflict) { onKeepLatest(conflict.entryId) }
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -537,7 +554,10 @@ private fun PromptDraftConflictSheet(
                                     }
                                 } else {
                                     Button(onClick = { onKeepMine(conflict.entryId) }) {
-                                        Text(stringResource(R.string.distill_conflict_keep_mine))
+                                        Text(stringResource(
+                                            if (conflict.linkedSource != null) R.string.distill_follow_local_edit
+                                            else R.string.distill_conflict_keep_mine,
+                                        ))
                                     }
                                     OutlinedButton(onClick = { onKeepLatest(conflict.entryId) }) {
                                         Text(stringResource(R.string.distill_conflict_keep_latest))
@@ -560,6 +580,86 @@ private fun PromptDraftConflictSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LinkedSourceEditor(conflict: PromptDraftConflict, onSaved: () -> Unit) {
+    val source = conflict.linkedSource ?: return
+    val styleId = source.styleId ?: return
+    val repository: DistillRepository = koinInject()
+    val toaster = LocalToaster.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var style by remember(source) { mutableStateOf<DistillStyleDetail?>(null) }
+    var value by remember(source) { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    val current = style
+    val block = current?.blocks?.firstOrNull { it.id == source.blockId }
+    if (current != null && block != null) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = { value = it },
+            label = { Text("${current.name} · ${block.title}") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 3,
+            maxLines = 10,
+            enabled = !busy,
+        )
+    }
+    if (failed) Text(stringResource(R.string.distill_save_failed), color = MaterialTheme.colorScheme.error)
+    OutlinedButton(
+        enabled = !busy && (block == null || block.content != value),
+        onClick = {
+            busy = true
+            failed = false
+            scope.launch {
+                try {
+                    if (current == null || block == null) {
+                        val detail = repository.getStyleDetail(styleId, includeSourceText = false)
+                        val original = detail?.blocks?.firstOrNull { it.id == source.blockId }
+                        failed = original == null
+                        style = detail
+                        value = original?.content.orEmpty()
+                    } else {
+                        val update = repository.updateStyle(
+                            DistillStyleUpdateRequest(
+                                operationId = Uuid.random().toString(), styleId = styleId, baseRevision = current.revision,
+                                blockPatches = listOf(
+                                    DistillBlockPatch(
+                                        blockId = block.id, action = DistillBlockPatchAction.UPDATE,
+                                        content = DistillFieldChange(block.content, value),
+                                    )
+                                ),
+                            )
+                        )
+                        when (update) {
+                            is DistillStyleUpdateResult.Applied -> {
+                                toaster.show(context.getString(R.string.distill_follow_source_saved), type = ToastType.Info)
+                                onSaved()
+                            }
+                            is DistillStyleUpdateResult.PartialConflict -> {
+                                style = update.style
+                                failed = true
+                            }
+                            is DistillStyleUpdateResult.NotFound -> {
+                                style = null
+                                failed = true
+                            }
+                        }
+                    }
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    failed = true
+                } finally {
+                    busy = false
+                }
+            }
+        },
+    ) {
+        Text(stringResource(if (block == null) R.string.distill_follow_source_edit else R.string.distill_save))
     }
 }
 

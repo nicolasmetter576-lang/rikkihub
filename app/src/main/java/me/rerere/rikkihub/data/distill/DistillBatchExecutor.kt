@@ -278,6 +278,41 @@ class DistillBatchExecutor(
         onProgress: suspend () -> Unit,
     ): DistillSynthesisBatchOutcome = sendAssembled(row, assembled, target, isCurrent, onProgress)
 
+    internal suspend fun consolidate(
+        jobId: String,
+        draft: String,
+        count: Int,
+        target: DistillResolvedTarget,
+        isCurrent: () -> Boolean,
+        onProgress: suspend () -> Unit,
+    ): DistillSynthesisBatchOutcome {
+        val prompt = """
+            下面是同一部小说的文风提示词，${count}个类块由不同的研究者分别写成，彼此没有看过对方的结果。请将它们整理成一份前后一致的成品。
+
+            同一种习惯在多处出现时，只保留在最合适的类块里，保留说得最准确的一处。两处说法互相矛盾时，以负责该项的类块为准。讲述者、视角与内心呈现归「叙述」，用词、句子与修辞归「行文」，对人与物的选取和落笔归「描写」，人物话语的呈现归「对白」，符号与分行归「格式」。
+
+            除删去重复与矛盾之外，保留各类块原有的文字，不要补充新的特点，不要改写成统一的腔调，也不要添加使用场合与用量的说明。沿用原有的标题与顺序，直接输出整理后的全文。
+        """.trimIndent()
+        val row = DistillBatchEntity(
+            id = Uuid.random().toString(),
+            jobId = jobId,
+            level = CONSOLIDATION_LEVEL,
+            orderIndex = 0,
+            promptKey = DistillBatchPromptKey.forSynthesis(
+                DistillEntityCodec.sha256Hex(prompt),
+                DistillBatchPromptKey.modelKey(target.model.id.toString(), target.selectionSnapshot.thinkingEffort),
+                "consolidate",
+            ).encode(),
+            firstTitle = "统稿",
+            lastTitle = "统稿",
+            charLength = draft.length,
+            tokens = TokenCounter.count(draft),
+            updatedAt = clock(),
+        )
+        dao.insertBatches(listOf(row))
+        return send(row, prompt, draft, target, isCurrent, onProgress)
+    }
+
     private suspend fun condense(
         jobId: String,
         groupId: String,
@@ -468,7 +503,7 @@ class DistillBatchExecutor(
         } ?: return false
         val bookTitle = meta?.title.orEmpty()
         database.withTransaction {
-            val rows = dao.listBatches(batch.jobId).filter { it.level == 0 }
+            val rows = dao.listBatches(batch.jobId).filter { it.level == 0 && batchGroupId(it) == batchGroupId(batch) }
             val next = rows.flatMap { row ->
                 if (row.id == batch.id) {
                     halves.map { half ->
@@ -558,6 +593,7 @@ class DistillBatchExecutor(
     companion object {
         /** Dedicated batch level for isolated per-purpose-group synthesis outputs. */
         const val SYNTHESIS_LEVEL = 1_000
+        const val CONSOLIDATION_LEVEL = SYNTHESIS_LEVEL + 1
 
         /** Refusals that a smaller batch can cure. Timeout/disconnect are never treated as TOO_LARGE. */
         val TOO_LARGE = setOf(

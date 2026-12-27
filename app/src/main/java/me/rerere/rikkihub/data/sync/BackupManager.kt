@@ -2,10 +2,10 @@ package me.rerere.rikkihub.data.sync
 
 import android.content.Context
 import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,6 +33,12 @@ import me.rerere.rikkihub.data.datastore.migration.TAVERN_CONVERSATION_ASSISTANT
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.SQLiteConfiguration
+import me.rerere.rikkihub.data.distill.DistillOperationEntity
+import me.rerere.rikkihub.data.distill.DistillOperationStatus
+import me.rerere.rikkihub.data.distill.DistillRepository
+import me.rerere.rikkihub.data.distill.distillPublicationMutex
+import me.rerere.rikkihub.data.distill.distillStorageRestoreGeneration
+import me.rerere.rikkihub.data.model.detachDistillLinks
 import me.rerere.rikkihub.data.distill.DistillBatchStatus
 import me.rerere.rikkihub.data.distill.DistillChunkCodec
 import me.rerere.rikkihub.data.distill.DistillCoverFiles
@@ -86,6 +92,8 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.uuid.Uuid
+
+private const val DISTILL_BACKUP_PAIR = "distill_backup_pair"
 
 data class PreparedSnapshotArchive(
     val file: File,
@@ -218,7 +226,7 @@ class BackupManager(
         includeDatabase: Boolean,
         includeFiles: Boolean,
     ): BackupManifestStats {
-        val settings = settingsStore.settingsFlowRaw.first().portableCliSettings()
+        lateinit var settings: Settings
         var conversationCount = 0
         var messageNodeCount = 0
         var noteCount = 0
@@ -233,17 +241,50 @@ class BackupManager(
         try {
             ZipOutputStream(BufferedOutputStream(FileOutputStream(archive), IO_BUFFER_BYTES)).use { zip ->
                 val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(IO_BUFFER_BYTES) }
-                zip.putNextEntry(ZipEntry("settings.json"))
-                json.encodeToStream(Settings.serializer(), settings, zip)
-                zip.closeEntry()
+                fun writeSettings(): String {
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    zip.putNextEntry(ZipEntry("settings.json"))
+                    json.encodeToStream(Settings.serializer(), settings, java.security.DigestOutputStream(zip, digest))
+                    zip.closeEntry()
+                    return digest.digest().toHexString()
+                }
 
                 if (includeDatabase) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                     try {
                         val captureSnapshot: suspend () -> Unit = {
-                            DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
+                            var canPair = false
+                            distillPublicationMutex.withLock {
+                                if (database.distillDao().pendingPublications(null).isNotEmpty()) {
+                                    runCatching {
+                                        DistillRepository(
+                                            database = database,
+                                            restoreGeneration = { distillStorageRestoreGeneration(context) },
+                                            settingsStore = settingsStore,
+                                        ).reconcilePublicationsUnderLock()
+                                    }.onFailure {
+                                        if (it is CancellationException) throw it
+                                    }
+                                }
+                                // Never block backup or pre-restore snapshot on an unreconciled PENDING row;
+                                // if reconciliation could not clear it, downgrade this backup copy to unpaired.
+                                canPair = database.distillDao().pendingPublications(null).isEmpty()
+                                settings = settingsStore.settingsSnapshot().portableCliSettings()
+                                DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
+                            }
+                            val settingsDigest = writeSettings()
                             val copy = openStagedDatabase(snapshot)
                             try {
+                                if (canPair && settings.assistants.any { a -> a.distillEntrySources.values.any { it.followFinalized } }) {
+                                    val now = System.currentTimeMillis()
+                                    copy.distillDao().upsertOperation(
+                                        DistillOperationEntity(
+                                            operationId = DISTILL_BACKUP_PAIR, domain = DISTILL_BACKUP_PAIR,
+                                            targetId = Uuid.random().toString(), fingerprint = settingsDigest,
+                                            status = DistillOperationStatus.APPLIED.name, createdAt = now, updatedAt = now,
+                                        )
+                                    )
+                                }
                                 freezeDistillJobs(copy)
                                 detachAgySessions(copy, json, source = database)
                                 conversationCount = copy.conversationDao().countAll()
@@ -274,7 +315,11 @@ class BackupManager(
                     } finally {
                         snapshot.delete()
                     }
-                } else if (includeFiles) {
+                } else {
+                    settings = settingsStore.settingsSnapshot().portableCliSettings()
+                    writeSettings()
+                }
+                if (!includeDatabase && includeFiles) {
                     if (hasDistillCoversOnDisk()) {
                         distillCovers.withBackupSnapshotBarrier {
                             distillCoverPin = distillCovers.pinForBackup(
@@ -443,11 +488,14 @@ class BackupManager(
                     require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
                     // 旧备份的助手没有酒馆模式开关：和角色聊过、写过作者注释的会话所属的助手要开（见 SettingsJsonMigrator V7）
                     var tavernAssistantIds = emptySet<String>()
+                    var pairedSettingsDigest: String? = null
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
                         val room = openStagedDatabase(stagedDatabase)
                         try {
+                            pairedSettingsDigest = room.distillDao().getOperation(DISTILL_BACKUP_PAIR)?.fingerprint
+                            room.distillDao().deleteOperation(DISTILL_BACKUP_PAIR)
                             prepareRestoredDatabase(room, json)
                             tavernAssistantIds = runCatching {
                                 room.openHelper.readableDatabase.query(TAVERN_CONVERSATION_ASSISTANTS_SQL).use { cursor ->
@@ -464,8 +512,15 @@ class BackupManager(
 
                     require(readingImages.isEmpty() || settingsFile.exists()) { "Missing background settings" }
                     if (settingsFile.exists()) {
-                        val migrated = SettingsJsonMigrator.migrate(settingsFile.readText(), tavernAssistantIds)
-                        val restored = json.decodeFromString<Settings>(migrated)
+                        val rawBytes = settingsFile.readBytes()
+                        val original = rawBytes.toString(Charsets.UTF_8)
+                        val paired = pairedSettingsDigest != null &&
+                            java.security.MessageDigest.getInstance("SHA-256").digest(rawBytes).toHexString() == pairedSettingsDigest
+                        val migrated = SettingsJsonMigrator.migrate(original, tavernAssistantIds)
+                        val raw = json.decodeFromString<Settings>(migrated)
+                        val restored = if (paired) raw else raw.copy(
+                            assistants = raw.assistants.map { it.detachDistillLinks(all = true) }
+                        )
                         val settings = restored.copy(appearance = restored.appearance.fromStorage())
                             .withAssistantDefaults().portableCliSettings()
                         require(!settings.init) { "Backup contains uninitialized settings" }
@@ -577,6 +632,13 @@ class BackupManager(
                    WHERE lower(status) = ?""",
                 arrayOf<Any>(DistillMaterialPageStatus.PENDING, now, DistillMaterialPageStatus.RECOGNIZING),
             )
+            db.execSQL(
+                """UPDATE distill_operation
+                   SET status = 'CONFLICT',
+                       updated_at = ?
+                   WHERE domain = 'distill_publish' AND status = 'PENDING'""",
+                arrayOf(now),
+            )
             freezeDistillWorks(room, db, dao, now)
         }
 
@@ -612,7 +674,14 @@ class BackupManager(
             }
             if (works.isEmpty()) return
 
+            val trialKinds = setOf("trial", "trial_adjust", "trial_questions")
+            if (works.any { it.kind in trialKinds && it.status == "running" }) {
+                room.withTransaction {
+                    me.rerere.rikkihub.data.distill.DistillTrialService.freezeInterrupted(room)
+                }
+            }
             for (row in works) {
+                if (row.kind in trialKinds) continue
                 currentCoroutineContext().ensureActive()
                 room.withTransaction {
                     when (row.kind) {
@@ -1268,10 +1337,15 @@ class BackupManager(
                 DatabaseBackup.removeSidecars(file)
                 RandomAccessFile(file, "rw").use { it.fd.sync() }
             }
-            pendingRestore(context) { installReplyScope() }.apply(prepareDatabase = { file ->
-                prepare(file)
-                restoredDatabase = true
-            }) { settingsJson ->
+            pendingRestore(context) { installReplyScope() }.apply(
+                prepareDatabase = { file ->
+                    prepare(file)
+                    restoredDatabase = true
+                },
+                onDatabaseOnlyRestore = {
+                    SettingsStore.detachDistillLinksAfterDatabaseRestore(context)
+                },
+            ) { settingsJson ->
                 SettingsStore.restoreBeforeInitialization(
                     context,
                     json.decodeFromString<Settings>(SettingsJsonMigrator.migrate(settingsJson)).portableCliSettings(),

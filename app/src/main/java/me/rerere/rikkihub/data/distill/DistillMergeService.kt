@@ -99,6 +99,11 @@ class DistillMergeService(
         val matchingUndo: Pair<DistillOperationRecord, DistillMergeUndoRecordPayload?>?,
     )
 
+    internal suspend fun linkedEntry(assistantId: String, entryId: String) =
+        settingsStore.readDistillSettingsSnapshot().settings.assistants
+            .firstOrNull { it.id.toString() == assistantId }
+            ?.distillEntrySources?.get(entryId)?.takeIf { it.followFinalized }
+
     suspend fun getLastMergeAssistantId(): String? = withContext(Dispatchers.IO) {
         database.withTransaction { loadConfigInTx() }.lastMergeAssistantId
     }
@@ -228,7 +233,7 @@ class DistillMergeService(
     suspend fun apply(
         request: DistillMergeApplyRequest,
         actor: MutationActor = MutationActor.APP,
-    ): DistillMergeApplyResult = lockFor("merge:${request.operationId}").withLock {
+    ): DistillMergeApplyResult = distillPublicationMutex.withLock {
         val record = loadOperationRecord(request.operationId)
             ?.takeIf { it.domain == DistillMergeDefaults.OPERATION_DOMAIN_MERGE }
             ?: return@withLock DistillMergeApplyResult(
@@ -244,7 +249,15 @@ class DistillMergeService(
                 message = "MERGE_RECORD_CORRUPTED",
             )
 
-        val effectivePreview = DistillMergePlanner.resolveEffectivePreviewForApply(payload.preview, request)
+        val effectivePreview = try {
+            DistillMergePlanner.resolveEffectivePreviewForApply(payload.preview, request)
+        } catch (_: IllegalArgumentException) {
+            return@withLock DistillMergeApplyResult(
+                status = DistillMergeApplyStatus.INVALID_STATE,
+                operationId = request.operationId,
+                message = "INVALID_REPLACEMENT_TARGET",
+            )
+        }
         val fingerprint = DistillMergePlanner.computeMergeFingerprint(effectivePreview)
         val ledgerOpId = payload.ledgerOperationId.ifBlank {
             DistillMergePlanner.ledgerOperationId(
@@ -444,6 +457,28 @@ class DistillMergeService(
                 conflicts = unresolved,
                 retainedPreview = effectivePreview,
                 message = "UNRESOLVED_CONFLICTS",
+            )
+        }
+
+        val following = effectivePreview.items.filter {
+            it.selected && it.followFinalized && it.resolution != DistillMergeConflictResolution.KEEP_EXISTING
+        }
+        if (following.isNotEmpty() && !database.withTransaction {
+                following.groupBy { it.styleId }.all { (styleId, items) ->
+                    val source = dao.getStyle(styleId)
+                    if (source == null || source.deletedAt != null || dao.pendingPublications(styleId).isNotEmpty()) {
+                        return@all false
+                    }
+                    val versions = DistillEntityCodec.decodeStringMap(source.finalizedBlockVersionsJson)
+                    items.all { (versions[it.blockId] ?: source.finalizedVersionId) == it.sourceVersionId }
+                }
+            }
+        ) {
+            return@withLock DistillMergeApplyResult(
+                status = DistillMergeApplyStatus.CONFLICT,
+                operationId = request.operationId,
+                retainedPreview = effectivePreview,
+                message = "FINALIZED_SOURCE_CHANGED",
             )
         }
 
@@ -716,7 +751,7 @@ class DistillMergeService(
     suspend fun undo(
         request: DistillMergeUndoRequest,
         actor: MutationActor = MutationActor.APP,
-    ): DistillMergeUndoResult = lockFor("merge:${request.mergeOperationId}").withLock {
+    ): DistillMergeUndoResult = distillPublicationMutex.withLock {
         val initialMergeRecord = loadOperationRecord(request.mergeOperationId)
             ?.takeIf { it.domain == DistillMergeDefaults.OPERATION_DOMAIN_MERGE }
             ?: return@withLock DistillMergeUndoResult(

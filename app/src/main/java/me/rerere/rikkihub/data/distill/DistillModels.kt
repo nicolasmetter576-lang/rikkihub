@@ -580,6 +580,65 @@ data class DistillJobSourceCoverage(
 )
 
 @Serializable
+enum class DistillCandidateScopeMode {
+    @SerialName("full")
+    FULL,
+
+    @SerialName("block")
+    BLOCK,
+
+    @SerialName("selection")
+    SELECTION,
+}
+
+@Serializable
+enum class DistillCandidateSourceMode {
+    @SerialName("auto")
+    AUTO,
+
+    @SerialName("prompt_only")
+    PROMPT_ONLY,
+
+    @SerialName("with_source")
+    WITH_SOURCE,
+}
+
+/** Precise UTF-16 half-open `[startOffset, endOffset)` replacement anchored inside a block's base content. */
+@Serializable
+data class DistillCandidateTextSpanEdit(
+    val editId: String = Uuid.random().toString(),
+    val partIndex: Int = 0,
+    val blockId: String,
+    val baseBlockRevision: Long = 0L,
+    val startOffset: Int,
+    val endOffset: Int,
+    val quote: String = "",
+    val prefixContext: String = "",
+    val suffixContext: String = "",
+    val replacementText: String = "",
+    val reason: String = "",
+    val applied: Boolean = false,
+    val discarded: Boolean = false,
+    val deleteExplicit: Boolean = false,
+)
+
+@Serializable
+data class DistillCandidateAdjustmentMeta(
+    val workId: String? = null,
+    val scopeMode: DistillCandidateScopeMode = DistillCandidateScopeMode.FULL,
+    val sourceMode: DistillCandidateSourceMode = DistillCandidateSourceMode.PROMPT_ONLY,
+    val instruction: String = "",
+    val lockedBlockIds: List<String> = emptyList(),
+    val referencedSources: List<String> = emptyList(),
+    val sourceNotice: String? = null,
+    val modelSelection: DistillModelSelection? = null,
+    val sourceCandidateId: String? = null,
+    val sourceCandidateRevision: Long? = null,
+    val parsePartial: Boolean = false,
+    val parseWarnings: List<String> = emptyList(),
+)
+
+@Serializable
 data class DistillCandidateBlockItem(
     val itemId: String = Uuid.random().toString(),
     val targetBlockId: String? = null,
@@ -590,6 +649,11 @@ data class DistillCandidateBlockItem(
     val matchKind: DistillCandidateMatchKind = DistillCandidateMatchKind.MATCHED,
     val adopted: Boolean = false,
     val discarded: Boolean = false,
+    val baseBlockRevision: Long? = null,
+    val spanEdits: List<DistillCandidateTextSpanEdit> = emptyList(),
+    val reason: String = "",
+    /** True after the user explicitly expands a selection-scoped item into full-block editing. */
+    val expandedToWholeBlock: Boolean = false,
 )
 
 @Serializable
@@ -597,6 +661,11 @@ data class DistillCandidatePayload(
     val items: List<DistillCandidateBlockItem> = emptyList(),
     val missingBlockIds: List<String> = emptyList(),
     val templateSnapshot: DistillTemplate? = null,
+    val baseBlocks: List<DistillBlock> = emptyList(),
+    val baseOutputFormat: DistillOutputFormat? = null,
+    val revision: Long = 1L,
+    val scopeMode: DistillCandidateScopeMode = DistillCandidateScopeMode.FULL,
+    val adjustmentMeta: DistillCandidateAdjustmentMeta? = null,
 )
 
 @Serializable
@@ -612,6 +681,11 @@ data class DistillCandidate(
     val items: List<DistillCandidateBlockItem> = emptyList(),
     val missingBlockIds: List<String> = emptyList(),
     val templateSnapshot: DistillTemplate? = null,
+    val baseBlocks: List<DistillBlock> = emptyList(),
+    val baseOutputFormat: DistillOutputFormat? = null,
+    val revision: Long = 1L,
+    val scopeMode: DistillCandidateScopeMode = DistillCandidateScopeMode.FULL,
+    val adjustmentMeta: DistillCandidateAdjustmentMeta? = null,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
 )
@@ -625,9 +699,18 @@ data class DistillConfig(
     val lastMergeAssistantId: String? = null,
     val mobileLibraryColumns: Int = 1,
     val webLibraryColumns: Int = 1,
+    val habitReference: DistillHabitConfig = DistillHabitConfig(),
     val revision: Long = 1L,
     val updatedAt: Long = 0L,
-)
+) {
+    /**
+     * Full model-habit reference text (with the required user-specified instruction) to attach
+     * to distillation prompts when enabled, or empty string when disabled or no active profile
+     * has usable content.
+     */
+    val enabledHabitReference: String
+        get() = habitReference.buildEnabledReferenceText()
+}
 
 /**
  * Field-level patch for [DistillConfig]. Only explicitly provided fields are merged inside a
@@ -923,6 +1006,51 @@ sealed interface DistillTemplateSaveResult {
 }
 
 @Serializable
+enum class DistillAdoptConflictKind {
+    @SerialName("content_diverged")
+    CONTENT_DIVERGED,
+
+    @SerialName("span_modified")
+    SPAN_MODIFIED,
+
+    @SerialName("ambiguous_relocation")
+    AMBIGUOUS_RELOCATION,
+
+    @SerialName("block_deleted")
+    BLOCK_DELETED,
+
+    @SerialName("block_cleared")
+    BLOCK_CLEARED,
+
+    @SerialName("stale_force_target")
+    STALE_FORCE_TARGET,
+}
+
+@Serializable
+data class DistillAdoptSpanConflict(
+    val editId: String,
+    val partIndex: Int = 0,
+    val startOffset: Int,
+    val endOffset: Int,
+    val baseQuote: String,
+    val currentSnippet: String,
+    val candidateReplacement: String,
+    val reason: String = "",
+    val kind: DistillAdoptConflictKind = DistillAdoptConflictKind.SPAN_MODIFIED,
+)
+
+class DistillCandidateConflictException(
+    val styleId: String,
+    val candidateId: String,
+    val errorCode: String,
+    val currentCandidate: DistillCandidate? = null,
+    val expectedRevision: Long? = null,
+    val currentRevision: Long? = null,
+) : IllegalStateException(
+    "Distill candidate conflict ($errorCode) on $candidateId in style $styleId"
+)
+
+@Serializable
 data class DistillAdoptItemSelection(
     val itemId: String,
     /** Target block ID to update; if null, uses [DistillCandidateBlockItem.targetBlockId] or creates a new block if [createNewBlock] is true. */
@@ -931,6 +1059,15 @@ data class DistillAdoptItemSelection(
     val overrideContent: String? = null,
     val overrideTitle: String? = null,
     val createNewBlock: Boolean = false,
+    /** Optional span-level overrides for selection-scoped items. */
+    val overrideSpanEdits: List<DistillCandidateTextSpanEdit>? = null,
+    /**
+     * Exact current block text last reviewed by the user before forcing overwrite, preventing a
+     * stale force flag from bypassing a second concurrent edit.
+     */
+    val expectedCurrentContent: String? = null,
+    /** Optional expected current block revision when forcing overwrite. */
+    val expectedCurrentBlockRevision: Long? = null,
 )
 
 @Serializable
@@ -941,6 +1078,8 @@ data class DistillAdoptCandidateRequest(
     val selections: List<DistillAdoptItemSelection>,
     val forceOverwriteItemIds: Set<String> = emptySet(),
     val createBackupVersion: Boolean = true,
+    /** Optional optimistic concurrency check against [DistillCandidate.revision]. */
+    val expectedCandidateRevision: Long? = null,
 )
 
 @Serializable
@@ -950,6 +1089,9 @@ data class DistillAdoptConflict(
     val baseContent: String?,
     val currentContent: String,
     val candidateContent: String,
+    val kind: DistillAdoptConflictKind = DistillAdoptConflictKind.CONTENT_DIVERGED,
+    val currentBlockRevision: Long? = null,
+    val spanConflicts: List<DistillAdoptSpanConflict> = emptyList(),
 )
 
 @Serializable

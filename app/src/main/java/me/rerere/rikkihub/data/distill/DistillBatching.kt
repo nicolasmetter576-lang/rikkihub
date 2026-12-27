@@ -23,6 +23,7 @@ data class DistillBatchOptions(
     val mode: DistillBatchMode = DistillBatchMode.AUTO,
     val tokensPerBatch: Int? = null,
     val chaptersPerBatch: Int? = null,
+    val consolidate: Boolean = true,
 )
 
 /** Part of the book one batch must read. Ranges are ordered and never overlap. */
@@ -359,6 +360,10 @@ object DistillBatching {
         return groups
     }
 
+    private fun observationSlots(slots: List<DistillPromptSlot>): List<DistillPromptSlot> =
+        slots.filterNot { it.blockKey == DistillBlockKey.POSITIONING || it.blockKey == DistillBlockKey.EXAMPLES }
+            .ifEmpty { slots }
+
     fun observationPrompt(slots: List<DistillPromptSlot>, generalPrompt: String, supplement: String): String =
         observationPrompt(
             slots = slots,
@@ -389,10 +394,17 @@ object DistillBatching {
         if (isSampled) {
             append("本批内容为抽样或精选片段，不连续处已分段标出章名；涉及频率、占比或全书分布等统计类观察请明确写为基于样本的估算。\n\n")
         }
-        append("按下列编号分别记录，某一项在本批没有依据时写「本批无」。每条观察写清三件事：具体写法，出现在什么情形，有没有例外。")
+        val observed = observationSlots(slots)
+        if (observed.size < slots.size) {
+            append("先简述本批题材与语言给你的整体印象，供最后确定定位与范例时参考。无需在本批撰写定位或选择作品。\n")
+        }
+        if (slots.singleOrNull()?.effectiveTier == DistillTier.PROFESSIONAL) {
+            append("本次独立研究一个类块。请围绕该类块的问题细读本批原文，记录能相互印证的发现，也保留不一致的证据。成品要求留到通读完成后执行。")
+        }
+        append("按下列编号分别记录，某一项在本批没有依据时写「本批无」。每条观察写清三件事：具体写法，在本批哪些位置出现，有没有例外。")
         append("分清是整体稳定的写法，还是某个人物的口吻或某一段的特殊处理。")
         append("每条附一到两处原句作依据，原句必须逐字引用并加引号，不得改写或拼接。\n")
-        slots.forEach { slot ->
+        observed.forEach { slot ->
             append("\n## ").append(slot.shortCode).append(". ").append(slot.title).append("\n\n")
             append(slot.effectivePrompt.trim()).append('\n')
         }
@@ -415,8 +427,10 @@ object DistillBatching {
             append("下一条消息是同一部小说前后若干批的文风观察，按原书顺序排列。请按编号合并成一份观察，供下一步归纳使用。")
             append("相同的写法合为一条，并注明出现在多少批里。互相矛盾的写法都要保留，写明各自的情形。")
         }
+        val observed = observationSlots(slots)
+        if (observed.size < slots.size) append("保留各批对题材和语言的整体印象，供最后确定定位与范例时参考。")
         append("保留最有代表性的原句，必须与来稿逐字相同。不要添加来稿没有的结论，也不要写成品。\n\n编号与名称：\n")
-        slots.forEach { append(it.shortCode).append(". ").append(it.title).append('\n') }
+        observed.forEach { append(it.shortCode).append(". ").append(it.title).append('\n') }
         append("\n用「## 编号. 名称」作小标题，只输出合并后的观察。")
     }
 

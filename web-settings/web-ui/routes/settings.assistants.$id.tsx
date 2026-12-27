@@ -33,6 +33,7 @@ import {
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
 import { AssistantMemoryPanel } from "@overlay/components/settings/assistant-memory-panel";
+import { LinkedPromptEditor } from "@overlay/components/distill/publication";
 import { AssistantPromptSection } from "@overlay/components/tavern/assistant-prompt-section";
 import { createId } from "@overlay/lib/id";
 import { GLOBAL_ORDER_ID, isUuid, MARKER_MAIN, presetLayout, withEntryAdded } from "@overlay/lib/tavern";
@@ -715,6 +716,7 @@ function AssistantEditor({ id }: { id?: string }) {
   const [held, setHeld] = useSettingsDraft<AssistantProfile | null>(`assistant-source:${id}`, null);
 
   const [edits, setEdits] = useSettingsDraft<Record<string, FieldEdit>>(`assistant:${id}`, {});
+  const [approvedLinks, setApprovedLinks] = React.useState<Record<string, string>>({});
   const [promptDraft, setPromptDraft] = useSettingsDraft<PromptDraftState | null>(`assistant-prompt-draft:${id}`, null);
   const [literalEdits, setLiteralEdits] = useSettingsDraft<Record<string, DistillLiteralUpdate>>(`assistant-distill-literals:${id}`, {});
   const [serverLiteralConflictIds, setServerLiteralConflictIds] = React.useState<Set<string>>(() => new Set());
@@ -1010,7 +1012,16 @@ function AssistantEditor({ id }: { id?: string }) {
     promptDraft !== null ||
     Object.keys(literalEdits).length > 0 ||
     (rename?.value !== undefined && rename.value !== draft.name);
+  const linkedEdits = Object.entries(promptDraft?.entryEdits ?? {}).filter(([entryId, edit]) =>
+    canDistill && latest.distillFollowing?.includes(entryId) &&
+    !promptOverlay.conflictIds.has(entryId) && edit.entry.content !== edit.baseEntry?.content,
+  );
+  const pendingLink = linkedEdits.some(([entryId, edit]) => approvedLinks[entryId] !== (edit.entry.content ?? ""));
   const save = async () => {
+    if (pendingLink) {
+      document.getElementById("linked-prompt-decisions")?.scrollIntoView({ block: "center" });
+      return false;
+    }
     if (saving || savingRef.current) return false;
     savingRef.current = true;
     setSaving(true);
@@ -1540,6 +1551,31 @@ function AssistantEditor({ id }: { id?: string }) {
 
       {canTavern ? (
         <>
+          {linkedEdits.length > 0 && (
+            <div id="linked-prompt-decisions" className="space-y-2">
+              {linkedEdits.map(([entryId, edit]) => (
+                <LinkedPromptEditor
+                  key={entryId}
+                  assistantId={draft.id}
+                  entryId={entryId}
+                  name={edit.entry.name ?? entryId}
+                  before={edit.baseEntry?.content ?? ""}
+                  after={edit.entry.content ?? ""}
+                  approved={approvedLinks[entryId] === (edit.entry.content ?? "")}
+                  onApprove={() => setApprovedLinks((old) => ({ ...old, [entryId]: edit.entry.content ?? "" }))}
+                  onSourceSaved={() => setPromptDraft((current) => {
+                    if (!current || current.entryEdits[entryId] !== edit) return current;
+                    const next = { ...current, entryEdits: { ...current.entryEdits } };
+                    const restored = { ...edit.entry, content: edit.baseEntry?.content };
+                    if (edit.enabled === edit.baseEnabled && JSON.stringify(restored) === JSON.stringify(edit.baseEntry)) {
+                      delete next.entryEdits[entryId];
+                    } else next.entryEdits[entryId] = { ...edit, entry: restored };
+                    return isPromptDraftEmpty(next) ? null : next;
+                  })}
+                />
+              ))}
+            </div>
+          )}
           {draft.promptPreset ? (
             <AssistantPromptSection
               key={draft.id}

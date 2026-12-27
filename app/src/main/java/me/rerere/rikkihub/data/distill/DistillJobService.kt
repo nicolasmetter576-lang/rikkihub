@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -23,6 +24,8 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -250,6 +253,10 @@ class DistillJobService(
         val updatedAt: Long = 0L,
     )
 
+    private data class RunInstructions(val supplement: String, val reference: String) {
+        val text = DistillPrompt.instructions(supplement, reference)
+    }
+
     private data class PreparedExecution(
         val targetStyleRevision: Long,
         val isFirstExtract: Boolean,
@@ -454,11 +461,13 @@ class DistillJobService(
         val selectedBlockIds: List<String>? = null,
         val expectedBlocks: List<DistillExpectedBlock> = emptyList(),
         val targetBlockBaseContents: Map<String, String> = emptyMap(),
+        val baseBlocks: List<DistillBlock> = emptyList(),
         val templateId: String,
         val boundTemplate: DistillTemplate,
         val outputFormat: DistillOutputFormat = DistillOutputFormat(),
         val blockOverrides: Map<String, DistillBlockRunOverride> = emptyMap(),
         val supplementText: String = "",
+        val habitReference: String = "",
         val modelSelection: DistillModelSelection = DistillModelSelection(),
         val retryOfJobId: String? = null,
         val requestFingerprint: String = "",
@@ -535,10 +544,11 @@ class DistillJobService(
             val builtIns = templateLoader.loadBuiltIns()
             database.withTransaction {
                 val styleRow = dao.getStyle(styleId)?.takeIf { it.deletedAt == null } ?: return@withTransaction null
+                val config = loadDefaultConfigInTx()
                 val resolution = resolveModelPreview(
                     requestSelection = modelOverride,
                     styleSelection = DistillEntityCodec.decodeModelSelection(styleRow.modelConfigJson),
-                    configDefaultSelection = loadDefaultConfigInTx()?.defaultModel,
+                    configDefaultSelection = config?.defaultModel,
                 )
                 val target = (resolution as? DistillModelResolution.Ready)?.target
                     ?: return@withTransaction DistillCapacity()
@@ -549,7 +559,9 @@ class DistillJobService(
                         template = DistillPrompt.bindTemplateToStyle(template, loadStyleBlocksInTx(styleId)),
                         sourceText = "",
                         outputFormatOverride = DistillEntityCodec.decodeOutputFormat(styleRow.outputFormatJson),
-                        customInstruction = DistillChunkCodec.readBlob(dao, styleRow.supplementBlobId),
+                        customInstruction = DistillPrompt.instructions(
+                            DistillChunkCodec.readBlob(dao, styleRow.supplementBlobId), config?.enabledHabitReference.orEmpty(),
+                        ),
                     ),
                     builtIns = builtIns,
                 )
@@ -1387,7 +1399,7 @@ class DistillJobService(
 
         val boundTemplate = DistillPrompt.bindTemplateToStyle(resolvedTemplate, blocks)
         val effectiveOutputFormat = params.outputFormatOverride ?: styleOutputFormat ?: boundTemplate.outputFormat
-        val effectiveSupplement = params.supplementOverride ?: styleSupplementText
+        val instructions = RunInstructions(params.supplementOverride ?: styleSupplementText, config?.enabledHabitReference.orEmpty())
         val frozenTemplate = boundTemplate.copy(outputFormat = effectiveOutputFormat)
 
         val effectiveTargetMode = when {
@@ -1457,7 +1469,7 @@ class DistillJobService(
                 styleModelConfig = styleModelConfig,
                 frozenTemplate = frozenTemplate,
                 effectiveOutputFormat = effectiveOutputFormat,
-                effectiveSupplement = effectiveSupplement,
+                instructions = instructions,
                 effectiveTargetMode = effectiveTargetMode,
                 mappedSelectedIds = mappedSelectedIds,
                 builtIns = builtIns,
@@ -1491,7 +1503,7 @@ class DistillJobService(
                 selectedBlockIds = mappedSelectedIds,
                 outputFormatOverride = effectiveOutputFormat,
                 blockOverrides = params.blockOverrides,
-                customInstruction = effectiveSupplement,
+                customInstruction = instructions.text,
                 allowSampleSource = false,
             ),
             builtIns = builtIns,
@@ -1606,7 +1618,7 @@ class DistillJobService(
             reusableTemplateBlobId = null,
             effectiveOutputFormat = effectiveOutputFormat,
             blockOverrides = params.blockOverrides,
-            effectiveSupplement = effectiveSupplement,
+            instructions = instructions,
             effectiveTargetMode = effectiveTargetMode,
             requestedSelectedBlockIds = mappedSelectedIds,
             candidateSlots = candidateSlots,
@@ -1616,6 +1628,43 @@ class DistillJobService(
             retryOfJobId = params.retryOfJobId,
             now = now,
         )
+    }
+
+    private fun pastedGroups(
+        request: DistillPromptRequest,
+        assembled: DistillAssembledPrompt,
+        builtIns: DistillBuiltInTemplates,
+        target: DistillResolvedTarget,
+    ): List<PreparedGroupExecution> {
+        if (request.template.tier != DistillTier.PROFESSIONAL || assembled.slots.size < 2) return emptyList()
+        val modelKey = DistillBatchPromptKey.modelKey(target.model.id.toString(), target.selectionSnapshot.thinkingEffort)
+        val sourceHash = DistillEntityCodec.sha256Hex(request.sourceText)
+        val tokens = TokenCounter.count(request.sourceText)
+        return assembled.slots.map { slot ->
+            val groupId = "g_" + DistillEntityCodec.sha256Hex(slot.blockId).take(12)
+            val local = request.copy(selectedBlockIds = listOf(slot.blockId))
+            val prompt = DistillPrompt.assemble(local, builtIns)
+            PreparedGroupExecution(
+                groupId = groupId,
+                blockIds = listOf(slot.blockId),
+                globalSlots = listOf(slot),
+                localRequest = local,
+                localAssembled = prompt,
+                sourceSpecs = emptyList(),
+                sourceMetaByMaterialId = emptyMap(),
+                sourceRangesByMaterialId = emptyMap(),
+                isMultiBook = false,
+                isSampled = false,
+                isExcerpt = request.isSelectionScope,
+                observationPromptKeyByMaterialId = emptyMap(),
+                synthesisPromptKey = DistillBatchPromptKey.forSynthesis(
+                    DistillEntityCodec.sha256Hex("$sourceHash|${prompt.systemPrompt}"), modelKey, groupId,
+                ).encode(),
+                noteTokens = null,
+                totalChars = request.sourceText.length,
+                totalTokens = tokens,
+            )
+        }
     }
 
     private suspend fun acceptPastedStartInTx(
@@ -1628,7 +1677,7 @@ class DistillJobService(
         styleModelConfig: DistillModelSelection?,
         frozenTemplate: DistillTemplate,
         effectiveOutputFormat: DistillOutputFormat,
-        effectiveSupplement: String,
+        instructions: RunInstructions,
         effectiveTargetMode: DistillExtractTargetMode,
         mappedSelectedIds: List<String>?,
         builtIns: DistillBuiltInTemplates,
@@ -1736,7 +1785,7 @@ class DistillJobService(
             selectedBlockIds = mappedSelectedIds,
             outputFormatOverride = effectiveOutputFormat,
             blockOverrides = params.blockOverrides,
-            customInstruction = effectiveSupplement,
+            customInstruction = instructions.text,
             allowSampleSource = false,
         )
         val assembled = DistillPrompt.assemble(request = promptRequest, builtIns = builtIns)
@@ -1775,6 +1824,7 @@ class DistillJobService(
         val isFirstExtract = blocks.none { it.content.isNotBlank() }
         val targetBlockBaseContents = freezeTargetBlockBaseContents(blocks, assembled.slots)
         val sourceBlobId = sourceContentBlobId.takeIf { it.isNotBlank() } ?: DistillChunkCodec.writeBlob(dao, source.content)
+        val groups = pastedGroups(promptRequest, assembled, builtIns, target)
         val sourceSha256 = source.sha256.ifBlank { DistillEntityCodec.sha256Hex(source.content) }
 
         return persistAcceptedJobInTx(
@@ -1798,18 +1848,20 @@ class DistillJobService(
             reusableTemplateBlobId = null,
             effectiveOutputFormat = effectiveOutputFormat,
             blockOverrides = params.blockOverrides,
-            effectiveSupplement = effectiveSupplement,
+            instructions = instructions,
             targetBlockBaseContents = targetBlockBaseContents,
             assembled = assembled,
             target = target,
             retryOfJobId = params.retryOfJobId,
-            batches = null,
+            batches = if (groups.isEmpty()) null else planGroupsInTx(
+                styleRow.id, groups, params.batchOptions, promptRequest, assembled, builtIns, target, now,
+            ),
             batchOptions = params.batchOptions,
             materialMode = MATERIAL_MODE_COMBINED,
             selectionWorkId = null,
             frozenSources = emptyList(),
             sourceRows = emptyList(),
-            groups = emptyList(),
+            groups = groups,
             uncoveredBlockIds = emptyList(),
             now = now,
         )
@@ -2000,7 +2052,7 @@ class DistillJobService(
 
         val parentBoundTemplate = DistillPrompt.bindTemplateToStyle(resolvedTemplate, parentBlocks)
         val effectiveOutputFormat = params.outputFormatOverride ?: parentOutputFormat ?: parentBoundTemplate.outputFormat
-        val effectiveSupplement = params.supplementOverride ?: parentSupplement
+        val instructions = RunInstructions(params.supplementOverride ?: parentSupplement, config?.enabledHabitReference.orEmpty())
         val parentFrozenTemplate = parentBoundTemplate.copy(outputFormat = effectiveOutputFormat)
 
         val effectiveTargetMode = when {
@@ -2047,7 +2099,7 @@ class DistillJobService(
                 selectedBlockIds = parentMappedSelectedIds,
                 outputFormatOverride = effectiveOutputFormat,
                 blockOverrides = params.blockOverrides,
-                customInstruction = effectiveSupplement,
+                customInstruction = instructions.text,
                 allowSampleSource = false,
             ),
             builtIns = builtIns,
@@ -2105,7 +2157,7 @@ class DistillJobService(
                 selectionWorkId = selectionWorkId,
                 parentFrozenTemplate = parentFrozenTemplate,
                 effectiveOutputFormat = effectiveOutputFormat,
-                effectiveSupplement = effectiveSupplement,
+                instructions = instructions,
                 effectiveTargetMode = effectiveTargetMode,
                 parentMappedSelectedIds = parentMappedSelectedIds,
                 parentCandidateSlots = parentCandidateSlots,
@@ -2129,7 +2181,7 @@ class DistillJobService(
         selectionWorkId: String?,
         parentFrozenTemplate: DistillTemplate,
         effectiveOutputFormat: DistillOutputFormat,
-        effectiveSupplement: String,
+        instructions: RunInstructions,
         effectiveTargetMode: DistillExtractTargetMode,
         parentMappedSelectedIds: List<String>?,
         parentCandidateSlots: List<DistillPromptSlot>,
@@ -2240,8 +2292,8 @@ class DistillJobService(
                 dao,
                 DistillEntityCodec.encodeTemplateJson(childFrozenTemplate),
             )
-            val childSupplementBlobId = if (effectiveSupplement.isNotEmpty()) {
-                DistillChunkCodec.writeBlob(dao, effectiveSupplement)
+            val childSupplementBlobId = if (instructions.supplement.isNotEmpty()) {
+                DistillChunkCodec.writeBlob(dao, instructions.supplement)
             } else {
                 null
             }
@@ -2373,7 +2425,7 @@ class DistillJobService(
                 selectedBlockIds = childSelectedBlockIds,
                 outputFormatOverride = effectiveOutputFormat,
                 blockOverrides = childBlockOverrides,
-                customInstruction = effectiveSupplement,
+                customInstruction = instructions.text,
                 allowSampleSource = false,
             ),
             builtIns = builtIns,
@@ -2404,7 +2456,7 @@ class DistillJobService(
             reusableTemplateBlobId = childStyle.templateSnapshotBlobId,
             effectiveOutputFormat = effectiveOutputFormat,
             blockOverrides = childBlockOverrides,
-            effectiveSupplement = effectiveSupplement,
+            instructions = instructions,
             effectiveTargetMode = effectiveTargetMode,
             requestedSelectedBlockIds = childSelectedBlockIds,
             candidateSlots = childCandidateSlots,
@@ -2656,7 +2708,7 @@ class DistillJobService(
         reusableTemplateBlobId: String?,
         effectiveOutputFormat: DistillOutputFormat,
         blockOverrides: Map<String, DistillBlockRunOverride>,
-        effectiveSupplement: String,
+        instructions: RunInstructions,
         effectiveTargetMode: DistillExtractTargetMode,
         requestedSelectedBlockIds: List<String>?,
         candidateSlots: List<DistillPromptSlot>,
@@ -2675,7 +2727,7 @@ class DistillJobService(
             frozenTemplate = frozenTemplate,
             effectiveOutputFormat = effectiveOutputFormat,
             blockOverrides = blockOverrides,
-            effectiveSupplement = effectiveSupplement,
+            instructions = instructions,
             candidateSlots = candidateSlots,
             sourceSpecs = frozenSourceSpecs,
             sourceMetaByMaterialId = metaById,
@@ -2717,7 +2769,7 @@ class DistillJobService(
             selectedBlockIds = effectiveSelectedIdsForJob,
             outputFormatOverride = effectiveOutputFormat,
             blockOverrides = blockOverrides,
-            customInstruction = effectiveSupplement,
+            customInstruction = instructions.text,
             allowSampleSource = false,
         )
         val overallAssembled = DistillPrompt.assemble(request = overallPromptRequest, builtIns = builtIns)
@@ -2790,7 +2842,7 @@ class DistillJobService(
             reusableTemplateBlobId = reusableTemplateBlobId,
             effectiveOutputFormat = effectiveOutputFormat,
             blockOverrides = blockOverrides,
-            effectiveSupplement = effectiveSupplement,
+            instructions = instructions,
             targetBlockBaseContents = targetBlockBaseContents,
             assembled = overallAssembled,
             target = target,
@@ -2818,7 +2870,7 @@ class DistillJobService(
         frozenTemplate: DistillTemplate,
         effectiveOutputFormat: DistillOutputFormat,
         blockOverrides: Map<String, DistillBlockRunOverride>,
-        effectiveSupplement: String,
+        instructions: RunInstructions,
         candidateSlots: List<DistillPromptSlot>,
         sourceSpecs: List<FrozenJobSourceSpec>,
         sourceMetaByMaterialId: Map<String, DistillBatchSourceMeta>,
@@ -2828,7 +2880,16 @@ class DistillJobService(
     ): BuiltPurposeGroups {
         val specById = sourceSpecs.associateBy { it.materialId }
         val uncovered = ArrayList<String>()
-        val groupedSlots = LinkedHashMap<List<Pair<String, List<DistillTextRange>>>, MutableList<DistillPromptSlot>>()
+        data class GroupKey(val inputs: List<Pair<String, List<DistillTextRange>>>, val separateBlock: String?)
+        val groupedSlots = linkedMapOf<GroupKey, MutableList<DistillPromptSlot>>()
+        fun assign(slot: DistillPromptSlot, inputs: List<Pair<String, List<DistillTextRange>>>) {
+            if (inputs.isEmpty()) {
+                uncovered.add(slot.blockId)
+                return
+            }
+            val key = GroupKey(inputs, slot.blockId.takeIf { frozenTemplate.tier == DistillTier.PROFESSIONAL })
+            groupedSlots.getOrPut(key) { ArrayList() }.add(slot)
+        }
 
         if (frozenPurposeGroups != null) {
             val frozenGroupByBlockId = LinkedHashMap<String, FrozenPurposeGroupSpec>()
@@ -2848,11 +2909,7 @@ class DistillJobService(
                 } else {
                     emptyList()
                 }
-                if (slotInputs.isEmpty()) {
-                    uncovered.add(slot.blockId)
-                } else {
-                    groupedSlots.getOrPut(slotInputs) { ArrayList() }.add(slot)
-                }
+                assign(slot, slotInputs)
             }
         } else {
             for (slot in candidateSlots) {
@@ -2871,11 +2928,7 @@ class DistillJobService(
                         slotInputs.add(spec.materialId to ranges)
                     }
                 }
-                if (slotInputs.isEmpty()) {
-                    uncovered.add(slot.blockId)
-                } else {
-                    groupedSlots.getOrPut(slotInputs) { ArrayList() }.add(slot)
-                }
+                assign(slot, slotInputs)
             }
         }
 
@@ -2886,7 +2939,8 @@ class DistillJobService(
         val budget = compressionInputBudget(target.model, target.params.maxTokens)
         val groups = ArrayList<PreparedGroupExecution>(groupedSlots.size)
 
-        groupedSlots.entries.forEach { (inputs, slots) ->
+        groupedSlots.forEach { (key, slots) ->
+            val inputs = key.inputs
             val blockIds = slots.map { it.blockId }
             val groupId = "g_" + DistillEntityCodec.sha256Hex(blockIds.joinToString(",")).take(12)
             val groupSpecs = inputs.mapNotNull { specById[it.first] }
@@ -2910,7 +2964,7 @@ class DistillJobService(
                 selectedBlockIds = blockIds,
                 outputFormatOverride = effectiveOutputFormat,
                 blockOverrides = blockOverrides,
-                customInstruction = effectiveSupplement,
+                customInstruction = instructions.text,
                 allowSampleSource = false,
             )
             val localAssembled = DistillPrompt.assemble(request = localRequest, builtIns = builtIns)
@@ -2927,7 +2981,7 @@ class DistillJobService(
                 val obsPrompt = DistillBatching.observationPrompt(
                     slots = localAssembled.slots,
                     generalPrompt = generalPrompt,
-                    supplement = effectiveSupplement,
+                    supplement = instructions.text,
                     bookTitle = spec.title,
                     isMultiBook = isMultiBook,
                     isSampled = spec.isSampled,
@@ -3036,12 +3090,14 @@ class DistillJobService(
             )
         }
         val usesFrozenJobSources = priorJobSources.isNotEmpty()
-        val priorFullSourceText = if (!usesFrozenJobSources && priorBatches.isEmpty()) {
+        val pastedSource = !usesFrozenJobSources && (priorBatches.isEmpty() ||
+            priorBasis?.boundTemplate?.tier == DistillTier.PROFESSIONAL)
+        val priorFullSourceText = if (pastedSource) {
             DistillChunkCodec.readBlob(dao, priorEntity.sourceBlobId)
         } else {
             ""
         }
-        if (!usesFrozenJobSources && priorBatches.isEmpty() && priorFullSourceText.isBlank()) {
+        if (pastedSource && priorFullSourceText.isBlank()) {
             return TxStartOutcome.Rejected(
                 DistillJobStartResult.Rejected(
                     errorCode = DistillErrorCodes.EMPTY_SOURCE,
@@ -3051,8 +3107,7 @@ class DistillJobService(
                 ),
             )
         }
-        if (!usesFrozenJobSources &&
-            priorBatches.isEmpty() &&
+        if (pastedSource &&
             priorBasis != null &&
             priorBasis.sourceSha256.isNotBlank() &&
             DistillEntityCodec.sha256Hex(priorFullSourceText) != priorBasis.sourceSha256
@@ -3144,7 +3199,9 @@ class DistillJobService(
             )
         val effectiveOutputFormat = priorBasis?.outputFormat ?: priorBoundTemplate.outputFormat
         val effectiveBlockOverrides = priorBasis?.blockOverrides.orEmpty()
-        val effectiveSupplement = params.supplementOverride ?: priorBasis?.supplementText.orEmpty()
+        val instructions = RunInstructions(
+            params.supplementOverride ?: priorBasis?.supplementText.orEmpty(), priorBasis?.habitReference.orEmpty(),
+        )
         val frozenTemplate = priorBoundTemplate.copy(outputFormat = effectiveOutputFormat)
         val reusableTemplateBlobId = priorEntity.templateSnapshotBlobId?.takeIf {
             it.isNotBlank() && frozenTemplate == priorBoundTemplate
@@ -3203,7 +3260,7 @@ class DistillJobService(
             selectedBlockIds = mappedSelectedIds,
             outputFormatOverride = effectiveOutputFormat,
             blockOverrides = effectiveBlockOverrides,
-            customInstruction = effectiveSupplement,
+            customInstruction = instructions.text,
             allowSampleSource = false,
         )
         val assembled = DistillPrompt.assemble(request = promptRequest, builtIns = builtIns)
@@ -3347,7 +3404,7 @@ class DistillJobService(
                 frozenTemplate = frozenTemplate,
                 effectiveOutputFormat = effectiveOutputFormat,
                 blockOverrides = effectiveBlockOverrides,
-                effectiveSupplement = effectiveSupplement,
+                instructions = instructions,
                 candidateSlots = assembled.slots,
                 sourceSpecs = frozenSpecs,
                 sourceMetaByMaterialId = metaById,
@@ -3426,7 +3483,7 @@ class DistillJobService(
                 reusableTemplateBlobId = reusableTemplateBlobId,
                 effectiveOutputFormat = effectiveOutputFormat,
                 blockOverrides = effectiveBlockOverrides,
-                effectiveSupplement = effectiveSupplement,
+                instructions = instructions,
                 targetBlockBaseContents = targetBlockBaseContents,
                 assembled = effectiveAssembledForRetry,
                 target = target,
@@ -3444,10 +3501,14 @@ class DistillJobService(
         }
 
         val targetBlockBaseContents = freezeTargetBlockBaseContents(liveBlocks, assembled.slots)
-        val batches = if (priorBatches.isEmpty()) {
-            null
-        } else {
-            continueBatches(priorBatches, promptRequest, assembled, builtIns, target, params.useFinishedBatches, now)
+        val groups = pastedGroups(promptRequest, assembled, builtIns, target)
+        val batches = when {
+            groups.isNotEmpty() -> continueGroupBatches(
+                styleRow.id, priorBatches, groups, priorBasis?.batchOptions ?: DistillBatchOptions(),
+                promptRequest, assembled, builtIns, target, params.useFinishedBatches, now,
+            )
+            priorBatches.isEmpty() || pastedSource -> null
+            else -> continueBatches(priorBatches, promptRequest, assembled, builtIns, target, params.useFinishedBatches, now)
         }
         val sourceBlobId = priorEntity.sourceBlobId?.takeIf { it.isNotBlank() }
             ?: priorFullSourceText.takeIf { it.isNotEmpty() }?.let { DistillChunkCodec.writeBlob(dao, it) }
@@ -3475,7 +3536,7 @@ class DistillJobService(
             reusableTemplateBlobId = reusableTemplateBlobId,
             effectiveOutputFormat = effectiveOutputFormat,
             blockOverrides = effectiveBlockOverrides,
-            effectiveSupplement = effectiveSupplement,
+            instructions = instructions,
             targetBlockBaseContents = targetBlockBaseContents,
             assembled = assembled,
             target = target,
@@ -3486,7 +3547,7 @@ class DistillJobService(
             selectionWorkId = null,
             frozenSources = emptyList(),
             sourceRows = emptyList(),
-            groups = emptyList(),
+            groups = groups,
             uncoveredBlockIds = emptyList(),
             now = now,
         )
@@ -3513,7 +3574,7 @@ class DistillJobService(
         reusableTemplateBlobId: String?,
         effectiveOutputFormat: DistillOutputFormat,
         blockOverrides: Map<String, DistillBlockRunOverride>,
-        effectiveSupplement: String,
+        instructions: RunInstructions,
         targetBlockBaseContents: Map<String, String>,
         assembled: DistillAssembledPrompt,
         target: DistillResolvedTarget,
@@ -3561,12 +3622,14 @@ class DistillJobService(
             targetMode = targetMode,
             selectedBlockIds = selectedBlockIds,
             expectedBlocks = expectedBlocks,
+            baseBlocks = loadStyleBlocksInTx(styleRow.id),
             targetBlockBaseContents = targetBlockBaseContents,
             templateId = frozenTemplate.id,
             boundTemplate = frozenTemplate,
             outputFormat = effectiveOutputFormat,
             blockOverrides = blockOverrides,
-            supplementText = effectiveSupplement,
+            supplementText = instructions.supplement,
+            habitReference = instructions.reference,
             modelSelection = target.selectionSnapshot,
             retryOfJobId = normalizedRetryOfJobId,
             requestFingerprint = callerFingerprint,
@@ -3753,7 +3816,7 @@ class DistillJobService(
         target: DistillResolvedTarget,
         now: Long,
     ): List<DistillBatchEntity> {
-        if (options.mode == DistillBatchMode.SINGLE) return emptyList()
+        if (group.sourceSpecs.isEmpty() || options.mode == DistillBatchMode.SINGLE) return emptyList()
         val budget = compressionInputBudget(target.model, target.params.maxTokens)
         if (options.mode == DistillBatchMode.AUTO) {
             val singleLimit = budget?.let { it - TokenCounter.count(group.localAssembled.systemPrompt) }
@@ -3842,7 +3905,8 @@ class DistillJobService(
                 if (groups.size <= 1) continue
                 seenGroupsWithSynthesis.add(group.groupId)
                 val targetSynthParsed = DistillBatchPromptKey.parse(group.synthesisPromptKey)
-                val synthFits = parsed.instructionHash == targetSynthParsed.instructionHash
+                val synthFits = parsed.instructionHash == targetSynthParsed.instructionHash &&
+                    (overallRequest.template.tier != DistillTier.PROFESSIONAL || parsed.modelKey == targetSynthParsed.modelKey)
                 val keep = synthFits && row.batchStatus == DistillBatchStatus.DONE
                 val next = if (keep) {
                     carryOver(row)
@@ -3866,7 +3930,9 @@ class DistillJobService(
                 val expectedHash = DistillEntityCodec.sha256Hex(
                     "condense|${group.blockIds.joinToString(",")}|$condensePrompt",
                 )
-                val notesFit = useFinishedOnly || parsed.instructionHash == expectedHash
+                val notesFit = useFinishedOnly || (parsed.instructionHash == expectedHash &&
+                    (overallRequest.template.tier != DistillTier.PROFESSIONAL ||
+                        parsed.modelKey == DistillBatchPromptKey.parse(group.synthesisPromptKey).modelKey))
                 val inputs = JsonInstant.decodeFromString<List<String>>(row.inputIdsJson).map { newIds[it] }
                 if (!notesFit || row.batchStatus != DistillBatchStatus.DONE || inputs.any { it == null }) continue
                 val next = carryOver(row).copy(inputIdsJson = JsonInstant.encodeToString(inputs.filterNotNull()))
@@ -3877,8 +3943,9 @@ class DistillJobService(
                 val expectedKey = matId?.let { group.observationPromptKeyByMaterialId[it] }
                 if (expectedKey == null) continue
                 seenGroupsWithLevel0.add(group.groupId)
-                val expectedHash = DistillBatchPromptKey.parse(expectedKey).instructionHash
-                val notesFit = useFinishedOnly || parsed.instructionHash == expectedHash
+                val expected = DistillBatchPromptKey.parse(expectedKey)
+                val notesFit = useFinishedOnly || (parsed.instructionHash == expected.instructionHash &&
+                    (overallRequest.template.tier != DistillTier.PROFESSIONAL || parsed.modelKey == expected.modelKey))
                 val keep = notesFit && row.batchStatus == DistillBatchStatus.DONE
                 val next = if (keep) {
                     carryOver(row)
@@ -3896,7 +3963,7 @@ class DistillJobService(
                     )
                 }
                 rows.add(next)
-                newIds[row.id] = next.id
+                if (keep) newIds[row.id] = next.id
             }
         }
 
@@ -4082,6 +4149,7 @@ class DistillJobService(
 
     /** Reads only one purpose group's ranges on demand via [DistillMaterialStore.readText]. */
     private fun readGroupSourceText(group: PreparedGroupExecution): String? {
+        if (group.sourceSpecs.isEmpty()) return group.localRequest.sourceText
         val inputs = ArrayList<DistillSourceTextSliceInput>(group.sourceSpecs.size)
         for (spec in group.sourceSpecs) {
             val ranges = group.sourceRangesByMaterialId[spec.materialId].orEmpty()
@@ -4607,7 +4675,6 @@ class DistillJobService(
     ) {
         val builtIns = prepared.batching?.builtIns ?: templateLoader.loadBuiltIns()
         val useFinishedOnly = prepared.batching?.useFinishedOnly == true
-        var allComplete = true
         var worstReceipt = DistillInputReceipt(status = DistillReceiptStatus.NOT_APPLICABLE)
         var mergedNotices = DistillAgyNotices()
         var lastCanRetryNonStream = false
@@ -4664,21 +4731,46 @@ class DistillJobService(
             )
         }
 
-        for (group in prepared.groups) {
+        val failures = mutableListOf<DistillBatchResult.Failed>()
+        val incomplete = AtomicBoolean()
+        val progressMutex = Mutex()
+        suspend fun publishProgress() = progressMutex.withLock { onBatchProgress() }
+
+        fun collectResult(result: DistillSynthesisBatchOutcome) = synchronized(failures) {
+            result.outcome?.let { out ->
+                worstReceipt = combineReceipt(worstReceipt, out.receipt)
+                mergedNotices = combineNotices(mergedNotices, out.notices)
+            }
+            lastCanRetryNonStream = lastCanRetryNonStream || result.canRetryNonStream
+        }
+
+        fun recordFailure(
+            status: DistillJobStatus,
+            errorCode: String?,
+            errorHttpStatus: Int?,
+            canRetryNonStream: Boolean,
+        ) {
+            synchronized(failures) {
+                failures.add(DistillBatchResult.Failed(status, errorCode, errorHttpStatus, canRetryNonStream))
+            }
+        }
+
+        val professional = prepared.boundTemplate.tier == DistillTier.PROFESSIONAL
+        suspend fun executeGroup(group: PreparedGroupExecution) {
             if (readRestoreGenerationOrNull() != run.restoreGeneration) return
             val allBatches = dao.listBatches(run.jobId)
             val synthRow = allBatches.firstOrNull {
                 it.level == DistillBatchExecutor.SYNTHESIS_LEVEL &&
                     DistillBatchPromptKey.parse(it.promptKey).groupId == group.groupId
-            } ?: continue
+            } ?: return
 
-            if (synthRow.batchStatus == DistillBatchStatus.DONE) continue
+            if (synthRow.batchStatus == DistillBatchStatus.DONE) return
             if (synthRow.batchStatus == DistillBatchStatus.UNCONFIRMED) {
                 if (useFinishedOnly) {
-                    allComplete = false
-                    continue
+                    incomplete.set(true)
+                    return
                 }
-                failOrPause(
+                recordFailure(
                     status = DistillJobStatus.NEEDS_VERIFICATION,
                     errorCode = synthRow.errorCode ?: DistillErrorCodes.UNCONFIRMED_RESULT,
                     errorHttpStatus = synthRow.errorHttpStatus,
@@ -4687,14 +4779,15 @@ class DistillJobService(
                 return
             }
             if (run.stopRequested.get()) {
-                failOrPause(DistillJobStatus.STOPPED, null, null, false)
+                recordFailure(DistillJobStatus.STOPPED, null, null, false)
                 return
             }
             if (run.pauseRequested.get()) {
-                failOrPause(DistillJobStatus.PAUSED, null, null, false)
+                recordFailure(DistillJobStatus.PAUSED, null, null, false)
                 return
             }
 
+            val groupTarget = if (professional) prepared.target.independentRequest() else prepared.target
             var hasLevel0 = allBatches.any {
                 it.level == 0 && DistillBatchPromptKey.parse(it.promptKey).groupId == group.groupId
             }
@@ -4702,12 +4795,12 @@ class DistillJobService(
             // Try direct per-group synthesis if this group fit into one request.
             if (!hasLevel0) {
                 if (useFinishedOnly) {
-                    allComplete = false
-                    continue
+                    incomplete.set(true)
+                    return
                 }
                 val formattedSource = readGroupSourceText(group)
                 if (formattedSource == null) {
-                    failOrPause(DistillJobStatus.FAILED, DistillErrorCodes.SOURCE_UNAVAILABLE, null, false)
+                    recordFailure(DistillJobStatus.FAILED, DistillErrorCodes.SOURCE_UNAVAILABLE, null, false)
                     return
                 }
                 val directAssembled = DistillPrompt.assemble(
@@ -4721,17 +4814,13 @@ class DistillJobService(
                 val synthResult = batchExecutor.runSynthesisBatch(
                     row = synthRow,
                     assembled = directAssembled,
-                    target = prepared.target,
+                    target = groupTarget,
                     isCurrent = { readRestoreGenerationOrNull() == run.restoreGeneration },
-                    onProgress = onBatchProgress,
+                    onProgress = ::publishProgress,
                 )
-                synthResult.outcome?.let { out ->
-                    worstReceipt = combineReceipt(worstReceipt, out.receipt)
-                    mergedNotices = combineNotices(mergedNotices, out.notices)
-                }
-                lastCanRetryNonStream = synthResult.canRetryNonStream
+                collectResult(synthResult)
                 if (synthResult.batch.batchStatus == DistillBatchStatus.DONE) {
-                    continue
+                    return
                 }
                 val tooLarge = synthResult.batch.errorCode in DistillBatchExecutor.TOO_LARGE ||
                     synthResult.outcome?.receipt?.status == DistillReceiptStatus.PARTIAL
@@ -4739,14 +4828,14 @@ class DistillJobService(
                     prepared.batchOptions.mode != DistillBatchMode.SINGLE &&
                     !run.stopRequested.get() &&
                     readRestoreGenerationOrNull() == run.restoreGeneration &&
-                    divideGroupRefusedRequest(run.jobId, group)
+                    database.withTransaction { divideGroupRefusedRequest(run.jobId, group) }
                 if (!canDivide) {
                     val failStatus = if (synthResult.batch.batchStatus == DistillBatchStatus.UNCONFIRMED) {
                         DistillJobStatus.NEEDS_VERIFICATION
                     } else {
                         DistillJobStatus.FAILED
                     }
-                    failOrPause(
+                    recordFailure(
                         status = failStatus,
                         errorCode = synthResult.batch.errorCode ?: DistillErrorCodes.OUTPUT_INCOMPLETE,
                         errorHttpStatus = synthResult.batch.errorHttpStatus,
@@ -4763,7 +4852,7 @@ class DistillJobService(
                         updatedAt = clock(),
                     ),
                 )
-                onBatchProgress()
+                publishProgress()
                 hasLevel0 = true
             }
 
@@ -4771,7 +4860,7 @@ class DistillJobService(
                 val batchResult = batchExecutor.runGroup(
                     jobId = run.jobId,
                     groupId = group.groupId,
-                    target = prepared.target,
+                    target = groupTarget,
                     slots = group.localAssembled.slots,
                     generalPrompt = group.generalPrompt,
                     supplement = group.localRequest.customInstruction,
@@ -4781,20 +4870,20 @@ class DistillJobService(
                     useFinishedOnly = useFinishedOnly,
                     mayContinue = { !run.pauseRequested.get() && !run.stopRequested.get() },
                     isCurrent = { readRestoreGenerationOrNull() == run.restoreGeneration },
-                    onProgress = onBatchProgress,
+                    onProgress = ::publishProgress,
                 )
                 when (batchResult) {
                     is DistillBatchResult.Paused -> {
-                        failOrPause(DistillJobStatus.PAUSED, null, null, false)
+                        recordFailure(DistillJobStatus.PAUSED, null, null, false)
                         return
                     }
                     is DistillBatchResult.Failed -> {
                         if (useFinishedOnly && batchResult.errorCode == DistillErrorCodes.EMPTY_OUTPUT) {
                             // No finished observations in this group; keep other finished groups for partial output.
-                            allComplete = false
-                            continue
+                            incomplete.set(true)
+                            return
                         }
-                        failOrPause(
+                        recordFailure(
                             status = batchResult.status,
                             errorCode = batchResult.errorCode,
                             errorHttpStatus = batchResult.errorHttpStatus,
@@ -4803,13 +4892,13 @@ class DistillJobService(
                         return
                     }
                     is DistillBatchResult.Ready -> {
-                        if (!batchResult.complete) allComplete = false
+                        if (!batchResult.complete) incomplete.set(true)
                         if (run.stopRequested.get()) {
-                            failOrPause(DistillJobStatus.STOPPED, null, null, false)
+                            recordFailure(DistillJobStatus.STOPPED, null, null, false)
                             return
                         }
                         if (run.pauseRequested.get()) {
-                            failOrPause(DistillJobStatus.PAUSED, null, null, false)
+                            recordFailure(DistillJobStatus.PAUSED, null, null, false)
                             return
                         }
                         val latestSynthRow = dao.listBatches(run.jobId).firstOrNull {
@@ -4827,22 +4916,18 @@ class DistillJobService(
                         val synthResult = batchExecutor.runSynthesisBatch(
                             row = latestSynthRow,
                             assembled = synthAssembled,
-                            target = prepared.target,
+                            target = groupTarget,
                             isCurrent = { readRestoreGenerationOrNull() == run.restoreGeneration },
-                            onProgress = onBatchProgress,
+                            onProgress = ::publishProgress,
                         )
-                        synthResult.outcome?.let { out ->
-                            worstReceipt = combineReceipt(worstReceipt, out.receipt)
-                            mergedNotices = combineNotices(mergedNotices, out.notices)
-                        }
-                        lastCanRetryNonStream = synthResult.canRetryNonStream
+                        collectResult(synthResult)
                         if (synthResult.batch.batchStatus != DistillBatchStatus.DONE) {
                             val failStatus = if (synthResult.batch.batchStatus == DistillBatchStatus.UNCONFIRMED) {
                                 DistillJobStatus.NEEDS_VERIFICATION
                             } else {
                                 DistillJobStatus.FAILED
                             }
-                            failOrPause(
+                            recordFailure(
                                 status = failStatus,
                                 errorCode = synthResult.batch.errorCode ?: DistillErrorCodes.OUTPUT_INCOMPLETE,
                                 errorHttpStatus = synthResult.batch.errorHttpStatus,
@@ -4854,8 +4939,30 @@ class DistillJobService(
                 }
             }
         }
-
+        if (professional) {
+            val permits = Semaphore(4)
+            coroutineScope {
+                for (group in prepared.groups) {
+                    launch {
+                        permits.withPermit {
+                            if (synchronized(failures) { failures.isEmpty() }) executeGroup(group)
+                        }
+                    }
+                }
+            }
+        } else {
+            for (group in prepared.groups) {
+                executeGroup(group)
+                if (failures.isNotEmpty()) break
+            }
+        }
         if (readRestoreGenerationOrNull() != run.restoreGeneration) return
+        val failure = failures.firstOrNull { it.status == DistillJobStatus.NEEDS_VERIFICATION } ?: failures.firstOrNull()
+        if (failure != null) {
+            failOrPause(failure.status, failure.errorCode, failure.errorHttpStatus, failure.canRetryNonStream)
+            return
+        }
+        var allComplete = !incomplete.get()
 
         // Assemble final outputs across all DONE purpose groups strictly by immutable blockId.
         val finalBatches = dao.listBatches(run.jobId)
@@ -4900,7 +5007,7 @@ class DistillJobService(
             }
         }
 
-        val combinedRawText = rawParts.joinToString("\n\n")
+        var combinedRawText = rawParts.joinToString("\n\n")
         if (combinedRawText.isBlank()) {
             failOrPause(DistillJobStatus.FAILED, DistillErrorCodes.EMPTY_OUTPUT, null, lastCanRetryNonStream)
             return
@@ -4908,7 +5015,7 @@ class DistillJobService(
 
         val orderedMatched = prepared.assembled.slots.mapNotNull { matchedById[it.blockId] }
         val missingBlockIds = prepared.assembled.slots.map { it.blockId }.filter { it !in matchedById }
-        val assembledParse = DistillParseResult(
+        var assembledParse = DistillParseResult(
             rawText = combinedRawText,
             matched = orderedMatched,
             unassigned = allUnassigned,
@@ -4916,6 +5023,36 @@ class DistillJobService(
             missingBlockIds = missingBlockIds,
             outOfOrder = outOfOrder,
         )
+
+        if (professional && prepared.batchOptions.consolidate && !useFinishedOnly && allComplete &&
+            assembledParse.isCompleteAndClean && !worstReceipt.isVerifiedIncomplete &&
+            !run.stopRequested.get() && !run.pauseRequested.get()
+        ) {
+            val draft = orderedMatched.joinToString("\n\n") { "## ${it.shortCode}. ${it.title}\n\n${it.content}" }
+            val result = batchExecutor.consolidate(
+                run.jobId, draft, orderedMatched.size, prepared.target,
+                isCurrent = { readRestoreGenerationOrNull() == run.restoreGeneration },
+                onProgress = onBatchProgress,
+            )
+            if (readRestoreGenerationOrNull() != run.restoreGeneration) return
+            collectResult(result)
+            if (result.batch.batchStatus != DistillBatchStatus.DONE) {
+                val status = if (result.batch.batchStatus == DistillBatchStatus.UNCONFIRMED) {
+                    DistillJobStatus.NEEDS_VERIFICATION
+                } else {
+                    DistillJobStatus.FAILED
+                }
+                failOrPause(status, result.batch.errorCode, result.batch.errorHttpStatus, result.canRetryNonStream)
+                return
+            }
+            val edited = DistillPrompt.parseResult(result.text, prepared.assembled.slots)
+            if (edited.isCompleteAndClean && !edited.outOfOrder && edited.matched.all { it.content.isNotBlank() }) {
+                assembledParse = edited
+                combinedRawText = result.text
+            } else {
+                allComplete = false
+            }
+        }
 
         val stopRequested = run.stopRequested.get()
         val pauseRequested = run.pauseRequested.get()
@@ -4929,6 +5066,7 @@ class DistillJobService(
             allComplete &&
             !worstReceipt.isVerifiedIncomplete &&
             !mergedNotices.budgetError &&
+            (!professional || assembledParse.isCompleteAndClean) &&
             prepared.isFirstExtract
 
         onUpdateNotices(mergedNotices, lastCanRetryNonStream)
@@ -5847,10 +5985,13 @@ class DistillJobService(
         now: Long,
     ): String {
         val id = Uuid.random().toString()
+        val basis = loadFrozenBasisInTx(jobId)
         val rawBlobId = DistillChunkCodec.writeBlob(dao, rawText)
         val payloadBlobId = DistillChunkCodec.writeBlob(
             dao,
-            DistillEntityCodec.encodeCandidatePayloadJson(payload),
+            DistillEntityCodec.encodeCandidatePayloadJson(
+                payload.copy(baseBlocks = basis?.baseBlocks.orEmpty(), baseOutputFormat = basis?.outputFormat),
+            ),
         )
         dao.upsertCandidate(
             DistillCandidateEntity(

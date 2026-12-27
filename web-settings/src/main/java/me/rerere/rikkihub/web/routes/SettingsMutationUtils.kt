@@ -4,6 +4,7 @@ import io.ktor.http.HttpStatusCode
 import me.rerere.rikkihub.data.model.DistillLiteralConflict
 import me.rerere.rikkihub.data.model.DistillLiteralUpdate
 import me.rerere.rikkihub.data.model.applyDistillLiteralUpdates
+import me.rerere.rikkihub.data.model.detachDistillLinks
 import me.rerere.rikkihub.data.model.defaultPromptInsertBeforeIdentifier
 import me.rerere.rikkihub.data.model.preservingDistillMetadataFrom
 import me.rerere.rikkihub.data.model.promptLibraryIds
@@ -135,6 +136,7 @@ private val ASSISTANT_PROTECTED_KEYS: Set<String> = setOf(
     "distillEntrySources",
     "distillDeletedSources",
     "distillLiterals",
+    "distillFollowing",
 ) + PROMPT_COORDINATION_KEYS
 
 internal data class PromptPresetSyncOptions(
@@ -934,7 +936,7 @@ internal fun mergeAssistantWithCoordination(
     }
 
     val literalResult = merged.applyDistillLiteralUpdates(distillLiteralUpdates)
-    merged = literalResult.assistant
+    merged = literalResult.assistant.detachDistillLinks()
 
     return AssistantMergeResult(
         assistant = merged,

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
@@ -301,6 +302,9 @@ internal fun MergeSourceVersionSection(
     hasFinalizedOption: Boolean,
     enabled: Boolean,
     onVersionModeChange: (DistillMergeVersionMode) -> Unit,
+    canFinalizeFirst: Boolean = false,
+    finalizingFirst: Boolean = false,
+    onFinalizeFirst: (() -> Unit)? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (hasFinalizedOption || versionMode == DistillMergeVersionMode.FINALIZED) {
@@ -342,10 +346,51 @@ internal fun MergeSourceVersionSection(
             }
         }
         Text(
-            text = stringResource(R.string.distill_merge_independent_note),
+            text = stringResource(
+                if (versionMode == DistillMergeVersionMode.FINALIZED) R.string.distill_follow_hint
+                else R.string.distill_merge_independent_note,
+            ),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (!hasFinalizedOption && versionMode != DistillMergeVersionMode.FINALIZED && canFinalizeFirst && onFinalizeFirst != null) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_merge_finalize_first_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = onFinalizeFirst,
+                        enabled = enabled && !finalizingFirst,
+                        modifier = Modifier.testTag("distill_merge_finalize_first"),
+                    ) {
+                        if (finalizingFirst) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text(
+                                text = stringResource(R.string.distill_merge_finalize_first),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -497,6 +542,11 @@ internal fun MergePreviewItemCard(
     onMove: (Int) -> Unit,
     onSelectResolution: (DistillMergeConflictResolution) -> Unit,
     onToggleLiteral: (Boolean) -> Unit,
+    follow: Boolean,
+    onFollow: (Boolean) -> Unit,
+    replaceEntryId: String?,
+    replacements: List<DistillMergeLayoutSlot>,
+    onReplace: (DistillMergeLayoutSlot?) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val isConflict = item.action == DistillMergeItemAction.CONFLICT_MANUAL_EDIT
@@ -666,6 +716,44 @@ internal fun MergePreviewItemCard(
             }
 
             if (item.selected && item.resolution != DistillMergeConflictResolution.KEEP_EXISTING) {
+                if (item.sourceVersionMode == DistillMergeVersionMode.FINALIZED) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            stringResource(R.string.distill_follow_finalized),
+                            modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                        )
+                        Switch(
+                            checked = follow, onCheckedChange = onFollow, enabled = enabled, size = SwitchSize.Small,
+                            contentDescription = stringResource(R.string.distill_follow_finalized),
+                        )
+                    }
+                }
+                if (item.action == DistillMergeItemAction.ADD_NEW && replacements.isNotEmpty()) {
+                    var open by remember { mutableStateOf(false) }
+                    val replacement = replacements.firstOrNull { it.identifier == replaceEntryId }
+                    Box {
+                        TextButton(enabled = enabled, onClick = { open = true }) {
+                            Text(stringResource(R.string.distill_follow_replace) + replacement?.let { " · ${it.name}" }.orEmpty())
+                        }
+                        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_merge_action_add)) },
+                                onClick = { open = false; onReplace(null) },
+                            )
+                            replacements.forEachIndexed { index, slot ->
+                                DropdownMenuItem(
+                                    text = { Text("${index + 1}. ${slot.name}") },
+                                    onClick = { open = false; onReplace(slot) },
+                                )
+                            }
+                        }
+                    }
+                    replacement?.let {
+                        Text(stringResource(R.string.distill_merge_compare_current), style = MaterialTheme.typography.labelSmall)
+                        Text(it.replaceableContent.orEmpty(), style = MaterialTheme.typography.bodySmall)
+                        Text(stringResource(R.string.distill_merge_compare_incoming), style = MaterialTheme.typography.labelSmall)
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,

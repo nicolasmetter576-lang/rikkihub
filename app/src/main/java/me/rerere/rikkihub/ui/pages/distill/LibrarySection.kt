@@ -84,6 +84,7 @@ import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.Copy01
+import me.rerere.hugeicons.stroke.Download01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Favourite
 import me.rerere.hugeicons.stroke.InLove
@@ -92,6 +93,7 @@ import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
+import me.rerere.hugeicons.stroke.QuillWrite01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Sorting01
 import me.rerere.hugeicons.stroke.Tick01
@@ -142,9 +144,12 @@ internal fun LibrarySection(
     onOpenReader: (styleId: String, anchor: DistillScrollAnchor?) -> Unit,
     onOpenMetadata: (DistillStyleSummary) -> Unit,
     onToggleFavorite: (DistillStyleSummary) -> Unit,
+    onExport: (DistillStyleSummary) -> Unit,
     onDuplicate: (DistillStyleSummary) -> Unit,
     onCopyCardText: (DistillStyleSummary) -> Unit,
     onMergeStyle: (DistillStyleSummary) -> Unit,
+    onOpenTrial: ((DistillStyleSummary) -> Unit)? = null,
+    onOpenSamples: ((DistillStyleSummary) -> Unit)? = null,
     onDeleteStyle: (DistillStyleSummary) -> Unit,
     onMoveStyle: (styleId: String, delta: Int) -> Unit,
     onOpenJob: (DistillActiveJobItem) -> Unit,
@@ -343,9 +348,12 @@ internal fun LibrarySection(
                                 onOpenReader = { onOpenReader(item.id, captureCurrentAnchor()) },
                                 onOpenMetadata = { onOpenMetadata(item) },
                                 onToggleFavorite = { onToggleFavorite(item) },
+                                onExport = { onExport(item) },
                                 onDuplicate = { onDuplicate(item) },
                                 onCopyText = { onCopyCardText(item) },
                                 onMerge = { onMergeStyle(item) },
+                                onOpenTrial = onOpenTrial?.let { cb -> { cb(item) } },
+                                onOpenSamples = onOpenSamples?.let { cb -> { cb(item) } },
                                 onDelete = { onDeleteStyle(item) },
                                 onMoveUp = { onMoveStyle(item.id, -1) },
                                 onMoveDown = { onMoveStyle(item.id, 1) },
@@ -406,9 +414,12 @@ internal fun LibrarySection(
                                 onOpenReader = { onOpenReader(item.id, captureCurrentAnchor()) },
                                 onOpenMetadata = { onOpenMetadata(item) },
                                 onToggleFavorite = { onToggleFavorite(item) },
+                                onExport = { onExport(item) },
                                 onDuplicate = { onDuplicate(item) },
                                 onCopyText = { onCopyCardText(item) },
                                 onMerge = { onMergeStyle(item) },
+                                onOpenTrial = onOpenTrial?.let { cb -> { cb(item) } },
+                                onOpenSamples = onOpenSamples?.let { cb -> { cb(item) } },
                                 onDelete = { onDeleteStyle(item) },
                                 onMoveUp = { onMoveStyle(item.id, -1) },
                                 onMoveDown = { onMoveStyle(item.id, 1) },
@@ -710,9 +721,12 @@ private fun LibraryStyleCard(
     onOpenReader: () -> Unit,
     onOpenMetadata: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onExport: () -> Unit,
     onDuplicate: () -> Unit,
     onCopyText: () -> Unit,
     onMerge: () -> Unit,
+    onOpenTrial: (() -> Unit)? = null,
+    onOpenSamples: (() -> Unit)? = null,
     onDelete: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
@@ -763,9 +777,12 @@ private fun LibraryStyleCard(
                     onOpenReader = onOpenReader,
                     onOpenMetadata = onOpenMetadata,
                     onToggleFavorite = onToggleFavorite,
+                    onExport = onExport,
                     onDuplicate = onDuplicate,
                     onCopyText = onCopyText,
                     onMerge = onMerge,
+                    onOpenTrial = onOpenTrial,
+                    onOpenSamples = onOpenSamples,
                     onDelete = onDelete,
                     onMoveUp = onMoveUp,
                     onMoveDown = onMoveDown,
@@ -810,9 +827,12 @@ private fun LibraryStyleCard(
                     onOpenReader = onOpenReader,
                     onOpenMetadata = onOpenMetadata,
                     onToggleFavorite = onToggleFavorite,
+                    onExport = onExport,
                     onDuplicate = onDuplicate,
                     onCopyText = onCopyText,
                     onMerge = onMerge,
+                    onOpenTrial = onOpenTrial,
+                    onOpenSamples = onOpenSamples,
                     onDelete = onDelete,
                     onMoveUp = onMoveUp,
                     onMoveDown = onMoveDown,
@@ -844,9 +864,12 @@ private fun LibraryCardTextColumn(
     onOpenReader: () -> Unit,
     onOpenMetadata: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onExport: () -> Unit,
     onDuplicate: () -> Unit,
     onCopyText: () -> Unit,
     onMerge: () -> Unit,
+    onOpenTrial: (() -> Unit)? = null,
+    onOpenSamples: (() -> Unit)? = null,
     onDelete: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
@@ -977,6 +1000,14 @@ private fun LibraryCardTextColumn(
                             },
                         )
                         DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_file_export)) },
+                            leadingIcon = { Icon(HugeIcons.Download01, null, modifier = Modifier.size(17.dp)) },
+                            onClick = {
+                                onMenuExpandedChange(false)
+                                onExport()
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text(stringResource(R.string.distill_action_duplicate)) },
                             leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(17.dp)) },
                             onClick = {
@@ -992,6 +1023,26 @@ private fun LibraryCardTextColumn(
                                 onMerge()
                             },
                         )
+                        if (onOpenTrial != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_trial_title)) },
+                                leadingIcon = { Icon(HugeIcons.QuillWrite01, null, modifier = Modifier.size(17.dp)) },
+                                onClick = {
+                                    onMenuExpandedChange(false)
+                                    onOpenTrial()
+                                },
+                            )
+                        }
+                        if (onOpenSamples != null) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_trial_tab_samples)) },
+                                leadingIcon = { Icon(HugeIcons.BookOpen01, null, modifier = Modifier.size(17.dp)) },
+                                onClick = {
+                                    onMenuExpandedChange(false)
+                                    onOpenSamples()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = {
                                 Text(

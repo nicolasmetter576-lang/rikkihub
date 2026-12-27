@@ -5,9 +5,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -54,11 +61,15 @@ import me.rerere.hugeicons.stroke.Sorting01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.distill.DistillHabitService
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
+import me.rerere.rikkihub.data.distill.DistillPublicationConflict
+import me.rerere.rikkihub.data.distill.DistillPublicationPreview
 import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.FilterChip
 import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
@@ -70,6 +81,7 @@ import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.TitleGlyph
 import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 import kotlin.time.Duration.Companion.seconds
 
 internal typealias RegisterDistillDraftFlusher = (draftId: String, flusher: suspend () -> Unit) -> (() -> Unit)
@@ -95,8 +107,66 @@ fun DistillPage(
     val settings by vm.settings.collectAsStateWithLifecycle()
     val versions by vm.activeStyleVersions.collectAsStateWithLifecycle()
     val candidates by vm.activeStyleCandidates.collectAsStateWithLifecycle()
+    val adjustmentWorks by vm.activeStyleAdjustmentWorks.collectAsStateWithLifecycle()
+    val stylePicker = rememberStyleFilePicker(vm, state.styles)
     val listState = rememberLazyListState()
     val staggeredState = rememberLazyStaggeredGridState()
+    val publication by vm.publicationPreview.collectAsStateWithLifecycle()
+    val publicationConflicts by vm.publicationConflicts.collectAsStateWithLifecycle()
+    var reviewingConflict by remember { mutableStateOf<DistillPublicationConflict?>(null) }
+    val activeStyleIdForConflicts = (state.route as? DistillRouteView.Workspace)?.styleId
+    LaunchedEffect(activeStyleIdForConflicts) {
+        vm.refreshPublicationConflicts(activeStyleIdForConflicts)
+    }
+    publication?.let { preview ->
+        DistillPublicationReviewDialog(
+            preview = preview,
+            onConfirm = { resolutions -> vm.answerPublication(true, resolutions) },
+            onDismiss = { vm.answerPublication(false) },
+        )
+    }
+    reviewingConflict?.let { conflict ->
+        AlertDialog(
+            onDismissRequest = { reviewingConflict = null },
+            title = { Text(stringResource(R.string.distill_follow_recovery_title)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        stringResource(R.string.distill_follow_recovery_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    conflict.items.forEach { item ->
+                        Text("${item.assistantName} · ${item.entryName}", fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.distill_merge_compare_current), style = MaterialTheme.typography.labelSmall)
+                        Text(item.currentContent ?: stringResource(R.string.distill_prompt_conflict_removed))
+                        if (item.plannedAfter != null) {
+                            Text(stringResource(R.string.distill_merge_compare_incoming), style = MaterialTheme.typography.labelSmall)
+                            Text(item.plannedAfter)
+                        } else {
+                            Text(stringResource(R.string.distill_follow_detach))
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        vm.dismissPublicationConflict(conflict.operationId, activeStyleIdForConflicts)
+                        reviewingConflict = null
+                    },
+                ) {
+                    Text(stringResource(R.string.distill_follow_recovery_keep))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { reviewingConflict = null }) {
+                    Text(stringResource(R.string.distill_close))
+                }
+            },
+        )
+    }
 
     LaunchedEffect(initialStyleId, initialTab, targetAssistantId, targetEntryId, initialJobId) {
         vm.applyRouteEntry(
@@ -157,8 +227,13 @@ fun DistillPage(
         } ?: state.scrollAnchor
     }
 
+    var trialRequest by rememberSaveable(stateSaver = DistillTrialLaunchRequestSaver) {
+        mutableStateOf<DistillTrialLaunchRequest?>(null)
+    }
+
     val navigateBack: () -> Unit = {
         when {
+            trialRequest != null -> trialRequest = null
             state.mergeRequest != null -> vm.dismissMerge()
             state.createConflict != null -> vm.dismissCreateConflict()
             state.metadataDraft != null -> vm.dismissMetadataDraft()
@@ -174,7 +249,8 @@ fun DistillPage(
         }
     }
 
-    val interceptBack = state.mergeRequest != null ||
+    val interceptBack = trialRequest != null ||
+        state.mergeRequest != null ||
         state.createConflict != null ||
         state.metadataDraft != null ||
         state.readerStyleId != null ||
@@ -314,6 +390,13 @@ fun DistillPage(
                                                 },
                                             )
                                             DropdownMenuItem(
+                                                text = { Text(stringResource(R.string.distill_file_import)) },
+                                                onClick = {
+                                                    overflowMenuExpanded = false
+                                                    stylePicker.launch(arrayOf("*/*"))
+                                                },
+                                            )
+                                            DropdownMenuItem(
                                                 text = { Text(stringResource(R.string.distill_settings_title)) },
                                                 leadingIcon = { Icon(HugeIcons.Settings02, null, modifier = Modifier.size(17.dp)) },
                                                 onClick = {
@@ -417,9 +500,22 @@ fun DistillPage(
                                 onOpenReader = vm::openReader,
                                 onOpenMetadata = vm::openMetadata,
                                 onToggleFavorite = { style -> vm.toggleFavorite(style.id) },
+                                onExport = { style -> vm.fileSession.export(style) },
                                 onDuplicate = { style -> vm.duplicateStyle(style.id) },
                                 onCopyCardText = { style -> vm.copyStyleText(style, state.browseView) },
                                 onMergeStyle = { style -> vm.openMergeForStyle(style.id) },
+                                onOpenTrial = { style ->
+                                    trialRequest = DistillTrialLaunchRequest(
+                                        styleId = style.id,
+                                        initialSection = DistillTrialSection.TRIALS,
+                                    )
+                                },
+                                onOpenSamples = { style ->
+                                    trialRequest = DistillTrialLaunchRequest(
+                                        styleId = style.id,
+                                        initialSection = DistillTrialSection.SAMPLES,
+                                    )
+                                },
                                 onDeleteStyle = { style -> vm.deleteStyle(style.id) },
                                 onMoveStyle = vm::moveStyle,
                                 onOpenJob = vm::openJob,
@@ -444,6 +540,34 @@ fun DistillPage(
                                     activeTab = route.tab,
                                     onSelectTab = { vm.switchWorkspaceTab(it) },
                                 )
+                                val firstConflict = publicationConflicts.firstOrNull {
+                                    route.styleId == null || it.styleId == route.styleId
+                                }
+                                if (firstConflict != null) {
+                                    Surface(
+                                        onClick = { reviewingConflict = firstConflict },
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = AppSpacing.md, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.distill_follow_recovery_title),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            TextButton(onClick = { reviewingConflict = firstConflict }) {
+                                                Text(stringResource(R.string.distill_prompt_conflict_review))
+                                            }
+                                        }
+                                    }
+                                }
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 when (route.tab) {
                                     DistillWorkspaceTab.SOURCE -> {
@@ -500,6 +624,7 @@ fun DistillPage(
                                             uiState = state,
                                             versions = styleVersions,
                                             candidates = styleCandidates,
+                                            adjustmentWorks = adjustmentWorks,
                                             flushScope = vm.flushScope,
                                             onCreateStyle = vm::createStyle,
                                             onUpdateStyle = vm::updateStyle,
@@ -516,6 +641,11 @@ fun DistillPage(
                                             onRestoreVersion = vm::restoreVersion,
                                             onDuplicateFromVersion = vm::duplicateFromVersion,
                                             onAdoptCandidate = vm::adoptCandidate,
+                                            onUpdateCandidateItem = vm::updateCandidateItem,
+                                            onPreviewAdjustment = vm::previewAdjustment,
+                                            onStartAdjustment = vm::startAdjustment,
+                                            onStopAdjustment = vm::stopAdjustment,
+                                            onRetryAdjustment = vm::retryAdjustment,
                                             onDiscardCandidate = vm::discardCandidate,
                                             onCopyPlainText = vm::copyPlainText,
                                             onNotify = vm::showMessage,
@@ -523,6 +653,14 @@ fun DistillPage(
                                                 vm.switchWorkspaceTab(DistillWorkspaceTab.SOURCE, focusIds)
                                             },
                                             onOpenMerge = vm::openMerge,
+                                            onOpenTrial = { sId, candId, verId, sec ->
+                                                trialRequest = DistillTrialLaunchRequest(
+                                                    styleId = sId,
+                                                    initialSection = sec,
+                                                    candidateId = candId,
+                                                    versionId = verId,
+                                                )
+                                            },
                                             onOpenInfo = { route.styleId?.let(vm::openMetadataById) },
                                             onDraftCreated = vm::onDraftCreated,
                                             modifier = Modifier.fillMaxSize(),
@@ -552,6 +690,10 @@ fun DistillPage(
                     onEditStyle = { id ->
                         vm.closeReader()
                         vm.openStyle(id, DistillWorkspaceTab.STYLE)
+                    },
+                    onReadSamples = { id ->
+                        vm.closeReader()
+                        trialRequest = DistillTrialLaunchRequest(id, DistillTrialSection.SAMPLES)
                     },
                     onDismiss = vm::closeReader,
                 )
@@ -593,6 +735,26 @@ fun DistillPage(
                     request = request,
                     onDismiss = vm::dismissMerge,
                     onMerged = vm::onMergeApplied,
+                    onFinalizeFirst = vm::finalizeMergeSources,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            // Phase 3 full-screen trial writing, task bank, tuning & reading samples overlay.
+            trialRequest?.let { req ->
+                DistillTrialWorkspace(
+                    request = req,
+                    settings = settings,
+                    configDefaultModel = state.config.defaultModel,
+                    onAdoptCandidate = vm::adoptCandidate,
+                    onUpdateCandidateItem = vm::updateCandidateItem,
+                    onDiscardCandidate = vm::discardCandidate,
+                    onRestoreVersion = vm::restoreVersion,
+                    onCreateStyleCopy = vm::createStyle,
+                    onCopyText = vm::copyPlainText,
+                    onNotify = vm::showMessage,
+                    onOpenProviders = { navController.navigate(Screen.SettingProvider) },
+                    onDismiss = { trialRequest = null },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -608,6 +770,7 @@ fun DistillPage(
 fun DistillSettingsPage(vm: DistillVM = koinViewModel()) {
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
+    val habitService: DistillHabitService = koinInject()
     val state by vm.uiState.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
 
@@ -646,6 +809,7 @@ fun DistillSettingsPage(vm: DistillVM = koinViewModel()) {
                 navController.navigate(Screen.Distill(tab = "library")) { launchSingleTop = true }
             },
             onBack = { navController.popBackStack() },
+            habitService = habitService,
             modifier = Modifier.fillMaxSize(),
         )
     }
@@ -692,4 +856,110 @@ private fun WorkspaceTabBar(
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DistillPublicationReviewDialog(
+    preview: DistillPublicationPreview,
+    onConfirm: (Map<String, DistillPublicationPreview.Resolution>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var resolutions by remember(preview.fingerprint) {
+        mutableStateOf(
+            preview.changes.mapNotNull { change ->
+                change.resolution?.let { change.key to it }
+            }.toMap()
+        )
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.distill_follow_impact)) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                preview.changes.forEach { change ->
+                    val disabled = if (change.enabled) "" else " · " + stringResource(R.string.distill_editor_disabled_badge)
+                    val isConflict = change.kind == DistillPublicationPreview.ChangeKind.CONFLICT_MANUAL_EDIT ||
+                        change.kind == DistillPublicationPreview.ChangeKind.CONFLICT_VERSION_DRIFT
+                    val selectedResolution = resolutions[change.key]
+                        ?: change.resolution
+                        ?: DistillPublicationPreview.Resolution.KEEP_LOCAL_UNLINK
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("${change.assistantName} · ${change.entryName}$disabled", fontWeight = FontWeight.SemiBold)
+                        if (change.lastWritten != null && change.lastWritten != change.before) {
+                            Text(stringResource(R.string.distill_merge_compare_last), style = MaterialTheme.typography.labelSmall)
+                            Text(change.lastWritten, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text(stringResource(R.string.distill_merge_compare_current), style = MaterialTheme.typography.labelSmall)
+                        Text(change.before, style = MaterialTheme.typography.bodySmall)
+                        when {
+                            isConflict -> {
+                                if (change.incoming != null) {
+                                    Text(stringResource(R.string.distill_merge_compare_incoming), style = MaterialTheme.typography.labelSmall)
+                                    Text(change.incoming, style = MaterialTheme.typography.bodySmall)
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    listOf(
+                                        DistillPublicationPreview.Resolution.KEEP_LOCAL_UNLINK to R.string.distill_follow_detach,
+                                        DistillPublicationPreview.Resolution.APPLY_INCOMING to R.string.distill_follow_apply_new,
+                                        DistillPublicationPreview.Resolution.KEEP_BOTH to R.string.distill_merge_resolution_both,
+                                    ).forEach { (resolution, labelRes) ->
+                                        FilterChip(
+                                            selected = selectedResolution == resolution,
+                                            onClick = { resolutions = resolutions + (change.key to resolution) },
+                                            label = { Text(stringResource(labelRes)) },
+                                        )
+                                    }
+                                }
+                                if (selectedResolution == DistillPublicationPreview.Resolution.APPLY_INCOMING &&
+                                    change.before.isNotBlank() && change.incoming.isNullOrBlank()
+                                ) {
+                                    Text(
+                                        stringResource(R.string.distill_follow_clear_warning),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                            change.after == null -> {
+                                Text(
+                                    stringResource(R.string.distill_follow_detach),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            change.clearsContent -> {
+                                Text(
+                                    stringResource(R.string.distill_follow_clear_warning),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            else -> {
+                                Text(stringResource(R.string.distill_merge_compare_incoming), style = MaterialTheme.typography.labelSmall)
+                                Text(change.after, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(resolutions) }) {
+                Text(stringResource(R.string.distill_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.distill_cancel))
+            }
+        },
+    )
 }
