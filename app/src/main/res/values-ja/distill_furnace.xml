@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="distill_furnace_title">錬成炉</string>
-    <string name="distill_furnace_add_action">錬成炉に入れる</string>
-    <string name="distill_furnace_add_whole_action">全体を錬成炉に入れる</string>
-    <string name="distill_furnace_add_current_block">このブロックを錬成炉に入れる</string>
-    <string name="distill_furnace_added_toast">錬成炉に %1$d 件追加しました</string>
-    <string name="distill_furnace_added_one_toast">錬成炉に追加しました</string>
+    <string name="distill_furnace_title">自由ブレンド</string>
+    <string name="distill_furnace_add_action">自由ブレンドに追加</string>
+    <string name="distill_furnace_add_whole_action">全体を自由ブレンドに追加</string>
+    <string name="distill_furnace_add_current_block">このブロックを自由ブレンドに追加</string>
+    <string name="distill_furnace_added_toast">自由ブレンドに %1$d 件追加しました</string>
+    <string name="distill_furnace_added_one_toast">自由ブレンドに追加しました</string>
     <string name="distill_furnace_go_look">確認する</string>
     <string name="distill_furnace_tab_input">素材</string>
     <string name="distill_furnace_tab_runs">結果</string>
     <string name="distill_furnace_tab_runs_count">結果 (%1$d)</string>
     <string name="distill_furnace_empty_hint">好みの文体をいくつか入れて、新しい文体へ融合します。</string>
-    <string name="distill_furnace_switch_history">過去の錬成炉</string>
-    <string name="distill_furnace_history_empty">他の錬成炉はまだありません</string>
+    <string name="distill_furnace_switch_history">過去のブレンド</string>
+    <string name="distill_furnace_history_empty">他のブレンドはまだありません</string>
     <string name="distill_furnace_discard">この炉を空にする</string>
     <string name="distill_furnace_discarded_toast">この炉を空にしました</string>
     <string name="distill_furnace_restored_toast">炉を元に戻しました</string>
@@ -81,7 +81,7 @@
     <string name="distill_furnace_manual_split_hint">各段落にブロックを指定するか、前の段落に結合します。</string>
     <string name="distill_furnace_merge_prev">上に結合</string>
     <string name="distill_furnace_split_here">分割</string>
-    <string name="distill_furnace_confirm_add">炉に追加</string>
+    <string name="distill_furnace_confirm_add">自由ブレンドに追加</string>
     <string name="distill_furnace_output_lock_badge">結果ブロック固定中</string>
     <string name="distill_furnace_remove_output_lock">固定を解除</string>
 
@@ -114,7 +114,7 @@
     <string name="distill_furnace_run_status_partial">一部完了</string>
     <string name="distill_furnace_run_status_failed">失敗</string>
     <string name="distill_furnace_run_status_stopped">停止済み</string>
-    <string name="distill_furnace_run_status_unconfirmed">要確認</string>
+    <string name="distill_furnace_run_status_unconfirmed">送信済みの可能性</string>
     <string name="distill_furnace_run_status_conflict">固定競合</string>
     <string name="distill_furnace_run_filed_badge">保存済み</string>
     <string name="distill_furnace_run_style_deleted_note">保存後の文体は削除されました。この回の出力原文を表示しています。</string>
@@ -144,7 +144,7 @@
     <string name="distill_furnace_raw_output_label">未分類または中断前の応答</string>
     <string name="distill_furnace_retry_group">この組を再試行</string>
     <string name="distill_furnace_retry_together">グループ全体を再試行</string>
-    <string name="distill_furnace_retry_non_stream">非ストリームで再試行</string>
+    <string name="distill_furnace_retry_non_stream">別の方法で再試行</string>
     <string name="distill_furnace_retry_unconfirmed_title">再送信を確認</string>
     <string name="distill_furnace_retry_unconfirmed_desc">前回のリクエストは完了通知が届かず、すでに課金済みの可能性があります。再送信しますか？</string>
     <string name="distill_furnace_retry_together_note">一括錬成の再試行はグループ全体を再送信します。適用・手動編集済みのブロックは上書きされません。</string>
@@ -198,10 +198,49 @@
 
     <string name="distill_furnace_err_busy">この炉では錬成が実行中です。完了を待つか停止してください。</string>
     <string name="distill_furnace_err_not_finalized">元文体に確定版がありません。</string>
-    <string name="distill_furnace_err_excerpt_changed">選択した抜粋の原文が変更されました。もう一度選択してください。</string>
+    <string name="distill_furnace_err_excerpt_changed">選択した抜粋の原文が変更されました。もう一度選択して自由ブレンドに追加してください。</string>
     <string name="distill_furnace_err_revision_conflict">他で更新されました。最新状態を読み込みましたので再試行してください。</string>
     <string name="distill_furnace_err_no_output">保存できる出力テキストがまだありません。</string>
     <string name="distill_furnace_err_not_retryable">再試行できるグループがありません。</string>
     <string name="distill_furnace_err_lock_choice">固定の選択が無効になりました。選び直してください。</string>
     <string name="distill_furnace_err_generic">操作に失敗しました。もう一度お試しください。</string>
+
+    <string name="distill_furnace_new_empty">新規ブランクブレンド</string>
+    <string name="distill_furnace_add_whole_selected">全体を選択済み</string>
+    <string name="distill_furnace_add_picked_items">選択を追加（%1$d 件）</string>
+    <string name="distill_furnace_pick_at_least_one">まず文体またはブロックを 1 つ以上選んでください</string>
+    <string name="distill_furnace_remove_from_block">このブロックから外す</string>
+    <string name="distill_furnace_remove_whole_item">素材をすべて削除</string>
+    <string name="distill_furnace_block_removed_toast">「%1$s」から「%2$s」を外しました</string>
+    <string name="distill_furnace_targets_reset_auto">自動に戻す</string>
+    <string name="distill_furnace_block_format_overrides">ブロック別書式の上書き</string>
+    <string name="distill_furnace_block_format_default">全体書式に従う</string>
+    <string name="distill_furnace_block_format_custom">カスタム</string>
+    <string name="distill_furnace_preview_send">送信プレビュー</string>
+    <string name="distill_furnace_preview_title">送信プレビュー</string>
+    <string name="distill_furnace_preview_summary">モデル：%1$s · 約 %2$d 回リクエスト</string>
+    <string name="distill_furnace_preview_reuse_summary">モデル呼び出し不要です。固定または単独の原文をそのまま使用します。</string>
+    <string name="distill_furnace_preview_system">システムプロンプト</string>
+    <string name="distill_furnace_preview_user">送信内容</string>
+    <string name="distill_furnace_remove_lock_desc">固定テキスト「%1$s」を解除</string>
+    <string name="distill_furnace_history_load_failed">履歴の読み込みに失敗しました。再試行してください。</string>
+    <string name="distill_furnace_err_not_found">該当するブレンド記録またはレシピが見つかりません。</string>
+    <string name="distill_furnace_err_style_not_found">関連付けられた文体が存在しません。</string>
+    <string name="distill_furnace_err_file_too_large">ファイルが 2 MB を超えています。短くするか分けて読み込んでください。</string>
+    <string name="distill_furnace_err_file_empty">選択したテキストファイルに読める文字がありません。</string>
+    <string name="distill_furnace_err_file_binary">選択したファイルはテキスト形式ではないため直接読み込めません。</string>
+    <string name="distill_furnace_err_file_read">テキストファイルの読み込みに失敗しました。別のファイルを選ぶか直接貼り付けてください。</string>
+    <string name="distill_furnace_err_what_to_do">対処法</string>
+    <string name="distill_furnace_err_hide_detail">閉じる</string>
+    <string name="distill_furnace_err_advice_network">接続が途切れました。通信状況を確認して再試行するか、別のモデル・方法を試してください。</string>
+    <string name="distill_furnace_err_advice_auth">認証情報が無効か期限切れです。プロバイダ設定でキーやログイン状態を確認してください。</string>
+    <string name="distill_furnace_err_advice_rate_limit">レート制限または上限に達しました。少し待って再試行するか、別のモデルに切り替えてください。</string>
+    <string name="distill_furnace_err_advice_incomplete">応答が途中で途切れました。受信済みのテキストを確認してから再試行してください。</string>
+    <string name="distill_furnace_err_advice_unconfirmed">送信後に接続が切れたため、すでに課金されている可能性があります。出力を確認してから再送してください。</string>
+    <string name="distill_furnace_err_advice_generic">このグループは完了しませんでした。再試行するか、別のモデルを試してください。</string>
+    <string name="distill_furnace_err_http_hint">サービスの応答コード：%1$d。</string>
+    <string name="distill_furnace_adjust_open_source_hint">自由ブレンドには元書籍がないため、素材タブに切り替えました。</string>
+    <string name="distill_furnace_reextract_missing_hint">不足ブロック向けに AI 調整を開きました。</string>
+    <string name="distill_furnace_recipe_block_weights">ブロック別：%1$s</string>
+    <string name="distill_furnace_recipe_part_weight">比率 %1$d</string>
 </resources>

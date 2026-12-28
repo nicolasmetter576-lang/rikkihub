@@ -2,7 +2,6 @@ package me.rerere.rikkihub.ui.pages.distill
 
 import android.content.Context
 import androidx.annotation.StringRes
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,7 +9,9 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -29,7 +30,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -114,9 +117,12 @@ internal fun selectionBlockDisplayName(
     val block = targetBlocks.firstOrNull { it.id == blockId }
     if (block != null) {
         val builtInRes = distillBuiltInBlockLabelRes(block.key)
-        return block.title.ifBlank { builtInRes?.let { stringResource(it) } ?: blockId }
+        return block.title.ifBlank {
+            builtInRes?.let { stringResource(it) } ?: stringResource(R.string.distill_mat_unnamed_block)
+        }
     }
-    return blockId
+    return distillBuiltInBlockLabelRes(blockId)?.let { stringResource(it) }
+        ?: stringResource(R.string.distill_mat_unnamed_block)
 }
 
 internal fun resolveSelectionBlockName(
@@ -127,9 +133,12 @@ internal fun resolveSelectionBlockName(
     val block = targetBlocks.firstOrNull { it.id == blockId }
     if (block != null) {
         val builtInRes = distillBuiltInBlockLabelRes(block.key)
-        return block.title.ifBlank { builtInRes?.let { context.getString(it) } ?: blockId }
+        return block.title.ifBlank {
+            builtInRes?.let { context.getString(it) } ?: context.getString(R.string.distill_mat_unnamed_block)
+        }
     }
-    return blockId
+    return distillBuiltInBlockLabelRes(blockId)?.let { context.getString(it) }
+        ?: context.getString(R.string.distill_mat_unnamed_block)
 }
 
 @StringRes
@@ -261,11 +270,12 @@ internal fun formatSelectionUsage(
         return context.getString(R.string.distill_selection_trace_no_data)
     }
     val parts = buildList {
-        if (total != null) add("${fmt.format(total)} tok")
-        if (prompt != null || completion != null) {
-            add("in ${prompt?.let { fmt.format(it) } ?: "—"} / out ${completion?.let { fmt.format(it) } ?: "—"}")
+        prompt?.let { add(context.getString(R.string.distill_job_usage_in, fmt.format(it))) }
+        completion?.let { add(context.getString(R.string.distill_job_usage_out, fmt.format(it))) }
+        usage.cachedTokens?.takeIf { it > 0L }?.let {
+            add(context.getString(R.string.distill_job_usage_cached, fmt.format(it)))
         }
-        usage.cachedTokens?.takeIf { it > 0L }?.let { add("cached ${fmt.format(it)}") }
+        total?.let { add(context.getString(R.string.distill_job_usage_total, fmt.format(it))) }
     }
     return parts.joinToString(" · ")
 }
@@ -303,9 +313,12 @@ internal fun DistillAiSelectionSetupPanel(
     onStart: () -> Unit,
     onOpenWork: (String) -> Unit,
     onOpenProviders: () -> Unit,
+    onShowBlockedHint: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imeVisible = WindowInsets.isImeVisible
     val targetBlockIdSet = remember(targetBlocks) { targetBlocks.mapTo(HashSet()) { it.id } }
     val focusSummary = remember(materials, materialMode, targetBlocks) {
         computeManualFocusSummary(materials, materialMode, targetBlocks)
@@ -321,26 +334,34 @@ internal fun DistillAiSelectionSetupPanel(
         if (!isAssigned) materials.size
         else materials.count { isAssignedToTargets(it.blockIds, targetBlockIdSet) }
     }
-    val canStart = !starting &&
-        hasAnyQuery &&
-        materials.isNotEmpty() &&
-        (!isAssigned || assignedMaterialsCount > 0) &&
-        (preview == null || preview.validationErrorCode == null)
+    val blockedReason = when {
+        materials.isEmpty() -> stringResource(R.string.distill_job_error_empty_source)
+        isAssigned && assignedMaterialsCount == 0 -> stringResource(R.string.distill_mat_assigned_empty_hint)
+        !hasAnyQuery -> stringResource(R.string.distill_selection_query_required_hint)
+        preview?.validationErrorCode != null ->
+            distillSelectionErrorMessage(context, preview.validationErrorCode)
+        else -> null
+    }
+    val canStart = !starting && blockedReason == null
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm)
             .testTag("distill_selection_setup_panel"),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
         // Active / attention-requiring task alert
         if (existingAttentionWork != null) {
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -540,6 +561,7 @@ internal fun DistillAiSelectionSetupPanel(
                             isSettingsDefaultMode = false,
                             onSelectionChange = onCustomSelectorModelChange,
                             onOpenProviders = onOpenProviders,
+                            inlineInSheet = true,
                         )
                     } else {
                         val effectiveModel = preview?.selectorModel ?: distillModelOverride ?: extractionModel
@@ -595,6 +617,7 @@ internal fun DistillAiSelectionSetupPanel(
                             isSettingsDefaultMode = false,
                             onSelectionChange = onDistillModelOverrideChange,
                             onOpenProviders = onOpenProviders,
+                            inlineInSheet = true,
                         )
                     }
                 }
@@ -939,35 +962,64 @@ internal fun DistillAiSelectionSetupPanel(
                 }
             }
         }
+        }
 
-        // Start button (flushes host drafts atomically via onFlushBeforeStart before starting)
-        Button(
-            onClick = onStart,
-            enabled = canStart,
+        // Fixed bottom action bar so start button remains reachable above soft keyboard
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("distill_selection_start_button"),
+                .padding(horizontal = AppSpacing.md, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (starting) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onPrimary,
-                )
-            } else {
-                Icon(
-                    imageVector = HugeIcons.Sparkles,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
+            if (imeVisible) {
+                TextButton(
+                    onClick = { keyboardController?.hide() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_mat_hide_keyboard),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+            Button(
+                onClick = {
+                    if (canStart) {
+                        keyboardController?.hide()
+                        onStart()
+                    } else if (!starting && blockedReason != null) {
+                        onShowBlockedHint?.invoke(blockedReason)
+                    }
+                },
+                enabled = !starting,
+                modifier = Modifier
+                    .weight(1f)
+                    .alpha(if (canStart || starting) 1f else 0.52f)
+                    .testTag("distill_selection_start_button"),
+            ) {
+                if (starting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Icon(
+                        imageVector = HugeIcons.Sparkles,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Text(
+                    text = stringResource(
+                        if (starting) R.string.distill_selection_starting
+                        else R.string.distill_selection_start_button,
+                    ),
+                    modifier = Modifier.padding(start = 6.dp),
                 )
             }
-            Text(
-                text = stringResource(
-                    if (starting) R.string.distill_selection_starting
-                    else R.string.distill_selection_start_button,
-                ),
-                modifier = Modifier.padding(start = 6.dp),
-            )
         }
     }
 }

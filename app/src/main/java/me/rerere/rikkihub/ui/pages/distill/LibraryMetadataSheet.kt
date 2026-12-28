@@ -11,11 +11,13 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -33,7 +35,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +50,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert02
 import me.rerere.hugeicons.stroke.Cancel01
@@ -80,12 +88,14 @@ internal fun DistillCoverImage(
     contentDescription: String,
     modifier: Modifier = Modifier,
     hideWhenMissing: Boolean = true,
+    aspectRatio: Float? = DISTILL_COVER_ASPECT_RATIO,
 ) {
+    val ratioModifier = if (aspectRatio != null) Modifier.aspectRatio(aspectRatio) else Modifier
     if (coverFile == null) {
         if (!hideWhenMissing) {
             Box(
                 modifier = modifier
-                    .aspectRatio(DISTILL_COVER_ASPECT_RATIO)
+                    .then(ratioModifier)
                     .clip(MaterialTheme.shapes.small)
                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
                     .amoledOutline(MaterialTheme.shapes.small),
@@ -107,7 +117,7 @@ internal fun DistillCoverImage(
     if (failed && hideWhenMissing) return
     Box(
         modifier = modifier
-            .aspectRatio(DISTILL_COVER_ASPECT_RATIO)
+            .then(ratioModifier)
             .clip(MaterialTheme.shapes.small)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .amoledOutline(MaterialTheme.shapes.small),
@@ -150,8 +160,30 @@ internal fun LibraryMetadataSheet(
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val hasUnsavedChanges = draft.name.trim() != draft.originalName ||
+        draft.summary.trim() != draft.originalSummary ||
+        draft.sourceWork.trim() != draft.originalSourceWork.trim() ||
+        draft.author.trim() != draft.originalAuthor.trim() ||
+        parseDistillTagsInput(draft.tagsInput) != draft.originalTags ||
+        draft.coverId != draft.originalCoverId
+    val scope = rememberCoroutineScope()
+    val currentDraft by rememberUpdatedState(draft)
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            when {
+                draft.saving || draft.uploadingCover -> scope.launch { sheetState.show() }
+                hasUnsavedChanges && !draft.hasConflicts -> {
+                    onSave()
+                    // The sheet is already hidden here. Show it again if the save fails or conflicts.
+                    scope.launch {
+                        withTimeoutOrNull(500) { snapshotFlow { currentDraft.saving }.first { it } }
+                        snapshotFlow { currentDraft.saving }.first { !it }
+                        sheetState.show()
+                    }
+                }
+                else -> onDismiss()
+            }
+        },
         sheetState = sheetState,
     ) {
         Column(
@@ -551,10 +583,10 @@ private fun ConflictValueLine(
             if (onCopy != null && value.isNotEmpty()) {
                 TextButton(
                     onClick = { onCopy(value) },
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                    modifier = Modifier.size(width = 40.dp, height = 22.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.widthIn(min = 40.dp).heightIn(min = 32.dp),
                 ) {
-                    Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(12.dp))
+                    Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(14.dp))
                 }
             }
         }
@@ -657,7 +689,8 @@ internal fun DistillCreateConflictSheet(
                 items(conflict.blockConflicts, key = { "blk:${it.blockId}" }) { bc: DistillBlockConflict ->
                     val ref = bc.proposedBlock ?: bc.currentBlock ?: bc.baseBlock
                     val fallback = distillBuiltInBlockLabelRes(ref?.key)?.let { stringResource(it) }.orEmpty()
-                    val label = ref?.title?.ifBlank { fallback } ?: bc.blockId
+                    val label = ref?.title?.ifBlank { fallback }
+                        ?: stringResource(R.string.distill_candidate_unnamed_block)
                     FieldConflictSummaryRow(
                         label = label,
                         baseText = bc.baseBlock?.let { it.content.ifBlank { it.title } }.orEmpty(),
@@ -730,7 +763,7 @@ private fun distillFieldLabel(field: String): String = when (field) {
     "outputFormat" -> stringResource(R.string.distill_settings_section_default_format)
     "supplementText" -> stringResource(R.string.distill_source_supplement_label)
     "modelConfig" -> stringResource(R.string.distill_source_model_label)
-    else -> field
+    else -> stringResource(R.string.distill_meta_field_other)
 }
 
 private fun decodeNullableStringJson(raw: String): String? =

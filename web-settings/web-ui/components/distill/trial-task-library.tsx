@@ -7,6 +7,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
@@ -20,25 +21,15 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
-import {
-  SettingsDialogContent,
-  SettingsField,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId } from "@overlay/lib/distill";
 import { createId } from "@overlay/lib/id";
+import { useBeforeUnloadGuard } from "@overlay/lib/distill-state";
 import type { DistillModelSelection } from "@overlay/lib/distill-types";
 import {
   buildTrialModelSelection,
@@ -49,6 +40,14 @@ import {
   type DistillTrialTask,
   type DistillTrialTaskMode,
 } from "@overlay/lib/distill-trial";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+  TOUCH_ICON_CLASS,
+} from "./library-surface";
 
 const MODES: readonly DistillTrialTaskMode[] = ["free", "rewrite", "continue"];
 
@@ -179,102 +178,118 @@ export function TrialTaskFormDialog({
     }
   };
 
-  return (
-    <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
-      <SettingsDialogContent className="sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>
-            {ephemeralOnly
-              ? initialTask
-                ? t("setup.editOnceTitle")
-                : t("setup.addAdhoc")
-              : initialTask
-                ? t("tasks.editTask")
-                : t("tasks.newTask")}
-          </DialogTitle>
-          {ephemeralOnly && <DialogDescription>{t("setup.editOnceHint")}</DialogDescription>}
-        </DialogHeader>
+  const formId = React.useId();
+  const validationError = validateTrialTask(
+    { mode, prompt: currentDraft.prompt, material: currentDraft.material },
+    t,
+  );
+  useBeforeUnloadGuard(
+    open && (currentDraft.prompt.trim().length > 0 || currentDraft.material.trim().length > 0),
+  );
 
-        <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3">
-          <div className="flex flex-wrap items-end gap-3">
-            <SettingsField label={t("tasks.fieldMode")} className="shrink-0">
-              <SettingsSegmented
-                value={mode}
-                onChange={(next) => setMode(next)}
-                options={MODES.map((m) => ({ value: m, label: t(`mode.${m}`) }))}
+  return (
+    <DistillSideSheet
+      open={open}
+      onOpenChange={(next) => !saving && onOpenChange(next)}
+      size="lg"
+      dismissDisabled={saving}
+      title={
+        ephemeralOnly
+          ? initialTask
+            ? t("setup.editOnceTitle")
+            : t("setup.addAdhoc")
+          : initialTask
+            ? t("tasks.editTask")
+            : t("tasks.newTask")
+      }
+      description={ephemeralOnly ? t("setup.editOnceHint") : undefined}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            className={TOUCH_BTN_CLASS}
+            disabled={saving}
+            onClick={() => onOpenChange(false)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <BlockedActionButton
+            type="submit"
+            form={formId}
+            busy={saving}
+            blockedReason={validationError}
+          >
+            {saving && <Loader2 className="size-4 motion-safe:animate-spin" />}
+            <span>{saving ? t("common.saving") : t("common.save")}</span>
+          </BlockedActionButton>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={(event) => void handleSubmit(event)} className="space-y-3">
+        <div className="flex flex-wrap items-end gap-3">
+          <SettingsField label={t("tasks.fieldMode")} className="shrink-0">
+            <DistillSegmented
+              value={mode}
+              onChange={(next) => setMode(next)}
+              options={MODES.map((m) => ({ value: m, label: t(`mode.${m}`) }))}
+            />
+          </SettingsField>
+
+          {!ephemeralOnly && !initialTask?.builtIn && (
+            <SettingsField label={t("tasks.fieldScope")} className="shrink-0">
+              <DistillSegmented
+                value={scope}
+                onChange={(next) => setScope(next)}
+                options={[
+                  { value: "global", label: t("tasks.scopeGlobal") },
+                  { value: "style", label: t("tasks.scopeStyle") },
+                ]}
               />
             </SettingsField>
+          )}
+        </div>
 
-            {!ephemeralOnly && !initialTask?.builtIn && (
-              <SettingsField label={t("tasks.fieldScope")} className="shrink-0">
-                <SettingsSegmented
-                  value={scope}
-                  onChange={(next) => setScope(next)}
-                  options={[
-                    { value: "global", label: t("tasks.scopeGlobal") },
-                    { value: "style", label: t("tasks.scopeStyle") },
-                  ]}
-                />
-              </SettingsField>
-            )}
-          </div>
+        <SettingsField label={t("tasks.fieldTitle")}>
+          <Input
+            value={title}
+            disabled={saving}
+            onChange={(event) => setTitle(event.target.value)}
+            placeholder={t("tasks.fieldTitlePlaceholder")}
+          />
+        </SettingsField>
 
-          <SettingsField label={t("tasks.fieldTitle")}>
-            <Input
-              value={title}
-              disabled={saving}
-              onChange={(event) => setTitle(event.target.value)}
-              placeholder={t("tasks.fieldTitlePlaceholder")}
-            />
-          </SettingsField>
+        <SettingsField label={t("tasks.fieldPrompt")}>
+          <Textarea
+            rows={4}
+            value={currentDraft.prompt}
+            disabled={saving}
+            onChange={(event) => updateCurrentDraft({ prompt: event.target.value })}
+            placeholder={t("tasks.fieldPromptPlaceholder")}
+          />
+        </SettingsField>
 
-          <SettingsField label={t("tasks.fieldPrompt")}>
-            <Textarea
-              rows={4}
-              value={currentDraft.prompt}
-              disabled={saving}
-              onChange={(event) => updateCurrentDraft({ prompt: event.target.value })}
-              placeholder={t("tasks.fieldPromptPlaceholder")}
-            />
-          </SettingsField>
+        <SettingsField label={materialLabel}>
+          <Textarea
+            rows={mode === "free" ? 3 : 6}
+            value={currentDraft.material}
+            disabled={saving}
+            onChange={(event) => updateCurrentDraft({ material: event.target.value })}
+            placeholder={t("tasks.fieldMaterialPlaceholder")}
+            className="leading-relaxed"
+          />
+        </SettingsField>
 
-          <SettingsField label={materialLabel}>
-            <Textarea
-              rows={mode === "free" ? 3 : 6}
-              value={currentDraft.material}
-              disabled={saving}
-              onChange={(event) => updateCurrentDraft({ material: event.target.value })}
-              placeholder={t("tasks.fieldMaterialPlaceholder")}
-              className="leading-relaxed"
-            />
-          </SettingsField>
-
-          <SettingsField label={t("tasks.fieldFocus")}>
-            <Input
-              value={focus}
-              disabled={saving}
-              onChange={(event) => setFocus(event.target.value)}
-              placeholder={t("tasks.fieldFocusPlaceholder")}
-            />
-          </SettingsField>
-
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="ghost"
-              disabled={saving}
-              onClick={() => onOpenChange(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" disabled={saving}>
-              {saving && <Loader2 className="size-4 motion-safe:animate-spin" />}
-              <span>{saving ? t("common.saving") : t("common.save")}</span>
-            </Button>
-          </DialogFooter>
-        </form>
-      </SettingsDialogContent>
-    </Dialog>
+        <SettingsField label={t("tasks.fieldFocus")}>
+          <Input
+            value={focus}
+            disabled={saving}
+            onChange={(event) => setFocus(event.target.value)}
+            placeholder={t("tasks.fieldFocusPlaceholder")}
+          />
+        </SettingsField>
+      </form>
+    </DistillSideSheet>
   );
 }
 
@@ -282,6 +297,10 @@ export interface TrialAiQuestionDialogProps {
   open: boolean;
   styleId: string;
   defaultModel?: DistillModelSelection | null;
+  /** Optional lifted drafts so AI-generated candidates survive selection and dialog reopen. */
+  drafts?: DistillTrialTask[];
+  onDraftsChange?: React.Dispatch<React.SetStateAction<DistillTrialTask[]>>;
+  selectedTaskIds?: ReadonlySet<string>;
   onOpenChange: (open: boolean) => void;
   onUseDraft: (task: DistillTrialTask) => void;
   onSavedToLibrary: () => void;
@@ -291,20 +310,27 @@ export function TrialAiQuestionDialog({
   open,
   styleId,
   defaultModel = null,
+  drafts: controlledDrafts,
+  onDraftsChange,
+  selectedTaskIds,
   onOpenChange,
   onUseDraft,
   onSavedToLibrary,
 }: TrialAiQuestionDialogProps) {
   const { t } = useTranslation("distillTrial");
   const settings = useSettingsStore((state) => state.settings);
+  const instructionRef = React.useRef<HTMLTextAreaElement | null>(null);
 
   const [mode, setMode] = React.useState<DistillTrialTaskMode>("free");
   const [count, setCount] = React.useState(3);
   const [instruction, setInstruction] = React.useState("");
   const [modelOverride, setModelOverride] = React.useState<DistillModelSelection | null>(null);
   const [generating, setGenerating] = React.useState(false);
-  const [drafts, setDrafts] = React.useState<DistillTrialTask[]>([]);
+  const [uncontrolledDrafts, setUncontrolledDrafts] = React.useState<DistillTrialTask[]>([]);
   const [savingDraftId, setSavingDraftId] = React.useState<string | null>(null);
+
+  const drafts = controlledDrafts ?? uncontrolledDrafts;
+  const setDrafts = onDraftsChange ?? setUncontrolledDrafts;
 
   const effectiveModel = modelOverride ?? defaultModel ?? null;
   const siwcBlocked = isTrialSelectionSiwc(settings, effectiveModel);
@@ -312,7 +338,8 @@ export function TrialAiQuestionDialog({
   const handleGenerate = async () => {
     if (generating) return;
     if (!instruction.trim()) {
-      toast.error(t("tasks.ai.instructionRequired"));
+      toast.info(t("tasks.ai.instructionRequired"));
+      instructionRef.current?.focus();
       return;
     }
     if (siwcBlocked) {
@@ -329,13 +356,19 @@ export function TrialAiQuestionDialog({
         count,
         model: effectiveModel,
       });
-      setDrafts(
-        generated.map((item) => ({
-          ...item,
-          id: item.id || createId(),
-          mode: normalizeTrialMode(item.mode),
-        })),
-      );
+      const normalized = generated.map((item) => ({
+        ...item,
+        id: item.id || createId(),
+        mode: normalizeTrialMode(item.mode),
+      }));
+      // Append newly generated candidates instead of wiping previously generated ones.
+      setDrafts((prev) => {
+        const seenIds = new Set(prev.map((d) => d.id));
+        const appended = normalized.map((item) =>
+          seenIds.has(item.id) ? { ...item, id: createId() } : item,
+        );
+        return [...prev, ...appended];
+      });
     } catch (error) {
       toast.error(formatTrialError(error, t, t("common.actionFailed")));
     } finally {
@@ -378,25 +411,34 @@ export function TrialAiQuestionDialog({
       toast.error(errorMsg);
       return;
     }
-    onUseDraft({ ...draft, id: createId() });
-    toast.success(t("tasks.selectedBadge"));
+    // Preserve stable draft.id so parent can dedupe/mark selected without losing remaining drafts.
+    onUseDraft({ ...draft });
   };
 
-  return (
-    <Dialog open={open} onOpenChange={(next) => !generating && onOpenChange(next)}>
-      <SettingsDialogContent className="sm:max-w-3xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-1.5">
-            <Sparkles className="size-4 text-primary" />
-            <span>{t("tasks.ai.title")}</span>
-          </DialogTitle>
-          <DialogDescription>{t("tasks.ai.desc")}</DialogDescription>
-        </DialogHeader>
+  const generateBlockedReason = siwcBlocked
+    ? t("setup.siwcBlocked")
+    : !instruction.trim()
+      ? t("tasks.ai.instructionRequired")
+      : null;
 
+  return (
+    <DistillSideSheet
+      open={open}
+      onOpenChange={(next) => !generating && onOpenChange(next)}
+      size="lg"
+      dismissDisabled={generating}
+      title={
+        <>
+          <Sparkles className="size-4 text-primary" />
+          <span>{t("tasks.ai.title")}</span>
+        </>
+      }
+      description={t("tasks.ai.desc")}
+    >
         <div className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <SettingsField label={t("tasks.fieldMode")}>
-              <SettingsSegmented
+              <DistillSegmented
                 value={mode}
                 onChange={setMode}
                 options={MODES.map((m) => ({ value: m, label: t(`mode.${m}`) }))}
@@ -437,6 +479,7 @@ export function TrialAiQuestionDialog({
 
           <SettingsField label={t("tasks.ai.instruction")}>
             <Textarea
+              ref={instructionRef}
               rows={3}
               value={instruction}
               disabled={generating}
@@ -446,9 +489,13 @@ export function TrialAiQuestionDialog({
           </SettingsField>
 
           <div className="flex justify-end">
-            <Button
+            <BlockedActionButton
               type="button"
-              disabled={generating || siwcBlocked || !instruction.trim()}
+              busy={generating}
+              blockedReason={generateBlockedReason}
+              onBlocked={
+                !instruction.trim() ? () => instructionRef.current?.focus() : undefined
+              }
               onClick={() => void handleGenerate()}
             >
               {generating ? (
@@ -457,7 +504,7 @@ export function TrialAiQuestionDialog({
                 <Sparkles className="size-4" />
               )}
               <span>{generating ? t("tasks.ai.generating") : t("tasks.ai.generate")}</span>
-            </Button>
+            </BlockedActionButton>
           </div>
 
           {drafts.length > 0 && (
@@ -468,8 +515,15 @@ export function TrialAiQuestionDialog({
               {drafts.map((draft) => {
                 const draftMode = normalizeTrialMode(draft.mode);
                 const isSaving = savingDraftId === draft.id;
+                const isSelected = Boolean(selectedTaskIds?.has(draft.id));
                 return (
-                  <div key={draft.id} className="space-y-2 rounded-lg border bg-card p-3">
+                  <div
+                    key={draft.id}
+                    className={cn(
+                      "space-y-2 rounded-lg border bg-card p-3",
+                      isSelected && "border-primary/50 bg-primary/[0.03]",
+                    )}
+                  >
                     <div className="flex flex-wrap items-center gap-2">
                       <Input
                         value={draft.title}
@@ -484,6 +538,7 @@ export function TrialAiQuestionDialog({
                         type="button"
                         variant="ghost"
                         size="icon-xs"
+                        className={TOUCH_ICON_CLASS}
                         aria-label={t("tasks.ai.removeDraft")}
                         onClick={() =>
                           setDrafts((prev) => prev.filter((item) => item.id !== draft.id))
@@ -525,6 +580,7 @@ export function TrialAiQuestionDialog({
                         type="button"
                         variant="outline"
                         size="xs"
+                        className={TOUCH_BTN_CLASS}
                         disabled={isSaving}
                         onClick={() => void handleSaveDraft(draft, "global")}
                       >
@@ -534,6 +590,7 @@ export function TrialAiQuestionDialog({
                         type="button"
                         variant="outline"
                         size="xs"
+                        className={TOUCH_BTN_CLASS}
                         disabled={isSaving}
                         onClick={() => void handleSaveDraft(draft, "style")}
                       >
@@ -541,12 +598,17 @@ export function TrialAiQuestionDialog({
                       </Button>
                       <Button
                         type="button"
+                        variant={isSelected ? "secondary" : "outline"}
                         size="xs"
+                        className={cn(
+                          TOUCH_BTN_CLASS,
+                          isSelected && "border-primary/40 bg-primary/15 text-primary",
+                        )}
                         disabled={isSaving}
                         onClick={() => handleUseNow(draft)}
                       >
-                        <Plus className="size-3.5" />
-                        <span>{t("tasks.ai.useNow")}</span>
+                        {isSelected ? <Check className="size-3.5" /> : <Plus className="size-3.5" />}
+                        <span>{isSelected ? t("tasks.selectedBadge") : t("tasks.ai.useNow")}</span>
                       </Button>
                     </div>
                   </div>
@@ -555,14 +617,18 @@ export function TrialAiQuestionDialog({
             </div>
           )}
         </div>
-      </SettingsDialogContent>
-    </Dialog>
+    </DistillSideSheet>
   );
 }
 
 export interface TrialTaskLibraryProps {
   styleId: string;
   tasks: readonly DistillTrialTask[];
+  loading?: boolean;
+  error?: unknown;
+  onRetry?: () => void;
+  aiDrafts?: DistillTrialTask[];
+  onAiDraftsChange?: React.Dispatch<React.SetStateAction<DistillTrialTask[]>>;
   selectedTaskIds?: ReadonlySet<string>;
   defaultModel?: DistillModelSelection | null;
   onToggleSelectTask?: (task: DistillTrialTask) => void;
@@ -573,6 +639,11 @@ export interface TrialTaskLibraryProps {
 export function TrialTaskLibrary({
   styleId,
   tasks,
+  loading = false,
+  error = null,
+  onRetry,
+  aiDrafts,
+  onAiDraftsChange,
   selectedTaskIds,
   defaultModel = null,
   onToggleSelectTask,
@@ -726,7 +797,7 @@ export function TrialTaskLibrary({
     <div className="space-y-3" data-testid="distill-trial-task-library">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2">
-        <SettingsSegmented
+        <DistillSegmented
           value={scope}
           onChange={setScope}
           options={[
@@ -743,10 +814,10 @@ export function TrialTaskLibrary({
               aria-pressed={modeFilter === m}
               onClick={() => setModeFilter(m)}
               className={cn(
-                "rounded-full px-2.5 py-1 text-xs transition-colors",
+                "min-h-9 rounded-full border px-2.5 py-1 text-xs transition-colors sm:min-h-7",
                 modeFilter === m
-                  ? "bg-primary text-primary-foreground font-medium"
-                  : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
+                  ? "border-primary/40 bg-primary/15 font-medium text-primary"
+                  : "border-transparent bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
               )}
             >
               {t(`mode.${m}`)}
@@ -760,6 +831,7 @@ export function TrialTaskLibrary({
               type="button"
               variant={showHidden ? "secondary" : "ghost"}
               size="xs"
+              className={TOUCH_BTN_CLASS}
               onClick={() => setShowHidden((prev) => !prev)}
             >
               <span>
@@ -767,13 +839,24 @@ export function TrialTaskLibrary({
               </span>
             </Button>
           )}
-          <Button type="button" variant="outline" size="xs" onClick={() => setAiOpen(true)}>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className={TOUCH_BTN_CLASS}
+            onClick={() => setAiOpen(true)}
+          >
             <Sparkles className="size-3.5 text-primary" />
             <span>{t("setup.openAiGenerate")}</span>
           </Button>
           <Button
             type="button"
+            variant="secondary"
             size="xs"
+            className={cn(
+              onToggleSelectTask ? undefined : PRIMARY_BTN_CLASS,
+              TOUCH_BTN_CLASS,
+            )}
             onClick={() => {
               setEditingTask(null);
               setFormOpen(true);
@@ -806,8 +889,26 @@ export function TrialTaskLibrary({
         )}
       </div>
 
-      {/* Task cards */}
-      {filteredTasks.length === 0 ? (
+      {/* Task cards (never disguise loading/error as empty task bank) */}
+      {loading && tasks.length === 0 ? (
+        <p role="status" className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+          <Loader2 className="size-4 motion-safe:animate-spin" />
+          <span>{t("common.loading")}</span>
+        </p>
+      ) : Boolean(error) && tasks.length === 0 ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-3 text-xs text-destructive"
+        >
+          <span>{formatTrialError(error, t, t("common.loadFailed"))}</span>
+          {onRetry && (
+            <Button type="button" variant="outline" size="xs" onClick={onRetry}>
+              <RefreshCw className="size-3" />
+              <span>{t("common.retry")}</span>
+            </Button>
+          )}
+        </div>
+      ) : filteredTasks.length === 0 ? (
         <div className="rounded-lg border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
           {t("tasks.empty")}
         </div>
@@ -1002,6 +1103,9 @@ export function TrialTaskLibrary({
         open={aiOpen}
         styleId={styleId}
         defaultModel={defaultModel}
+        drafts={aiDrafts}
+        onDraftsChange={onAiDraftsChange}
+        selectedTaskIds={selectedTaskIds}
         onOpenChange={setAiOpen}
         onUseDraft={(draft) => {
           onUseGeneratedDraft?.(draft);

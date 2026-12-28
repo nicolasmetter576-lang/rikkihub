@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,9 +37,9 @@ import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed as staggeredItemsIndexed
-import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
@@ -51,20 +52,24 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -76,7 +81,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -90,37 +101,53 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Favourite
 import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.InLove
-import me.rerere.hugeicons.stroke.Layout2Column
-import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.QuillWrite01
 import me.rerere.hugeicons.stroke.Settings02
-import me.rerere.hugeicons.stroke.Sorting01
-import me.rerere.hugeicons.stroke.Tick01
+import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillBlockKey
 import me.rerere.rikkihub.data.distill.DistillJobStatus
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
+import me.rerere.rikkihub.data.distill.DistillMergeApplyResult
+import me.rerere.rikkihub.data.distill.DistillMergeItemAction
+import me.rerere.rikkihub.data.distill.DistillMergePreviewResult
+import me.rerere.rikkihub.data.distill.DistillMergeService
+import me.rerere.rikkihub.data.distill.DistillMergeTargetMode
+import me.rerere.rikkihub.data.distill.DistillMergeUndoRequest
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.data.mutation.MutationActor
 import me.rerere.rikkihub.ui.components.ui.Button
-import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
-import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.composerSurface
+import org.koin.compose.koinInject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.time.Duration.Companion.seconds
+
+private sealed interface LibraryOverlay {
+    data object BrowseView : LibraryOverlay
+    data class BlockPicker(val style: DistillStyleSummary) : LibraryOverlay
+    data object SaveCombo : LibraryOverlay
+}
 
 /**
  * Style library body: filters, browse view picker, active jobs strip, single-column and
@@ -170,24 +197,187 @@ internal fun LibrarySection(
     onAddStyleToFurnace: (DistillStyleSummary, DistillBrowseView) -> Unit = { _, _ -> },
     onAddWholeStyleToFurnace: (DistillStyleSummary) -> Unit = {},
     onAddSelectedToFurnace: () -> Unit = {},
+    pickingForAssistantId: String? = null,
+    pickingForEntryId: String? = null,
+    flushScope: CoroutineScope? = null,
+    onPickingApplied: ((DistillMergeApplyResult) -> Unit)? = null,
+    onSendToForge: ((styleId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    var showBrowseSheet by remember { mutableStateOf(false) }
-    var pickingBlocksFor by remember { mutableStateOf<DistillStyleSummary?>(null) }
-    var showSaveComboDialog by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val settings = LocalSettings.current
+    val toaster = LocalToaster.current
+    val mergeService: DistillMergeService = koinInject()
+    val uiScope = rememberCoroutineScope()
+
+    var activeOverlay by remember { mutableStateOf<LibraryOverlay?>(null) }
+    var finalizedOnly by rememberSaveable { mutableStateOf(false) }
+    var directApplyingStyleId by remember { mutableStateOf<String?>(null) }
+
+    val visibleStyles = remember(state.filteredStyles, finalizedOnly) {
+        if (!finalizedOnly) state.filteredStyles
+        else state.filteredStyles.filter {
+            it.finalizedVersionId != null || it.finalizedBlockVersions.isNotEmpty()
+        }
+    }
+
+    // Neighbours on screen can be further apart in the unfiltered order while "finalized" hides cards.
+    fun swapWithVisible(index: Int, targetIndex: Int) {
+        val item = visibleStyles.getOrNull(index) ?: return
+        val target = visibleStyles.getOrNull(targetIndex) ?: return
+        val order = state.filteredStyles
+        onMoveStyle(item.id, order.indexOf(target) - order.indexOf(item))
+    }
+
+    // when opened from an assistant, try direct one-tap apply for clean unambiguous matches;
+    // fall back to MergeSheet whenever target is missing, conflicts/deletions exist, or entry replacement is required.
+    fun handleDirectAssistantPick(item: DistillStyleSummary) {
+        val assistantId = pickingForAssistantId
+        if (assistantId.isNullOrBlank()) {
+            onMergeStyle(item)
+            return
+        }
+        if (directApplyingStyleId != null) return
+        if (!pickingForEntryId.isNullOrBlank()) {
+            onMergeStyle(item)
+            return
+        }
+        val matchedAssistants = settings.assistants.filter {
+            it.id.toString().equals(assistantId, ignoreCase = true)
+        }
+        if (matchedAssistants.size != 1) {
+            onMergeStyle(item)
+            return
+        }
+        val targetAssistant = matchedAssistants.first()
+        val displayAssistantName = targetAssistantName?.takeIf { it.isNotBlank() }
+            ?: targetAssistant.name.ifBlank { context.getString(R.string.distill_merge_target_existing) }
+
+        directApplyingStyleId = item.id
+        uiScope.launch {
+            try {
+                val request = DistillMergeRequest(
+                    sourceStyleId = item.id,
+                    targetAssistantId = assistantId,
+                    targetEntryId = pickingForEntryId,
+                )
+                val baseSources = request.toMergeSourceSpecs()
+                val selectableAssistants = selectableMergeAssistants(
+                    allAssistants = settings.assistants,
+                    rememberedTargetId = assistantId,
+                )
+                var mergeState = initialMergeSheetState(
+                    request = request,
+                    uiState = state,
+                    assistants = selectableAssistants,
+                    currentAssistantId = settings.assistantId.toString(),
+                )
+                val snapshots = buildMergeSourceSnapshots(
+                    baseSources = baseSources,
+                    styles = state.styles,
+                    activeStyleDetail = state.activeStyleDetail,
+                )
+                val identity = mergeState.currentPreviewIdentity(baseSources, snapshots)
+                val previewResult = mergeService.preview(mergeState.buildPreviewRequest(baseSources))
+                if (previewResult !is DistillMergePreviewResult.Ready) {
+                    onMergeStyle(item)
+                    return@launch
+                }
+                mergeState = mergeState
+                    .withPreviewStarted(1L)
+                    .withPreviewLoaded(1L, identity, previewResult.preview)
+                val verified = mergeState.verifiedPreview(identity)
+                val hasBlockingState = verified == null ||
+                    verified.targetMode != DistillMergeTargetMode.EXISTING ||
+                    !mergeState.canSubmit(identity) ||
+                    mergeState.selectedCount(identity) <= 0 ||
+                    verified.items.any {
+                        it.action == DistillMergeItemAction.CONFLICT_MANUAL_EDIT ||
+                            it.action == DistillMergeItemAction.PREVIOUSLY_DELETED ||
+                            it.replacingSource
+                    }
+                if (hasBlockingState) {
+                    onMergeStyle(item)
+                    return@launch
+                }
+                val applyReq = mergeState.buildApplyRequest(identity)
+                if (applyReq == null) {
+                    onMergeStyle(item)
+                    return@launch
+                }
+                // Once the write starts it finishes and reports with an undo, even if the user leaves meanwhile.
+                val applied = withContext(NonCancellable) {
+                    mergeService.apply(applyReq, actor = MutationActor.APP)
+                }
+                if (!applied.isSuccess) {
+                    ensureActive()
+                    onMergeStyle(item)
+                    return@launch
+                }
+                val undoRunnerScope = flushScope ?: uiScope
+                val undoAction = if (applied.canUndo) {
+                    ToastAction(context.getString(R.string.distill_undo)) {
+                        undoRunnerScope.launch {
+                            val undoRes = runCatching {
+                                mergeService.undo(
+                                    DistillMergeUndoRequest(
+                                        mergeOperationId = applied.operationId,
+                                        undoOperationId = applied.undoOperationId,
+                                    ),
+                                    actor = MutationActor.APP,
+                                )
+                            }.getOrNull()
+                            if (undoRes?.isSuccess == true) {
+                                toaster.show(context.getString(R.string.distill_merge_undo_done), type = ToastType.Info)
+                            } else {
+                                toaster.show(context.getString(R.string.distill_merge_undo_failed), type = ToastType.Error)
+                            }
+                        }
+                    }
+                } else null
+                toaster.show(
+                    message = context.getString(R.string.distill_library_use_for_assistant_done, displayAssistantName),
+                    type = ToastType.Info,
+                    duration = 6.seconds,
+                    action = undoAction,
+                )
+                ensureActive()
+                onPickingApplied?.invoke(applied)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                onMergeStyle(item)
+            } finally {
+                directApplyingStyleId = null
+            }
+        }
+    }
+
+    fun handlePrimaryCardTap(item: DistillStyleSummary) {
+        when {
+            state.multiSelectActive -> handleMultiSelectPrimaryTap(
+                item = item,
+                browseView = state.browseView,
+                onToggleBlock = onToggleSingleBlockSelected,
+                onPickBlocks = { activeOverlay = LibraryOverlay.BlockPicker(item) },
+            )
+            !pickingForAssistantId.isNullOrBlank() -> handleDirectAssistantPick(item)
+            else -> onOpenStyle(item.id)
+        }
+    }
 
     // Track scroll anchor continuously so layout switches and reader open/close always know where the user is.
-    LaunchedEffect(listState, state.layout, state.filteredStyles) {
+    LaunchedEffect(listState, state.layout, visibleStyles) {
         if (state.layout != DistillLibraryLayout.SINGLE) return@LaunchedEffect
-        snapshotFlow { captureSingleAnchor(listState, state.filteredStyles) }
+        snapshotFlow { captureSingleAnchor(listState, visibleStyles) }
             .distinctUntilChanged()
             .collect { anchor ->
                 if (anchor != null) onScrollAnchorChanged(anchor)
             }
     }
-    LaunchedEffect(staggeredState, state.layout, state.filteredStyles) {
+    LaunchedEffect(staggeredState, state.layout, visibleStyles) {
         if (state.layout != DistillLibraryLayout.MASONRY) return@LaunchedEffect
-        snapshotFlow { captureMasonryAnchor(staggeredState, state.filteredStyles) }
+        snapshotFlow { captureMasonryAnchor(staggeredState, visibleStyles) }
             .distinctUntilChanged()
             .collect { anchor ->
                 if (anchor != null) onScrollAnchorChanged(anchor)
@@ -215,13 +405,13 @@ internal fun LibrarySection(
 
     val captureCurrentAnchor: () -> DistillScrollAnchor? = {
         when (state.layout) {
-            DistillLibraryLayout.SINGLE -> captureSingleAnchor(listState, state.filteredStyles)
-            DistillLibraryLayout.MASONRY -> captureMasonryAnchor(staggeredState, state.filteredStyles)
+            DistillLibraryLayout.SINGLE -> captureSingleAnchor(listState, visibleStyles)
+            DistillLibraryLayout.MASONRY -> captureMasonryAnchor(staggeredState, visibleStyles)
         } ?: state.scrollAnchor
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        if (targetAssistantName != null) {
+        if (targetAssistantName != null && !pickingForAssistantId.isNullOrBlank()) {
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -244,7 +434,7 @@ internal fun LibrarySection(
                     TextButton(
                         onClick = onClearTargetAssistant,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp),
+                        modifier = Modifier.heightIn(min = 28.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.distill_merge_clear_target),
@@ -255,25 +445,30 @@ internal fun LibrarySection(
             }
         }
 
-        // Filter row: All / Favorites / tags (only when tags exist) + browse view selector.
+        // Filter row: All / Favorites / Finalized / composable tags + browse view selector.
         LibraryFilterRow(
             availableTags = state.availableTags,
             selectedTag = state.selectedTag,
             favoriteOnly = state.favoriteOnly,
+            finalizedOnly = finalizedOnly,
             browseView = state.browseView,
+            matchedCount = visibleStyles.size,
+            totalCount = state.styles.size,
             onSelectAll = {
+                finalizedOnly = false
                 onToggleFavoriteOnly(false)
                 onSelectTag(null)
             },
-            onSelectFavorites = {
-                onSelectTag(null)
-                onToggleFavoriteOnly(true)
+            onToggleFavorites = {
+                onToggleFavoriteOnly(!state.favoriteOnly)
+            },
+            onToggleFinalized = {
+                finalizedOnly = !finalizedOnly
             },
             onSelectTag = { tag ->
-                onToggleFavoriteOnly(false)
-                onSelectTag(tag)
+                onSelectTag(if (state.selectedTag == tag) null else tag)
             },
-            onOpenBrowseView = { showBrowseSheet = true },
+            onOpenBrowseView = { activeOverlay = LibraryOverlay.BrowseView },
         )
 
         // Active / needs-verification jobs bar.
@@ -298,17 +493,23 @@ internal fun LibrarySection(
                         onNewDistill = onNewDistill,
                         onNewBlankStyle = onNewBlankStyle,
                         onOpenFurnace = onOpenFurnace,
-                        onResetFilters = onResetFilters,
+                        onResetFilters = {
+                            finalizedOnly = false
+                            onResetFilters()
+                        },
                     )
                 }
-                state.filteredStyles.isEmpty() -> {
+                visibleStyles.isEmpty() -> {
                     LibraryEmptyState(
                         isFiltered = true,
                         furnaceItemCount = furnaceItemCount,
                         onNewDistill = onNewDistill,
                         onNewBlankStyle = onNewBlankStyle,
                         onOpenFurnace = onOpenFurnace,
-                        onResetFilters = onResetFilters,
+                        onResetFilters = {
+                            finalizedOnly = false
+                            onResetFilters()
+                        },
                     )
                 }
                 state.layout == DistillLibraryLayout.SINGLE -> {
@@ -319,50 +520,60 @@ internal fun LibrarySection(
                             .nestedScroll(checklistScrollConnection)
                             .testTag("distill_library_single_list"),
                         contentPadding = PaddingValues(
-                            start = AppSpacing.sm,
-                            end = AppSpacing.sm,
-                            top = AppSpacing.xs,
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 2.dp,
                             bottom = AppSpacing.md,
                         ),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(
-                            items = state.filteredStyles,
+                            items = visibleStyles,
                             key = { _, item -> item.id },
                         ) { index, item ->
+                            if (index > 0) {
+                                HorizontalDivider(
+                                    thickness = 0.65.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                )
+                            }
                             LibraryStyleCard(
                                 item = item,
                                 masonry = false,
                                 browseView = state.browseView,
                                 expanded = item.id in state.expandedCardIds,
                                 multiSelectActive = state.multiSelectActive,
+                                pickingForAssistant = !pickingForAssistantId.isNullOrBlank(),
+                                directApplying = directApplyingStyleId == item.id,
                                 selectedBlockIds = state.selectedBlocks
                                     .filter { it.styleId == item.id }
                                     .mapTo(hashSetOf()) { it.blockId },
                                 manualSortActive = state.sort == DistillLibrarySort.MANUAL_ORDER,
                                 canMoveUp = index > 0,
-                                canMoveDown = index < state.filteredStyles.lastIndex,
+                                canMoveDown = index < visibleStyles.lastIndex,
                                 coverFile = resolveCoverFile(item.coverId),
-                                onOpenStyle = {
-                                    if (state.multiSelectActive) {
-                                        handleMultiSelectPrimaryTap(
-                                            item = item,
-                                            browseView = state.browseView,
-                                            onToggleBlock = onToggleSingleBlockSelected,
-                                            onPickBlocks = { pickingBlocksFor = item },
-                                        )
+                                onPrimaryTap = { handlePrimaryCardTap(item) },
+                                onOpenEditor = { onOpenStyle(item.id) },
+                                onToggleExpand = {
+                                    if (state.multiSelectActive || !pickingForAssistantId.isNullOrBlank()) {
+                                        handlePrimaryCardTap(item)
                                     } else {
-                                        onOpenStyle(item.id)
+                                        onToggleExpand(item.id)
                                     }
                                 },
-                                onToggleExpand = { onToggleExpand(item.id) },
                                 onOpenReader = { onOpenReader(item.id, captureCurrentAnchor()) },
                                 onOpenMetadata = { onOpenMetadata(item) },
                                 onToggleFavorite = { onToggleFavorite(item) },
                                 onExport = { onExport(item) },
                                 onDuplicate = { onDuplicate(item) },
                                 onCopyText = { onCopyCardText(item) },
-                                onMerge = { onMergeStyle(item) },
+                                onMerge = {
+                                    if (!pickingForAssistantId.isNullOrBlank()) {
+                                        handleDirectAssistantPick(item)
+                                    } else {
+                                        onMergeStyle(item)
+                                    }
+                                },
+                                onSendToForge = onSendToForge?.let { cb -> { cb(item.id) } },
                                 onAddToFurnace = { onAddStyleToFurnace(item, state.browseView) },
                                 onAddWholeToFurnace = if (state.browseView != DistillBrowseView.Summary &&
                                     item.matchingBlock(state.browseView)?.hasContent == true
@@ -372,10 +583,10 @@ internal fun LibrarySection(
                                 onOpenTrial = onOpenTrial?.let { cb -> { cb(item) } },
                                 onOpenSamples = onOpenSamples?.let { cb -> { cb(item) } },
                                 onDelete = { onDeleteStyle(item) },
-                                onMoveUp = { onMoveStyle(item.id, -1) },
-                                onMoveDown = { onMoveStyle(item.id, 1) },
+                                onMoveUp = { swapWithVisible(index, index - 1) },
+                                onMoveDown = { swapWithVisible(index, index + 1) },
                                 onToggleWholeSelected = { onToggleWholeStyleSelected(item) },
-                                onOpenBlockPicker = { pickingBlocksFor = item },
+                                onOpenBlockPicker = { activeOverlay = LibraryOverlay.BlockPicker(item) },
                             )
                         }
                     }
@@ -389,8 +600,8 @@ internal fun LibrarySection(
                             .nestedScroll(checklistScrollConnection)
                             .testTag("distill_library_masonry_grid"),
                         contentPadding = PaddingValues(
-                            start = AppSpacing.sm,
-                            end = AppSpacing.sm,
+                            start = 12.dp,
+                            end = 12.dp,
                             top = AppSpacing.xs,
                             bottom = AppSpacing.md,
                         ),
@@ -398,7 +609,7 @@ internal fun LibrarySection(
                         verticalItemSpacing = 8.dp,
                     ) {
                         staggeredItemsIndexed(
-                            items = state.filteredStyles,
+                            items = visibleStyles,
                             key = { _, item -> item.id },
                             span = { _, _ -> StaggeredGridItemSpan.SingleLane },
                         ) { index, item ->
@@ -408,33 +619,38 @@ internal fun LibrarySection(
                                 browseView = state.browseView,
                                 expanded = item.id in state.expandedCardIds,
                                 multiSelectActive = state.multiSelectActive,
+                                pickingForAssistant = !pickingForAssistantId.isNullOrBlank(),
+                                directApplying = directApplyingStyleId == item.id,
                                 selectedBlockIds = state.selectedBlocks
                                     .filter { it.styleId == item.id }
                                     .mapTo(hashSetOf()) { it.blockId },
                                 manualSortActive = state.sort == DistillLibrarySort.MANUAL_ORDER,
                                 canMoveUp = index > 0,
-                                canMoveDown = index < state.filteredStyles.lastIndex,
+                                canMoveDown = index < visibleStyles.lastIndex,
                                 coverFile = resolveCoverFile(item.coverId),
-                                onOpenStyle = {
-                                    if (state.multiSelectActive) {
-                                        handleMultiSelectPrimaryTap(
-                                            item = item,
-                                            browseView = state.browseView,
-                                            onToggleBlock = onToggleSingleBlockSelected,
-                                            onPickBlocks = { pickingBlocksFor = item },
-                                        )
+                                onPrimaryTap = { handlePrimaryCardTap(item) },
+                                onOpenEditor = { onOpenStyle(item.id) },
+                                onToggleExpand = {
+                                    if (state.multiSelectActive || !pickingForAssistantId.isNullOrBlank()) {
+                                        handlePrimaryCardTap(item)
                                     } else {
-                                        onOpenStyle(item.id)
+                                        onToggleExpand(item.id)
                                     }
                                 },
-                                onToggleExpand = { onToggleExpand(item.id) },
                                 onOpenReader = { onOpenReader(item.id, captureCurrentAnchor()) },
                                 onOpenMetadata = { onOpenMetadata(item) },
                                 onToggleFavorite = { onToggleFavorite(item) },
                                 onExport = { onExport(item) },
                                 onDuplicate = { onDuplicate(item) },
                                 onCopyText = { onCopyCardText(item) },
-                                onMerge = { onMergeStyle(item) },
+                                onMerge = {
+                                    if (!pickingForAssistantId.isNullOrBlank()) {
+                                        handleDirectAssistantPick(item)
+                                    } else {
+                                        onMergeStyle(item)
+                                    }
+                                },
+                                onSendToForge = onSendToForge?.let { cb -> { cb(item.id) } },
                                 onAddToFurnace = { onAddStyleToFurnace(item, state.browseView) },
                                 onAddWholeToFurnace = if (state.browseView != DistillBrowseView.Summary &&
                                     item.matchingBlock(state.browseView)?.hasContent == true
@@ -444,10 +660,10 @@ internal fun LibrarySection(
                                 onOpenTrial = onOpenTrial?.let { cb -> { cb(item) } },
                                 onOpenSamples = onOpenSamples?.let { cb -> { cb(item) } },
                                 onDelete = { onDeleteStyle(item) },
-                                onMoveUp = { onMoveStyle(item.id, -1) },
-                                onMoveDown = { onMoveStyle(item.id, 1) },
+                                onMoveUp = { swapWithVisible(index, index - 1) },
+                                onMoveDown = { swapWithVisible(index, index + 1) },
                                 onToggleWholeSelected = { onToggleWholeStyleSelected(item) },
-                                onOpenBlockPicker = { pickingBlocksFor = item },
+                                onOpenBlockPicker = { activeOverlay = LibraryOverlay.BlockPicker(item) },
                             )
                         }
                     }
@@ -467,7 +683,7 @@ internal fun LibrarySection(
             onExitMultiSelect = { onToggleMultiSelect(false) },
             onRemoveSelected = onRemoveSelectedItem,
             onClearSelected = onClearSelectedItems,
-            onSaveCombo = { showSaveComboDialog = true },
+            onSaveCombo = { activeOverlay = LibraryOverlay.SaveCombo },
             onMergeSelected = onMergeSelectedBlocks,
             onAddSelectedToFurnace = onAddSelectedToFurnace,
             onOpenFurnace = onOpenFurnace,
@@ -475,116 +691,131 @@ internal fun LibrarySection(
         )
     }
 
-    // Browse view picker sheet (Summary, 7 built-in blocks, plus custom blocks by immutable ID).
-    if (showBrowseSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showBrowseSheet = false },
-            sheetState = sheetState,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+    // Only one ModalBottomSheet is mounted at any moment.
+    when (val overlay = activeOverlay) {
+        LibraryOverlay.BrowseView -> {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { activeOverlay = null },
+                sheetState = sheetState,
             ) {
-                Text(
-                    text = stringResource(R.string.distill_view_content),
-                    style = MaterialTheme.typography.compactSheetTitle,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.sm),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_view_summary),
-                        selected = state.browseView == DistillBrowseView.Summary,
-                        onClick = {
-                            onSelectBrowseView(DistillBrowseView.Summary)
-                            showBrowseSheet = false
-                        },
+                    Text(
+                        text = stringResource(R.string.distill_view_content),
+                        style = MaterialTheme.typography.compactSheetTitle,
                     )
-                    DistillBlockKey.BUILT_IN_KEYS.forEach { key ->
-                        val labelRes = distillBuiltInBlockLabelRes(key)
-                        val label = labelRes?.let { stringResource(it) } ?: key
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.sm),
+                    ) {
                         CliChoiceChip(
-                            label = label,
-                            selected = state.browseView == DistillBrowseView.BuiltInBlock(key),
+                            label = stringResource(R.string.distill_view_summary),
+                            selected = state.browseView == DistillBrowseView.Summary,
                             onClick = {
-                                onSelectBrowseView(DistillBrowseView.BuiltInBlock(key))
-                                showBrowseSheet = false
+                                onSelectBrowseView(DistillBrowseView.Summary)
+                                activeOverlay = null
                             },
                         )
-                    }
-                    state.availableCustomBlocks.forEach { custom ->
-                        CliChoiceChip(
-                            label = custom.title,
-                            selected = state.browseView == custom,
-                            onClick = {
-                                onSelectBrowseView(custom)
-                                showBrowseSheet = false
-                            },
-                        )
+                        DistillBlockKey.BUILT_IN_KEYS.forEach { key ->
+                            val labelRes = distillBuiltInBlockLabelRes(key)
+                            val label = labelRes?.let { stringResource(it) } ?: key
+                            CliChoiceChip(
+                                label = label,
+                                selected = state.browseView == DistillBrowseView.BuiltInBlock(key),
+                                onClick = {
+                                    onSelectBrowseView(DistillBrowseView.BuiltInBlock(key))
+                                    activeOverlay = null
+                                },
+                            )
+                        }
+                        state.availableCustomBlocks.forEach { custom ->
+                            CliChoiceChip(
+                                label = custom.title,
+                                selected = state.browseView == custom,
+                                onClick = {
+                                    onSelectBrowseView(custom)
+                                    activeOverlay = null
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
-    }
-
-    // Per-style block picker sheet in multi-select mode.
-    pickingBlocksFor?.let { target ->
-        val initialIds = remember(target.id, state.selectedBlocks) {
-            state.selectedBlocks
-                .filter { it.styleId == target.id }
-                .map { it.blockId }
-                .toSet()
+        is LibraryOverlay.BlockPicker -> {
+            val target = overlay.style
+            val initialIds = remember(target.id, state.selectedBlocks) {
+                state.selectedBlocks
+                    .filter { it.styleId == target.id }
+                    .map { it.blockId }
+                    .toSet()
+            }
+            StyleBlockPickerSheet(
+                style = target,
+                initialSelectedIds = initialIds,
+                onConfirm = { picked ->
+                    onSetStyleSelectedBlocks(target, picked)
+                    activeOverlay = null
+                },
+                onDismiss = { activeOverlay = null },
+            )
         }
-        StyleBlockPickerSheet(
-            style = target,
-            initialSelectedIds = initialIds,
-            onConfirm = { picked ->
-                onSetStyleSelectedBlocks(target, picked)
-                pickingBlocksFor = null
-            },
-            onDismiss = { pickingBlocksFor = null },
-        )
-    }
-
-    // Save selected blocks as a combined new style.
-    if (showSaveComboDialog) {
-        val defaultName = stringResource(R.string.distill_multiselect_combo_default)
-        var comboName by remember { mutableStateOf(defaultName) }
-        AlertDialog(
-            onDismissRequest = { showSaveComboDialog = false },
-            title = { Text(stringResource(R.string.distill_multiselect_save_combo)) },
-            text = {
-                OutlinedTextField(
-                    value = comboName,
-                    onValueChange = { comboName = it },
-                    label = { Text(stringResource(R.string.distill_meta_name)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_combo_name_input"),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showSaveComboDialog = false
-                        onSaveSelectedCombo(comboName.trim().ifBlank { defaultName })
-                    },
-                    enabled = state.selectedBlocks.isNotEmpty(),
+        LibraryOverlay.SaveCombo -> {
+            val defaultName = stringResource(R.string.distill_multiselect_combo_default)
+            var comboName by remember { mutableStateOf(defaultName) }
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { activeOverlay = null },
+                sheetState = sheetState,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(stringResource(R.string.distill_save))
+                    Text(
+                        text = stringResource(R.string.distill_multiselect_save_combo),
+                        style = MaterialTheme.typography.compactSheetTitle,
+                    )
+                    OutlinedTextField(
+                        value = comboName,
+                        onValueChange = { comboName = it },
+                        label = { Text(stringResource(R.string.distill_meta_name)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("distill_combo_name_input"),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.xs),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = { activeOverlay = null }) {
+                            Text(stringResource(R.string.distill_cancel))
+                        }
+                        Button(
+                            onClick = {
+                                activeOverlay = null
+                                onSaveSelectedCombo(comboName.trim().ifBlank { defaultName })
+                            },
+                            enabled = state.selectedBlocks.isNotEmpty(),
+                            modifier = Modifier.padding(start = 8.dp),
+                        ) {
+                            Text(stringResource(R.string.distill_save))
+                        }
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSaveComboDialog = false }) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
+            }
+        }
+        null -> Unit
     }
 }
 
@@ -607,22 +838,31 @@ private fun LibraryFilterRow(
     availableTags: List<String>,
     selectedTag: String?,
     favoriteOnly: Boolean,
+    finalizedOnly: Boolean,
     browseView: DistillBrowseView,
+    matchedCount: Int,
+    totalCount: Int,
     onSelectAll: () -> Unit,
-    onSelectFavorites: () -> Unit,
+    onToggleFavorites: () -> Unit,
+    onToggleFinalized: () -> Unit,
     onSelectTag: (String) -> Unit,
     onOpenBrowseView: () -> Unit,
 ) {
-    val browseLabel = when (browseView) {
+    val rawBrowseLabel = when (browseView) {
         DistillBrowseView.Summary -> stringResource(R.string.distill_view_summary)
         is DistillBrowseView.BuiltInBlock -> distillBuiltInBlockLabelRes(browseView.key)
             ?.let { stringResource(it) } ?: browseView.key
         is DistillBrowseView.CustomBlock -> browseView.title
     }
+    val browseLabel = if (browseView != DistillBrowseView.Summary) {
+        stringResource(R.string.distill_library_browse_prefix_count, rawBrowseLabel, matchedCount, totalCount)
+    } else {
+        stringResource(R.string.distill_library_browse_prefix, rawBrowseLabel)
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -634,7 +874,7 @@ private fun LibraryFilterRow(
             item("all") {
                 CliChoiceChip(
                     label = stringResource(R.string.distill_filter_all),
-                    selected = !favoriteOnly && selectedTag == null,
+                    selected = !favoriteOnly && !finalizedOnly && selectedTag == null,
                     onClick = onSelectAll,
                 )
             }
@@ -642,13 +882,20 @@ private fun LibraryFilterRow(
                 CliChoiceChip(
                     label = stringResource(R.string.distill_filter_favorites),
                     selected = favoriteOnly,
-                    onClick = onSelectFavorites,
+                    onClick = onToggleFavorites,
+                )
+            }
+            item("finalized") {
+                CliChoiceChip(
+                    label = stringResource(R.string.distill_library_filter_finalized),
+                    selected = finalizedOnly,
+                    onClick = onToggleFinalized,
                 )
             }
             items(availableTags, key = { "tag:$it" }) { tag ->
                 CliChoiceChip(
                     label = tag,
-                    selected = !favoriteOnly && selectedTag == tag,
+                    selected = selectedTag == tag,
                     onClick = { onSelectTag(tag) },
                 )
             }
@@ -737,12 +984,15 @@ private fun LibraryStyleCard(
     browseView: DistillBrowseView,
     expanded: Boolean,
     multiSelectActive: Boolean,
+    pickingForAssistant: Boolean,
+    directApplying: Boolean,
     selectedBlockIds: Set<String>,
     manualSortActive: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     coverFile: File?,
-    onOpenStyle: () -> Unit,
+    onPrimaryTap: () -> Unit,
+    onOpenEditor: () -> Unit,
     onToggleExpand: () -> Unit,
     onOpenReader: () -> Unit,
     onOpenMetadata: () -> Unit,
@@ -751,6 +1001,7 @@ private fun LibraryStyleCard(
     onDuplicate: () -> Unit,
     onCopyText: () -> Unit,
     onMerge: () -> Unit,
+    onSendToForge: (() -> Unit)? = null,
     onAddToFurnace: () -> Unit = {},
     onAddWholeToFurnace: (() -> Unit)? = null,
     onOpenTrial: (() -> Unit)? = null,
@@ -762,28 +1013,35 @@ private fun LibraryStyleCard(
     onOpenBlockPicker: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
     val title = item.name.ifBlank { stringResource(R.string.distill_untitled) }
     val bodyText = item.cardTextFor(browseView)
         ?: stringResource(R.string.distill_pending_summary)
-    val selectedBorder = if (multiSelectActive && selectedBlockIds.isNotEmpty()) {
-        BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary)
-    } else null
+    val isSelected = multiSelectActive && selectedBlockIds.isNotEmpty()
 
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("distill_card_${item.id}"),
-        border = selectedBorder,
-    ) {
-        if (masonry) {
+    if (masonry) {
+        val shape = MaterialTheme.shapes.small
+        Surface(
+            shape = shape,
+            color = if (isSelected) colors.primary.copy(alpha = 0.08f) else colors.surface,
+            border = BorderStroke(
+                width = if (isSelected) 1.2.dp else 0.65.dp,
+                color = if (isSelected) colors.primary else colors.outlineVariant,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("distill_card_${item.id}"),
+        ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 if (coverFile != null) {
                     DistillCoverImage(
                         coverFile = coverFile,
                         contentDescription = title,
+                        aspectRatio = 4f / 3f,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(onClick = onOpenStyle),
+                            .heightIn(max = 136.dp)
+                            .clickable(onClick = onPrimaryTap),
                         hideWhenMissing = true,
                     )
                 }
@@ -794,13 +1052,16 @@ private fun LibraryStyleCard(
                     masonry = true,
                     expanded = expanded,
                     multiSelectActive = multiSelectActive,
+                    pickingForAssistant = pickingForAssistant,
+                    directApplying = directApplying,
                     selectedBlockIds = selectedBlockIds,
                     manualSortActive = manualSortActive,
                     canMoveUp = canMoveUp,
                     canMoveDown = canMoveDown,
                     menuExpanded = menuExpanded,
                     onMenuExpandedChange = { menuExpanded = it },
-                    onOpenStyle = onOpenStyle,
+                    onPrimaryTap = onPrimaryTap,
+                    onOpenEditor = onOpenEditor,
                     onToggleExpand = onToggleExpand,
                     onOpenReader = onOpenReader,
                     onOpenMetadata = onOpenMetadata,
@@ -809,6 +1070,7 @@ private fun LibraryStyleCard(
                     onDuplicate = onDuplicate,
                     onCopyText = onCopyText,
                     onMerge = onMerge,
+                    onSendToForge = onSendToForge,
                     onAddToFurnace = onAddToFurnace,
                     onAddWholeToFurnace = onAddWholeToFurnace,
                     onOpenTrial = onOpenTrial,
@@ -821,58 +1083,84 @@ private fun LibraryStyleCard(
                     modifier = Modifier.padding(10.dp),
                 )
             }
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.Top,
-            ) {
-                if (coverFile != null) {
-                    DistillCoverImage(
-                        coverFile = coverFile,
-                        contentDescription = title,
-                        modifier = Modifier
-                            .width(62.dp)
-                            .clickable(onClick = onOpenStyle),
-                        hideWhenMissing = true,
-                    )
-                }
-                LibraryCardTextColumn(
-                    item = item,
-                    title = title,
-                    bodyText = bodyText,
-                    masonry = false,
-                    expanded = expanded,
-                    multiSelectActive = multiSelectActive,
-                    selectedBlockIds = selectedBlockIds,
-                    manualSortActive = manualSortActive,
-                    canMoveUp = canMoveUp,
-                    canMoveDown = canMoveDown,
-                    menuExpanded = menuExpanded,
-                    onMenuExpandedChange = { menuExpanded = it },
-                    onOpenStyle = onOpenStyle,
-                    onToggleExpand = onToggleExpand,
-                    onOpenReader = onOpenReader,
-                    onOpenMetadata = onOpenMetadata,
-                    onToggleFavorite = onToggleFavorite,
-                    onExport = onExport,
-                    onDuplicate = onDuplicate,
-                    onCopyText = onCopyText,
-                    onMerge = onMerge,
-                    onAddToFurnace = onAddToFurnace,
-                    onAddWholeToFurnace = onAddWholeToFurnace,
-                    onOpenTrial = onOpenTrial,
-                    onOpenSamples = onOpenSamples,
-                    onDelete = onDelete,
-                    onMoveUp = onMoveUp,
-                    onMoveDown = onMoveDown,
-                    onToggleWholeSelected = onToggleWholeSelected,
-                    onOpenBlockPicker = onOpenBlockPicker,
-                    modifier = Modifier.weight(1f),
+        }
+    } else {
+        val barColor = colors.primary
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (isSelected) {
+                        Modifier
+                            .background(colors.primary.copy(alpha = 0.08f))
+                            .drawBehind {
+                                drawRect(
+                                    color = barColor,
+                                    topLeft = Offset.Zero,
+                                    size = Size(3.dp.toPx(), size.height),
+                                )
+                            }
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(
+                    start = if (isSelected) 8.dp else 0.dp,
+                    end = 0.dp,
+                    top = 7.dp,
+                    bottom = 7.dp,
+                )
+                .testTag("distill_card_${item.id}"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (coverFile != null) {
+                DistillCoverImage(
+                    coverFile = coverFile,
+                    contentDescription = title,
+                    modifier = Modifier
+                        .width(38.dp)
+                        .clickable(onClick = onPrimaryTap),
+                    hideWhenMissing = true,
                 )
             }
+            LibraryCardTextColumn(
+                item = item,
+                title = title,
+                bodyText = bodyText,
+                masonry = false,
+                expanded = expanded,
+                multiSelectActive = multiSelectActive,
+                pickingForAssistant = pickingForAssistant,
+                directApplying = directApplying,
+                selectedBlockIds = selectedBlockIds,
+                manualSortActive = manualSortActive,
+                canMoveUp = canMoveUp,
+                canMoveDown = canMoveDown,
+                menuExpanded = menuExpanded,
+                onMenuExpandedChange = { menuExpanded = it },
+                onPrimaryTap = onPrimaryTap,
+                onOpenEditor = onOpenEditor,
+                onToggleExpand = onToggleExpand,
+                onOpenReader = onOpenReader,
+                onOpenMetadata = onOpenMetadata,
+                onToggleFavorite = onToggleFavorite,
+                onExport = onExport,
+                onDuplicate = onDuplicate,
+                onCopyText = onCopyText,
+                onMerge = onMerge,
+                onSendToForge = onSendToForge,
+                onAddToFurnace = onAddToFurnace,
+                onAddWholeToFurnace = onAddWholeToFurnace,
+                onOpenTrial = onOpenTrial,
+                onOpenSamples = onOpenSamples,
+                onDelete = onDelete,
+                onMoveUp = onMoveUp,
+                onMoveDown = onMoveDown,
+                onToggleWholeSelected = onToggleWholeSelected,
+                onOpenBlockPicker = onOpenBlockPicker,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }
@@ -885,13 +1173,16 @@ private fun LibraryCardTextColumn(
     masonry: Boolean,
     expanded: Boolean,
     multiSelectActive: Boolean,
+    pickingForAssistant: Boolean,
+    directApplying: Boolean,
     selectedBlockIds: Set<String>,
     manualSortActive: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     menuExpanded: Boolean,
     onMenuExpandedChange: (Boolean) -> Unit,
-    onOpenStyle: () -> Unit,
+    onPrimaryTap: () -> Unit,
+    onOpenEditor: () -> Unit,
     onToggleExpand: () -> Unit,
     onOpenReader: () -> Unit,
     onOpenMetadata: () -> Unit,
@@ -900,6 +1191,7 @@ private fun LibraryCardTextColumn(
     onDuplicate: () -> Unit,
     onCopyText: () -> Unit,
     onMerge: () -> Unit,
+    onSendToForge: (() -> Unit)? = null,
     onAddToFurnace: () -> Unit = {},
     onAddWholeToFurnace: (() -> Unit)? = null,
     onOpenTrial: (() -> Unit)? = null,
@@ -911,11 +1203,421 @@ private fun LibraryCardTextColumn(
     onOpenBlockPicker: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val statusPart = when {
+        item.activeJob?.status == DistillJobStatus.NEEDS_VERIFICATION ->
+            stringResource(R.string.distill_status_needs_check)
+        item.activeJob?.status?.isActive == true ->
+            stringResource(R.string.distill_status_running)
+        item.finalizedVersionId != null && item.hasUnfinalizedChanges ->
+            stringResource(R.string.distill_status_modified)
+        item.finalizedVersionId != null || item.finalizedBlockVersions.isNotEmpty() ->
+            stringResource(R.string.distill_status_finalized)
+        else -> null
+    }
+    val timeText = remember(item.updatedAt) {
+        formatLibraryTimestamp(item.updatedAt, context.getString(R.string.distill_library_today_time, "%s"))
+    }
+    val metaLine = remember(timeText, statusPart, item.tags) {
+        buildList {
+            if (timeText.isNotEmpty()) add(timeText)
+            if (statusPart != null) add(statusPart)
+            item.tags.firstOrNull()?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }.joinToString(" · ")
+    }
+    val metaColor = when {
+        item.activeJob?.status?.isActive == true -> colors.primary
+        else -> colors.onSurfaceVariant
+    }
+    val expandActionDesc = stringResource(
+        if (expanded) R.string.distill_collapse_card else R.string.distill_expand_card,
+    )
+    val useLabel = stringResource(
+        if (pickingForAssistant) R.string.distill_library_add_to_target
+        else R.string.distill_library_use_for_assistant,
+    )
+
+    @Composable
+    fun CardOverflowMenu() {
+        Box {
+            IconButton(
+                onClick = { onMenuExpandedChange(true) },
+                modifier = Modifier.size(36.dp).testTag("distill_card_more_${item.id}"),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.MoreVertical,
+                    contentDescription = stringResource(R.string.more_options),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { onMenuExpandedChange(false) },
+            ) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.distill_action_read)) },
+                    leadingIcon = { Icon(HugeIcons.BookOpen01, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onOpenReader()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.distill_action_edit)) },
+                    leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onOpenEditor()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.distill_action_edit_info)) },
+                    leadingIcon = { Icon(HugeIcons.Settings02, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onOpenMetadata()
+                    },
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            stringResource(
+                                if (item.favorite) R.string.distill_action_unfavorite else R.string.distill_action_favorite,
+                            )
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            if (item.favorite) HugeIcons.InLove else HugeIcons.Favourite,
+                            null,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onToggleFavorite()
+                    },
+                )
+                if (manualSortActive) {
+                    if (canMoveUp) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_move_up)) },
+                            leadingIcon = { Icon(HugeIcons.ArrowUp01, null, modifier = Modifier.size(17.dp)) },
+                            onClick = {
+                                onMenuExpandedChange(false)
+                                onMoveUp()
+                            },
+                        )
+                    }
+                    if (canMoveDown) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_move_down)) },
+                            leadingIcon = { Icon(HugeIcons.ArrowDown01, null, modifier = Modifier.size(17.dp)) },
+                            onClick = {
+                                onMenuExpandedChange(false)
+                                onMoveDown()
+                            },
+                        )
+                    }
+                }
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.distill_action_copy_text)) },
+                    leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onCopyText()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.distill_file_export)) },
+                    leadingIcon = { Icon(HugeIcons.Download01, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onExport()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.distill_action_duplicate)) },
+                    leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onDuplicate()
+                    },
+                )
+                if (onSendToForge != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.distill_library_send_to_forge)) },
+                        leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(17.dp)) },
+                        onClick = {
+                            onMenuExpandedChange(false)
+                            onSendToForge()
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.distill_furnace_add_action)) },
+                    leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onAddToFurnace()
+                    },
+                )
+                if (onAddWholeToFurnace != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.distill_furnace_add_whole_action)) },
+                        leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(17.dp)) },
+                        onClick = {
+                            onMenuExpandedChange(false)
+                            onAddWholeToFurnace()
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text(useLabel) },
+                    leadingIcon = { Icon(HugeIcons.Link01, null, modifier = Modifier.size(17.dp)) },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onMerge()
+                    },
+                )
+                if (onOpenTrial != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.distill_trial_title)) },
+                        leadingIcon = { Icon(HugeIcons.QuillWrite01, null, modifier = Modifier.size(17.dp)) },
+                        onClick = {
+                            onMenuExpandedChange(false)
+                            onOpenTrial()
+                        },
+                    )
+                }
+                if (onOpenSamples != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.distill_trial_tab_samples)) },
+                        leadingIcon = { Icon(HugeIcons.BookOpen01, null, modifier = Modifier.size(17.dp)) },
+                        onClick = {
+                            onMenuExpandedChange(false)
+                            onOpenSamples()
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            stringResource(R.string.distill_action_delete),
+                            color = colors.error,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            HugeIcons.Delete01,
+                            null,
+                            tint = colors.error,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    },
+                    onClick = {
+                        onMenuExpandedChange(false)
+                        onDelete()
+                    },
+                )
+            }
+        }
+    }
+
+    if (!masonry) {
+        // Compact single-column row (~74dp, ~8 items per screen) with right-side "给助手用" and "送去炼".
+        Row(
+            modifier = modifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.extraSmall)
+                        .clickable(onClick = onPrimaryTap)
+                        .testTag("distill_card_title_${item.id}"),
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 15.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (item.favorite) {
+                        Icon(
+                            imageVector = HugeIcons.InLove,
+                            contentDescription = stringResource(R.string.distill_filter_favorites),
+                            tint = colors.primary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    if (directApplying) {
+                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.6.dp)
+                    }
+                }
+                Text(
+                    text = bodyText,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                    ),
+                    color = colors.onSurfaceVariant,
+                    maxLines = if (expanded) Int.MAX_VALUE else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.extraSmall)
+                        .clickable(onClick = onToggleExpand)
+                        .semantics {
+                            contentDescription = "$bodyText ($expandActionDesc)"
+                            role = Role.Button
+                        }
+                        .testTag("distill_card_body_${item.id}"),
+                )
+                if (multiSelectActive) {
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val count = selectedBlockIds.size
+                            Surface(
+                                onClick = onToggleWholeSelected,
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = if (count > 0) colors.primaryContainer else colors.surfaceContainerLow,
+                                modifier = Modifier.testTag("distill_card_select_whole_${item.id}"),
+                            ) {
+                                Text(
+                                    text = if (count > 0) {
+                                        stringResource(R.string.distill_multiselect_selected_blocks, count)
+                                    } else {
+                                        stringResource(R.string.distill_multiselect_select_whole)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (count > 0) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                )
+                            }
+                            Surface(
+                                onClick = onOpenBlockPicker,
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = colors.surfaceContainerLow,
+                                modifier = Modifier.testTag("distill_card_pick_blocks_${item.id}"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.distill_multiselect_pick_blocks),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.primary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                } else if (metaLine.isNotEmpty()) {
+                    Text(
+                        text = metaLine,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                        ),
+                        color = metaColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (!multiSelectActive) {
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        TextButton(
+                            onClick = onMerge,
+                            enabled = !directApplying,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 30.dp).testTag("distill_card_use_${item.id}"),
+                        ) {
+                            Text(
+                                text = useLabel,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = colors.primary,
+                                maxLines = 1,
+                            )
+                        }
+                        if (onSendToForge != null) {
+                            TextButton(
+                                onClick = onSendToForge,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.heightIn(min = 30.dp).testTag("distill_card_forge_${item.id}"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.distill_library_send_to_forge),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    if (manualSortActive) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            if (canMoveUp) {
+                                IconButton(onClick = onMoveUp, modifier = Modifier.size(30.dp)) {
+                                    Icon(HugeIcons.ArrowUp01, stringResource(R.string.distill_move_up), modifier = Modifier.size(15.dp))
+                                }
+                            }
+                            if (canMoveDown) {
+                                IconButton(onClick = onMoveDown, modifier = Modifier.size(30.dp)) {
+                                    Icon(HugeIcons.ArrowDown01, stringResource(R.string.distill_move_down), modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+                    }
+                    CardOverflowMenu()
+                }
+            } else {
+                IconButton(
+                    onClick = onOpenReader,
+                    modifier = Modifier.size(36.dp).testTag("distill_card_read_${item.id}"),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.BookOpen01,
+                        contentDescription = stringResource(R.string.distill_action_read),
+                        tint = colors.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    // Two-column masonry card content
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        // Title row: clicking title enters editor (or selects in multi-select mode).
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -925,213 +1627,34 @@ private fun LibraryCardTextColumn(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall.copy(
-                        fontSize = if (masonry) 14.sp else 15.sp,
+                        fontSize = 14.5.sp,
+                        lineHeight = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                     ),
-                    maxLines = if (masonry) 2 else 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .weight(1f)
                         .clip(MaterialTheme.shapes.extraSmall)
-                        .clickable(onClick = onOpenStyle)
+                        .clickable(onClick = onPrimaryTap)
                         .padding(vertical = 2.dp)
                         .testTag("distill_card_title_${item.id}"),
                 )
-                if (!masonry) {
-                    IconButton(
-                        onClick = onToggleFavorite,
-                        modifier = Modifier.size(30.dp).testTag("distill_card_fav_${item.id}"),
-                    ) {
-                        Icon(
-                            imageVector = if (item.favorite) HugeIcons.InLove else HugeIcons.Favourite,
-                            contentDescription = stringResource(
-                                if (item.favorite) R.string.distill_action_unfavorite else R.string.distill_action_favorite,
-                            ),
-                            tint = if (item.favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
+                if (directApplying) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.6.dp)
                 }
-                Box {
-                    IconButton(
-                        onClick = { onMenuExpandedChange(true) },
-                        modifier = Modifier.size(30.dp).testTag("distill_card_more_${item.id}"),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.MoreVertical,
-                            contentDescription = stringResource(R.string.more_options),
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { onMenuExpandedChange(false) },
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.distill_action_edit)) },
-                            leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(17.dp)) },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onOpenStyle()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.distill_action_edit_info)) },
-                            leadingIcon = { Icon(HugeIcons.Settings02, null, modifier = Modifier.size(17.dp)) },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onOpenMetadata()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    stringResource(
-                                        if (item.favorite) R.string.distill_action_unfavorite else R.string.distill_action_favorite,
-                                    )
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    if (item.favorite) HugeIcons.InLove else HugeIcons.Favourite,
-                                    null,
-                                    modifier = Modifier.size(17.dp),
-                                )
-                            },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onToggleFavorite()
-                            },
-                        )
-                        if (manualSortActive) {
-                            if (canMoveUp) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.distill_move_up)) },
-                                    leadingIcon = { Icon(HugeIcons.ArrowUp01, null, modifier = Modifier.size(17.dp)) },
-                                    onClick = {
-                                        onMenuExpandedChange(false)
-                                        onMoveUp()
-                                    },
-                                )
-                            }
-                            if (canMoveDown) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.distill_move_down)) },
-                                    leadingIcon = { Icon(HugeIcons.ArrowDown01, null, modifier = Modifier.size(17.dp)) },
-                                    onClick = {
-                                        onMenuExpandedChange(false)
-                                        onMoveDown()
-                                    },
-                                )
-                            }
-                        }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.distill_action_copy_text)) },
-                            leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(17.dp)) },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onCopyText()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.distill_file_export)) },
-                            leadingIcon = { Icon(HugeIcons.Download01, null, modifier = Modifier.size(17.dp)) },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onExport()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.distill_action_duplicate)) },
-                            leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(17.dp)) },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onDuplicate()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.distill_furnace_add_action)) },
-                            leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(17.dp)) },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onAddToFurnace()
-                            },
-                        )
-                        if (onAddWholeToFurnace != null) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.distill_furnace_add_whole_action)) },
-                                leadingIcon = { Icon(HugeIcons.Fire, null, modifier = Modifier.size(17.dp)) },
-                                onClick = {
-                                    onMenuExpandedChange(false)
-                                    onAddWholeToFurnace()
-                                },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.distill_action_merge)) },
-                            leadingIcon = { Icon(HugeIcons.Link01, null, modifier = Modifier.size(17.dp)) },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onMerge()
-                            },
-                        )
-                        if (onOpenTrial != null) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.distill_trial_title)) },
-                                leadingIcon = { Icon(HugeIcons.QuillWrite01, null, modifier = Modifier.size(17.dp)) },
-                                onClick = {
-                                    onMenuExpandedChange(false)
-                                    onOpenTrial()
-                                },
-                            )
-                        }
-                        if (onOpenSamples != null) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.distill_trial_tab_samples)) },
-                                leadingIcon = { Icon(HugeIcons.BookOpen01, null, modifier = Modifier.size(17.dp)) },
-                                onClick = {
-                                    onMenuExpandedChange(false)
-                                    onOpenSamples()
-                                },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    stringResource(R.string.distill_action_delete),
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    HugeIcons.Delete01,
-                                    null,
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(17.dp),
-                                )
-                            },
-                            onClick = {
-                                onMenuExpandedChange(false)
-                                onDelete()
-                            },
-                        )
-                    }
-                }
+                CardOverflowMenu()
             }
         }
 
-        // Body snippet: tapping toggles ONLY this card's expanded state.
-        val expandActionDesc = stringResource(
-            if (expanded) R.string.distill_collapse_card else R.string.distill_expand_card,
-        )
         Text(
             text = bodyText,
             style = MaterialTheme.typography.bodySmall.copy(
-                fontSize = if (masonry) 12.5.sp else 13.sp,
+                fontSize = 13.sp,
                 lineHeight = 19.sp,
             ),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = if (expanded) Int.MAX_VALUE else if (masonry) 4 else 2,
+            color = colors.onSurfaceVariant,
+            maxLines = if (expanded) Int.MAX_VALUE else 3,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1145,7 +1668,16 @@ private fun LibraryCardTextColumn(
                 .testTag("distill_card_body_${item.id}"),
         )
 
-        // Footer: status / tags / multi-select chips + read button + manual reorder buttons.
+        if (!multiSelectActive && metaLine.isNotEmpty()) {
+            Text(
+                text = metaLine,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                color = metaColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
@@ -1157,8 +1689,7 @@ private fun LibraryCardTextColumn(
                     Surface(
                         onClick = onToggleWholeSelected,
                         shape = MaterialTheme.shapes.extraSmall,
-                        color = if (count > 0) MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceContainerLow,
+                        color = if (count > 0) colors.primaryContainer else colors.surfaceContainerLow,
                         modifier = Modifier.testTag("distill_card_select_whole_${item.id}"),
                     ) {
                         Text(
@@ -1168,91 +1699,69 @@ private fun LibraryCardTextColumn(
                                 stringResource(R.string.distill_multiselect_select_whole)
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (count > 0) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            color = if (count > 0) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                         )
                     }
                     Surface(
                         onClick = onOpenBlockPicker,
                         shape = MaterialTheme.shapes.extraSmall,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        color = colors.surfaceContainerLow,
                         modifier = Modifier.testTag("distill_card_pick_blocks_${item.id}"),
                     ) {
                         Text(
                             text = stringResource(R.string.distill_multiselect_pick_blocks),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            color = colors.primary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                         )
                     }
-                    Spacer(modifier = Modifier.weight(1f))
                 } else {
-                    val statusLabel = when {
-                        item.activeJob?.status == DistillJobStatus.NEEDS_VERIFICATION ->
-                            stringResource(R.string.distill_status_needs_check)
-                        item.activeJob?.status?.isActive == true ->
-                            stringResource(R.string.distill_status_running)
-                        item.finalizedVersionId != null && item.hasUnfinalizedChanges ->
-                            stringResource(R.string.distill_status_modified)
-                        item.finalizedVersionId != null ->
-                            stringResource(R.string.distill_status_finalized)
-                        else -> item.tags.firstOrNull() ?: stringResource(R.string.distill_status_draft)
+                    TextButton(
+                        onClick = onMerge,
+                        enabled = !directApplying,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 30.dp).testTag("distill_card_use_${item.id}"),
+                    ) {
+                        Text(
+                            text = useLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                            color = colors.primary,
+                            maxLines = 1,
+                        )
                     }
-                    val statusColor = when {
-                        item.activeJob?.status?.isActive == true -> MaterialTheme.colorScheme.primary
-                        item.finalizedVersionId != null && !item.hasUnfinalizedChanges -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                    Text(
-                        text = statusLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (manualSortActive) {
-                        if (canMoveUp) {
-                            IconButton(
-                                onClick = onMoveUp,
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(
-                                    HugeIcons.ArrowUp01,
-                                    stringResource(R.string.distill_move_up),
-                                    modifier = Modifier.size(15.dp),
-                                )
-                            }
-                        }
-                        if (canMoveDown) {
-                            IconButton(
-                                onClick = onMoveDown,
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(
-                                    HugeIcons.ArrowDown01,
-                                    stringResource(R.string.distill_move_down),
-                                    modifier = Modifier.size(15.dp),
-                                )
-                            }
+                    Spacer(Modifier.weight(1f))
+                    if (onSendToForge != null) {
+                        TextButton(
+                            onClick = onSendToForge,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 30.dp).testTag("distill_card_forge_${item.id}"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_library_send_to_forge),
+                                style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                            )
                         }
                     }
-                }
-
-                IconButton(
-                    onClick = onOpenReader,
-                    modifier = Modifier.size(30.dp).testTag("distill_card_read_${item.id}"),
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.BookOpen01,
-                        contentDescription = stringResource(R.string.distill_action_read),
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(17.dp),
-                    )
                 }
             }
         }
+    }
+}
+
+private fun formatLibraryTimestamp(millis: Long, todayPattern: String): String {
+    if (millis <= 0L) return ""
+    val now = Calendar.getInstance()
+    val target = Calendar.getInstance().apply { timeInMillis = millis }
+    val sameDay = now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+        now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
+    return if (sameDay) {
+        val hm = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(millis))
+        todayPattern.replace("%s", hm)
+    } else {
+        SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
     }
 }
 

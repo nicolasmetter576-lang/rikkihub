@@ -1,10 +1,10 @@
 package me.rerere.rikkihub.ui.pages.distill
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -37,7 +37,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -46,10 +48,13 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert02
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.distill.DistillAdjustmentErrorCodes
 import me.rerere.rikkihub.data.distill.DistillAdjustmentPreview
 import me.rerere.rikkihub.data.distill.DistillAdjustmentSourceStatus
@@ -57,17 +62,20 @@ import me.rerere.rikkihub.data.distill.DistillAdjustmentStartRequest
 import me.rerere.rikkihub.data.distill.DistillAdjustmentStartResult
 import me.rerere.rikkihub.data.distill.DistillAdjustmentWork
 import me.rerere.rikkihub.data.distill.DistillAdjustmentWorkStatus
-import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillBlockSelection
 import me.rerere.rikkihub.data.distill.DistillCandidate
 import me.rerere.rikkihub.data.distill.DistillCandidateScopeMode
 import me.rerere.rikkihub.data.distill.DistillCandidateSourceMode
+import me.rerere.rikkihub.data.distill.DistillErrorCodes
+import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillStyleDetail
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
+import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -96,12 +104,18 @@ internal fun DistillAdjustSheet(
     onError: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val settings = LocalSettings.current
+    val navController = LocalNavController.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
 
     var scopeMode by remember(request) { mutableStateOf(request.scopeMode) }
     var sourceMode by remember(request) { mutableStateOf(DistillCandidateSourceMode.AUTO) }
-    var instruction by remember(request) { mutableStateOf("") }
+    val instructionDraftKey = "adjust:${request.style.id}"
+    var instruction by remember(request) { mutableStateOf(SheetInputDrafts.get(instructionDraftKey)[""].orEmpty()) }
+    var modelOverride by remember(request) { mutableStateOf<DistillModelSelection?>(null) }
+    var showModelPicker by remember(request) { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<DistillAdjustmentPreview?>(null) }
     var previewLoading by remember { mutableStateOf(false) }
@@ -121,7 +135,7 @@ internal fun DistillAdjustSheet(
         }
     }
 
-    fun buildStartRequest(): DistillAdjustmentStartRequest {
+    fun buildStartRequest(instructionText: String): DistillAdjustmentStartRequest {
         val blocks = request.style.blocks
         val expectedRevs = if (request.sourceCandidate == null) {
             blocks.associate { it.id to it.revision }
@@ -136,34 +150,42 @@ internal fun DistillAdjustSheet(
             targetBlockIds = if (scopeMode == DistillCandidateScopeMode.SELECTION) emptyList() else selectedBlockIds.toList(),
             selection = if (scopeMode == DistillCandidateScopeMode.SELECTION) request.selection else null,
             lockedBlockIds = lockedBlockIds.toList(),
-            instruction = instruction.trim(),
+            instruction = instructionText,
             sourceMode = sourceMode,
             sourceCandidateId = request.sourceCandidate?.id,
             expectedSourceCandidateRevision = request.sourceCandidate?.revision,
+            modelSelection = modelOverride,
             expectedBlockRevisions = expectedRevs,
         )
     }
 
-    val startRequest = remember(request, scopeMode, sourceMode, selectedBlockIds.toList(), lockedBlockIds.toList(), instruction) {
-        buildStartRequest()
+    // Preview does NOT depend on instruction text, preventing UI flicker on every keystroke.
+    val previewRequest = remember(
+        request,
+        scopeMode,
+        sourceMode,
+        selectedBlockIds.toList(),
+        lockedBlockIds.toList(),
+        modelOverride,
+    ) {
+        buildStartRequest(instructionText = "")
     }
-    LaunchedEffect(startRequest) {
+    LaunchedEffect(previewRequest) {
         previewLoading = true
-        preview = null
         try {
-            preview = onPreview(startRequest)
+            preview = onPreview(previewRequest)
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (_: Exception) {
-            preview = null
+            // Keep prior preview visible instead of blanking out abruptly.
         } finally {
             previewLoading = false
         }
     }
 
     val emptyInstructionErr = stringResource(R.string.distill_adjust_err_empty_instruction)
-    val boundaryOnlyErr = stringResource(R.string.distill_adjust_boundary_only)
-    val allLockedErr = stringResource(R.string.distill_adjust_all_locked)
+    val previewPendingHint = stringResource(R.string.distill_adjust_preview_pending_hint)
+    val noTargetsHint = stringResource(R.string.distill_adjust_no_targets_hint)
     val failedErr = stringResource(R.string.distill_adjust_failed)
 
     ModalBottomSheet(
@@ -251,7 +273,10 @@ internal fun DistillAdjustSheet(
                 // Instruction input (kept near top so keyboard never obscures it)
                 OutlinedTextField(
                     value = instruction,
-                    onValueChange = { instruction = it },
+                    onValueChange = {
+                        instruction = it
+                        SheetInputDrafts.put(instructionDraftKey, mapOf("" to it))
+                    },
                     label = { Text(stringResource(R.string.distill_adjust_instruction_label)) },
                     placeholder = { Text(stringResource(R.string.distill_adjust_instruction_hint)) },
                     minLines = 2,
@@ -401,19 +426,75 @@ internal fun DistillAdjustSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                // Model & source preview summary
-                preview?.let { pv ->
-                    val modelName = pv.modelSelection?.modelName
-                        ?.takeIf { it.isNotBlank() }
-                        ?: pv.modelSelection?.modelId
-                    if (!modelName.isNullOrBlank()) {
+                // Model & in-place model switcher + source preview summary
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val activeSelection = modelOverride ?: preview?.modelSelection
+                    val modelName = activeSelection?.modelName?.takeIf { it.isNotBlank() }
+                        ?: activeSelection?.modelId
+                    Text(
+                        text = if (!modelName.isNullOrBlank()) {
+                            stringResource(R.string.distill_adjust_model_label, modelName)
+                        } else {
+                            stringResource(R.string.distill_trial_model_default_summary)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (previewLoading) {
                         Text(
-                            text = stringResource(R.string.distill_adjust_model_label, modelName),
+                            text = stringResource(R.string.distill_adjust_updating_preview),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.primary,
                         )
                     }
+                    TextButton(
+                        onClick = { showModelPicker = !showModelPicker },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp).testTag("distill_adjust_change_model"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_adjust_model_change),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+                if (showModelPicker) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(0.65.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f), MaterialTheme.shapes.small),
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            SourceModelPickerContent(
+                                settings = settings,
+                                selection = modelOverride,
+                                configDefault = preview?.modelSelection,
+                                isSettingsDefaultMode = false,
+                                inlineInSheet = true,
+                                startModelListExpanded = true,
+                                onSelectionChange = { next ->
+                                    modelOverride = next
+                                    showModelPicker = false
+                                },
+                                onOpenProviders = {
+                                    onDismiss()
+                                    navController.navigate(Screen.SettingProvider)
+                                },
+                            )
+                        }
+                    }
+                }
 
+                preview?.let { pv ->
                     pv.sources.forEach { src ->
                         val isIssue = src.status != DistillAdjustmentSourceStatus.READY
                         Surface(
@@ -468,15 +549,7 @@ internal fun DistillAdjustSheet(
                     }
 
                     if (pv.blockingErrorCode != null) {
-                        val errText = when (pv.blockingErrorCode) {
-                            DistillAdjustmentErrorCodes.BOUNDARY_ONLY_SELECTION -> boundaryOnlyErr
-                            DistillAdjustmentErrorCodes.ALL_TARGETS_LOCKED -> allLockedErr
-                            DistillAdjustmentErrorCodes.SOURCE_NEEDS_REVIEW -> stringResource(R.string.distill_adjust_source_needs_review)
-                            DistillAdjustmentErrorCodes.SOURCE_TEXT_UNAVAILABLE -> stringResource(R.string.distill_adjust_source_text_unavailable)
-                            DistillAdjustmentErrorCodes.SOURCE_DELETED -> stringResource(R.string.distill_adjust_source_deleted)
-                            DistillAdjustmentErrorCodes.NO_RELIABLE_SOURCE_SCOPE -> stringResource(R.string.distill_adjust_source_no_scope)
-                            else -> pv.blockingErrorCode
-                        }
+                        val errText = resolveAdjustErrorMessage(context, pv.blockingErrorCode)
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.errorContainer,
@@ -501,9 +574,9 @@ internal fun DistillAdjustSheet(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            // Thumb-reachable confirmation bar above keyboard
+            // Thumb-reachable confirmation bar above keyboard (dimmed yet clickable when prerequisites missing)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -525,26 +598,36 @@ internal fun DistillAdjustSheet(
                     (preview?.targets?.isNotEmpty() == true)
                 Button(
                     onClick = {
-                        if (instruction.isBlank()) {
-                            onError(emptyInstructionErr)
-                            return@Button
+                        when {
+                            previewLoading -> {
+                                onError(previewPendingHint)
+                                return@Button
+                            }
+                            instruction.isBlank() -> {
+                                onError(emptyInstructionErr)
+                                return@Button
+                            }
+                            preview?.blockingErrorCode != null -> {
+                                onError(resolveAdjustErrorMessage(context, preview?.blockingErrorCode))
+                                return@Button
+                            }
+                            preview?.targets.isNullOrEmpty() -> {
+                                onError(noTargetsHint)
+                                return@Button
+                            }
                         }
                         submitting = true
+                        val submitReq = buildStartRequest(instructionText = instruction.trim())
                         scope.launch {
                             try {
-                                when (val res = onStart(startRequest)) {
+                                when (val res = onStart(submitReq)) {
                                     is DistillAdjustmentStartResult.Accepted -> {
+                                        SheetInputDrafts.put(instructionDraftKey, emptyMap())
                                         onStarted(res.work)
                                         onDismiss()
                                     }
                                     is DistillAdjustmentStartResult.Rejected -> {
-                                        val msg = when (res.errorCode) {
-                                            DistillAdjustmentErrorCodes.EMPTY_INSTRUCTION -> emptyInstructionErr
-                                            DistillAdjustmentErrorCodes.BOUNDARY_ONLY_SELECTION -> boundaryOnlyErr
-                                            DistillAdjustmentErrorCodes.ALL_TARGETS_LOCKED -> allLockedErr
-                                            else -> "$failedErr (${res.errorCode})"
-                                        }
-                                        onError(msg)
+                                        onError(resolveAdjustErrorMessage(context, res.errorCode))
                                     }
                                 }
                             } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -556,8 +639,10 @@ internal fun DistillAdjustSheet(
                             }
                         }
                     },
-                    enabled = canSubmit,
-                    modifier = Modifier.testTag("distill_adjust_confirm"),
+                    enabled = !submitting,
+                    modifier = Modifier
+                        .alpha(if (canSubmit) 1f else 0.45f)
+                        .testTag("distill_adjust_confirm"),
                 ) {
                     if (submitting) {
                         CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
@@ -570,6 +655,31 @@ internal fun DistillAdjustSheet(
     }
 }
 
+private fun resolveAdjustErrorMessage(context: Context, code: String?): String {
+    val res = when (code) {
+        DistillAdjustmentErrorCodes.EMPTY_INSTRUCTION -> R.string.distill_adjust_err_empty_instruction
+        DistillAdjustmentErrorCodes.EMPTY_SELECTION -> R.string.distill_job_error_empty_selection
+        DistillAdjustmentErrorCodes.BOUNDARY_ONLY_SELECTION -> R.string.distill_adjust_boundary_only
+        DistillAdjustmentErrorCodes.NO_TARGET_BLOCKS -> R.string.distill_job_error_no_target_blocks
+        DistillAdjustmentErrorCodes.ALL_TARGETS_LOCKED -> R.string.distill_adjust_all_locked
+        DistillAdjustmentErrorCodes.BLOCK_REVISION_CONFLICT -> R.string.distill_conflict_title
+        DistillAdjustmentErrorCodes.CANDIDATE_NOT_FOUND -> R.string.distill_candidate_empty
+        DistillAdjustmentErrorCodes.CANDIDATE_REVISION_CONFLICT -> R.string.distill_candidate_revision_conflict
+        DistillAdjustmentErrorCodes.SELECTION_EXPAND_REQUIRED -> R.string.distill_candidate_expand_block
+        DistillAdjustmentErrorCodes.SOURCE_NEEDS_REVIEW -> R.string.distill_adjust_source_needs_review
+        DistillAdjustmentErrorCodes.SOURCE_TEXT_UNAVAILABLE -> R.string.distill_adjust_source_text_unavailable
+        DistillAdjustmentErrorCodes.SOURCE_DELETED -> R.string.distill_adjust_source_deleted
+        DistillAdjustmentErrorCodes.NO_RELIABLE_SOURCE_SCOPE -> R.string.distill_adjust_source_no_scope
+        DistillAdjustmentErrorCodes.WORK_NOT_FOUND,
+        DistillAdjustmentErrorCodes.WORK_NOT_STOPPABLE,
+        DistillAdjustmentErrorCodes.WORK_NOT_RETRYABLE,
+            -> R.string.distill_adjust_failed
+        null, "" -> R.string.distill_adjust_failed
+        else -> distillJobErrorLabelRes(code)
+    }
+    return context.getString(res)
+}
+
 /** Compact live banner shown in EditorSection while an AI adjustment is running or needs action. */
 @Composable
 internal fun DistillAdjustmentStatusBar(
@@ -579,7 +689,10 @@ internal fun DistillAdjustmentStatusBar(
     onRetry: (workId: String, nonStream: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    var detailsExpanded by remember(work.workId, work.status) { mutableStateOf(false) }
+
     val isError = work.status == DistillAdjustmentWorkStatus.FAILED ||
         work.status == DistillAdjustmentWorkStatus.NEEDS_VERIFICATION
     val containerColor = when {
@@ -593,92 +706,127 @@ internal fun DistillAdjustmentStatusBar(
         else -> colors.onSecondaryContainer
     }
 
+    val errorReasonText = remember(work.errorCode, work.status, context) {
+        if (work.status == DistillAdjustmentWorkStatus.FAILED && !work.errorCode.isNullOrBlank()) {
+            resolveAdjustErrorMessage(context, work.errorCode)
+        } else null
+    }
+    val actionHintRes = when {
+        work.status == DistillAdjustmentWorkStatus.NEEDS_VERIFICATION ->
+            R.string.distill_adjust_err_unverified_action
+        work.errorCode == DistillErrorCodes.NO_MODEL ||
+            work.errorCode == DistillErrorCodes.PROVIDER_DISABLED ||
+            work.errorCode == DistillErrorCodes.RATE_LIMITED ->
+            R.string.distill_adjust_err_model_action
+        work.status == DistillAdjustmentWorkStatus.FAILED ->
+            R.string.distill_adjust_err_network_action
+        else -> null
+    }
+
     Surface(
         color = containerColor,
         contentColor = contentColor,
         modifier = Modifier.fillMaxWidth().testTag("distill_adjust_status_bar"),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = AppSpacing.sm, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (work.status.isActive) {
-                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = contentColor)
-            } else {
-                Icon(
-                    imageVector = if (isError) HugeIcons.Alert02 else HugeIcons.Sparkles,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = isError) { detailsExpanded = !detailsExpanded }
+                    .padding(horizontal = AppSpacing.sm, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (work.status.isActive) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = contentColor)
+                } else {
+                    Icon(
+                        imageVector = if (isError) HugeIcons.Alert02 else HugeIcons.Sparkles,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+                val label = when (work.status) {
+                    DistillAdjustmentWorkStatus.QUEUED,
+                    DistillAdjustmentWorkStatus.RUNNING,
+                    DistillAdjustmentWorkStatus.STOPPING,
+                        -> stringResource(R.string.distill_adjust_running)
+                    DistillAdjustmentWorkStatus.COMPLETED -> stringResource(R.string.distill_adjust_done_open)
+                    DistillAdjustmentWorkStatus.NEEDS_VERIFICATION -> stringResource(R.string.distill_adjust_unverified)
+                    DistillAdjustmentWorkStatus.STOPPED -> stringResource(R.string.distill_adjust_stopped)
+                    DistillAdjustmentWorkStatus.FAILED -> errorReasonText ?: stringResource(R.string.distill_adjust_failed)
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-            }
-            val label = when (work.status) {
-                DistillAdjustmentWorkStatus.QUEUED,
-                DistillAdjustmentWorkStatus.RUNNING,
-                DistillAdjustmentWorkStatus.STOPPING,
-                    -> stringResource(R.string.distill_adjust_running)
-                DistillAdjustmentWorkStatus.COMPLETED -> stringResource(R.string.distill_adjust_done_open)
-                DistillAdjustmentWorkStatus.NEEDS_VERIFICATION -> stringResource(R.string.distill_adjust_unverified)
-                DistillAdjustmentWorkStatus.FAILED,
-                DistillAdjustmentWorkStatus.STOPPED,
-                    -> stringResource(R.string.distill_adjust_failed)
-            }
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            when {
-                work.status.isActive -> {
-                    TextButton(
-                        onClick = { onStop(work.workId) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp),
-                    ) {
-                        Text(stringResource(R.string.distill_adjust_stop), style = MaterialTheme.typography.labelMedium)
-                    }
+                if (isError) {
+                    Icon(
+                        imageVector = if (detailsExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
                 }
-                work.status == DistillAdjustmentWorkStatus.COMPLETED && !work.candidateId.isNullOrBlank() -> {
-                    TextButton(
-                        onClick = { onOpenCandidate(work.candidateId) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp),
-                    ) {
-                        Text(stringResource(R.string.distill_candidates), style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                work.status.canRetry -> {
-                    if (work.canRetryNonStream) {
+                when {
+                    work.status.isActive -> {
                         TextButton(
-                            onClick = { onRetry(work.workId, true) },
+                            onClick = { onStop(work.workId) },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             modifier = Modifier.height(26.dp),
                         ) {
-                            Text(stringResource(R.string.distill_adjust_retry_non_stream), style = MaterialTheme.typography.labelMedium)
+                            Text(stringResource(R.string.distill_adjust_stop), style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                    TextButton(
-                        onClick = { onRetry(work.workId, false) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp),
-                    ) {
-                        Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text(stringResource(R.string.distill_adjust_retry), style = MaterialTheme.typography.labelMedium)
+                    work.status == DistillAdjustmentWorkStatus.COMPLETED && !work.candidateId.isNullOrBlank() -> {
+                        TextButton(
+                            onClick = { onOpenCandidate(work.candidateId) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp),
+                        ) {
+                            Text(stringResource(R.string.distill_candidates), style = MaterialTheme.typography.labelMedium)
+                        }
                     }
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
-                        Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(14.dp))
+                    work.status.canRetry -> {
+                        if (work.canRetryNonStream) {
+                            TextButton(
+                                onClick = { onRetry(work.workId, true) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) {
+                                Text(stringResource(R.string.distill_adjust_retry_non_stream), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        TextButton(
+                            onClick = { onRetry(work.workId, false) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp),
+                        ) {
+                            Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(stringResource(R.string.distill_adjust_retry), style = MaterialTheme.typography.labelMedium)
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+                            Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(14.dp))
+                        }
+                    }
+                    else -> {
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+                            Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(14.dp))
+                        }
                     }
                 }
-                else -> {
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
-                        Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(14.dp))
-                    }
-                }
+            }
+            if (isError && detailsExpanded && actionHintRes != null) {
+                Text(
+                    text = stringResource(actionHintRes),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = AppSpacing.sm, end = AppSpacing.sm, bottom = 6.dp),
+                )
             }
         }
     }

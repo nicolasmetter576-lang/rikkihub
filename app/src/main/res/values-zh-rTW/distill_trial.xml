@@ -13,7 +13,7 @@
     <string name="distill_trial_source_candidate">候選</string>
     <string name="distill_trial_source_version">歷史版本</string>
     <string name="distill_trial_source_candidate_named">候選 #%1$d</string>
-    <string name="distill_trial_identity_label">身分與預設</string>
+    <string name="distill_trial_identity_label">寫作身分</string>
     <string name="distill_trial_identity_temp">臨時身分</string>
     <string name="distill_trial_identity_assistant">指定助手</string>
     <string name="distill_trial_identity_hint">試寫用的主身分提示詞</string>
@@ -36,10 +36,10 @@
     <string name="distill_trial_preview_role_system">系統</string>
     <string name="distill_trial_preview_role_user">使用者</string>
     <string name="distill_trial_preview_role_assistant">助手</string>
-    <string name="distill_trial_bank_global">全域題庫</string>
-    <string name="distill_trial_bank_style">專屬題庫</string>
+    <string name="distill_trial_bank_global">公共題庫</string>
+    <string name="distill_trial_bank_style">本文風專屬</string>
     <string name="distill_trial_mode_all">全部</string>
-    <string name="distill_trial_mode_free">自由創作</string>
+    <string name="distill_trial_mode_free">自由寫</string>
     <string name="distill_trial_mode_rewrite">改寫</string>
     <string name="distill_trial_mode_continue">續寫</string>
     <string name="distill_trial_task_builtin_badge">內建</string>
@@ -47,8 +47,8 @@
     <string name="distill_trial_task_edit">編輯原題</string>
     <string name="distill_trial_task_edit_once">僅本次修改</string>
     <string name="distill_trial_task_duplicate">複製題目</string>
-    <string name="distill_trial_task_move_to_style">移到專屬庫</string>
-    <string name="distill_trial_task_move_to_global">移到全域庫</string>
+    <string name="distill_trial_task_move_to_style">移到本文風專屬</string>
+    <string name="distill_trial_task_move_to_global">移到公共題庫</string>
     <string name="distill_trial_task_reset">恢復原題</string>
     <string name="distill_trial_task_delete">刪除</string>
     <string name="distill_trial_task_hide">隱藏</string>
@@ -66,8 +66,8 @@
     <string name="distill_trial_task_material_continue">續寫前文（必填）</string>
     <string name="distill_trial_task_material_free">附加素材（可選）</string>
     <string name="distill_trial_task_material_hint">將按原字保留在本組題目中</string>
-    <string name="distill_trial_task_focus_label">觀察重點（僅作者可見）</string>
-    <string name="distill_trial_task_focus_hint">不會發送給寫作模型</string>
+    <string name="distill_trial_task_focus_label">觀察重點（只給自己看）</string>
+    <string name="distill_trial_task_focus_hint">不發給 AI，例：看是否用動作代替心理直白</string>
     <string name="distill_trial_task_scope_label">所屬題庫</string>
     <string name="distill_trial_task_search_hint">搜尋題目</string>
     <string name="distill_trial_task_empty">目前沒有題目。</string>
@@ -84,14 +84,14 @@
     <string name="distill_trial_gen_running">正在出題…</string>
     <string name="distill_trial_gen_results">產生草案（%1$d）</string>
     <string name="distill_trial_gen_use_now">立即選用</string>
-    <string name="distill_trial_gen_save_global">存全域</string>
-    <string name="distill_trial_gen_save_style">存專屬</string>
+    <string name="distill_trial_gen_save_global">存公共庫</string>
+    <string name="distill_trial_gen_save_style">存專屬庫</string>
     <string name="distill_trial_status_running">進行中</string>
     <string name="distill_trial_status_ready">就緒</string>
     <string name="distill_trial_status_review">待審閱修改</string>
     <string name="distill_trial_status_failed">失敗</string>
     <string name="distill_trial_status_stopped">已停止</string>
-    <string name="distill_trial_status_unconfirmed">待核實</string>
+    <string name="distill_trial_status_unconfirmed">可能已送出</string>
     <string name="distill_trial_piece_queued">排隊中</string>
     <string name="distill_trial_piece_running">試寫中…</string>
     <string name="distill_trial_piece_completed">已完成</string>
@@ -149,7 +149,7 @@
     <string name="distill_trial_tune_instruction_label">補充調校要求</string>
     <string name="distill_trial_tune_instruction_hint">可選：寫明希望怎樣調整文風</string>
     <string name="distill_trial_tune_model_label">調校模型</string>
-    <string name="distill_trial_tune_confirm_unconfirmed">確認重送結果待核實的請求</string>
+    <string name="distill_trial_tune_confirm_unconfirmed">確認重送可能已送出的請求</string>
     <string name="distill_trial_tune_submit_direct">微調並重寫（%1$d 題）</string>
     <string name="distill_trial_tune_submit_review">先產生修改預覽</string>
     <string name="distill_trial_tune_submit_plain">原樣重寫（%1$d 題）</string>
@@ -170,7 +170,7 @@
     <string name="distill_trial_err_not_found">找不到對應的試寫紀錄。</string>
     <string name="distill_trial_err_revision_conflict">內容已在別處更新，請重新整理後重試。</string>
     <string name="distill_trial_err_invalid_question">請檢查題幹和必填底稿/前文。</string>
-    <string name="distill_trial_err_builtin_global">內建題目保留在全域題庫中。</string>
+    <string name="distill_trial_err_builtin_global">內建題目保留在公共題庫中。</string>
     <string name="distill_trial_err_empty_sample">試讀正文不能為空。</string>
     <string name="distill_trial_err_busy">目前試寫組正在執行中。</string>
     <string name="distill_trial_err_note_mismatch">批註選區與正文不符，請重新選字。</string>
@@ -184,6 +184,23 @@
     <string name="distill_trial_err_piece_mismatch">所選評價篇目不屬於目前輪次。</string>
     <string name="distill_trial_err_round_missing">找不到所選輪次。</string>
     <string name="distill_trial_err_empty_feedback">請至少提供一條評價、總評或調校意見。</string>
-    <string name="distill_trial_err_unconfirmed">所選題目包含待核實結果，請先確認後再重發。</string>
+    <string name="distill_trial_err_unconfirmed">所選題目包含可能已送出的請求，請先確認後再重發。</string>
     <string name="distill_trial_err_generic">操作失敗，請重試。</string>
+
+    <string name="distill_trial_gen_used_badge">已選用</string>
+    <string name="distill_trial_gen_stop">停止出題</string>
+    <string name="distill_trial_prompt_bar_prefix">題面：%1$s</string>
+    <string name="distill_trial_prompt_bar_label">題面與底稿</string>
+    <string name="distill_trial_annotate_hint">長按劃選正文可逐句批註或標記希望保留</string>
+    <string name="distill_trial_version_number">第 %1$d 版</string>
+    <string name="distill_trial_identity_default_summary">預設寫作搭檔</string>
+    <string name="distill_trial_identity_custom_summary">自訂身分</string>
+    <string name="distill_trial_model_default_summary">跟隨預設模型</string>
+    <string name="distill_trial_need_questions">請先選擇至少一道試寫題</string>
+    <string name="distill_trial_need_style_ready">正在載入文風，請稍候</string>
+    <string name="distill_trial_new_group_restored">已帶入原組設定，可修改後再開始</string>
+    <string name="distill_trial_library_load_failed">讀取試寫紀錄失敗，請重試。</string>
+    <string name="distill_trial_reextract_unavailable">目前試寫沒有原書正文，請回到文風編輯頁補齊缺塊。</string>
+    <string name="distill_trial_err_style_not_found">關聯的文風已不存在。</string>
+    <string name="distill_trial_err_sample_order">試讀順序已變化，請重新整理後重試。</string>
 </resources>

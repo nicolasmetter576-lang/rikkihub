@@ -10,6 +10,10 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkihub.data.files.FileUtils
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.util.Base64
 import kotlin.uuid.Uuid
 
@@ -239,6 +243,124 @@ internal class DistillStyleFiles(
         private const val FOOTER = "\n\n$FOOTER_MARKER"
         private val heading = Regex("""^#{1,6}[ \t]+""")
         private val number = Regex("""^[0-9]+[.、:：)）][ \t]*""")
+        private val GB18030: Charset = Charset.forName("GB18030")
+        private val BIG5: Charset = Charset.forName("Big5")
+        private val COMMON_CJK = (
+            "的一是不了在人有我他这个们中来上大为和国地到以说时要就出会可也你对生能而子那得于着下自之年过发后作里" +
+                "這個們來為國說時會對於著過發後裡麼没沒道看起她都好去还還文风句段写对白描写叙述"
+            ).toHashSet()
+
+        /**
+         * Decodes imported style file bytes with UTF-8 priority and transparent fallback for legacy
+         * Chinese encodings (GB18030/GBK, Big5) and UTF-16LE/BE. Rejects binary payloads.
+         */
+        fun decodeTextBytes(bytes: ByteArray): String {
+            require(bytes.isNotEmpty() && bytes.size <= MAX_FILE_BYTES)
+            detectBomCharset(bytes)?.let { bomCharset ->
+                return decodeStrictOrNull(bytes, bomCharset)
+                    ?.removePrefix("\uFEFF")
+                    ?: throw IllegalArgumentException("Invalid encoded text")
+            }
+            detectUnmarkedUtf16(bytes)?.let { utf16 ->
+                val decoded = decodeStrictOrNull(bytes, utf16)
+                if (decoded != null && '\u0000' !in decoded) return decoded
+            }
+            val headLen = minOf(bytes.size, 2048)
+            var nulls = 0
+            for (i in 0 until headLen) {
+                if (bytes[i].toInt() == 0) nulls++
+            }
+            require(nulls <= headLen / 50) { "Binary file" }
+            decodeStrictOrNull(bytes, Charsets.UTF_8)?.let { return it }
+            val candidates = listOf(GB18030, BIG5, Charsets.UTF_16LE, Charsets.UTF_16BE)
+            val strictBest = candidates
+                .mapNotNull { cs -> decodeStrictOrNull(bytes, cs)?.let { text -> text to scoreDecodedText(text) } }
+                .maxByOrNull { it.second }
+            // 只断了一两个字节的 UTF-8 文件，按 UTF-16 硬解往往也不报错，但读出来全是乱码。
+            val utf8 = decodeLenient(bytes, Charsets.UTF_8)
+            if (scoreDecodedText(utf8) > (strictBest?.second ?: 0.0) &&
+                utf8.count { it == '\uFFFD' } * 50 <= utf8.length
+            ) return utf8
+            if (strictBest != null && strictBest.second >= 0.0) {
+                return strictBest.first
+            }
+            val sample = if (bytes.size > 256 * 1024) bytes.copyOf(256 * 1024) else bytes
+            val fallbackCharset = candidates.maxBy { cs -> scoreDecodedText(decodeLenient(sample, cs)) }
+            val fallbackText = decodeLenient(bytes, fallbackCharset)
+            val replacements = fallbackText.count { it == '\uFFFD' }
+            require(fallbackText.isNotBlank() && replacements * 50 <= fallbackText.length) {
+                "Unsupported text encoding"
+            }
+            return fallbackText
+        }
+
+        private fun detectBomCharset(bytes: ByteArray): Charset? {
+            fun at(index: Int) = bytes.getOrElse(index) { 0 }.toInt() and 0xFF
+            return when {
+                bytes.size >= 3 && at(0) == 0xEF && at(1) == 0xBB && at(2) == 0xBF -> Charsets.UTF_8
+                bytes.size >= 2 && at(0) == 0xFF && at(1) == 0xFE -> Charsets.UTF_16LE
+                bytes.size >= 2 && at(0) == 0xFE && at(1) == 0xFF -> Charsets.UTF_16BE
+                else -> null
+            }
+        }
+
+        private fun detectUnmarkedUtf16(bytes: ByteArray): Charset? {
+            val sampleLen = minOf(bytes.size, 64 * 1024) and 1.inv()
+            if (sampleLen < 4) return null
+            var hasZero = false
+            for (i in 0 until sampleLen) {
+                if (bytes[i].toInt() == 0) {
+                    hasZero = true
+                    break
+                }
+            }
+            if (!hasZero) return null
+            val sample = bytes.copyOf(sampleLen)
+            val best = listOf(Charsets.UTF_16LE, Charsets.UTF_16BE).map { cs ->
+                val text = String(sample, cs)
+                val plausible = text.count {
+                    it in ' '..'~' || it == '\n' || it == '\r' || it == '\t' ||
+                        it in COMMON_CJK || it in "，。、“”！？：；（）"
+                }.toDouble() / text.length.coerceAtLeast(1)
+                cs to plausible
+            }.maxBy { it.second }
+            return best.first.takeIf { best.second >= 0.2 }
+        }
+
+        private fun decodeLenient(bytes: ByteArray, charset: Charset): String =
+            charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+
+        private fun decodeStrictOrNull(bytes: ByteArray, charset: Charset): String? = try {
+            charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
+
+        private fun scoreDecodedText(text: String): Double {
+            var common = 0
+            var broken = 0
+            var wide = 0
+            for (ch in text) {
+                if (ch == '\uFFFD') broken++
+                if (ch.code >= 0x80) {
+                    wide++
+                    if (ch in COMMON_CJK) common++
+                }
+            }
+            return if (wide == 0) {
+                if (broken == 0) 0.1 else -broken.toDouble()
+            } else {
+                (common - broken * 2.0) / wide
+            }
+        }
 
         private fun normalizeSamples(samples: List<DistillStyleFile.Sample>): List<DistillStyleFile.Sample> {
             var defaultAssigned = false
@@ -263,7 +385,7 @@ internal class DistillStyleFiles(
             val detectedFormat = (parsedJsonObject?.get("format") as? JsonPrimitive)
                 ?.takeIf { it.isString }
                 ?.content
-            if (detectedFormat == DistillTemplateFiles.FORMAT) {
+            if (detectedFormat == DistillTemplateFiles.FORMAT || detectedFormat == DistillRecipeFiles.FORMAT) {
                 throw WrongFileType(detectedFormat)
             }
             if (fileName.endsWith(".json", true) || trimmed.startsWith("{") && raw.contains(FORMAT) ||
@@ -271,7 +393,9 @@ internal class DistillStyleFiles(
             ) {
                 val tree = parsedJsonObject ?: styleFileJson.parseToJsonElement(raw).jsonObject
                 val formatEl = tree["format"] as? JsonPrimitive
-                if (formatEl?.isString == true && formatEl.content == DistillTemplateFiles.FORMAT) {
+                if (formatEl?.isString == true &&
+                    (formatEl.content == DistillTemplateFiles.FORMAT || formatEl.content == DistillRecipeFiles.FORMAT)
+                ) {
                     throw WrongFileType(formatEl.content)
                 }
                 require(formatEl?.isString == true && formatEl.content == FORMAT)

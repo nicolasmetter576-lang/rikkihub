@@ -5852,7 +5852,7 @@
     <string name="forge_shell_title">Schmelzofen</string>
     <string name="distill_title">Stil-Extrakt</string>
     <string name="distill_library_title">Stilbibliothek</string>
-    <string name="distill_settings_title">Stil-Extrakt-Einstellungen</string>
+    <string name="distill_settings_title">Schmelzofen-Einstellungen</string>
     <string name="distill_tab_source">Vorlage</string>
     <string name="distill_tab_style">Stil</string>
     <string name="distill_tab_merge">Übernehmen</string>
@@ -5883,7 +5883,7 @@
     <string name="distill_status_draft">Entwurf</string>
     <string name="distill_status_modified">Geändert</string>
     <string name="distill_status_running">Wird extrahiert…</string>
-    <string name="distill_status_needs_check">Prüfen</string>
+    <string name="distill_status_needs_check">Evtl. gesendet</string>
     <string name="distill_active_jobs">Laufende Aufgaben (%1$d)</string>
     <string name="distill_move_up">Nach oben</string>
     <string name="distill_move_down">Nach unten</string>
@@ -5938,7 +5938,7 @@
     <string name="distill_multiselect_pick_blocks">Blöcke wählen</string>
     <string name="distill_multiselect_pick_all">Alle wählen</string>
     <string name="distill_multiselect_save_combo">Als Stil speichern</string>
-    <string name="distill_multiselect_merge">Unabhängig übernehmen</string>
+    <string name="distill_multiselect_merge">In Assistent übernehmen</string>
     <string name="distill_multiselect_combo_default">Kombinierter Stil</string>
     <string name="distill_multiselect_saved_toast">„%1$s“ gespeichert</string>
     <string name="distill_multiselect_selected_blocks">%1$d Blöcke gewählt</string>
@@ -5996,15 +5996,15 @@
     <string name="distill_format_block_separator">Block-Trennzeichen</string>
     <string name="distill_format_clear_override">Auf Global zurücksetzen</string>
     <string name="distill_format_custom_heading_label">Eigene Überschriften-Vorlage</string>
-    <string name="distill_format_custom_heading_hint">Unterstützt {{title}} und {{index}}</string>
+    <string name="distill_format_custom_heading_hint">{{title}} wird durch den Blocknamen ersetzt, {{index}} durch die Nummer.</string>
     <string name="distill_format_custom_separator_label">Eigenes Trennzeichen</string>
     <string name="distill_format_distinction_note">Block 7 (Format) beschreibt die Buchformatierung. Das Ausgabeformat regelt nur die Darstellung des Stil-Leitfadens.</string>
     <string name="distill_format_follow_global">Global folgen</string>
     <string name="distill_format_heading_none">Ausblenden</string>
-    <string name="distill_format_heading_h2">H2 (##)</string>
-    <string name="distill_format_heading_h3">H3 (###)</string>
+    <string name="distill_format_heading_h2">## Titel</string>
+    <string name="distill_format_heading_h3">### Titel</string>
     <string name="distill_format_heading_bold">Fett</string>
-    <string name="distill_format_heading_bracket">Klammern (【】)</string>
+    <string name="distill_format_heading_bracket">【Titel】</string>
     <string name="distill_format_heading_plain">Klartext</string>
     <string name="distill_format_heading_custom">Eigene</string>
     <string name="distill_format_heading_spacing">Abstand nach Überschrift</string>
@@ -6027,9 +6027,9 @@
     <string name="distill_format_spacing_blank">Leerzeile</string>
     <string name="distill_format_spacing_colon">Doppelpunkt (：)</string>
     <string name="distill_format_writing_follow">Vorlage folgen</string>
-    <string name="distill_format_writing_cohesive">Fließtext-Leitfaden</string>
-    <string name="distill_format_writing_itemized">Einzelne Regeln</string>
-    <string name="distill_format_writing_style">Ausdrucksform</string>
+    <string name="distill_format_writing_cohesive">Fließtext</string>
+    <string name="distill_format_writing_itemized">Einzelne Punkte</string>
+    <string name="distill_format_writing_style">Schreibstil</string>
     <string name="distill_job_error_siwc">ChatGPT (SIWC) ist auf den Handy-Chat beschränkt. Entwurf bleibt erhalten — wähle hier ein anderes Modell.</string>
     <string name="distill_job_error_model_unavailable">Gewähltes Modell ist nicht verfügbar. Wähle zum Wiederholen ein anderes Modell.</string>
     <string name="distill_job_error_stream_incompatible">Dieses Gateway unterstützt hier kein Streaming. Entwurf bleibt erhalten — ohne Streaming wiederholen.</string>
@@ -6049,7 +6049,7 @@
     <string name="distill_job_retained_output">Gesicherte Ausgabe</string>
     <string name="distill_job_needs_verification_desc">Der vorherige Prozess endete oder Daten wurden wiederhergestellt, bevor der Abschluss bestätigt war. Es wurde nichts automatisch neu gesendet.</string>
     <string name="distill_job_partial_kept_hint">Die bisherige Ausgabe wurde als unvollständiger Kandidat gesichert. Du kannst sie kopieren, Auswahl oder Modell ändern und manuell wiederholen.</string>
-    <string name="distill_job_pause_single_batch_note">Pause vorgemerkt. Eine einzelne Anfrage lässt sich serverseitig nicht pausieren; empfangene Inhalte bleiben als Kandidat erhalten.</string>
+    <string name="distill_job_pause_single_batch_note">Eine einzelne Anfrage lässt sich nicht pausieren; bisher Empfangenes bleibt erhalten.</string>
     <string name="distill_job_receipt_verified_full">Vorlage vollständig zugestellt (%1$s / %2$s Bytes)</string>
     <string name="distill_job_receipt_verified_full_plain">Vorlage vollständig zugestellt</string>
     <string name="distill_job_receipt_partial">Nur ein Teil der Vorlage kam an (%1$s / %2$s Bytes)</string>
@@ -6057,7 +6057,7 @@
     <string name="distill_job_receipt_zero">Keine Vorlage empfangen (0 / %1$s Bytes)</string>
     <string name="distill_job_receipt_zero_plain">Keine Vorlage empfangen</string>
     <string name="distill_job_receipt_unverified_hint">Der vertrauliche Modus legt kein Sitzungsarchiv an, daher lässt sich der Empfang nicht prüfen. Bearbeiten, Übernehmen und Zusammenführen funktionieren normal.</string>
-    <string name="distill_job_retry_non_stream">Ohne Streaming wiederholen</string>
+    <string name="distill_job_retry_non_stream">Anders erneut versuchen</string>
     <string name="distill_job_status_queued">In Warteschlange</string>
     <string name="distill_job_status_pausing">Wird pausiert…</string>
     <string name="distill_job_status_paused">Pausiert</string>
@@ -6126,7 +6126,7 @@
     <string name="distill_merge_resolution_keep">Bearbeitete behalten</string>
     <string name="distill_merge_resolution_replace">Ersetzen</string>
     <string name="distill_merge_resolution_both">Beide behalten</string>
-    <string name="distill_merge_stale_generation">Einstellungen oder Datenbank wurden seit dieser Vorschau wiederhergestellt. Aktualisiere die Vorschau vor dem Übernehmen.</string>
+    <string name="distill_merge_stale_generation">Daten wurden gerade wiederhergestellt, daher ist diese Vorschau abgelaufen. Dein Entwurf bleibt erhalten; aktualisiere die Vorschau vor dem Übernehmen.</string>
     <string name="distill_merge_subsequent_modified_note">Einige Einträge wurden nach dieser Übernahme erneut geändert</string>
     <string name="distill_merge_target_existing">Vorhandener Assistent</string>
     <string name="distill_merge_target_new">Neuer Assistent</string>
@@ -6163,7 +6163,7 @@
     <string name="distill_candidate_adopted_badge">Übernommen</string>
     <string name="distill_candidate_assign_block">Block zuordnen</string>
     <string name="distill_candidate_backup_note">Der aktuelle Entwurf wird vor dem Übernehmen als Version gesichert; nicht gewählte Blöcke bleiben unverändert.</string>
-    <string name="distill_candidate_bare_badge">Rohtext</string>
+    <string name="distill_candidate_bare_badge">Ohne Überschrift (ein Block)</string>
     <string name="distill_candidate_conflict_title">Manuelle Änderungen erkannt</string>
     <string name="distill_candidate_conflict_desc">Einige Blöcke wurden nach Erstellung dieses Kandidaten bearbeitet. Wähle, ob der aktuelle Entwurf bleibt oder der Kandidat übernimmt.</string>
     <string name="distill_candidate_conflict_keep_candidate">Kandidat verwenden</string>
@@ -6219,7 +6219,7 @@
     <string name="distill_version_duplicate">Als neuen Stil speichern</string>
     <string name="distill_version_empty">Noch keine gespeicherten Versionen.</string>
     <string name="distill_version_finalize_blocks">Ausgewählte Blöcke abschließen</string>
-    <string name="distill_version_finalize_note">Das Abschließen friert das Ausgabeformat in der Bibliothek ein und schreibt nie automatisch in Assistenten.</string>
+    <string name="distill_version_finalize_note">Beim Festlegen wird diese Version gespeichert. Verknüpfte Assistenteneinträge, die festgelegten Versionen folgen, werden erst nach deiner Prüfung und Bestätigung aktualisiert.</string>
     <string name="distill_version_kind_manual">Manuell</string>
     <string name="distill_version_kind_finalized">Final</string>
     <string name="distill_version_kind_before_adopt">Vor Übernahme</string>
@@ -6271,7 +6271,7 @@
     <string name="distill_prompt_conflict_restore_entry">Als neuen Eintrag speichern</string>
     <string name="distill_prompt_conflict_review">Prüfen</string>
     <string name="distill_settings_section_default_format">Standard-Ausgabeformat</string>
-    <string name="distill_settings_section_model">Standard-Extraktionsmodell</string>
+    <string name="distill_settings_section_model">Standardmodell</string>
     <string name="distill_settings_section_templates">Vorlagen</string>
     <string name="distill_habit_title">Modellgewohnheiten-Referenz</string>
     <string name="distill_habit_desc">Erstellt ohne Stilvorgabe mehrere Texte zu festen Aufgaben, erfasst Wort- und Satzmuster und fasst wiederkehrende Gewohnheiten zusammen. Wird nur beim Destillieren angehängt, nie beim Schreiben oder Exportieren.</string>
@@ -6327,9 +6327,9 @@
     <string name="distill_source_selection_required_hint">Lege oben einen Ausschnitt fest oder wechsle zurück zum Volltext</string>
     <string name="distill_source_supplement_hint">Optionale Hinweise für diesen Lauf, z. B. Fokus auf Satzrhythmus oder Dialogton</string>
     <string name="distill_source_supplement_label">Zusätzliche Hinweise</string>
-    <string name="distill_source_target_full">Alle Vorlagenblöcke</string>
+    <string name="distill_source_target_full">Alle Blöcke</string>
     <string name="distill_source_target_label">Zielblöcke</string>
-    <string name="distill_source_target_partial">Nur gewählte Blöcke</string>
+    <string name="distill_source_target_partial">Auswahl</string>
     <string name="distill_source_template_label">Vorlage &amp; Format</string>
     <string name="distill_source_text_label">Quelltext</string>
     <string name="distill_source_text_placeholder">Füge hier Romanabschnitte oder Auszüge ein (ohne Wortlimit)</string>
@@ -6356,7 +6356,7 @@
     <string name="distill_book_error_empty">In diesem Buch wurde kein lesbarer Text gefunden.</string>
     <string name="distill_book_error_encrypted">Dieses Buch ist verschlüsselt und kann nicht gelesen werden.</string>
     <string name="distill_book_error_generic">Datei konnte nicht gelesen werden. Bitte erneut versuchen.</string>
-    <string name="distill_book_error_too_large">Diese Datei ist zu groß zum Lesen.</string>
+    <string name="distill_book_error_too_large">Die Datei ist zu groß zum Einlesen. Teile sie in kleinere Bände auf.</string>
     <string name="distill_book_error_unsupported">Nicht unterstütztes Format. Unterstützt werden EPUB, TXT, Markdown, HTML, DOCX.</string>
     <string name="distill_book_import_another">Anderes Buch wählen</string>
     <string name="distill_book_importing">%1$s wird importiert…</string>

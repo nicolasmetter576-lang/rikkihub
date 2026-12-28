@@ -86,7 +86,7 @@
     <string name="distill_recipe_file_err_newer">Этот файл рецепта создан в более новой версии. Обновите приложение перед импортом.</string>
     <string name="distill_recipe_file_err_invalid">Повреждённый или неверный файл. Выберите файл рецепта (.rikkirecipe.json).</string>
     <string name="distill_recipe_file_err_is_style">Это файл стиля. Импортируйте его через Библиотеку стилей → Ещё → Импорт.</string>
-    <string name="distill_recipe_file_err_is_template">Это файл шаблона. Импортируйте его в Настройках → Письмо → Извлечение.</string>
+    <string name="distill_recipe_file_err_is_template">Это файл шаблона. Импортируйте его в Настройках → Письмо → Печь стилей.</string>
     <string name="distill_recipe_file_err_not_found">Рецепт не найден или был удалён.</string>
     <string name="distill_recipe_file_err_save_failed">Не удалось сохранить файл. Правки сохранены; попробуйте снова.</string>
     <string name="distill_recipe_file_err_import_failed">Не удалось импортировать рецепт. Попробуйте снова.</string>

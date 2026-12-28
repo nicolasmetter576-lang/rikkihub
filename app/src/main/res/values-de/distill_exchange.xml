@@ -4,7 +4,7 @@
     <string name="distill_exchange_samples_count">Leseproben (%1$d)</string>
     <string name="distill_exchange_samples_append_note">Proben werden angehängt. Einträge mit gleichem Titel und Text werden übersprungen; bestehende Proben und die Standardprobe bleiben unverändert.</string>
     <string name="distill_exchange_sample_empty_error">Der Text einer gewählten Leseprobe darf nicht leer sein.</string>
-    <string name="distill_exchange_err_template_in_style">Das ist eine Vorlagendatei. Importiere sie stattdessen in den Vorlageneinstellungen.</string>
+    <string name="distill_exchange_err_template_in_style">Das ist eine Vorlagendatei. Importiere sie unter Einstellungen → Schreiben → Schmelzofen → Vorlagen.</string>
     <string name="distill_exchange_template_import">Vorlage importieren</string>
     <string name="distill_exchange_template_export">Vorlage exportieren</string>
     <string name="distill_exchange_template_privacy">Enthält nur Name, Stufe, Anweisungen, Blöcke und Ausgabeformat. Keine Stile, Materialien oder Modelleinstellungen. Änderungen hier betreffen nur die exportierte Kopie.</string>

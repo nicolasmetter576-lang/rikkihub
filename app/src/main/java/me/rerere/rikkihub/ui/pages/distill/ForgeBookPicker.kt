@@ -91,13 +91,17 @@ import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import me.rerere.rikkihub.ui.components.ui.segmentShape
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.theme.LocalDesign
+import androidx.compose.ui.unit.sp
 
 private const val FORGE_BOOK_PREVIEW_SEGMENT_CHARS = 20_000
 
 private enum class ForgeBookSheetTab { CHAPTERS, PREVIEW }
 
 @Composable
-internal fun ForgeBookPicker(onPicked: (ForgeSource) -> Unit) {
+internal fun rememberForgeBookPickerLauncher(
+    onPicked: (ForgeSource) -> Unit,
+): () -> Unit {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latestOnPicked by rememberUpdatedState(onPicked)
@@ -183,7 +187,7 @@ internal fun ForgeBookPicker(onPicked: (ForgeSource) -> Unit) {
         }
     }
 
-    // Registered at picker level (never inside ModalBottomSheet) so picking another file survives sheet lifecycle.
+    // Registered at host level (never inside ModalBottomSheet) so picking another file survives sheet lifecycle.
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -195,19 +199,6 @@ internal fun ForgeBookPicker(onPicked: (ForgeSource) -> Unit) {
             activeJob?.cancel()
             releaseCachedBook(book?.token)
         }
-    }
-
-    OutlinedButton(
-        onClick = { filePicker.launch(arrayOf("*/*")) },
-        modifier = Modifier.testTag("forge_book_import_button"),
-    ) {
-        Icon(HugeIcons.BookOpen01, contentDescription = null, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = stringResource(R.string.forge_book_import_button),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 
     if (sheetOpen) {
@@ -318,6 +309,27 @@ internal fun ForgeBookPicker(onPicked: (ForgeSource) -> Unit) {
             onDismiss = ::closeSheet,
         )
     }
+
+    return { filePicker.launch(arrayOf("*/*")) }
+}
+
+@Composable
+internal fun ForgeBookPicker(onPicked: (ForgeSource) -> Unit) {
+    val launch = rememberForgeBookPickerLauncher(onPicked)
+    OutlinedButton(
+        onClick = launch,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+        modifier = Modifier.testTag("forge_book_import_button"),
+    ) {
+        Icon(HugeIcons.BookOpen01, contentDescription = null, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = stringResource(R.string.forge_book_import_button),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -348,6 +360,7 @@ private fun ForgeBookPickerSheet(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val corner = LocalDesign.current.corner
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val busy = parsingFileName != null || redecoding || building
 
@@ -390,21 +403,29 @@ private fun ForgeBookPickerSheet(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.forge_book_sheet_title),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp, lineHeight = 22.sp),
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
                         onClick = onRepickFile,
                         enabled = !building,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     ) {
-                        Icon(HugeIcons.FileImport, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(HugeIcons.FileImport, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.forge_book_repick))
+                        Text(
+                            text = stringResource(R.string.forge_book_repick),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(
@@ -419,7 +440,7 @@ private fun ForgeBookPickerSheet(
                 if (!errorMessage.isNullOrBlank()) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(corner),
                         modifier = Modifier.fillMaxWidth().testTag("forge_book_error_banner"),
                     ) {
                         Row(
@@ -653,7 +674,7 @@ private fun ForgeBookNoticesCard(book: ForgeBook) {
     val context = LocalContext.current
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(LocalDesign.current.corner),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -1013,8 +1034,8 @@ private fun ForgeBookPreviewPane(
         }
 
         Surface(
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            shape = RoundedCornerShape(LocalDesign.current.corner),
+            border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant),
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
             modifier = Modifier.fillMaxWidth().weight(1f),
         ) {

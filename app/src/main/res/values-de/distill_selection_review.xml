@@ -3,8 +3,8 @@
     <string name="distill_selection_review_context_none">Genau</string>
     <string name="distill_selection_review_context_chars">±%1$d Zeichen</string>
     <string name="distill_selection_review_all_sources">Alle Quellen</string>
-    <string name="distill_selection_review_start_offset_label">Startoffset</string>
-    <string name="distill_selection_review_end_offset_label">Endoffset</string>
+    <string name="distill_selection_review_start_offset_label">Startposition</string>
+    <string name="distill_selection_review_end_offset_label">Endposition</string>
     <string name="distill_selection_review_expand_before">-%1$d Start</string>
     <string name="distill_selection_review_shrink_before">+%1$d Start</string>
     <string name="distill_selection_review_shrink_after">-%1$d Ende</string>

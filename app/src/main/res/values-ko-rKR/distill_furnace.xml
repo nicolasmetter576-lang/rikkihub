@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="distill_furnace_title">연단로</string>
-    <string name="distill_furnace_add_action">연단로에 넣기</string>
-    <string name="distill_furnace_add_whole_action">전체 문체 연단로에 넣기</string>
-    <string name="distill_furnace_add_current_block">현재 블록 연단로에 넣기</string>
-    <string name="distill_furnace_added_toast">연단로에 %1$d개 항목을 넣었습니다</string>
-    <string name="distill_furnace_added_one_toast">연단로에 넣었습니다</string>
+    <string name="distill_furnace_title">자유 융합</string>
+    <string name="distill_furnace_add_action">자유 융합에 추가</string>
+    <string name="distill_furnace_add_whole_action">전체 문체 자유 융합에 추가</string>
+    <string name="distill_furnace_add_current_block">현재 블록 자유 융합에 추가</string>
+    <string name="distill_furnace_added_toast">자유 융합에 %1$d개 항목을 추가했습니다</string>
+    <string name="distill_furnace_added_one_toast">자유 융합에 추가했습니다</string>
     <string name="distill_furnace_go_look">보러 가기</string>
     <string name="distill_furnace_tab_input">재료</string>
     <string name="distill_furnace_tab_runs">결과</string>
     <string name="distill_furnace_tab_runs_count">결과 (%1$d)</string>
     <string name="distill_furnace_empty_hint">마음에 드는 문체 몇 가지를 넣어 새 문체로 융합하세요.</string>
-    <string name="distill_furnace_switch_history">이전 연단로</string>
-    <string name="distill_furnace_history_empty">다른 연단로가 아직 없습니다</string>
+    <string name="distill_furnace_switch_history">이전 융합 기록</string>
+    <string name="distill_furnace_history_empty">다른 융합 기록이 아직 없습니다</string>
     <string name="distill_furnace_discard">이 연단로 비우기</string>
     <string name="distill_furnace_discarded_toast">연단로를 비웠습니다</string>
     <string name="distill_furnace_restored_toast">연단로를 복구했습니다</string>
@@ -81,7 +81,7 @@
     <string name="distill_furnace_manual_split_hint">각 단락의 블록을 지정하거나 이전 단락과 합치세요.</string>
     <string name="distill_furnace_merge_prev">위와 합치기</string>
     <string name="distill_furnace_split_here">분할</string>
-    <string name="distill_furnace_confirm_add">연단로에 추가</string>
+    <string name="distill_furnace_confirm_add">자유 융합에 추가</string>
     <string name="distill_furnace_output_lock_badge">결과물 잠금됨</string>
     <string name="distill_furnace_remove_output_lock">결과물 잠금 해제</string>
 
@@ -114,7 +114,7 @@
     <string name="distill_furnace_run_status_partial">부분 완료</string>
     <string name="distill_furnace_run_status_failed">실패</string>
     <string name="distill_furnace_run_status_stopped">중지됨</string>
-    <string name="distill_furnace_run_status_unconfirmed">확인 필요</string>
+    <string name="distill_furnace_run_status_unconfirmed">전송되었을 수 있음</string>
     <string name="distill_furnace_run_status_conflict">잠금 충돌</string>
     <string name="distill_furnace_run_filed_badge">저장됨</string>
     <string name="distill_furnace_run_style_deleted_note">저장된 문체가 삭제되었습니다. 이 회차의 원본 결과를 표시합니다.</string>
@@ -144,7 +144,7 @@
     <string name="distill_furnace_raw_output_label">미분류 또는 중단 전 응답</string>
     <string name="distill_furnace_retry_group">이 그룹 재시도</string>
     <string name="distill_furnace_retry_together">전체 그룹 재시도</string>
-    <string name="distill_furnace_retry_non_stream">비스트리밍 재시도</string>
+    <string name="distill_furnace_retry_non_stream">다른 방식으로 재시도</string>
     <string name="distill_furnace_retry_unconfirmed_title">다시 보낼까요?</string>
     <string name="distill_furnace_retry_unconfirmed_desc">이전 요청은 완료 응답을 받지 못했으며 이미 과금되었을 수 있습니다. 다시 보내시겠습니까?</string>
     <string name="distill_furnace_retry_together_note">전체 융합 재시도는 그룹 전체를 다시 보냅니다. 이미 적용하거나 수정한 블록은 덮어쓰지 않습니다.</string>
@@ -198,10 +198,49 @@
 
     <string name="distill_furnace_err_busy">이 연단로에서 융합이 진행 중입니다. 완료되거나 중지한 뒤 시도하세요.</string>
     <string name="distill_furnace_err_not_finalized">원본 문체에 아직 확정본이 없습니다.</string>
-    <string name="distill_furnace_err_excerpt_changed">선택한 발췌 원문이 변경되었습니다. 다시 선택해 넣어 주세요.</string>
+    <string name="distill_furnace_err_excerpt_changed">선택한 발췌 원문이 변경되었습니다. 다시 선택해 자유 융합에 추가해 주세요.</string>
     <string name="distill_furnace_err_revision_conflict">다른 곳에서 수정되었습니다. 최신 상태를 불러왔으니 다시 시도하세요.</string>
     <string name="distill_furnace_err_no_output">저장할 결과 텍스트가 아직 없습니다.</string>
     <string name="distill_furnace_err_not_retryable">재시도할 수 있는 그룹이 없습니다.</string>
     <string name="distill_furnace_err_lock_choice">잠금 선택이 더 이상 유효하지 않습니다. 다시 선택하세요.</string>
     <string name="distill_furnace_err_generic">작업에 실패했습니다. 다시 시도해 주세요.</string>
+
+    <string name="distill_furnace_new_empty">새 빈 융합</string>
+    <string name="distill_furnace_add_whole_selected">전체 선택됨</string>
+    <string name="distill_furnace_add_picked_items">선택 항목 추가 (%1$d)</string>
+    <string name="distill_furnace_pick_at_least_one">먼저 문체나 블록을 하나 이상 선택해 주세요</string>
+    <string name="distill_furnace_remove_from_block">이 블록에서 제거</string>
+    <string name="distill_furnace_remove_whole_item">전체 재료 제거</string>
+    <string name="distill_furnace_block_removed_toast">“%1$s”에서 “%2$s” 제거됨</string>
+    <string name="distill_furnace_targets_reset_auto">자동으로 복원</string>
+    <string name="distill_furnace_block_format_overrides">블록별 출력 형식 예외</string>
+    <string name="distill_furnace_block_format_default">전체 형식 따름</string>
+    <string name="distill_furnace_block_format_custom">사용자 지정</string>
+    <string name="distill_furnace_preview_send">전송 미리보기</string>
+    <string name="distill_furnace_preview_title">전송 미리보기</string>
+    <string name="distill_furnace_preview_summary">모델: %1$s · 약 %2$d회 요청</string>
+    <string name="distill_furnace_preview_reuse_summary">모델 호출 없이 잠긴 블록이나 단일 원문을 그대로 사용합니다.</string>
+    <string name="distill_furnace_preview_system">시스템 프롬프트</string>
+    <string name="distill_furnace_preview_user">전송 내용</string>
+    <string name="distill_furnace_remove_lock_desc">잠긴 텍스트 “%1$s” 제거</string>
+    <string name="distill_furnace_history_load_failed">기록을 불러오지 못했습니다. 다시 시도해 주세요.</string>
+    <string name="distill_furnace_err_not_found">해당 융합 기록이나 배합표를 찾을 수 없습니다.</string>
+    <string name="distill_furnace_err_style_not_found">연결된 문체가 더 이상 존재하지 않습니다.</string>
+    <string name="distill_furnace_err_file_too_large">파일이 2MB를 초과합니다. 줄이거나 나눠서 불러오세요.</string>
+    <string name="distill_furnace_err_file_empty">선택한 텍스트 파일에 읽을 내용이 없습니다.</string>
+    <string name="distill_furnace_err_file_binary">선택한 파일은 일반 텍스트가 아니어서 바로 읽을 수 없습니다.</string>
+    <string name="distill_furnace_err_file_read">텍스트 파일을 읽지 못했습니다. 다른 파일을 선택하거나 직접 붙여넣으세요.</string>
+    <string name="distill_furnace_err_what_to_do">해결 방법</string>
+    <string name="distill_furnace_err_hide_detail">접기</string>
+    <string name="distill_furnace_err_advice_network">연결이 끊어졌습니다. 네트워크를 확인한 뒤 다시 시도하거나 다른 모델·방식을 써 보세요.</string>
+    <string name="distill_furnace_err_advice_auth">인증 정보가 잘못되었거나 만료되었습니다. 공급자 설정에서 키 또는 로그인 상태를 확인하세요.</string>
+    <string name="distill_furnace_err_advice_rate_limit">요청 한도 또는 사용 한도에 도달했습니다. 잠시 후 다시 시도하거나 모델을 바꿔 보세요.</string>
+    <string name="distill_furnace_err_advice_incomplete">응답이 중간에 끊겼거나 불완전합니다. 받은 텍스트를 확인한 뒤 이 그룹을 다시 시도하세요.</string>
+    <string name="distill_furnace_err_advice_unconfirmed">전송 후 연결이 끊겨 이미 과금되었을 수 있습니다. 기존 내용을 확인한 뒤 다시 보내세요.</string>
+    <string name="distill_furnace_err_advice_generic">이 그룹이 완료되지 않았습니다. 다시 시도하거나 다른 모델로 바꿔 보세요.</string>
+    <string name="distill_furnace_err_http_hint">서비스 응답 상태: %1$d.</string>
+    <string name="distill_furnace_adjust_open_source_hint">자유 융합에는 원본 책이 없어 재료 탭으로 전환했습니다.</string>
+    <string name="distill_furnace_reextract_missing_hint">누락된 블록에 대해 AI 조정을 열었습니다.</string>
+    <string name="distill_furnace_recipe_block_weights">블록별: %1$s</string>
+    <string name="distill_furnace_recipe_part_weight">비중 %1$d</string>
 </resources>

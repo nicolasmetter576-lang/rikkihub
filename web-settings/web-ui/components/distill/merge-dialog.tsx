@@ -19,13 +19,6 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
@@ -33,13 +26,16 @@ import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import { ApiError } from "~/services/api";
 import { useSettingsStore } from "~/stores";
-import {
-  SettingsDialogContent,
-  SettingsField,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import { useDistillPublication } from "./publication";
 import type {
   DistillActiveMergeRequest,
@@ -435,7 +431,7 @@ export function DistillMergeDialog({
   const [finalizingFirst, setFinalizingFirst] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
   const [undoing, setUndoing] = React.useState(false);
-  const { publish, review } = useDistillPublication();
+  const { publish, review, reviewActive } = useDistillPublication({ inline: true });
   const [errorText, setErrorText] = React.useState<string | null>(null);
   const [commitErrorText, setCommitErrorText] = React.useState<string | null>(null);
   const [lockConflicts, setLockConflicts] = React.useState<DistillMergeApplyConflictItem[]>([]);
@@ -1227,28 +1223,106 @@ export function DistillMergeDialog({
 
   const showReceipt = applyResult !== null;
 
-  return (
-    <>
-      {review}
-      <Dialog
-        open={open}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen && (committing || undoing || finalizingFirst)) return;
-          onOpenChange(nextOpen);
-        }}
-      >
-        <SettingsDialogContent className="flex max-h-[88dvh] flex-col overflow-hidden sm:max-w-2xl">
-        <DialogHeader className="shrink-0">
-          <DialogTitle>{t("merge.title")}</DialogTitle>
-          {request?.target?.assistantName && !showReceipt && (
-            <DialogDescription>
-              {t("merge.forAssistantBanner", { name: request.target.assistantName })}
-            </DialogDescription>
-          )}
-        </DialogHeader>
+  const commitBlockedReason = loading
+    ? t("merge.previewLoading")
+    : errorText
+      ? errorText
+      : lockConflicts.length > 0
+        ? t("merge.actionConflict")
+        : !activePreview
+          ? targetMode === "existing" && !assistantId
+            ? t("merge.noAssistants")
+            : t("merge.previewError")
+          : selectedCount === 0
+            ? t("merge.noChangesSelected")
+            : unresolvedConflictCount > 0
+              ? t("merge.actionConflict")
+              : null;
 
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
-          {showReceipt ? (
+  return (
+    <DistillSideSheet
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && (committing || undoing || finalizingFirst || reviewActive)) return;
+        onOpenChange(nextOpen);
+      }}
+      size="lg"
+      dismissDisabled={committing || undoing || finalizingFirst || reviewActive}
+      title={t("merge.title")}
+      description={
+        request?.target?.assistantName && !showReceipt && !reviewActive
+          ? t("merge.forAssistantBanner", { name: request.target.assistantName })
+          : undefined
+      }
+      footer={
+        reviewActive ? undefined : showReceipt ? (
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              className={TOUCH_BTN_CLASS}
+              onClick={() => onOpenChange(false)}
+            >
+              {t("common.close")}
+            </Button>
+            {!undoResult?.assistantDeleted && (
+              <Button
+                type="button"
+                className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                onClick={handleOpenAssistant}
+              >
+                <ExternalLink className="size-4" />
+                <span>{t("merge.openAssistant")}</span>
+              </Button>
+            )}
+          </>
+        ) : (
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-muted-foreground">
+              {activePreview && selectedCount === 0
+                ? t("merge.noChangesSelected")
+                : activePreview && unresolvedConflictCount > 0
+                  ? t("merge.actionConflict")
+                  : null}
+            </div>
+            <div className="ml-auto flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={committing}
+                className={TOUCH_BTN_CLASS}
+                onClick={() => onOpenChange(false)}
+              >
+                {t("common.cancel")}
+              </Button>
+              <BlockedActionButton
+                type="button"
+                busy={committing || undoing || finalizingFirst}
+                blockedReason={commitBlockedReason}
+                onClick={() => void handleCommit()}
+              >
+                {committing ? (
+                  <Loader2 className="size-4 motion-safe:animate-spin" />
+                ) : (
+                  <Check className="size-4" />
+                )}
+                <span>
+                  {committing
+                    ? t("merge.merging")
+                    : targetMode === "create_new"
+                      ? t("merge.confirmCreateAndMerge")
+                      : t("merge.confirmMerge")}
+                </span>
+              </BlockedActionButton>
+            </div>
+          </div>
+        )
+      }
+    >
+      <div className="space-y-3">
+        {reviewActive ? (
+          review
+        ) : showReceipt ? (
             <MergeReceiptPanel
               applyResult={applyResult}
               undoResult={undoResult}
@@ -1261,7 +1335,7 @@ export function DistillMergeDialog({
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <SettingsSegmented<DistillMergeTargetMode>
+                <DistillSegmented<DistillMergeTargetMode>
                   value={targetMode}
                   onChange={handleTargetModeChange}
                   options={[
@@ -1271,7 +1345,7 @@ export function DistillMergeDialog({
                 />
 
                 {canSwitchFinalized && (
-                  <SettingsSegmented<DistillMergeVersionMode>
+                  <DistillSegmented<DistillMergeVersionMode>
                     value={versionMode}
                     onChange={handleVersionModeChange}
                     options={[
@@ -1519,63 +1593,7 @@ export function DistillMergeDialog({
             </>
           )}
         </div>
-
-        <DialogFooter className="shrink-0 gap-2 border-t pt-3">
-          {showReceipt ? (
-            <>
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                {t("common.close")}
-              </Button>
-              {!undoResult?.assistantDeleted && (
-                <Button type="button" onClick={handleOpenAssistant}>
-                  <ExternalLink className="size-4" />
-                  <span>{t("merge.openAssistant")}</span>
-                </Button>
-              )}
-            </>
-          ) : (
-            <div className="flex w-full flex-wrap items-center justify-between gap-2">
-              <div className="text-xs text-muted-foreground">
-                {activePreview && selectedCount === 0
-                  ? t("merge.noChangesSelected")
-                  : activePreview && unresolvedConflictCount > 0
-                    ? t("merge.actionConflict")
-                    : null}
-              </div>
-              <div className="ml-auto flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={committing}
-                  onClick={() => onOpenChange(false)}
-                >
-                  {t("common.cancel")}
-                </Button>
-                <Button
-                  type="button"
-                  disabled={!canCommit}
-                  onClick={() => void handleCommit()}
-                >
-                  {committing ? (
-                    <Loader2 className="size-4 motion-safe:animate-spin" />
-                  ) : (
-                    <Check className="size-4" />
-                  )}
-                  <span>
-                    {committing
-                      ? t("merge.merging")
-                      : targetMode === "create_new"
-                        ? t("merge.confirmCreateAndMerge")
-                        : t("merge.confirmMerge")}
-                  </span>
-                </Button>
-              </div>
-            </div>
-          )}
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
-    </>
+    </DistillSideSheet>
   );
 }
 

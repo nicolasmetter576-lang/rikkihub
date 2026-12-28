@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.distill
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -77,9 +78,6 @@ import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
-import me.rerere.rikkihub.ui.components.ui.SegmentedButton
-import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
-import me.rerere.rikkihub.ui.components.ui.segmentShape
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -526,8 +524,9 @@ internal fun DistillAiSelectionSheet(
     }
 
     // ---- Setup form state ----
-    var generalQuery by remember(styleId) { mutableStateOf("") }
-    var blockQueries by remember(styleId) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val queryDraftKey = "ai_selection:$styleId"
+    var generalQuery by remember(styleId) { mutableStateOf(SheetInputDrafts.get(queryDraftKey)[""].orEmpty()) }
+    var blockQueries by remember(styleId) { mutableStateOf(SheetInputDrafts.get(queryDraftKey) - "") }
     var useCustomSelectorModel by remember(styleId) { mutableStateOf(false) }
     var customSelectorModel by remember(styleId) { mutableStateOf<DistillModelSelection?>(null) }
     var distillModelOverride by remember(styleId) { mutableStateOf<DistillModelSelection?>(null) }
@@ -736,6 +735,7 @@ internal fun DistillAiSelectionSheet(
 
                 when (val result = selectionService.start(request)) {
                     is DistillSelectionStartResult.Accepted -> {
+                        SheetInputDrafts.put(queryDraftKey, emptyMap())
                         preExistingHandedOffWorkIds.remove(result.state.workId)
                         creatingNewTask = false
                         selectedWorkId = result.state.workId
@@ -825,6 +825,15 @@ internal fun DistillAiSelectionSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
+        val hasSubPanel = showUnconfirmedDialog || showRefineQueryDialog || showReuseDialog
+        BackHandler(enabled = hasSubPanel) {
+            when {
+                showUnconfirmedDialog -> showUnconfirmedDialog = false
+                showRefineQueryDialog && !actionBusy -> showRefineQueryDialog = false
+                showReuseDialog && !actionBusy -> showReuseDialog = false
+            }
+        }
+
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Column(
                 modifier = modifier
@@ -931,10 +940,14 @@ internal fun DistillAiSelectionSheet(
                         existingAttentionWork = existingAttentionWork,
                         recentWorks = orderedWorks,
                         generalQuery = generalQuery,
-                        onGeneralQueryChange = { generalQuery = it },
+                        onGeneralQueryChange = {
+                            generalQuery = it
+                            SheetInputDrafts.put(queryDraftKey, blockQueries + ("" to it))
+                        },
                         blockQueries = blockQueries,
                         onBlockQueryChange = { blockId, value ->
                             blockQueries = blockQueries + (blockId to value)
+                            SheetInputDrafts.put(queryDraftKey, blockQueries + ("" to generalQuery))
                         },
                         useCustomSelectorModel = useCustomSelectorModel,
                         onUseCustomSelectorModelChange = { useCustomSelectorModel = it },
@@ -958,6 +971,66 @@ internal fun DistillAiSelectionSheet(
                             selectedWorkId = workId
                         },
                         onOpenProviders = onOpenProviders,
+                        onShowBlockedHint = { msg -> onShowMessage(msg, true) },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else if (showUnconfirmedDialog && work.unconfirmedStep != null) {
+                    UnconfirmedResendPanel(
+                        step = work.unconfirmedStep,
+                        onConfirmResend = {
+                            showUnconfirmedDialog = false
+                            launchAction {
+                                val res = selectionService.resume(
+                                    workId = work.workId,
+                                    request = DistillSelectionResumeRequest(
+                                        expectedSeq = work.seq,
+                                        resendUnconfirmed = true,
+                                        selectorModelOverride = selectorModelDraft.takeIf { showModelSwitcher },
+                                        distillModelOverride = distillModelDraft.takeIf { showModelSwitcher },
+                                    ),
+                                )
+                                if (res is DistillSelectionActionResult.Updated) {
+                                    showModelSwitcher = false
+                                }
+                                res
+                            }
+                        },
+                        onDismiss = { showUnconfirmedDialog = false },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else if (showRefineQueryDialog) {
+                    RefineQueryPanel(
+                        initialGeneralQuery = work.generalQuery,
+                        initialBlockQueries = work.blockQueries,
+                        targetBlocks = targetBlocks,
+                        busy = actionBusy,
+                        onSubmit = { nextGeneral, nextBlockMap ->
+                            launchAction {
+                                val res = selectionService.updateQueryAndSearch(
+                                    workId = work.workId,
+                                    request = DistillSelectionUpdateQueryRequest(
+                                        expectedSeq = work.seq,
+                                        generalQuery = nextGeneral,
+                                        blockQueries = nextBlockMap,
+                                    ),
+                                )
+                                if (res is DistillSelectionActionResult.Updated) {
+                                    showRefineQueryDialog = false
+                                    activeTab = SelectionWorkTab.OVERVIEW
+                                }
+                                res
+                            }
+                        },
+                        onDismiss = { showRefineQueryDialog = false },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else if (showReuseDialog) {
+                    ReuseSelectionPanel(
+                        report = reuseReport,
+                        loading = reuseLoading,
+                        busy = actionBusy,
+                        onConfirmReuse = { handleConfirmReuse(work) },
+                        onDismiss = { showReuseDialog = false },
                         modifier = Modifier.weight(1f),
                     )
                 } else {
@@ -970,27 +1043,15 @@ internal fun DistillAiSelectionSheet(
                         ),
                         SelectionWorkTab.TRACE to stringResource(R.string.distill_selection_tab_trace),
                     )
-                    SingleChoiceSegmentedButtonRow(
+                    DistillFlatSegmentedBar(
+                        labels = tabItems.map { it.second },
+                        selectedIndex = tabItems.indexOfFirst { it.first == activeTab }.coerceAtLeast(0),
+                        itemTestTags = tabItems.map { "distill_selection_tab_${it.first.name.lowercase()}" },
+                        onSelect = { idx -> activeTab = tabItems[idx].first },
                         modifier = Modifier
-                            .fillMaxWidth()
                             .padding(horizontal = AppSpacing.md, vertical = 6.dp)
                             .testTag("distill_selection_work_tabs"),
-                    ) {
-                        tabItems.forEachIndexed { index, (tab, label) ->
-                            SegmentedButton(
-                                selected = activeTab == tab,
-                                onClick = { activeTab = tab },
-                                shape = segmentShape(index, tabItems.size),
-                                modifier = Modifier.testTag("distill_selection_tab_${tab.name.lowercase()}"),
-                            ) {
-                                Text(
-                                    text = label,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
+                    )
 
                     Box(
                         modifier = Modifier
@@ -1138,6 +1199,8 @@ internal fun DistillAiSelectionSheet(
                                     onResult = ::handleActionResult,
                                     onCopyText = onCopyText,
                                     onShowMessage = onShowMessage,
+                                    targetBlocks = targetBlocks,
+                                    materials = materials,
                                     modifier = Modifier.fillMaxSize(),
                                     topContent = if (work.status == DistillSelectionStatus.NEEDS_INPUT) {
                                         {
@@ -1161,70 +1224,6 @@ internal fun DistillAiSelectionSheet(
                                 )
                             }
                         }
-                    }
-
-                    // Dialogs scoped to the active work
-                    val unconfirmed = work.unconfirmedStep
-                    if (showUnconfirmedDialog && unconfirmed != null) {
-                        UnconfirmedResendDialog(
-                            step = unconfirmed,
-                            onConfirmResend = {
-                                showUnconfirmedDialog = false
-                                launchAction {
-                                    val res = selectionService.resume(
-                                        workId = work.workId,
-                                        request = DistillSelectionResumeRequest(
-                                            expectedSeq = work.seq,
-                                            resendUnconfirmed = true,
-                                            selectorModelOverride = selectorModelDraft.takeIf { showModelSwitcher },
-                                            distillModelOverride = distillModelDraft.takeIf { showModelSwitcher },
-                                        ),
-                                    )
-                                    if (res is DistillSelectionActionResult.Updated) {
-                                        showModelSwitcher = false
-                                    }
-                                    res
-                                }
-                            },
-                            onDismiss = { showUnconfirmedDialog = false },
-                        )
-                    }
-
-                    if (showRefineQueryDialog) {
-                        RefineQueryDialog(
-                            initialGeneralQuery = work.generalQuery,
-                            initialBlockQueries = work.blockQueries,
-                            targetBlocks = targetBlocks,
-                            busy = actionBusy,
-                            onSubmit = { nextGeneral, nextBlockMap ->
-                                launchAction {
-                                    val res = selectionService.updateQueryAndSearch(
-                                        workId = work.workId,
-                                        request = DistillSelectionUpdateQueryRequest(
-                                            expectedSeq = work.seq,
-                                            generalQuery = nextGeneral,
-                                            blockQueries = nextBlockMap,
-                                        ),
-                                    )
-                                    if (res is DistillSelectionActionResult.Updated) {
-                                        showRefineQueryDialog = false
-                                        activeTab = SelectionWorkTab.OVERVIEW
-                                    }
-                                    res
-                                }
-                            },
-                            onDismiss = { showRefineQueryDialog = false },
-                        )
-                    }
-
-                    if (showReuseDialog) {
-                        ReuseSelectionDialog(
-                            report = reuseReport,
-                            loading = reuseLoading,
-                            busy = actionBusy,
-                            onConfirmReuse = { handleConfirmReuse(work) },
-                            onDismiss = { showReuseDialog = false },
-                        )
                     }
                 }
             }

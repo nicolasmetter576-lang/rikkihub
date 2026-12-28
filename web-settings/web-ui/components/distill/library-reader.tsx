@@ -35,6 +35,12 @@ import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
 import { DISTILL_TRIAL_QUERY_KEYS, distillTrialApi } from "@overlay/lib/distill-trial";
 import { snapUtf16Boundary, type FurnaceInput } from "@overlay/lib/distill-furnace";
 import { TrialSamplesPanel } from "./trial-samples-panel";
+import {
+  BlockedActionButton,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+  TOUCH_ICON_CLASS,
+} from "./library-surface";
 import type {
   DistillBlockFilter,
   DistillBlockSummary,
@@ -387,7 +393,7 @@ export function LibraryReader({
                 type="button"
                 variant="outline"
                 size="icon-sm"
-                className="size-8"
+                className={TOUCH_ICON_CLASS}
                 disabled={!hasPrev}
                 onClick={goPrev}
                 aria-label={t("reader.prev")}
@@ -399,7 +405,7 @@ export function LibraryReader({
                 type="button"
                 variant="outline"
                 size="icon-sm"
-                className="size-8"
+                className={TOUCH_ICON_CLASS}
                 disabled={!hasNext}
                 onClick={goNext}
                 aria-label={t("reader.next")}
@@ -411,7 +417,7 @@ export function LibraryReader({
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                className="size-8"
+                className={TOUCH_ICON_CLASS}
                 onClick={() => setSnap(isFull ? SNAP_HALF : SNAP_FULL)}
                 aria-label={isFull ? t("reader.collapseHalf") : t("reader.expandFull")}
                 title={isFull ? t("reader.collapseHalf") : t("reader.expandFull")}
@@ -422,7 +428,7 @@ export function LibraryReader({
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                className="size-8"
+                className={TOUCH_ICON_CLASS}
                 onClick={() => onClose(currentStyle?.id ?? activeStyleId)}
                 aria-label={t("reader.close")}
                 title={t("reader.close")}
@@ -439,9 +445,9 @@ export function LibraryReader({
                 aria-pressed={readerTab === "style"}
                 onClick={() => setReaderTab("style")}
                 className={cn(
-                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                  "min-h-10 rounded-md px-3 py-1 text-xs font-medium transition-colors sm:min-h-8",
                   readerTab === "style"
-                    ? "bg-primary text-primary-foreground"
+                    ? "bg-primary/15 text-primary dark:bg-primary/25 dark:text-foreground"
                     : "text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
@@ -452,9 +458,9 @@ export function LibraryReader({
                 aria-pressed={readerTab === "samples"}
                 onClick={() => setReaderTab("samples")}
                 className={cn(
-                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                  "min-h-10 rounded-md px-3 py-1 text-xs font-medium transition-colors sm:min-h-8",
                   readerTab === "samples"
-                    ? "bg-primary text-primary-foreground"
+                    ? "bg-primary/15 text-primary dark:bg-primary/25 dark:text-foreground"
                     : "text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
@@ -485,14 +491,15 @@ export function LibraryReader({
 
               {detailQuery.isError && (
                 <div
-                  role="status"
-                  className="flex flex-wrap items-center gap-2 rounded-md border bg-card/80 px-3 py-2 text-xs text-muted-foreground"
+                  role="alert"
+                  className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
                 >
                   <span>{t("reader.loadFailed")}</span>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
+                    className={TOUCH_BTN_CLASS}
                     onClick={() => void detailQuery.refetch()}
                   >
                     <RefreshCw className="size-3" />
@@ -531,12 +538,12 @@ export function LibraryReader({
 
           {/* Compact footer actions */}
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-t bg-background px-3 py-2 sm:px-4">
-            <Button
+            <BlockedActionButton
               type="button"
               variant="outline"
               size="sm"
               onClick={() => void handleCopy()}
-              disabled={!selectedSnippet && displayBlocks.length === 0}
+              blockedReason={!selectedSnippet && displayBlocks.length === 0 ? t("reader.emptyBlock") : null}
             >
               {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
               <span>
@@ -548,14 +555,18 @@ export function LibraryReader({
                       ? t("reader.copyBlock")
                       : t("reader.copyAll")}
               </span>
-            </Button>
+            </BlockedActionButton>
 
             {currentStyle && onAddToFurnace && readerTab === "style" && (
-              <Button
+              <BlockedActionButton
                 type="button"
-                variant={selectedExcerpts.length > 0 ? "default" : "outline"}
+                variant={selectedExcerpts.length > 0 ? "secondary" : "outline"}
                 size="sm"
-                disabled={selectedExcerpts.length === 0 && displayBlocks.length === 0}
+                blockedReason={
+                  selectedExcerpts.length === 0 && displayBlocks.length === 0
+                    ? t("reader.emptyBlock")
+                    : null
+                }
                 onClick={() => {
                   const latestExcerpts = selectedExcerpts.length > 0 ? selectedExcerpts : computeReaderExcerpts();
                   if (latestExcerpts.length > 0) {
@@ -574,13 +585,13 @@ export function LibraryReader({
                   }
                 }}
               >
-                <Flame className="size-4" />
+                <Flame className="size-4 text-primary" />
                 <span>
                   {selectedExcerpts.length > 0
                     ? tf("entry.addSelectionToFurnace")
                     : tf("entry.addToFurnace")}
                 </span>
-              </Button>
+              </BlockedActionButton>
             )}
 
             {currentStyle && (selectionMode || isSelectedHere) && (
@@ -588,6 +599,7 @@ export function LibraryReader({
                 type="button"
                 variant={isSelectedHere ? "secondary" : "outline"}
                 size="sm"
+                className={TOUCH_BTN_CLASS}
                 onClick={() => {
                   if (matchedSummaryBlock) {
                     onToggleBlockSelection(currentStyle, matchedSummaryBlock);
@@ -610,6 +622,7 @@ export function LibraryReader({
                     type="button"
                     variant="outline"
                     size="sm"
+                    className={TOUCH_BTN_CLASS}
                     onClick={() => {
                       const id = currentStyle.id;
                       onClose(id);
@@ -623,6 +636,7 @@ export function LibraryReader({
                 <Button
                   type="button"
                   size="sm"
+                  className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
                   onClick={() => {
                     const id = currentStyle.id;
                     onClose(id);

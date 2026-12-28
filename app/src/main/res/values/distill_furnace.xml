@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="distill_furnace_title">Furnace</string>
-    <string name="distill_furnace_add_action">Add to furnace</string>
-    <string name="distill_furnace_add_whole_action">Add whole style to furnace</string>
-    <string name="distill_furnace_add_current_block">Add current block to furnace</string>
-    <string name="distill_furnace_added_toast">Added %1$d items to furnace</string>
-    <string name="distill_furnace_added_one_toast">Added to furnace</string>
+    <string name="distill_furnace_title">Free Blend</string>
+    <string name="distill_furnace_add_action">Add to Free Blend</string>
+    <string name="distill_furnace_add_whole_action">Add whole style to Free Blend</string>
+    <string name="distill_furnace_add_current_block">Add current block to Free Blend</string>
+    <string name="distill_furnace_added_toast">Added %1$d items to Free Blend</string>
+    <string name="distill_furnace_added_one_toast">Added to Free Blend</string>
     <string name="distill_furnace_go_look">View</string>
     <string name="distill_furnace_tab_input">Materials</string>
     <string name="distill_furnace_tab_runs">Results</string>
     <string name="distill_furnace_tab_runs_count">Results (%1$d)</string>
     <string name="distill_furnace_empty_hint">Add a few styles you like and blend them into a new one.</string>
-    <string name="distill_furnace_switch_history">Recent furnaces</string>
-    <string name="distill_furnace_history_empty">No other furnaces yet</string>
+    <string name="distill_furnace_switch_history">Recent blends</string>
+    <string name="distill_furnace_history_empty">No other blends yet</string>
     <string name="distill_furnace_discard">Clear furnace</string>
     <string name="distill_furnace_discarded_toast">Furnace cleared</string>
     <string name="distill_furnace_restored_toast">Furnace restored</string>
@@ -81,7 +81,7 @@
     <string name="distill_furnace_manual_split_hint">Assign a target block to each segment, or merge adjacent ones.</string>
     <string name="distill_furnace_merge_prev">Merge up</string>
     <string name="distill_furnace_split_here">Split</string>
-    <string name="distill_furnace_confirm_add">Add to furnace</string>
+    <string name="distill_furnace_confirm_add">Add to Free Blend</string>
     <string name="distill_furnace_output_lock_badge">Locked run output</string>
     <string name="distill_furnace_remove_output_lock">Unlock output</string>
 
@@ -114,7 +114,7 @@
     <string name="distill_furnace_run_status_partial">Partial</string>
     <string name="distill_furnace_run_status_failed">Failed</string>
     <string name="distill_furnace_run_status_stopped">Stopped</string>
-    <string name="distill_furnace_run_status_unconfirmed">Needs check</string>
+    <string name="distill_furnace_run_status_unconfirmed">May have been sent</string>
     <string name="distill_furnace_run_status_conflict">Lock conflict</string>
     <string name="distill_furnace_run_filed_badge">Saved</string>
     <string name="distill_furnace_run_style_deleted_note">The saved style was deleted. Showing the original output from this run.</string>
@@ -144,7 +144,7 @@
     <string name="distill_furnace_raw_output_label">Unassigned or partial response</string>
     <string name="distill_furnace_retry_group">Retry group</string>
     <string name="distill_furnace_retry_together">Retry whole group</string>
-    <string name="distill_furnace_retry_non_stream">Retry non-stream</string>
+    <string name="distill_furnace_retry_non_stream">Retry another way</string>
     <string name="distill_furnace_retry_unconfirmed_title">Confirm resend?</string>
     <string name="distill_furnace_retry_unconfirmed_desc">The previous request was sent without a complete receipt and may already be billed. Send it again?</string>
     <string name="distill_furnace_retry_together_note">Together mode resends the whole group. Blocks already applied or edited will not be overwritten.</string>
@@ -198,10 +198,49 @@
 
     <string name="distill_furnace_err_busy">A blend is already running in this furnace. Wait for it or stop it first.</string>
     <string name="distill_furnace_err_not_finalized">Source style has no finalized version yet.</string>
-    <string name="distill_furnace_err_excerpt_changed">The selected excerpt changed. Select and add it again.</string>
+    <string name="distill_furnace_err_excerpt_changed">The selected excerpt changed. Select and add it to Free Blend again.</string>
     <string name="distill_furnace_err_revision_conflict">Updated elsewhere. Refreshed to latest—try again.</string>
     <string name="distill_furnace_err_no_output">No output text in this run to save yet.</string>
     <string name="distill_furnace_err_not_retryable">No retryable groups in this run.</string>
     <string name="distill_furnace_err_lock_choice">That lock choice is no longer valid. Choose again.</string>
     <string name="distill_furnace_err_generic">Operation failed. Please try again.</string>
+
+    <string name="distill_furnace_new_empty">New blank blend</string>
+    <string name="distill_furnace_add_whole_selected">Whole selected</string>
+    <string name="distill_furnace_add_picked_items">Add selected (%1$d)</string>
+    <string name="distill_furnace_pick_at_least_one">Select at least one style or block first</string>
+    <string name="distill_furnace_remove_from_block">Remove from this block</string>
+    <string name="distill_furnace_remove_whole_item">Remove whole material</string>
+    <string name="distill_furnace_block_removed_toast">Removed “%2$s” from “%1$s”</string>
+    <string name="distill_furnace_targets_reset_auto">Reset to Auto</string>
+    <string name="distill_furnace_block_format_overrides">Per-block format overrides</string>
+    <string name="distill_furnace_block_format_default">Follow overall</string>
+    <string name="distill_furnace_block_format_custom">Custom</string>
+    <string name="distill_furnace_preview_send">Preview</string>
+    <string name="distill_furnace_preview_title">Prompt Preview</string>
+    <string name="distill_furnace_preview_summary">Model: %1$s · About %2$d request(s)</string>
+    <string name="distill_furnace_preview_reuse_summary">No model call needed; locked or single-source blocks will be reused directly.</string>
+    <string name="distill_furnace_preview_system">System prompt</string>
+    <string name="distill_furnace_preview_user">User prompt</string>
+    <string name="distill_furnace_remove_lock_desc">Remove locked text “%1$s”</string>
+    <string name="distill_furnace_history_load_failed">Failed to load blend history. Try again.</string>
+    <string name="distill_furnace_err_not_found">Blend record or recipe not found.</string>
+    <string name="distill_furnace_err_style_not_found">The linked style no longer exists.</string>
+    <string name="distill_furnace_err_file_too_large">File exceeds 2 MB. Trim or split it before reading.</string>
+    <string name="distill_furnace_err_file_empty">The selected text file contains no readable text.</string>
+    <string name="distill_furnace_err_file_binary">The selected file is not plain text and cannot be read directly.</string>
+    <string name="distill_furnace_err_file_read">Failed to read text file. Try another file or paste directly.</string>
+    <string name="distill_furnace_err_what_to_do">What to do</string>
+    <string name="distill_furnace_err_hide_detail">Hide</string>
+    <string name="distill_furnace_err_advice_network">Connection dropped. Check your network and retry, or try another model or method.</string>
+    <string name="distill_furnace_err_advice_auth">Credentials are invalid or expired. Check your API key or sign-in in Provider settings.</string>
+    <string name="distill_furnace_err_advice_rate_limit">Rate limit or spend cap reached. Wait a moment before retrying, or switch models.</string>
+    <string name="distill_furnace_err_advice_incomplete">The response was cut off or incomplete. Review any received text before retrying this group.</string>
+    <string name="distill_furnace_err_advice_unconfirmed">Connection broke after sending; the provider may already have billed it. Check existing output before resending.</string>
+    <string name="distill_furnace_err_advice_generic">This group did not finish. Retry this group or switch to another model.</string>
+    <string name="distill_furnace_err_http_hint">Service returned status %1$d.</string>
+    <string name="distill_furnace_adjust_open_source_hint">Free Blend has no source book. Switched to Materials to inspect your inputs.</string>
+    <string name="distill_furnace_reextract_missing_hint">Opened AI adjust for the missing blocks.</string>
+    <string name="distill_furnace_recipe_block_weights">Per block: %1$s</string>
+    <string name="distill_furnace_recipe_part_weight">Weight %1$d</string>
 </resources>

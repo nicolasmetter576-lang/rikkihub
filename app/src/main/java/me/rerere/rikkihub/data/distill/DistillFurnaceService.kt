@@ -190,6 +190,11 @@ class DistillFurnaceService(
 
     suspend fun getFurnace(furnaceId: String): DistillFurnace = tx { toFurnace(requireFurnace(furnaceId)) }
 
+    suspend fun createEmptyFurnace(): DistillFurnace = tx {
+        val saved = putRecipe(newRow(DistillRecipeEntity.KIND_FURNACE), defaultRecipe())
+        toFurnace(saved)
+    }
+
     suspend fun addItems(request: DistillFurnaceAdd): DistillFurnaceAdded = tx {
         val fingerprint = fingerprint(request)
         replay("add", request.operationId, fingerprint)?.let { receipt ->
@@ -644,7 +649,7 @@ class DistillFurnaceService(
                 withContext(NonCancellable) { abandon(run, runId, DistillErrorCodes.PROCESS_INTERRUPTED) }
                 throw cancel
             } catch (error: Exception) {
-                Log.w(TAG, "Furnace run failed unexpectedly", error)
+                Log.w(TAG, "Furnace run failed unexpectedly: ${error.javaClass.simpleName}")
                 abandon(run, runId, DistillErrorCodes.UNKNOWN_ERROR)
             } finally {
                 foregroundKeepAlive(run.id, false)

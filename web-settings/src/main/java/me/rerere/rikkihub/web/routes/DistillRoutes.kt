@@ -116,6 +116,7 @@ import me.rerere.rikkihub.data.distill.DistillTier
 import me.rerere.rikkihub.data.distill.DistillTrialService
 import me.rerere.rikkihub.data.distill.ForgeCommand
 import me.rerere.rikkihub.data.distill.ForgeFailure
+import me.rerere.rikkihub.data.distill.ForgeProjectionRequest
 import me.rerere.rikkihub.data.distill.InvalidDistillCoverException
 import me.rerere.rikkihub.data.distill.TrialFailure
 import me.rerere.rikkihub.data.mutation.MutationActor
@@ -1099,7 +1100,7 @@ private fun Route.distillMaterialRoutes(services: WebDistillServices) {
         val result = try {
             materials.edit(materialId, request.baseRevision, request.edit)
         } catch (error: IllegalArgumentException) {
-            throw BadRequestException(error.message ?: "Invalid material edit")
+            throw BadRequestException("Invalid material edit")
         }
         respondMaterialResult(call, result)
     }
@@ -1893,27 +1894,40 @@ private fun Route.distillSessionRoutes(
     trialService: DistillTrialService?,
 ) {
     route("/sessions") {
+        get("/client-context") {
+            call.respondSession { service.clientContext() }
+        }
+
+        get("/method-status") {
+            call.respondSession(service) { service.methodStatus() }
+        }
+
+        get("/presentation") {
+            val lang = call.request.queryParameters["lang"] ?: "en-US"
+            call.respondSession(service) { service.presentation(lang) }
+        }
+
         get {
             val method = call.request.queryParameters["method"]?.trim()?.takeIf { it.isNotEmpty() }
             val cursor = call.request.queryParameters["cursor"]?.trim()?.takeIf { it.isNotEmpty() }
             val deleted = parseOptionalBooleanParam(call, "deleted", false)
-            call.respondSession { service.library(method, cursor, deleted) }
+            call.respondSession(service) { service.library(method, cursor, deleted) }
         }
 
         post {
             val cmd = call.receive<ForgeCommand>()
-            call.respondSession { service.mutate(null, "create", cmd) }
+            call.respondSession(service) { service.mutate(null, "create", cmd) }
         }
 
         get("/tasks") {
             val trial = trialService ?: throw NotFoundException("Trial service unavailable")
-            call.respondSession { trial.publicTasks() }
+            call.respondSession(service) { trial.publicTasks() }
         }
 
         get("/operations/{operationId}") {
             val operationId = requirePathParam(call, "operationId", "operation id")
             val expectedGeneration = call.request.queryParameters["restoreGeneration"]
-            call.respondSession {
+            call.respondSession(service) {
                 if (expectedGeneration != null && expectedGeneration != repository.currentRestoreGeneration()) {
                     throw ForgeFailure(DistillErrorCodes.RESTORE_GENERATION_CHANGED, HttpStatusCode.Conflict.value)
                 }
@@ -1925,13 +1939,41 @@ private fun Route.distillSessionRoutes(
         route("/{id}") {
             get {
                 val id = requirePathParam(call, "id", "session id")
-                call.respondSession { service.get(id) }
+                call.respondSession(service) { service.get(id) }
             }
 
             get("/steps") {
                 val id = requirePathParam(call, "id", "session id")
                 val afterSeq = parseOptionalNonNegativeLongParam(call, "afterSeq", 0L)
-                call.respondSession { service.steps(id, afterSeq) }
+                val running = parseOptionalBooleanParam(call, "includeRunning", false)
+                call.respondSession(service) { service.steps(id, afterSeq, running) }
+            }
+
+            get("/steps/{stepId}/live") {
+                val id = requirePathParam(call, "id", "session id")
+                val stepId = requirePathParam(call, "stepId", "step id")
+                val runId = call.request.queryParameters["runId"] ?: throw BadRequestException("Missing runId")
+                val generation = call.request.queryParameters["restoreGeneration"]
+                    ?: throw BadRequestException("Missing restoreGeneration")
+                call.respondSession(service) { service.liveTail(id, runId, stepId, generation) }
+            }
+
+            post("/project") {
+                val id = requirePathParam(call, "id", "session id")
+                val request = call.receive<ForgeProjectionRequest>()
+                call.respondSession(service) { service.projectResult(id, request) }
+            }
+
+            post("/save-visible") {
+                val id = requirePathParam(call, "id", "session id")
+                val request = call.receive<ForgeProjectionRequest>()
+                call.respondSession(service) { service.saveVisible(id, request) }
+            }
+
+            post("/analysis-freshness") {
+                val id = requirePathParam(call, "id", "session id")
+                val cmd = call.receive<ForgeCommand>()
+                call.respondSession(service) { service.analysisFreshness(id, cmd) }
             }
 
             get("/steps/{stepId}") {
@@ -1944,69 +1986,71 @@ private fun Route.distillSessionRoutes(
                     (start.toLong() + 65536L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 }
                 val end = parseOptionalIntParam(call, "end", defaultEnd)
-                call.respondSession { service.step(id, stepId, start, end) }
+                call.respondSession(service) { service.step(id, stepId, start, end) }
             }
 
             post("/draft") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "draft", cmd) }
+                call.respondSession(service) { service.mutate(id, "draft", cmd) }
             }
 
             post("/materials") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "materials", cmd) }
+                call.respondSession(service) { service.mutate(id, "materials", cmd) }
             }
 
             post("/preview") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.preview(id, cmd) }
+                call.respondSession(service) { service.preview(id, cmd) }
             }
 
             post("/runs") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "runs", cmd) }
+                call.respondSession(service) { service.mutate(id, "runs", cmd) }
             }
 
             post("/runs/{runId}/stop") {
                 val id = requirePathParam(call, "id", "session id")
                 val runId = requirePathParam(call, "runId", "run id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "stop", cmd, runId) }
+                call.respondSession(service) { service.mutate(id, "stop", cmd, runId) }
             }
 
             post("/runs/{runId}/retry") {
                 val id = requirePathParam(call, "id", "session id")
                 val runId = requirePathParam(call, "runId", "run id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "retry", cmd, runId) }
+                // 旧网页的空列表明确表示整轮重试。新版只有点选过的部分结果才允许补做。
+                val legacyRetryAll = call.request.headers["X-Forge-Instance"] == null
+                call.respondSession(service) { service.mutate(id, "retry", cmd, runId, legacyRetryAll) }
             }
 
             post("/save-style") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "save-style", cmd) }
+                call.respondSession(service) { service.mutate(id, "save-style", cmd) }
             }
 
             post("/transfer") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "transfer", cmd) }
+                call.respondSession(service) { service.mutate(id, "transfer", cmd) }
             }
 
             post("/discard") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "discard", cmd) }
+                call.respondSession(service) { service.mutate(id, "discard", cmd) }
             }
 
             post("/restore") {
                 val id = requirePathParam(call, "id", "session id")
                 val cmd = call.receive<ForgeCommand>()
-                call.respondSession { service.mutate(id, "restore", cmd) }
+                call.respondSession(service) { service.mutate(id, "restore", cmd) }
             }
         }
     }
@@ -2026,8 +2070,13 @@ private fun parseOptionalIntParam(call: ApplicationCall, name: String, default: 
         ?: throw CodedApiException(HttpStatusCode.BadRequest, "forge_invalid_range", "Invalid $name")
 }
 
-private suspend inline fun <reified T : Any> ApplicationCall.respondSession(block: () -> T) {
+private suspend inline fun <reified T : Any> ApplicationCall.respondSession(
+    service: DistillSessionService? = null,
+    block: () -> T,
+) {
+    response.header(HttpHeaders.CacheControl, "no-store")
     val response = try {
+        service?.requireInstance(request.headers["X-Forge-Instance"])
         block()
     } catch (failure: ForgeFailure) {
         val status = if (failure.status in 400..599) {
@@ -2035,7 +2084,7 @@ private suspend inline fun <reified T : Any> ApplicationCall.respondSession(bloc
         } else {
             HttpStatusCode.BadRequest
         }
-        val code = failure.code.ifBlank { "forge_error" }
+        val code = failure.code.substringBefore(':').ifBlank { "forge_error" }
         throw CodedApiException(status, code, code)
     } catch (failure: TrialFailure) {
         val status = when (failure.code) {

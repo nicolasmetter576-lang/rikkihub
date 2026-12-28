@@ -1,4 +1,6 @@
 import * as React from "react";
+import { createPortal } from "react-dom";
+import { Drawer as VaulDrawer } from "vaul";
 import {
   AlertTriangle,
   BookOpen,
@@ -8,23 +10,20 @@ import {
   Loader2,
   Search,
   Upload,
+  X,
 } from "lucide-react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { cn } from "~/lib/utils";
 import api, { ApiError } from "~/services/api";
 import type { ForgeSource } from "@overlay/lib/distill-session";
+
+const PRIMARY_BTN_CLASS = "bg-primary text-[var(--primary-foreground)]! hover:bg-primary/90";
+const TOUCH_BTN_CLASS = "min-h-10 sm:min-h-8";
+const DRAWER_SNAPS: (number | string)[] = [0.62, 0.94];
 
 const ACCEPTED_BOOK_TYPES =
   ".epub,.txt,.md,.markdown,.html,.htm,.xhtml,.docx,.doc,.pdf,application/epub+zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,application/pdf,text/plain,text/markdown,text/html";
@@ -126,7 +125,7 @@ function deleteForgeBookBestEffort(token: string | null | undefined): void {
 
 function computeSubtreeEnds(sections: readonly ForgeBookSection[]): number[] {
   const n = sections.length;
-  const ends = new Array<number>(n);
+  const ends = Array.from<number>({ length: n });
   const stack: number[] = [];
   for (let i = n - 1; i >= 0; i -= 1) {
     const level = sections[i].level;
@@ -461,6 +460,24 @@ export function ForgeBookPicker({
   const [previewText, setPreviewText] = React.useState("");
   const [previewLoading, setPreviewLoading] = React.useState(false);
   const [previewError, setPreviewError] = React.useState<string | null>(null);
+  const [drawerSnap, setDrawerSnap] = React.useState<number | string | null>(0.62);
+  const [isDesktop, setIsDesktop] = React.useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px)").matches
+      : true,
+  );
+  const panelRef = React.useRef<HTMLElement>(null);
+  const openerRef = React.useRef<HTMLElement | null>(null);
+  const titleId = React.useId();
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(min-width: 768px)");
+    setIsDesktop(mql.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
 
   tokenRef.current = book?.token ?? null;
 
@@ -495,9 +512,36 @@ export function ForgeBookPicker({
     setPreviewText("");
     setPreviewError(null);
     setOpen(false);
+    const opener = openerRef.current;
+    openerRef.current = null;
+    if (opener && opener.isConnected) {
+      requestAnimationFrame(() => opener.focus({ preventScroll: true }));
+    }
   }, []);
 
+  React.useEffect(() => {
+    if (!open || !isDesktop || typeof window === "undefined") return;
+    requestAnimationFrame(() => {
+      const el = panelRef.current;
+      if (el && !el.contains(document.activeElement)) {
+        el.focus({ preventScroll: true });
+      }
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !collecting) {
+        event.preventDefault();
+        event.stopPropagation();
+        resetAndClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [collecting, isDesktop, open, resetAndClose]);
+
   const triggerFileSelect = React.useCallback(() => {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      openerRef.current = document.activeElement;
+    }
     const input = fileInputRef.current;
     if (!input) return;
     input.value = "";
@@ -758,6 +802,513 @@ export function ForgeBookPicker({
   );
   const visibleSlice = filteredIndices.slice(visibleStart, visibleEnd);
 
+  const sheetHeader = (
+    <div className="flex shrink-0 items-start justify-between gap-2 border-b px-4 py-3">
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <h2 id={titleId} className="text-base font-semibold text-foreground">
+          {zh ? "选书带入正文" : "Pick book chapters"}
+        </h2>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {zh
+            ? "只带入你勾的章节正文，不改动文风库。支持 EPUB、TXT、Markdown、HTML、DOCX、DOC、PDF。"
+            : "Brings in only the chapters you select without changing Style Library. Supports EPUB, TXT, Markdown, HTML, DOCX, DOC, PDF."}
+        </p>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={collecting}
+          onClick={triggerFileSelect}
+          className={cn("gap-1.5", TOUCH_BTN_CLASS)}
+        >
+          <Upload className="size-3.5" />
+          <span className="hidden sm:inline">{zh ? "换一本" : "Choose another"}</span>
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={collecting}
+          aria-label={zh ? "关上" : "Close"}
+          onClick={resetAndClose}
+          className="min-h-10 min-w-10 sm:min-h-8 sm:min-w-8"
+        >
+          <X className="size-4" />
+        </Button>
+      </div>
+    </div>
+  );
+
+  const sheetBody = (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 py-3">
+      {errorMessage && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <span className="whitespace-pre-wrap break-words">{errorMessage}</span>
+        </div>
+      )}
+
+      {parsingFileName !== null ? (
+        <div className="flex min-h-[220px] flex-1 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+          <Loader2 className="size-6 animate-spin" />
+          <div>
+            {zh ? `正在读取「${parsingFileName}」…` : `Reading "${parsingFileName}"…`}
+          </div>
+        </div>
+      ) : !book ? (
+        <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+          <Button
+            type="button"
+            onClick={triggerFileSelect}
+            className={cn("gap-1.5", PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+          >
+            <Upload className="size-4" />
+            <span>{zh ? "重选文件" : "Choose another file"}</span>
+          </Button>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+          {/* Book name + metadata + charset */}
+          <div className="shrink-0 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs font-medium text-muted-foreground">
+                {zh ? "书名" : "Book name"}
+              </label>
+              <Input
+                value={titleInput}
+                disabled={busy}
+                onChange={(e) => setTitleInput(e.target.value)}
+                className="h-9 min-w-[160px] flex-1 text-sm"
+              />
+              <Badge variant="secondary" className="uppercase">
+                {book.format}
+              </Badge>
+              <span className="text-xs text-muted-foreground">
+                {formatChars(book.charLength, zh)}
+              </span>
+            </div>
+
+            {book.charsetChoices && book.charsetChoices.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-muted-foreground">
+                  {zh ? "编码：" : "Encoding:"}
+                </span>
+                {book.charsetChoices.map((cs) => {
+                  const active = (book.charset ?? "").toLowerCase() === cs.toLowerCase();
+                  return (
+                    <Button
+                      key={cs}
+                      type="button"
+                      size="sm"
+                      variant={active ? "secondary" : "outline"}
+                      disabled={busy}
+                      onClick={() => void handleCharsetChange(cs)}
+                      className={cn("h-7 px-2 text-xs", active && "bg-primary/15 text-primary")}
+                    >
+                      {cs}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+
+            {((book.scanPages ?? 0) > 0 || (book.issues && book.issues.length > 0)) && (
+              <div className="space-y-1 rounded-lg bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
+                {(book.scanPages ?? 0) > 0 && (
+                  <div>
+                    {zh
+                      ? `有 ${book.scanPages} 页 PDF 扫描页无文字层，已跳过。`
+                      : `${book.scanPages} scanned PDF page(s) have no text layer and were skipped.`}
+                  </div>
+                )}
+                {book.issues && book.issues.length > 0 && (
+                  <>
+                    <div className="font-medium text-foreground">
+                      {zh
+                        ? `发现 ${book.issues.length} 处读取提示`
+                        : `${book.issues.length} reading notice(s) found`}
+                    </div>
+                    {book.issues.slice(0, 3).map((issue, idx) => (
+                      <div key={`${issue.kind}-${issue.offset}-${idx}`}>
+                        • {formatIssue(book, issue, zh)}
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Soft-tinted segmented tabs */}
+          <div className="flex shrink-0 items-center gap-1 rounded-lg bg-muted p-0.5">
+            <button
+              type="button"
+              aria-pressed={activeTab === "chapters"}
+              className={cn(
+                "min-h-9 flex-1 rounded-md text-xs font-medium transition-colors sm:min-h-8",
+                activeTab === "chapters"
+                  ? "bg-primary/15 text-primary dark:bg-primary/25 dark:text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              onClick={() => {
+                setActiveTab("chapters");
+                setPreviewChapterIndex(null);
+              }}
+            >
+              {zh
+                ? `章节目录（${chapterIndices.length}）`
+                : `Chapters (${chapterIndices.length})`}
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeTab === "preview"}
+              className={cn(
+                "min-h-9 flex-1 rounded-md text-xs font-medium transition-colors sm:min-h-8",
+                activeTab === "preview"
+                  ? "bg-primary/15 text-primary dark:bg-primary/25 dark:text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              onClick={() => setActiveTab("preview")}
+            >
+              {zh ? "预览范围" : "Preview range"}
+            </button>
+          </div>
+
+          {/* Body */}
+          {activeTab === "chapters" ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  className="h-8 px-2.5 text-xs"
+                  onClick={() => {
+                    setSelected(defaultSelection(book.sections));
+                    setErrorMessage(null);
+                    setPreviewSegmentIndex(0);
+                  }}
+                >
+                  {zh ? "仅选正文" : "Body only"}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  className="h-8 px-2.5 text-xs"
+                  onClick={() => {
+                    setSelected(new Set(book.sections.map((_, i) => i)));
+                    setErrorMessage(null);
+                    setPreviewSegmentIndex(0);
+                  }}
+                >
+                  {zh ? "全选" : "Select all"}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  className="h-8 px-2.5 text-xs"
+                  onClick={() => {
+                    setSelected(new Set());
+                    setPreviewSegmentIndex(0);
+                  }}
+                >
+                  {zh ? "清空" : "Clear"}
+                </Button>
+
+                {book.sections.length > 10 && (
+                  <div className="relative ml-auto min-w-[150px] flex-1 sm:max-w-[220px]">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={filterQuery}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setFilterQuery(e.target.value);
+                        setTocScrollTop(0);
+                        if (tocScrollRef.current) tocScrollRef.current.scrollTop = 0;
+                      }}
+                      placeholder={zh ? "筛选章节…" : "Filter chapters…"}
+                      className="h-8 pl-8 text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {filteredIndices.length === 0 ? (
+                <div className="flex min-h-[160px] flex-1 items-center justify-center rounded-lg border text-xs text-muted-foreground">
+                  {zh ? "没有匹配的章节" : "No matching chapters"}
+                </div>
+              ) : (
+                <div
+                  ref={tocScrollRef}
+                  onScroll={(e) => setTocScrollTop(e.currentTarget.scrollTop)}
+                  className="min-h-[180px] flex-1 overflow-y-auto rounded-lg border"
+                >
+                  <div
+                    className="relative w-full"
+                    style={{ height: filteredIndices.length * TOC_ROW_HEIGHT }}
+                  >
+                    {visibleSlice.map((sectionIndex, offset) => {
+                      const rowPos = visibleStart + offset;
+                      const sec = book.sections[sectionIndex];
+                      const checkState = getSectionCheckState(
+                        book.sections,
+                        subtreeEnds,
+                        selected,
+                        sectionIndex,
+                      );
+                      const displayName = sectionDisplayTitle(book.sections, sectionIndex, zh);
+                      const indentPx = Math.min(Math.max(sec.level - 1, 0), 3) * 16;
+                      return (
+                        <div
+                          key={sectionIndex}
+                          style={{
+                            position: "absolute",
+                            top: rowPos * TOC_ROW_HEIGHT,
+                            left: 0,
+                            right: 0,
+                            height: TOC_ROW_HEIGHT,
+                            paddingLeft: 10 + indentPx,
+                          }}
+                          className="flex items-center gap-2.5 border-b border-border/50 pr-2 hover:bg-muted/40"
+                        >
+                          <Checkbox
+                            checked={checkState}
+                            disabled={busy}
+                            aria-label={displayName}
+                            onCheckedChange={() => {
+                              setSelected((prev) =>
+                                toggleSection(book.sections, subtreeEnds, prev, sectionIndex),
+                              );
+                              setErrorMessage(null);
+                              setPreviewSegmentIndex(0);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setSelected((prev) =>
+                                toggleSection(book.sections, subtreeEnds, prev, sectionIndex),
+                              );
+                              setErrorMessage(null);
+                              setPreviewSegmentIndex(0);
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "truncate text-sm",
+                                  sec.level === 1 &&
+                                    (subtreeEnds[sectionIndex] ?? sectionIndex) > sectionIndex &&
+                                    "font-medium",
+                                )}
+                              >
+                                {displayName}
+                              </span>
+                              {sec.supplement && (
+                                <Badge variant="outline" className="h-4 shrink-0 px-1 text-[10px]">
+                                  {zh ? "附页" : "Front/back"}
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="truncate text-xs text-muted-foreground">
+                              {formatChars(sec.chars, zh)}
+                              {sec.startPage
+                                ? zh
+                                  ? ` · 第 ${sec.startPage} 页`
+                                  : ` · P.${sec.startPage}`
+                                : ""}
+                              {sec.title.trim() && sec.preview.trim()
+                                ? ` · ${sec.preview.trim()}`
+                                : ""}
+                            </div>
+                          </button>
+                          {sec.end > sec.start && (
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              disabled={busy}
+                              title={zh ? "预览此章" : "Preview section"}
+                              aria-label={zh ? "预览此章" : "Preview section"}
+                              className="size-8 shrink-0"
+                              onClick={() => {
+                                setPreviewChapterIndex(sectionIndex);
+                                setPreviewSegmentIndex(0);
+                                setActiveTab("preview");
+                              }}
+                            >
+                              <Eye className="size-3.5" />
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
+              {previewRanges.length === 0 ? (
+                <div className="flex min-h-[180px] flex-1 items-center justify-center rounded-lg border px-4 text-center text-sm text-muted-foreground">
+                  {zh
+                    ? "请先在章节目录勾选内容，再在这里预览正文范围。"
+                    : "Select chapters in the Chapters tab to preview the range."}
+                </div>
+              ) : (
+                <>
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                    {previewChapterIndex !== null ? (
+                      <>
+                        <span className="truncate font-medium text-foreground">
+                          {zh
+                            ? `章节预览：${sectionDisplayTitle(book.sections, previewChapterIndex, zh)}`
+                            : `Chapter preview: ${sectionDisplayTitle(book.sections, previewChapterIndex, zh)}`}
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-xs"
+                          onClick={() => {
+                            setPreviewChapterIndex(null);
+                            setPreviewSegmentIndex(0);
+                          }}
+                        >
+                          {zh ? "返回所选范围" : "Back to selected range"}
+                        </Button>
+                      </>
+                    ) : (
+                      <span>
+                        {zh
+                          ? `共 ${previewRanges.length} 段范围 · 总计 ${formatChars(previewTotalChars, true)}`
+                          : `${previewRanges.length} range(s) · ${formatChars(previewTotalChars, false)} total`}
+                      </span>
+                    )}
+                  </div>
+
+                  {previewSegmentCount > 1 && (
+                    <div className="flex shrink-0 items-center justify-between gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={safePreviewSegment <= 0 || previewLoading}
+                        onClick={() => setPreviewSegmentIndex(Math.max(0, safePreviewSegment - 1))}
+                        className="h-8 gap-1 px-2.5 text-xs"
+                      >
+                        <ChevronLeft className="size-3.5" />
+                        <span>{zh ? "上一段" : "Previous"}</span>
+                      </Button>
+                      <span className="text-xs text-muted-foreground">
+                        {zh
+                          ? `第 ${safePreviewSegment + 1} / ${previewSegmentCount} 段`
+                          : `Segment ${safePreviewSegment + 1} / ${previewSegmentCount}`}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={safePreviewSegment >= previewSegmentCount - 1 || previewLoading}
+                        onClick={() =>
+                          setPreviewSegmentIndex(
+                            Math.min(previewSegmentCount - 1, safePreviewSegment + 1),
+                          )
+                        }
+                        className="h-8 gap-1 px-2.5 text-xs"
+                      >
+                        <span>{zh ? "下一段" : "Next"}</span>
+                        <ChevronRight className="size-3.5" />
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="min-h-[180px] flex-1 overflow-y-auto rounded-lg border bg-muted/20 p-3">
+                    {previewLoading ? (
+                      <div className="flex h-full min-h-[150px] items-center justify-center text-muted-foreground">
+                        <Loader2 className="size-5 animate-spin" />
+                      </div>
+                    ) : previewError ? (
+                      <div className="text-xs text-destructive">{previewError}</div>
+                    ) : (
+                      <div className="whitespace-pre-wrap break-words text-sm leading-relaxed select-text">
+                        {previewText}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  const sheetFooter = book ? (
+    <div className="flex shrink-0 flex-col gap-2 border-t bg-background px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className={cn("text-xs", hasSelection ? "text-muted-foreground" : "text-destructive")}>
+        {hasSelection
+          ? zh
+            ? `已选 ${selectedChapterCount} / ${chapterIndices.length} 章 · ${formatChars(selectedChars, true)}`
+            : `${selectedChapterCount} / ${chapterIndices.length} chapters · ${formatChars(selectedChars, false)}`
+          : zh
+            ? "尚未选择章节，请至少勾选一章正文。"
+            : "No chapters selected. Select at least one chapter."}
+      </div>
+
+      <div className="flex items-center justify-end gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={collecting}
+          onClick={resetAndClose}
+          className={TOUCH_BTN_CLASS}
+        >
+          {zh ? "取消" : "Cancel"}
+        </Button>
+        {/* Commander Note #7: Dimmed confirm stays clickable and states what is missing */}
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy}
+          aria-disabled={!hasSelection || undefined}
+          onClick={() => void handleConfirm()}
+          className={cn(
+            "gap-1.5",
+            PRIMARY_BTN_CLASS,
+            TOUCH_BTN_CLASS,
+            !hasSelection && "opacity-50 hover:opacity-60",
+          )}
+        >
+          {collecting && <Loader2 className="size-3.5 animate-spin" />}
+          <span>
+            {collecting
+              ? zh
+                ? `正在整理（${formatChars(collectedChars, true)} / ${formatChars(selectedChars, true)}）…`
+                : `Collecting (${formatChars(collectedChars, false)} / ${formatChars(selectedChars, false)})…`
+              : zh
+                ? "带入所选正文"
+                : "Bring selected prose"}
+          </span>
+        </Button>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <>
       <input
@@ -773,513 +1324,61 @@ export function ForgeBookPicker({
         variant="outline"
         size="sm"
         onClick={triggerFileSelect}
-        className="gap-1.5"
+        className={cn("gap-1.5", TOUCH_BTN_CLASS)}
       >
         <BookOpen className="size-4" />
-        <span>{zh ? "导入书籍正文" : "Import book prose"}</span>
+        <span>{zh ? "选书带入正文" : "Import book prose"}</span>
       </Button>
 
-      <Dialog
-        open={open}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) resetAndClose();
-        }}
-      >
-        <DialogContent className="flex max-h-[88vh] flex-col gap-3 sm:max-w-2xl">
-          <DialogHeader className="shrink-0">
-            <div className="flex items-center justify-between gap-2 pr-7">
-              <DialogTitle>{zh ? "导入书籍正文" : "Import book prose"}</DialogTitle>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={collecting}
-                onClick={triggerFileSelect}
-                className="gap-1.5"
-              >
-                <Upload className="size-3.5" />
-                <span>{zh ? "重选文件" : "Choose another file"}</span>
-              </Button>
-            </div>
-            <DialogDescription>
-              {zh
-                ? "仅在临时缓存中解析，不入库、不附着到任何文风，也不调用模型。支持 EPUB、TXT、Markdown、HTML、DOCX、DOC、PDF。"
-                : "Parsed in temporary cache only — not saved to any style or library, and no model is called. Supports EPUB, TXT, Markdown, HTML, DOCX, DOC, PDF."}
-            </DialogDescription>
-          </DialogHeader>
-
-          {errorMessage && (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+      {open &&
+        (isDesktop && typeof document !== "undefined" ? (
+          createPortal(
+            <aside
+              ref={panelRef}
+              tabIndex={-1}
+              role="dialog"
+              aria-modal="false"
+              aria-labelledby={titleId}
+              className="fixed inset-y-0 right-0 z-40 flex w-[min(560px,92vw)] flex-col border-l bg-background text-foreground shadow-xl outline-none animate-in slide-in-from-right duration-200"
             >
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span className="whitespace-pre-wrap break-words">{errorMessage}</span>
-            </div>
-          )}
-
-          {parsingFileName !== null ? (
-            <div className="flex min-h-[220px] flex-1 flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
-              <Loader2 className="size-6 animate-spin" />
-              <div>
-                {zh ? `正在解析「${parsingFileName}」…` : `Reading "${parsingFileName}"…`}
-              </div>
-            </div>
-          ) : !book ? (
-            <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-              <Button type="button" onClick={triggerFileSelect} className="gap-1.5">
-                <Upload className="size-4" />
-                <span>{zh ? "重选文件" : "Choose another file"}</span>
-              </Button>
-            </div>
-          ) : (
-            <div className="flex min-h-0 flex-1 flex-col gap-3">
-              {/* Book name + metadata + charset */}
-              <div className="shrink-0 space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="text-xs font-medium text-muted-foreground">
-                    {zh ? "书名" : "Book name"}
-                  </label>
-                  <Input
-                    value={titleInput}
-                    disabled={busy}
-                    onChange={(e) => setTitleInput(e.target.value)}
-                    className="h-8 min-w-[180px] flex-1 text-sm"
-                  />
-                  <Badge variant="secondary" className="uppercase">
-                    {book.format}
-                  </Badge>
-                  <span className="text-xs text-muted-foreground">
-                    {formatChars(book.charLength, zh)}
-                  </span>
-                </div>
-
-                {book.charsetChoices && book.charsetChoices.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-xs text-muted-foreground">
-                      {zh ? "编码：" : "Encoding:"}
-                    </span>
-                    {book.charsetChoices.map((cs) => {
-                      const active =
-                        (book.charset ?? "").toLowerCase() === cs.toLowerCase();
-                      return (
-                        <Button
-                          key={cs}
-                          type="button"
-                          size="sm"
-                          variant={active ? "default" : "outline"}
-                          disabled={busy}
-                          onClick={() => void handleCharsetChange(cs)}
-                          className="h-6 px-2 text-xs"
-                        >
-                          {cs}
-                        </Button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {((book.scanPages ?? 0) > 0 || (book.issues && book.issues.length > 0)) && (
-                  <div className="space-y-1 rounded-lg bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
-                    {(book.scanPages ?? 0) > 0 && (
-                      <div>
-                        {zh
-                          ? `有 ${book.scanPages} 页 PDF 扫描页无文字层，已跳过。`
-                          : `${book.scanPages} scanned PDF page(s) have no text layer and were skipped.`}
-                      </div>
-                    )}
-                    {book.issues && book.issues.length > 0 && (
-                      <>
-                        <div className="font-medium text-foreground">
-                          {zh
-                            ? `发现 ${book.issues.length} 处读取提示`
-                            : `${book.issues.length} reading notice(s) found`}
-                        </div>
-                        {book.issues.slice(0, 3).map((issue, idx) => (
-                          <div key={`${issue.kind}-${issue.offset}-${idx}`}>
-                            • {formatIssue(book, issue, zh)}
-                          </div>
-                        ))}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Tabs */}
-              <div className="flex shrink-0 items-center gap-1 rounded-lg bg-muted p-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={activeTab === "chapters" ? "secondary" : "ghost"}
-                  className="h-7 flex-1 text-xs"
-                  onClick={() => {
-                    setActiveTab("chapters");
-                    setPreviewChapterIndex(null);
-                  }}
-                >
-                  {zh
-                    ? `章节目录（${chapterIndices.length}）`
-                    : `Chapters (${chapterIndices.length})`}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={activeTab === "preview" ? "secondary" : "ghost"}
-                  className="h-7 flex-1 text-xs"
-                  onClick={() => setActiveTab("preview")}
-                >
-                  {zh ? "预览范围" : "Preview range"}
-                </Button>
-              </div>
-
-              {/* Body */}
-              {activeTab === "chapters" ? (
-                <div className="flex min-h-0 flex-1 flex-col gap-2">
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      className="h-7 px-2.5 text-xs"
-                      onClick={() => {
-                        setSelected(defaultSelection(book.sections));
-                        setErrorMessage(null);
-                        setPreviewSegmentIndex(0);
-                      }}
-                    >
-                      {zh ? "仅选正文" : "Body only"}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      className="h-7 px-2.5 text-xs"
-                      onClick={() => {
-                        setSelected(new Set(book.sections.map((_, i) => i)));
-                        setErrorMessage(null);
-                        setPreviewSegmentIndex(0);
-                      }}
-                    >
-                      {zh ? "全选" : "Select all"}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      className="h-7 px-2.5 text-xs"
-                      onClick={() => {
-                        setSelected(new Set());
-                        setPreviewSegmentIndex(0);
-                      }}
-                    >
-                      {zh ? "清空" : "Clear"}
-                    </Button>
-
-                    {book.sections.length > 10 && (
-                      <div className="relative ml-auto min-w-[160px] flex-1 sm:max-w-[240px]">
-                        <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                        <Input
-                          value={filterQuery}
-                          disabled={busy}
-                          onChange={(e) => {
-                            setFilterQuery(e.target.value);
-                            setTocScrollTop(0);
-                            if (tocScrollRef.current) tocScrollRef.current.scrollTop = 0;
-                          }}
-                          placeholder={zh ? "筛选章节…" : "Filter chapters…"}
-                          className="h-7 pl-8 text-xs"
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  {filteredIndices.length === 0 ? (
-                    <div className="flex min-h-[180px] flex-1 items-center justify-center rounded-lg border text-xs text-muted-foreground">
-                      {zh ? "没有匹配的章节" : "No matching chapters"}
-                    </div>
-                  ) : (
-                    <div
-                      ref={tocScrollRef}
-                      onScroll={(e) => setTocScrollTop(e.currentTarget.scrollTop)}
-                      className="min-h-[200px] flex-1 overflow-y-auto rounded-lg border"
-                    >
-                      <div
-                        className="relative w-full"
-                        style={{ height: filteredIndices.length * TOC_ROW_HEIGHT }}
-                      >
-                        {visibleSlice.map((sectionIndex, offset) => {
-                          const rowPos = visibleStart + offset;
-                          const sec = book.sections[sectionIndex];
-                          const checkState = getSectionCheckState(
-                            book.sections,
-                            subtreeEnds,
-                            selected,
-                            sectionIndex,
-                          );
-                          const displayName = sectionDisplayTitle(
-                            book.sections,
-                            sectionIndex,
-                            zh,
-                          );
-                          const indentPx = Math.min(Math.max(sec.level - 1, 0), 3) * 16;
-                          return (
-                            <div
-                              key={sectionIndex}
-                              style={{
-                                position: "absolute",
-                                top: rowPos * TOC_ROW_HEIGHT,
-                                left: 0,
-                                right: 0,
-                                height: TOC_ROW_HEIGHT,
-                                paddingLeft: 10 + indentPx,
-                              }}
-                              className="flex items-center gap-2.5 border-b border-border/50 pr-2 hover:bg-muted/40"
-                            >
-                              <Checkbox
-                                checked={checkState}
-                                disabled={busy}
-                                aria-label={displayName}
-                                onCheckedChange={() => {
-                                  setSelected((prev) =>
-                                    toggleSection(
-                                      book.sections,
-                                      subtreeEnds,
-                                      prev,
-                                      sectionIndex,
-                                    ),
-                                  );
-                                  setErrorMessage(null);
-                                  setPreviewSegmentIndex(0);
-                                }}
-                              />
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => {
-                                  setSelected((prev) =>
-                                    toggleSection(
-                                      book.sections,
-                                      subtreeEnds,
-                                      prev,
-                                      sectionIndex,
-                                    ),
-                                  );
-                                  setErrorMessage(null);
-                                  setPreviewSegmentIndex(0);
-                                }}
-                                className="min-w-0 flex-1 text-left"
-                              >
-                                <div className="flex items-center gap-1.5">
-                                  <span
-                                    className={cn(
-                                      "truncate text-sm",
-                                      sec.level === 1 &&
-                                        (subtreeEnds[sectionIndex] ?? sectionIndex) >
-                                          sectionIndex &&
-                                        "font-medium",
-                                    )}
-                                  >
-                                    {displayName}
-                                  </span>
-                                  {sec.supplement && (
-                                    <Badge
-                                      variant="outline"
-                                      className="h-4 shrink-0 px-1 text-[10px]"
-                                    >
-                                      {zh ? "附页" : "Front/back"}
-                                    </Badge>
-                                  )}
-                                </div>
-                                <div className="truncate text-xs text-muted-foreground">
-                                  {formatChars(sec.chars, zh)}
-                                  {sec.startPage
-                                    ? zh
-                                      ? ` · 第 ${sec.startPage} 页`
-                                      : ` · P.${sec.startPage}`
-                                    : ""}
-                                  {sec.title.trim() && sec.preview.trim()
-                                    ? ` · ${sec.preview.trim()}`
-                                    : ""}
-                                </div>
-                              </button>
-                              {sec.end > sec.start && (
-                                <Button
-                                  type="button"
-                                  size="icon"
-                                  variant="ghost"
-                                  disabled={busy}
-                                  title={zh ? "预览此章" : "Preview section"}
-                                  aria-label={zh ? "预览此章" : "Preview section"}
-                                  className="size-7 shrink-0"
-                                  onClick={() => {
-                                    setPreviewChapterIndex(sectionIndex);
-                                    setPreviewSegmentIndex(0);
-                                    setActiveTab("preview");
-                                  }}
-                                >
-                                  <Eye className="size-3.5" />
-                                </Button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="flex min-h-0 flex-1 flex-col gap-2">
-                  {previewRanges.length === 0 ? (
-                    <div className="flex min-h-[200px] flex-1 items-center justify-center rounded-lg border px-4 text-center text-sm text-muted-foreground">
-                      {zh
-                        ? "请先在章节目录勾选内容，再在此预览将带入的正文范围。"
-                        : "Select chapters in the Chapters tab to preview the range that will be brought in."}
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                        {previewChapterIndex !== null ? (
-                          <>
-                            <span className="truncate font-medium text-foreground">
-                              {zh
-                                ? `章节预览：${sectionDisplayTitle(book.sections, previewChapterIndex, zh)}`
-                                : `Chapter preview: ${sectionDisplayTitle(book.sections, previewChapterIndex, zh)}`}
-                            </span>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              className="h-6 px-2 text-xs"
-                              onClick={() => {
-                                setPreviewChapterIndex(null);
-                                setPreviewSegmentIndex(0);
-                              }}
-                            >
-                              {zh ? "返回所选范围" : "Back to selected range"}
-                            </Button>
-                          </>
-                        ) : (
-                          <span>
-                            {zh
-                              ? `共 ${previewRanges.length} 段范围 · 总计 ${formatChars(previewTotalChars, true)} · 确认时完整带入所选正文，不裁尾`
-                              : `${previewRanges.length} range(s) · ${formatChars(previewTotalChars, false)} total · Full selection is brought in without truncation`}
-                          </span>
-                        )}
-                      </div>
-
-                      {previewSegmentCount > 1 && (
-                        <div className="flex shrink-0 items-center justify-between gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={safePreviewSegment <= 0 || previewLoading}
-                            onClick={() =>
-                              setPreviewSegmentIndex(Math.max(0, safePreviewSegment - 1))
-                            }
-                            className="h-7 gap-1 px-2.5 text-xs"
-                          >
-                            <ChevronLeft className="size-3.5" />
-                            <span>{zh ? "上一段" : "Previous"}</span>
-                          </Button>
-                          <span className="text-xs text-muted-foreground">
-                            {zh
-                              ? `第 ${safePreviewSegment + 1} / ${previewSegmentCount} 段`
-                              : `Segment ${safePreviewSegment + 1} / ${previewSegmentCount}`}
-                          </span>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={
-                              safePreviewSegment >= previewSegmentCount - 1 || previewLoading
-                            }
-                            onClick={() =>
-                              setPreviewSegmentIndex(
-                                Math.min(previewSegmentCount - 1, safePreviewSegment + 1),
-                              )
-                            }
-                            className="h-7 gap-1 px-2.5 text-xs"
-                          >
-                            <span>{zh ? "下一段" : "Next"}</span>
-                            <ChevronRight className="size-3.5" />
-                          </Button>
-                        </div>
-                      )}
-
-                      <div className="min-h-[200px] flex-1 overflow-y-auto rounded-lg border bg-muted/20 p-3">
-                        {previewLoading ? (
-                          <div className="flex h-full min-h-[160px] items-center justify-center text-muted-foreground">
-                            <Loader2 className="size-5 animate-spin" />
-                          </div>
-                        ) : previewError ? (
-                          <div className="text-xs text-destructive">{previewError}</div>
-                        ) : (
-                          <div className="whitespace-pre-wrap break-words text-sm leading-relaxed select-text">
-                            {previewText}
-                          </div>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {/* Footer */}
-              <DialogFooter className="shrink-0 flex-col gap-2 border-t pt-3 sm:flex-row sm:items-center sm:justify-between">
+              {sheetHeader}
+              {sheetBody}
+              {sheetFooter}
+            </aside>,
+            document.body,
+          )
+        ) : (
+          <VaulDrawer.Root
+            open={open}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen && !collecting) resetAndClose();
+            }}
+            handleOnly
+            snapPoints={DRAWER_SNAPS}
+            fadeFromIndex={1}
+            activeSnapPoint={drawerSnap}
+            setActiveSnapPoint={setDrawerSnap}
+            modal={false}
+          >
+            <VaulDrawer.Portal>
+              <VaulDrawer.Content className="fixed inset-x-0 bottom-0 z-50 flex h-[100dvh] flex-col rounded-t-2xl border-t bg-background text-foreground shadow-2xl outline-none">
                 <div
-                  className={cn(
-                    "text-xs",
-                    hasSelection ? "text-muted-foreground" : "text-destructive",
-                  )}
+                  className="flex min-h-0 flex-col pb-[env(safe-area-inset-bottom)]"
+                  style={{ height: `${(drawerSnap === 0.94 ? 0.94 : 0.62) * 100}%` }}
                 >
-                  {hasSelection
-                    ? zh
-                      ? `已选 ${selectedChapterCount} / ${chapterIndices.length} 章 · ${formatChars(selectedChars, true)}`
-                      : `${selectedChapterCount} / ${chapterIndices.length} chapters selected · ${formatChars(selectedChars, false)}`
-                    : zh
-                      ? "尚未选择章节，请至少勾选一章正文。"
-                      : "No chapters selected. Select at least one chapter with text."}
+                  <div className="flex shrink-0 cursor-ns-resize touch-none flex-col items-center py-2">
+                    <VaulDrawer.Handle className="h-1.5 w-12 rounded-full bg-muted-foreground/30" />
+                  </div>
+                  {sheetHeader}
+                  <div data-vaul-no-drag="" className="flex min-h-0 flex-1 flex-col">
+                    {sheetBody}
+                  </div>
+                  {sheetFooter}
                 </div>
-
-                <div className="flex items-center justify-end gap-2">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={collecting}
-                    onClick={resetAndClose}
-                  >
-                    {zh ? "取消" : "Cancel"}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={!hasSelection || busy}
-                    onClick={() => void handleConfirm()}
-                    className="gap-1.5"
-                  >
-                    {collecting && <Loader2 className="size-3.5 animate-spin" />}
-                    <span>
-                      {collecting
-                        ? zh
-                          ? `正在整理（${formatChars(collectedChars, true)} / ${formatChars(selectedChars, true)}）…`
-                          : `Collecting (${formatChars(collectedChars, false)} / ${formatChars(selectedChars, false)})…`
-                        : zh
-                          ? "带入所选正文"
-                          : "Bring selected prose"}
-                    </span>
-                  </Button>
-                </div>
-              </DialogFooter>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
+              </VaulDrawer.Content>
+            </VaulDrawer.Portal>
+          </VaulDrawer.Root>
+        ))}
     </>
   );
 }

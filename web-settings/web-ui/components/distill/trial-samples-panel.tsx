@@ -8,6 +8,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Star,
   Trash2,
@@ -18,24 +19,24 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
-import { SettingsDialogContent, SettingsField } from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { createId } from "@overlay/lib/id";
+import { useBeforeUnloadGuard } from "@overlay/lib/distill-state";
 import {
   distillTrialApi,
   formatTrialError,
   type DistillReadingSample,
 } from "@overlay/lib/distill-trial";
+import {
+  BlockedActionButton,
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 export function sortReadingSamples(
   samples: readonly DistillReadingSample[],
@@ -127,69 +128,80 @@ export function TrialSaveSampleDialog({
     }
   };
 
+  const formId = React.useId();
+  useBeforeUnloadGuard(open && text.trim().length > 0 && text !== (initialSample?.text ?? initialText));
+
   return (
-    <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
-      <SettingsDialogContent className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>
-            {initialSample ? t("samples.dialogTitleEdit") : t("samples.dialogTitleCreate")}
-          </DialogTitle>
-          <DialogDescription>{t("samples.subtitle")}</DialogDescription>
-        </DialogHeader>
+    <DistillSideSheet
+      open={open}
+      onOpenChange={(next) => !saving && onOpenChange(next)}
+      size="md"
+      dismissDisabled={saving}
+      title={initialSample ? t("samples.dialogTitleEdit") : t("samples.dialogTitleCreate")}
+      description={t("samples.subtitle")}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            className={TOUCH_BTN_CLASS}
+            disabled={saving}
+            onClick={() => onOpenChange(false)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <BlockedActionButton
+            type="submit"
+            form={formId}
+            busy={saving}
+            blockedReason={!text.trim() ? t("samples.textRequired") : null}
+          >
+            {saving && <Loader2 className="size-4 motion-safe:animate-spin" />}
+            <span>{saving ? t("samples.saving") : t("samples.save")}</span>
+          </BlockedActionButton>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={(event) => void handleSubmit(event)} className="space-y-3">
+        <SettingsField label={t("samples.fieldTitle")}>
+          <Input
+            value={title}
+            disabled={saving}
+            onChange={(event) => setTitle(event.target.value)}
+            placeholder={t("samples.fieldTitlePlaceholder")}
+          />
+        </SettingsField>
 
-        <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3">
-          <SettingsField label={t("samples.fieldTitle")}>
-            <Input
-              value={title}
-              disabled={saving}
-              onChange={(event) => setTitle(event.target.value)}
-              placeholder={t("samples.fieldTitlePlaceholder")}
-            />
-          </SettingsField>
+        <SettingsField label={t("samples.fieldText")}>
+          <Textarea
+            rows={9}
+            value={text}
+            disabled={saving}
+            onChange={(event) => setText(event.target.value)}
+            placeholder={t("samples.fieldTextPlaceholder")}
+            className="leading-relaxed"
+          />
+        </SettingsField>
 
-          <SettingsField label={t("samples.fieldText")}>
-            <Textarea
-              rows={9}
-              value={text}
-              disabled={saving}
-              onChange={(event) => setText(event.target.value)}
-              placeholder={t("samples.fieldTextPlaceholder")}
-              className="leading-relaxed"
-            />
-          </SettingsField>
-
-          <label className="flex cursor-pointer items-center gap-2 text-sm">
-            <Checkbox
-              checked={isDefault}
-              disabled={saving}
-              onCheckedChange={(checked) => setIsDefault(checked === true)}
-            />
-            <span>{t("samples.fieldDefault")}</span>
-          </label>
-
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="ghost"
-              disabled={saving}
-              onClick={() => onOpenChange(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" disabled={saving || !text.trim()}>
-              {saving && <Loader2 className="size-4 motion-safe:animate-spin" />}
-              <span>{saving ? t("samples.saving") : t("samples.save")}</span>
-            </Button>
-          </DialogFooter>
-        </form>
-      </SettingsDialogContent>
-    </Dialog>
+        <label className="flex cursor-pointer items-center gap-2 text-sm">
+          <Checkbox
+            checked={isDefault}
+            disabled={saving}
+            onCheckedChange={(checked) => setIsDefault(checked === true)}
+          />
+          <span>{t("samples.fieldDefault")}</span>
+        </label>
+      </form>
+    </DistillSideSheet>
   );
 }
 
 export interface TrialSamplesPanelProps {
   styleId: string;
   samples: readonly DistillReadingSample[];
+  loading?: boolean;
+  error?: unknown;
+  onRetry?: () => void;
   readOnly?: boolean;
   onSamplesChanged?: () => void;
 }
@@ -197,6 +209,9 @@ export interface TrialSamplesPanelProps {
 export function TrialSamplesPanel({
   styleId,
   samples,
+  loading = false,
+  error = null,
+  onRetry,
   readOnly = false,
   onSamplesChanged,
 }: TrialSamplesPanelProps) {
@@ -363,6 +378,7 @@ export function TrialSamplesPanel({
             <Button
               type="button"
               size="sm"
+              className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
               onClick={() => {
                 setEditingSample(null);
                 setDialogOpen(true);
@@ -375,7 +391,25 @@ export function TrialSamplesPanel({
         </div>
       )}
 
-      {visibleSamples.length === 0 ? (
+      {loading && visibleSamples.length === 0 ? (
+        <p role="status" className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+          <Loader2 className="size-4 motion-safe:animate-spin" />
+          <span>{t("common.loading")}</span>
+        </p>
+      ) : Boolean(error) && visibleSamples.length === 0 ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-3 text-xs text-destructive"
+        >
+          <span>{formatTrialError(error, t, t("common.loadFailed"))}</span>
+          {onRetry && (
+            <Button type="button" variant="outline" size="xs" onClick={onRetry}>
+              <RefreshCw className="size-3" />
+              <span>{t("common.retry")}</span>
+            </Button>
+          )}
+        </div>
+      ) : visibleSamples.length === 0 ? (
         <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
           {t("samples.empty")}
         </div>

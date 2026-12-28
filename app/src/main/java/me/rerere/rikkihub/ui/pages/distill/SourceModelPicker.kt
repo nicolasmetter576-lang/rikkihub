@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.distill
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -7,7 +8,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -15,9 +22,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -28,8 +39,16 @@ import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.filterByKeywords
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.distill.DistillErrorCodes
@@ -37,11 +56,17 @@ import me.rerere.rikkihub.data.distill.DistillGeneration
 import me.rerere.rikkihub.data.distill.DistillModelResolution
 import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillTransportMode
+import me.rerere.rikkihub.ui.components.ai.CliEfforts
 import me.rerere.rikkihub.ui.components.ai.CliParameters
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.ai.ReasoningButton
 import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.ui.components.ai.selectableFor
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import kotlin.uuid.Uuid
 
 internal fun DistillModelSelection?.toReasoningLevel(fallback: ReasoningLevel = ReasoningLevel.OFF): ReasoningLevel {
@@ -98,6 +123,8 @@ internal fun SourceModelPickerContent(
     onSelectionChange: (DistillModelSelection?) -> Unit,
     onOpenProviders: () -> Unit,
     modifier: Modifier = Modifier,
+    inlineInSheet: Boolean = false,
+    startModelListExpanded: Boolean = false,
 ) {
     val resolution = remember(settings, selection, configDefault, isSettingsDefaultMode) {
         if (isSettingsDefaultMode) {
@@ -134,23 +161,23 @@ internal fun SourceModelPickerContent(
     val effectiveStreamOverride = selection?.streamOverride
         ?: if (!isSettingsDefaultMode) configDefault?.streamOverride else null
     val assistantStreamDefault = settings.getCurrentAssistant().streamOutput
+    var inlineListExpanded by remember(inlineInSheet, startModelListExpanded) {
+        mutableStateOf(inlineInSheet && startModelListExpanded)
+    }
 
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                ModelSelector(
-                    modelId = if (selection?.modelId != null) activeModelUuid else readyTarget?.model?.id,
-                    providers = settings.providers,
-                    type = ModelType.CHAT,
-                    allowClear = selection?.modelId != null,
+            if (inlineInSheet) {
+                InlineSheetModelPicker(
+                    settings = settings,
+                    currentModelId = if (selection?.modelId != null) activeModelUuid else readyTarget?.model?.id,
                     currentCliEffort = effectiveCliEffort,
+                    allowClear = selection?.modelId != null,
+                    expanded = inlineListExpanded,
+                    onToggleExpanded = { inlineListExpanded = !inlineListExpanded },
                     onClear = {
                         onSelectionChange(
                             DistillModelSelection(streamOverride = selection?.streamOverride).normalizeOrNull(),
@@ -165,12 +192,45 @@ internal fun SourceModelPickerContent(
                                 previousStreamOverride = selection?.streamOverride,
                             ),
                         )
+                        inlineListExpanded = false
                     },
-                    modifier = Modifier.testTag(
-                        if (isSettingsDefaultMode) "distill_settings_model_selector"
-                        else "distill_source_model_selector",
-                    ),
+                    onOpenProviders = onOpenProviders,
+                    testTag = if (isSettingsDefaultMode) "distill_settings_model_selector"
+                    else "distill_source_model_selector",
                 )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    ModelSelector(
+                        modelId = if (selection?.modelId != null) activeModelUuid else readyTarget?.model?.id,
+                        providers = settings.providers,
+                        type = ModelType.CHAT,
+                        allowClear = selection?.modelId != null,
+                        currentCliEffort = effectiveCliEffort,
+                        onClear = {
+                            onSelectionChange(
+                                DistillModelSelection(streamOverride = selection?.streamOverride).normalizeOrNull(),
+                            )
+                        },
+                        onSelectWithEffort = { model, effort ->
+                            onSelectionChange(
+                                buildSelectionFromPickedModel(
+                                    model = model,
+                                    effort = effort,
+                                    providers = settings.providers,
+                                    previousStreamOverride = selection?.streamOverride,
+                                ),
+                            )
+                        },
+                        modifier = Modifier.testTag(
+                            if (isSettingsDefaultMode) "distill_settings_model_selector"
+                            else "distill_source_model_selector",
+                        ),
+                    )
+                }
             }
 
             // Honest resolved provider / model / thinking effort summary
@@ -295,28 +355,61 @@ internal fun SourceModelPickerContent(
                         )
                     }
                 } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.agy_effort),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        ReasoningButton(
-                            reasoningLevel = effectiveReasoningLevel,
-                            onUpdateReasoningLevel = { level ->
-                                val base = selection?.takeIf { !it.modelId.isNullOrBlank() }
-                                    ?: readyTarget.selectionSnapshot
-                                onSelectionChange(
-                                    base.copy(thinkingEffort = level.effort).normalizeOrNull(),
-                                )
-                            },
-                            modifier = Modifier.testTag("distill_model_reasoning_button"),
-                        )
+                    if (inlineInSheet) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.agy_effort),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.testTag("distill_model_reasoning_inline"),
+                            ) {
+                                ReasoningLevel.entries.forEach { level ->
+                                    CliChoiceChip(
+                                        label = stringResource(reasoningLevelLabelRes(level)),
+                                        selected = effectiveReasoningLevel == level,
+                                        onClick = {
+                                            val base = selection?.takeIf { !it.modelId.isNullOrBlank() }
+                                                ?: readyTarget.selectionSnapshot
+                                            onSelectionChange(
+                                                base.copy(thinkingEffort = level.effort).normalizeOrNull(),
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.agy_effort),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            ReasoningButton(
+                                reasoningLevel = effectiveReasoningLevel,
+                                onUpdateReasoningLevel = { level ->
+                                    val base = selection?.takeIf { !it.modelId.isNullOrBlank() }
+                                        ?: readyTarget.selectionSnapshot
+                                    onSelectionChange(
+                                        base.copy(thinkingEffort = level.effort).normalizeOrNull(),
+                                    )
+                                },
+                                modifier = Modifier.testTag("distill_model_reasoning_button"),
+                            )
+                        }
                     }
 
                     // Per-run / default streaming override for non-AGY providers
@@ -369,6 +462,274 @@ internal fun SourceModelPickerContent(
                     }
                 }
             }
+        }
+    }
+}
+
+private fun reasoningLevelLabelRes(level: ReasoningLevel): Int = when (level) {
+    ReasoningLevel.OFF -> R.string.reasoning_off
+    ReasoningLevel.AUTO -> R.string.reasoning_auto
+    ReasoningLevel.LOW -> R.string.reasoning_light
+    ReasoningLevel.MEDIUM -> R.string.reasoning_medium
+    ReasoningLevel.HIGH -> R.string.reasoning_heavy
+    ReasoningLevel.XHIGH -> R.string.reasoning_xhigh
+    ReasoningLevel.MAX -> R.string.reasoning_max
+}
+
+@Composable
+private fun InlineSheetModelPicker(
+    settings: Settings,
+    currentModelId: Uuid?,
+    currentCliEffort: String?,
+    allowClear: Boolean,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onClear: () -> Unit,
+    onSelectWithEffort: (Model, String?) -> Unit,
+    onOpenProviders: () -> Unit,
+    testTag: String,
+) {
+    val currentModel = remember(settings.providers, currentModelId) {
+        currentModelId?.let { settings.providers.findModelById(it) }
+    }
+    var searchQuery by remember { mutableStateOf("") }
+    val selectableProviders = remember(settings.providers) {
+        settings.providers.selectableFor(ModelType.CHAT)
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            onClick = onToggleExpanded,
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(testTag),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 42.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                currentModel?.modelId?.let {
+                    AutoAIIcon(
+                        name = it,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Text(
+                    text = currentModel?.selectionLabel(settings.providers, currentCliEffort)
+                        ?: stringResource(R.string.model_list_select_model),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (allowClear) {
+                    IconButton(
+                        onClick = onClear,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Cancel01,
+                            contentDescription = stringResource(R.string.distill_mat_model_clear_override),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        if (expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("distill_inline_model_list"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text(stringResource(R.string.distill_mat_model_search_hint)) },
+                    leadingIcon = { Icon(HugeIcons.Search01, null, modifier = Modifier.size(16.dp)) },
+                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Cancel01,
+                                    contentDescription = stringResource(R.string.setting_page_search_clear),
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                    } else null,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                val filteredGroups = remember(selectableProviders, searchQuery) {
+                    val trimmed = searchQuery.trim()
+                    selectableProviders.mapNotNull { provider ->
+                        val providerHit = trimmed.isNotEmpty() &&
+                            provider.name.contains(trimmed, ignoreCase = true)
+                        val chatModels = provider.models.filter { it.type == ModelType.CHAT }
+                        val matched = if (trimmed.isEmpty() || providerHit) {
+                            chatModels
+                        } else {
+                            chatModels.filterByKeywords(trimmed)
+                        }
+                        if (matched.isEmpty()) null else provider to matched
+                    }
+                }
+
+                val hasAnyChatModel = remember(selectableProviders) {
+                    selectableProviders.any { p -> p.models.any { it.type == ModelType.CHAT } }
+                }
+
+                if (!hasAnyChatModel) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_source_no_model_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onOpenProviders) {
+                            Text(stringResource(R.string.model_list_setup_provider))
+                        }
+                    }
+                } else if (filteredGroups.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.distill_mat_model_no_match),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                } else {
+                    // Providers can list hundreds of models, so only the visible rows are composed.
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        filteredGroups.forEachIndexed { groupIdx, (provider, models) ->
+                            item {
+                                if (groupIdx > 0) {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        modifier = Modifier.padding(vertical = 4.dp),
+                                    )
+                                }
+                                Text(
+                                    text = provider.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
+                            items(models) { model ->
+                                InlineModelRow(
+                                    provider = provider,
+                                    model = model,
+                                    isSelected = model.id == currentModelId,
+                                    currentCliEffort = currentCliEffort,
+                                    onSelectWithEffort = onSelectWithEffort,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineModelRow(
+    provider: ProviderSetting,
+    model: Model,
+    isSelected: Boolean,
+    currentCliEffort: String?,
+    onSelectWithEffort: (Model, String?) -> Unit,
+) {
+    val cliProvider = provider as? ProviderSetting.AntigravityCli
+    val cliInfo = cliProvider?.catalog?.get(model.modelId)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .clickable {
+                onSelectWithEffort(
+                    model,
+                    if (cliProvider != null && isSelected) currentCliEffort else null,
+                )
+            }
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AutoAIIcon(
+                name = model.modelId,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = model.displayName.ifBlank { model.modelId },
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (isSelected) {
+                Icon(
+                    imageVector = HugeIcons.Tick01,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        if (cliProvider != null && cliInfo != null && cliInfo.efforts.isNotEmpty() && isSelected) {
+            CliEfforts(
+                info = cliInfo,
+                current = currentCliEffort,
+                selected = true,
+                onSelect = { effort -> onSelectWithEffort(model, effort) },
+            )
         }
     }
 }

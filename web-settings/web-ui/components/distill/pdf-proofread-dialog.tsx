@@ -40,7 +40,6 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "~/components/ui/dialog";
@@ -49,7 +48,11 @@ import { Textarea } from "~/components/ui/textarea";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
 import api, { WEB_SESSION_CHANGED_EVENT } from "~/services/api";
-import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import {
+  DistillSegmented,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import {
   createDistillOperationId,
   distillApi,
@@ -1725,8 +1728,184 @@ export function DistillPdfProofreadDialog({
             </div>
           </DialogHeader>
 
-          {/* Status banners area */}
+          {/* Status banners area + inline confirmation bars (zero nested dialogs) */}
           <div className="shrink-0 space-y-1.5 border-b bg-muted/20 px-4 py-2 empty:hidden empty:border-b-0 empty:p-0">
+            {downloadConfirmOpen && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/40 bg-primary/5 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-semibold text-foreground">{t("model.confirmDialogTitle")}</p>
+                  <p className="text-muted-foreground">
+                    {t("model.confirmDialogDesc", {
+                      size: expectedModelSize,
+                      version: modelStatus?.packVersion ?? "PP-OCRv6",
+                    })}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    disabled={busyAction === "model_download"}
+                    onClick={() => setDownloadConfirmOpen(false)}
+                  >
+                    {t("common.cancel")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                    disabled={busyAction === "model_download"}
+                    onClick={() => void handleConfirmModelDownload()}
+                  >
+                    {busyAction === "model_download" ? (
+                      <Loader2 className="size-3.5 motion-safe:animate-spin" />
+                    ) : (
+                      <Download className="size-3.5" />
+                    )}
+                    <span>{t("model.confirmDownloadAction", { size: expectedModelSize })}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {reOcrConfirmPage !== null && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-semibold text-destructive">{t("confirm.reOcrCorrectedTitle")}</p>
+                  <p className="text-muted-foreground">
+                    {t("confirm.reOcrCorrectedDesc", { page: reOcrConfirmPage ?? 0 })}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    onClick={() => setReOcrConfirmPage(null)}
+                  >
+                    {t("common.cancel")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    disabled={busyAction === "start"}
+                    onClick={() => void handleConfirmReOcrCorrectedPage()}
+                  >
+                    {t("confirm.reOcrCorrectedConfirm")}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {skipConfirmOpen && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-semibold text-destructive">
+                    {t("confirm.skipNonEmptyTitle", { page: selectedPage ?? 0 })}
+                  </p>
+                  <p className="text-muted-foreground">{t("confirm.skipNonEmptyDesc")}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    disabled={busyAction === "save"}
+                    onClick={() => setSkipConfirmOpen(false)}
+                  >
+                    {t("common.cancel")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    disabled={busyAction === "save"}
+                    onClick={() => void executeSaveProofread({ status: "skipped" })}
+                  >
+                    {busyAction === "save" && <Loader2 className="size-3.5 motion-safe:animate-spin" />}
+                    <span>{t("confirm.confirmSkip")}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {pendingNavigation !== null && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-semibold text-amber-900 dark:text-amber-200">
+                    {t("confirm.unsavedTitle")}
+                  </p>
+                  <p className="text-amber-900/90 dark:text-amber-200/90">
+                    {t("confirm.unsavedDesc", { page: selectedPage ?? 0 })}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    disabled={busyAction === "save"}
+                    onClick={() => setPendingNavigation(null)}
+                  >
+                    {t("common.cancel")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    disabled={busyAction === "save"}
+                    onClick={() => {
+                      if (!pendingNavigation) return;
+                      setDraftText(baselineText);
+                      navigateImmediately(pendingNavigation);
+                    }}
+                  >
+                    {t("confirm.discardAndContinue")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                    disabled={busyAction === "save"}
+                    onClick={async () => {
+                      if (!pendingNavigation) return;
+                      const target = pendingNavigation;
+                      const ok = await executeSaveProofread({ status: "corrected" });
+                      if (ok) {
+                        navigateImmediately(target);
+                      } else {
+                        setPendingNavigation(null);
+                      }
+                    }}
+                  >
+                    {busyAction === "save" && <Loader2 className="size-3.5 motion-safe:animate-spin" />}
+                    <span>{t("confirm.saveAndContinue")}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+
             {reconnecting && (
               <div
                 role="status"
@@ -2253,7 +2432,7 @@ export function DistillPdfProofreadDialog({
 
                     {/* Mobile view switcher */}
                     <div className="lg:hidden">
-                      <SettingsSegmented<MobilePaneMode>
+                      <DistillSegmented<MobilePaneMode>
                         value={mobilePane}
                         onChange={setMobilePane}
                         options={[
@@ -2795,160 +2974,6 @@ export function DistillPdfProofreadDialog({
               </>
             ) : null}
           </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Inner Dialog 1: Confirm local OCR model download (shows size, phone-only notice, no auto-start) */}
-      <Dialog open={downloadConfirmOpen} onOpenChange={setDownloadConfirmOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("model.confirmDialogTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("model.confirmDialogDesc", {
-                size: expectedModelSize,
-                version: modelStatus?.packVersion ?? "PP-OCRv6",
-              })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busyAction === "model_download"}
-              onClick={() => setDownloadConfirmOpen(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              type="button"
-              disabled={busyAction === "model_download"}
-              onClick={() => void handleConfirmModelDownload()}
-            >
-              {busyAction === "model_download" ? (
-                <Loader2 className="size-4 motion-safe:animate-spin" />
-              ) : (
-                <Download className="size-4" />
-              )}
-              <span>{t("model.confirmDownloadAction", { size: expectedModelSize })}</span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Inner Dialog 2: Confirm re-OCR on a manually proofread page */}
-      <Dialog
-        open={reOcrConfirmPage !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setReOcrConfirmPage(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("confirm.reOcrCorrectedTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("confirm.reOcrCorrectedDesc", { page: reOcrConfirmPage ?? 0 })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setReOcrConfirmPage(null)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={busyAction === "start"}
-              onClick={() => void handleConfirmReOcrCorrectedPage()}
-            >
-              {t("confirm.reOcrCorrectedConfirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Inner Dialog 3: Confirm marking non-empty page as skipped */}
-      <Dialog open={skipConfirmOpen} onOpenChange={setSkipConfirmOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>
-              {t("confirm.skipNonEmptyTitle", { page: selectedPage ?? 0 })}
-            </DialogTitle>
-            <DialogDescription>{t("confirm.skipNonEmptyDesc")}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busyAction === "save"}
-              onClick={() => setSkipConfirmOpen(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={busyAction === "save"}
-              onClick={() => void executeSaveProofread({ status: "skipped" })}
-            >
-              {busyAction === "save" && <Loader2 className="size-4 motion-safe:animate-spin" />}
-              <span>{t("confirm.confirmSkip")}</span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Inner Dialog 4: Unsaved edits guard before switching pages or closing */}
-      <Dialog
-        open={pendingNavigation !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setPendingNavigation(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("confirm.unsavedTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("confirm.unsavedDesc", { page: selectedPage ?? 0 })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busyAction === "save"}
-              onClick={() => setPendingNavigation(null)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              disabled={busyAction === "save"}
-              onClick={() => {
-                if (!pendingNavigation) return;
-                setDraftText(baselineText);
-                navigateImmediately(pendingNavigation);
-              }}
-            >
-              {t("confirm.discardAndContinue")}
-            </Button>
-            <Button
-              type="button"
-              disabled={busyAction === "save"}
-              onClick={async () => {
-                if (!pendingNavigation) return;
-                const target = pendingNavigation;
-                const ok = await executeSaveProofread({ status: "corrected" });
-                if (ok) {
-                  navigateImmediately(target);
-                } else {
-                  setPendingNavigation(null);
-                }
-              }}
-            >
-              {busyAction === "save" && <Loader2 className="size-4 motion-safe:animate-spin" />}
-              <span>{t("confirm.saveAndContinue")}</span>
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

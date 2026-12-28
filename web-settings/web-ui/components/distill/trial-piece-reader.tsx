@@ -34,6 +34,11 @@ import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import { createId } from "@overlay/lib/id";
 import {
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
+import {
   buildTranslatorRequest,
   classifyTranslatorError,
   COMMON_LANGUAGE_TAGS,
@@ -414,11 +419,24 @@ export function TrialPieceReader({
   const rawText = result?.text ?? "";
 
   const overallDraftKey = trialOverallDraftKey(piece.id);
-  const [overallDraft, setOverallDraft] = usePanelDraft<TrialOverallDraftRecord | string>(
+  const [rawOverallDraft, setRawOverallDraft] = usePanelDraft<TrialOverallDraftRecord | string>(
     overallDraftKey,
     {
       persist: true,
     },
+  );
+  const overallDraft = React.useMemo(
+    () =>
+      rawOverallDraft ??
+      readDistillLocalDraft<TrialOverallDraftRecord | string>(overallDraftKey),
+    [overallDraftKey, rawOverallDraft],
+  );
+  const setOverallDraft = React.useCallback(
+    (next: TrialOverallDraftRecord | string | undefined) => {
+      setRawOverallDraft(next);
+      writeDistillLocalDraft(overallDraftKey, next);
+    },
+    [overallDraftKey, setRawOverallDraft],
   );
   const savedDraftText = readPersistedOverallDraftText(overallDraft);
   const effectiveOverall = savedDraftText !== undefined ? savedDraftText : review.overall;
@@ -428,6 +446,8 @@ export function TrialPieceReader({
       (typeof overallDraft === "string"
         ? overallDraft.length > 0
         : overallDraft !== undefined && overallDraft.text !== overallDraft.baseOverall);
+
+  useBeforeUnloadGuard(overallDirty || Boolean(composer?.comment.trim()));
 
   React.useEffect(() => {
     if (result && savedDraftText !== undefined && savedDraftText === review.overall) {
@@ -815,7 +835,7 @@ export function TrialPieceReader({
             </p>
             {piece.errorCode && (
               <p className="opacity-80">
-                {formatTrialErrorCode(piece.errorCode, t) ?? piece.errorCode}
+                {formatTrialErrorCode(piece.errorCode, t) ?? t("common.actionFailed")}
               </p>
             )}
           </div>

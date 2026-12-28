@@ -2,16 +2,19 @@ package me.rerere.rikkihub.ui.pages.distill
 
 import android.content.Context
 import androidx.annotation.StringRes
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,9 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +58,8 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Alert02
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Delete02
@@ -67,6 +73,7 @@ import me.rerere.hugeicons.stroke.Undo
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillErrorCodes
+import me.rerere.rikkihub.data.distill.DistillMaterial
 import me.rerere.rikkihub.data.distill.DistillSelectionActionResult
 import me.rerere.rikkihub.data.distill.DistillSelectionCandidate
 import me.rerere.rikkihub.data.distill.DistillSelectionCandidateAdjustment
@@ -82,13 +89,14 @@ import me.rerere.rikkihub.data.distill.DistillSelectionSourceSummary
 import me.rerere.rikkihub.data.distill.DistillSelectionState
 import me.rerere.rikkihub.data.distill.DistillSelectionStatus
 import me.rerere.rikkihub.data.distill.DistillSelectionTextSlice
+import me.rerere.rikkihub.data.distill.DistillTemplateBlock
 import me.rerere.rikkihub.data.distill.DistillTextRange
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilterChip
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
-import me.rerere.rikkihub.ui.components.ui.Select
 import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.components.ui.SwitchSize
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -120,6 +128,8 @@ internal fun DistillSelectionReviewPanel(
     onCopyText: (String) -> Unit,
     onShowMessage: (String, Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    targetBlocks: List<DistillTemplateBlock> = emptyList(),
+    materials: List<DistillMaterial> = emptyList(),
     topContent: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -293,10 +303,9 @@ internal fun DistillSelectionReviewPanel(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 onShowMessage(
-                    t.message?.takeIf { it.isNotBlank() }
-                        ?: context.getString(R.string.distill_selection_error_invalid_state),
+                    context.getString(R.string.distill_selection_error_invalid_state),
                     true,
                 )
             } finally {
@@ -308,15 +317,23 @@ internal fun DistillSelectionReviewPanel(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm)
             .testTag("distill_selection_review_panel"),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
         if (topContent != null) {
             topContent()
         } else if (state.status == DistillSelectionStatus.NEEDS_INPUT) {
-            ReviewNeedsInputBanner(insufficientBlockIds = state.insufficientBlockIds)
+            ReviewNeedsInputBanner(
+                insufficientBlockIds = state.insufficientBlockIds,
+                targetBlocks = targetBlocks,
+            )
         }
         if (isAwaitingReview) {
             ReviewAwaitingBanner(
@@ -388,23 +405,25 @@ internal fun DistillSelectionReviewPanel(
                         val sourceOptions = remember(state.sources) {
                             listOf<String?>(null) + state.sources.map { it.materialId }
                         }
-                        Select(
+                        val allSourcesLabel = stringResource(R.string.distill_selection_review_all_sources)
+                        val fallbackBook = stringResource(R.string.distill_untitled)
+                        ReviewDropdownPicker(
                             options = sourceOptions,
                             selectedOption = selectedMaterialId,
                             onOptionSelected = { selectedMaterialId = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            optionToString = { id ->
+                            optionLabel = { id ->
                                 if (id == null) {
-                                    stringResource(R.string.distill_selection_review_all_sources)
+                                    allSourcesLabel
                                 } else {
                                     val src = sourceById[id]
                                     if (src != null) {
-                                        "${src.title} (${formatBookChars(context, src.allowedChars)})"
+                                        "${src.title.ifBlank { fallbackBook }} (${formatBookChars(context, src.allowedChars)})"
                                     } else {
-                                        id
+                                        fallbackBook
                                     }
                                 }
                             },
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     if (editable && state.sources.isNotEmpty()) {
@@ -438,6 +457,8 @@ internal fun DistillSelectionReviewPanel(
                 stateSeq = state.seq,
                 materialMode = state.materialMode,
                 sources = state.sources,
+                materials = materials,
+                targetBlocks = targetBlocks,
                 availableBlockIds = availableBlockIds,
                 selectionService = selectionService,
                 onCopyText = onCopyText,
@@ -452,6 +473,7 @@ internal fun DistillSelectionReviewPanel(
             StagedManualAdditionsCard(
                 additions = stagedManualAdditions,
                 sourceById = sourceById,
+                targetBlocks = targetBlocks,
                 editable = editable && !isSubmitting,
                 onRemove = { index ->
                     stagedManualAdditions = stagedManualAdditions.filterIndexed { i, _ -> i != index }
@@ -464,7 +486,6 @@ internal fun DistillSelectionReviewPanel(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Text(
                     text = stringResource(R.string.distill_selection_candidates_empty),
@@ -485,6 +506,7 @@ internal fun DistillSelectionReviewPanel(
                             workId = state.workId,
                             stateSeq = state.seq,
                             candidate = candidate,
+                            targetBlocks = targetBlocks,
                             sourceCharLength = sourceLen,
                             editable = editable && !isSubmitting,
                             stagedDecision = stagedDecisions[candidate.id],
@@ -546,8 +568,10 @@ internal fun DistillSelectionReviewPanel(
                 }
             }
         }
+        }
 
         if (editable) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             ReviewActionFooterCard(
                 reviewMode = state.reviewMode,
                 isAwaitingReview = isAwaitingReview,
@@ -577,7 +601,6 @@ private fun ReviewAwaitingBanner(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
     ) {
         Column(
             modifier = Modifier
@@ -626,6 +649,7 @@ private fun ReviewAwaitingBanner(
 @Composable
 private fun ReviewNeedsInputBanner(
     insufficientBlockIds: List<String>,
+    targetBlocks: List<DistillTemplateBlock>,
 ) {
     val context = LocalContext.current
     Card(
@@ -633,7 +657,6 @@ private fun ReviewNeedsInputBanner(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
     ) {
         Column(
             modifier = Modifier
@@ -653,7 +676,9 @@ private fun ReviewNeedsInputBanner(
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
             if (insufficientBlockIds.isNotEmpty()) {
-                val names = insufficientBlockIds.joinToString("、") { reviewBlockLabel(context, it) }
+                val names = insufficientBlockIds.joinToString("、") {
+                    reviewBlockLabel(context, it, targetBlocks)
+                }
                 Text(
                     text = stringResource(R.string.distill_selection_insufficient_blocks, names),
                     style = MaterialTheme.typography.bodySmall,
@@ -670,6 +695,7 @@ private fun ReviewCandidateCard(
     workId: String,
     stateSeq: Long,
     candidate: DistillSelectionCandidate,
+    targetBlocks: List<DistillTemplateBlock>,
     sourceCharLength: Int,
     editable: Boolean,
     stagedDecision: StagedCandidateDecision?,
@@ -724,9 +750,8 @@ private fun ReviewCandidateCard(
             )
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            textError = t.message?.takeIf { it.isNotBlank() }
-                ?: context.getString(R.string.distill_selection_reader_empty)
+        } catch (_: Throwable) {
+            textError = context.getString(R.string.distill_selection_reader_empty)
         } finally {
             loadingText = false
         }
@@ -737,18 +762,12 @@ private fun ReviewCandidateCard(
         DistillSelectionCandidateStatus.PENDING_REVIEW -> MaterialTheme.colorScheme.surfaceContainerLow
         DistillSelectionCandidateStatus.APPROVED -> MaterialTheme.colorScheme.surfaceContainerLow
     }
-    val borderColor = when (effectiveStatus) {
-        DistillSelectionCandidateStatus.PENDING_REVIEW -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
-        DistillSelectionCandidateStatus.EXCLUDED -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-        DistillSelectionCandidateStatus.APPROVED -> MaterialTheme.colorScheme.outlineVariant
-    }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("distill_selection_candidate_${candidate.id}"),
         colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, borderColor),
     ) {
         Column(
             modifier = Modifier
@@ -756,18 +775,12 @@ private fun ReviewCandidateCard(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Badges
+            // Badges (no internal UUID/ID exposed)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                ReviewPill(
-                    text = candidate.id,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    monospace = true,
-                )
                 ReviewPill(
                     text = stringResource(candidateStatusLabelRes(effectiveStatus)),
                     containerColor = when (effectiveStatus) {
@@ -789,7 +802,7 @@ private fun ReviewCandidateCard(
                     )
                 }
                 ReviewPill(
-                    text = reviewBlockLabel(context, candidate.blockId),
+                    text = reviewBlockLabel(context, candidate.blockId, targetBlocks),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1067,7 +1080,6 @@ private fun ReviewCandidateCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Column(
                         modifier = Modifier
@@ -1229,9 +1241,8 @@ private fun ReviewCandidateCard(
                                         )
                                     } catch (ex: CancellationException) {
                                         throw ex
-                                    } catch (t: Throwable) {
-                                        adjPreviewError = t.message?.takeIf { it.isNotBlank() }
-                                            ?: context.getString(R.string.distill_selection_reader_empty)
+                                    } catch (_: Throwable) {
+                                        adjPreviewError = context.getString(R.string.distill_selection_reader_empty)
                                     } finally {
                                         loadingAdjPreview = false
                                     }
@@ -1350,6 +1361,8 @@ private fun ManualSupplementCard(
     stateSeq: Long,
     materialMode: String,
     sources: List<DistillSelectionSourceSummary>,
+    materials: List<DistillMaterial>,
+    targetBlocks: List<DistillTemplateBlock>,
     availableBlockIds: List<String>,
     selectionService: DistillSelectionService,
     onCopyText: (String) -> Unit,
@@ -1368,6 +1381,12 @@ private fun ManualSupplementCard(
         }
     }
     val selectedSource = sources.firstOrNull { it.materialId == selectedMaterialId } ?: return
+    val selectedMaterial = remember(materials, selectedMaterialId) {
+        materials.firstOrNull { it.id == selectedMaterialId }
+    }
+    val materialSections = remember(selectedMaterial) {
+        selectedMaterial?.sections?.filter { it.end > it.start }.orEmpty()
+    }
     val maxLen = selectedSource.charLength.coerceAtLeast(0)
     val unassignedInAssignedMode = isAssignedMode && selectedSource.blockIds.isEmpty()
 
@@ -1386,10 +1405,26 @@ private fun ManualSupplementCard(
     var selectedBlockId by remember(selectedMaterialId, blockOptions) {
         mutableStateOf(blockOptions.firstOrNull())
     }
-    var startInput by remember(selectedMaterialId) { mutableStateOf("0") }
-    var endInput by remember(selectedMaterialId) {
-        val initialEnd = if (maxLen > 0) minOf(MANUAL_DEFAULT_WINDOW, maxLen) else MANUAL_DEFAULT_WINDOW
+    var selectedSectionIndex by remember(selectedMaterialId, materialSections) {
+        mutableStateOf(if (materialSections.isNotEmpty()) 0 else null)
+    }
+    var startInput by remember(selectedMaterialId, materialSections) {
+        val initStart = materialSections.firstOrNull()?.start ?: 0
+        mutableStateOf(initStart.toString())
+    }
+    var endInput by remember(selectedMaterialId, materialSections) {
+        val firstSec = materialSections.firstOrNull()
+        val initialEnd = if (firstSec != null) {
+            minOf(firstSec.end, firstSec.start + MANUAL_DEFAULT_WINDOW)
+        } else if (maxLen > 0) {
+            minOf(MANUAL_DEFAULT_WINDOW, maxLen)
+        } else {
+            MANUAL_DEFAULT_WINDOW
+        }
         mutableStateOf(initialEnd.coerceAtLeast(1).toString())
+    }
+    var offsetsExpanded by remember(selectedMaterialId, materialSections) {
+        mutableStateOf(materialSections.isEmpty())
     }
     var note by remember(workId) { mutableStateOf("") }
     var markAsFocus by remember(workId) { mutableStateOf(true) }
@@ -1432,7 +1467,6 @@ private fun ManualSupplementCard(
             .fillMaxWidth()
             .testTag("distill_selection_manual_add_card"),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
     ) {
         Column(
             modifier = Modifier
@@ -1454,7 +1488,8 @@ private fun ManualSupplementCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (sources.size > 1) {
-                    Select(
+                    val fallbackBook = stringResource(R.string.distill_untitled)
+                    ReviewDropdownPicker(
                         options = sources.map { it.materialId },
                         selectedOption = selectedMaterialId,
                         onOptionSelected = { nextId ->
@@ -1463,15 +1498,15 @@ private fun ManualSupplementCard(
                             previewRequested = false
                             previewError = null
                         },
-                        modifier = Modifier.fillMaxWidth(),
-                        optionToString = { id ->
+                        optionLabel = { id ->
                             val src = sources.firstOrNull { it.materialId == id }
                             if (src != null) {
-                                "${src.title} (${formatBookChars(context, src.allowedChars)})"
+                                "${src.title.ifBlank { fallbackBook }} (${formatBookChars(context, src.allowedChars)})"
                             } else {
-                                id
+                                fallbackBook
                             }
                         },
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 } else {
                     Text(
@@ -1495,88 +1530,158 @@ private fun ManualSupplementCard(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Select(
+                    ReviewDropdownPicker(
                         options = blockOptions,
                         selectedOption = selectedBlockId,
                         onOptionSelected = { selectedBlockId = it },
+                        optionLabel = { id -> reviewBlockLabel(context, id, targetBlocks) },
                         modifier = Modifier.fillMaxWidth(),
-                        optionToString = { id -> reviewBlockLabel(context, id) },
                     )
                 }
             }
 
-            // Start/End offsets + window navigation
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = startInput,
-                    onValueChange = {
-                        startInput = it.filter(Char::isDigit)
-                        previewSlice = null
-                        previewRequested = false
-                        previewError = null
-                    },
-                    modifier = Modifier.weight(1f),
-                    label = {
-                        Text(
-                            text = stringResource(R.string.distill_selection_review_start_offset_label),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    enabled = !unassignedInAssignedMode,
-                )
-                OutlinedTextField(
-                    value = endInput,
-                    onValueChange = {
-                        endInput = it.filter(Char::isDigit)
-                        previewSlice = null
-                        previewRequested = false
-                        previewError = null
-                    },
-                    modifier = Modifier.weight(1f),
-                    label = {
-                        Text(
-                            text = stringResource(R.string.distill_selection_review_end_offset_label),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    enabled = !unassignedInAssignedMode,
-                )
+            // Chapter locator (plain-language primary way to locate passages)
+            if (!unassignedInAssignedMode && materialSections.isNotEmpty()) {
+                val chapterIndicesList = remember(materialSections) { materialSections.indices.toList() }
+                val placeholderChapter = stringResource(R.string.distill_mat_pick_chapter_placeholder)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = placeholderChapter,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    ReviewDropdownPicker(
+                        options = chapterIndicesList,
+                        selectedOption = selectedSectionIndex ?: 0,
+                        onOptionSelected = { idx ->
+                            selectedSectionIndex = idx
+                            val sec = materialSections[idx]
+                            startInput = sec.start.toString()
+                            endInput = sec.end.toString()
+                            previewSlice = null
+                            previewRequested = false
+                            previewError = null
+                        },
+                        optionLabel = { idx ->
+                            val sec = materialSections[idx]
+                            val title = sec.title.ifBlank {
+                                sec.preview.ifBlank {
+                                    context.getString(R.string.distill_book_section_fallback, idx + 1)
+                                }
+                            }
+                            "$title (${formatBookChars(context, sec.end - sec.start)})"
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("distill_selection_manual_chapter_picker"),
+                    )
+                }
             }
 
-            if (maxLen > 0 && !unassignedInAssignedMode) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { shiftWindow(-1) },
-                        enabled = (parsedStart ?: 0) > 0,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            // Optional fine-grained offset adjustment (collapsed by default when chapters exist)
+            if (!unassignedInAssignedMode) {
+                if (materialSections.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { offsetsExpanded = !offsetsExpanded }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
+                        val rangeLen = if (parsedStart != null && parsedEnd != null && parsedEnd > parsedStart) {
+                            formatBookChars(context, parsedEnd - parsedStart)
+                        } else {
+                            ""
+                        }
                         Text(
-                            text = stringResource(R.string.distill_selection_review_prev_window),
-                            style = MaterialTheme.typography.labelSmall,
+                            text = if (rangeLen.isNotEmpty()) {
+                                "${stringResource(R.string.distill_mat_manual_adjust_offsets)} · $rangeLen"
+                            } else {
+                                stringResource(R.string.distill_mat_manual_adjust_offsets)
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Icon(
+                            imageVector = if (offsetsExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
-                    OutlinedButton(
-                        onClick = { shiftWindow(1) },
-                        enabled = (parsedEnd ?: 0) < maxLen,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                }
+
+                if (offsetsExpanded) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = stringResource(R.string.distill_selection_review_next_window),
-                            style = MaterialTheme.typography.labelSmall,
+                        OutlinedTextField(
+                            value = startInput,
+                            onValueChange = {
+                                startInput = it.filter(Char::isDigit)
+                                previewSlice = null
+                                previewRequested = false
+                                previewError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.distill_selection_review_start_offset_label),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         )
+                        OutlinedTextField(
+                            value = endInput,
+                            onValueChange = {
+                                endInput = it.filter(Char::isDigit)
+                                previewSlice = null
+                                previewRequested = false
+                                previewError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.distill_selection_review_end_offset_label),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        )
+                    }
+
+                    if (maxLen > 0) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { shiftWindow(-1) },
+                                enabled = (parsedStart ?: 0) > 0,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.distill_selection_review_prev_window),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { shiftWindow(1) },
+                                enabled = (parsedEnd ?: 0) < maxLen,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.distill_selection_review_next_window),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1595,8 +1700,9 @@ private fun ManualSupplementCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val focusSwitchLabel = stringResource(R.string.distill_selection_manual_add_focus)
                 Text(
-                    text = stringResource(R.string.distill_selection_manual_add_focus),
+                    text = focusSwitchLabel,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f),
@@ -1606,6 +1712,7 @@ private fun ManualSupplementCard(
                     onCheckedChange = { markAsFocus = it },
                     size = SwitchSize.Small,
                     enabled = !unassignedInAssignedMode,
+                    contentDescription = focusSwitchLabel,
                 )
             }
 
@@ -1645,9 +1752,8 @@ private fun ManualSupplementCard(
                                 )
                             } catch (ex: CancellationException) {
                                 throw ex
-                            } catch (t: Throwable) {
-                                previewError = t.message?.takeIf { it.isNotBlank() }
-                                    ?: context.getString(R.string.distill_selection_reader_empty)
+                            } catch (_: Throwable) {
+                                previewError = context.getString(R.string.distill_selection_reader_empty)
                             } finally {
                                 loadingPreview = false
                             }
@@ -1729,16 +1835,17 @@ private fun ManualSupplementCard(
 private fun StagedManualAdditionsCard(
     additions: List<DistillSelectionManualAdd>,
     sourceById: Map<String, DistillSelectionSourceSummary>,
+    targetBlocks: List<DistillTemplateBlock>,
     editable: Boolean,
     onRemove: (Int) -> Unit,
 ) {
     val context = LocalContext.current
+    val fallbackBook = stringResource(R.string.distill_untitled)
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
     ) {
         Column(
             modifier = Modifier
@@ -1752,12 +1859,11 @@ private fun StagedManualAdditionsCard(
                 fontWeight = FontWeight.Medium,
             )
             additions.forEachIndexed { index, item ->
-                val title = sourceById[item.materialId]?.title ?: item.materialId
+                val title = sourceById[item.materialId]?.title?.takeIf { it.isNotBlank() } ?: fallbackBook
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Row(
                         modifier = Modifier
@@ -1778,7 +1884,7 @@ private fun StagedManualAdditionsCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             val detailParts = buildList {
-                                add(reviewBlockLabel(context, item.blockId))
+                                add(reviewBlockLabel(context, item.blockId, targetBlocks))
                                 if (item.isFocus) {
                                     add(context.getString(R.string.distill_selection_badge_focus))
                                 }
@@ -1797,7 +1903,7 @@ private fun StagedManualAdditionsCard(
                         if (editable) {
                             IconButton(
                                 onClick = { onRemove(index) },
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
                                     imageVector = HugeIcons.Delete02,
@@ -1824,7 +1930,6 @@ private fun SelectionTextSliceBox(
             modifier = Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.small,
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Text(
                 text = stringResource(R.string.distill_selection_reader_empty),
@@ -1844,7 +1949,6 @@ private fun SelectionTextSliceBox(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Column(
             modifier = Modifier
@@ -1962,27 +2066,29 @@ private fun ReviewActionFooterCard(
     onSaveDraft: () -> Unit,
     onConfirmContinue: () -> Unit,
 ) {
-    Card(
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imeVisible = WindowInsets.isImeVisible
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("distill_selection_review_footer"),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = AppSpacing.md, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (reviewMode != DistillSelectionReviewMode.AUTO) {
+            if (!imeVisible && reviewMode != DistillSelectionReviewMode.AUTO) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    val switchLabel = stringResource(R.string.distill_selection_review_switch_to_auto)
                     Text(
-                        text = stringResource(R.string.distill_selection_review_switch_to_auto),
+                        text = switchLabel,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f),
@@ -1992,48 +2098,65 @@ private fun ReviewActionFooterCard(
                         onCheckedChange = onSwitchToAutoChange,
                         size = SwitchSize.Small,
                         enabled = !isSubmitting,
+                        contentDescription = switchLabel,
                     )
                 }
             }
 
-            val hasCandidateChanges = stagedApproveCount > 0 ||
-                stagedExcludeCount > 0 ||
-                stagedAdjustCount > 0 ||
-                stagedManualCount > 0 ||
-                stagedFocusCount > 0
-            if (hasCandidateChanges) {
-                val baseSummary = stringResource(
-                    R.string.distill_selection_review_staged_summary,
-                    stagedApproveCount,
-                    stagedExcludeCount,
-                    stagedAdjustCount,
-                    stagedManualCount,
-                )
-                val summaryText = if (stagedFocusCount > 0) {
-                    "$baseSummary · ${stringResource(R.string.distill_selection_badge_focus)} $stagedFocusCount"
-                } else {
-                    baseSummary
+            if (!imeVisible) {
+                val hasCandidateChanges = stagedApproveCount > 0 ||
+                    stagedExcludeCount > 0 ||
+                    stagedAdjustCount > 0 ||
+                    stagedManualCount > 0 ||
+                    stagedFocusCount > 0
+                if (hasCandidateChanges) {
+                    val baseSummary = stringResource(
+                        R.string.distill_selection_review_staged_summary,
+                        stagedApproveCount,
+                        stagedExcludeCount,
+                        stagedAdjustCount,
+                        stagedManualCount,
+                    )
+                    val summaryText = if (stagedFocusCount > 0) {
+                        "$baseSummary · ${stringResource(R.string.distill_selection_badge_focus)} $stagedFocusCount"
+                    } else {
+                        baseSummary
+                    }
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else if (isAwaitingReview) {
+                    Text(
+                        text = stringResource(R.string.distill_selection_review_confirm_remaining_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    text = summaryText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else if (isAwaitingReview) {
-                Text(
-                    text = stringResource(R.string.distill_selection_review_confirm_remaining_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
-            FlowRow(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (imeVisible) {
+                    TextButton(
+                        onClick = { keyboardController?.hide() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_mat_hide_keyboard),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
                 OutlinedButton(
-                    onClick = onSaveDraft,
+                    onClick = {
+                        keyboardController?.hide()
+                        onSaveDraft()
+                    },
                     enabled = stagedChangeCount > 0 && !isSubmitting,
                     modifier = Modifier.testTag("distill_selection_review_save_btn"),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -2046,14 +2169,21 @@ private fun ReviewActionFooterCard(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = stringResource(R.string.distill_selection_review_save_draft),
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
                 Button(
-                    onClick = onConfirmContinue,
+                    onClick = {
+                        keyboardController?.hide()
+                        onConfirmContinue()
+                    },
                     enabled = !isSubmitting,
-                    modifier = Modifier.testTag("distill_selection_review_confirm_btn"),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("distill_selection_review_confirm_btn"),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 ) {
                     if (isSubmitting) {
@@ -2073,8 +2203,77 @@ private fun ReviewActionFooterCard(
                     Text(
                         text = stringResource(R.string.distill_selection_review_confirm_continue),
                         style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> ReviewDropdownPicker(
+    options: List<T>,
+    selectedOption: T,
+    onOptionSelected: (T) -> Unit,
+    optionLabel: (T) -> String,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        Surface(
+            onClick = { expanded = true },
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = optionLabel(selectedOption),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            options.forEach { option ->
+                val isSelected = option == selectedOption
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = optionLabel(option),
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        { Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp)) }
+                    } else null,
+                    onClick = {
+                        expanded = false
+                        onOptionSelected(option)
+                    },
+                )
             }
         }
     }
@@ -2085,7 +2284,6 @@ private fun ReviewPill(
     text: String,
     containerColor: Color,
     contentColor: Color,
-    monospace: Boolean = false,
 ) {
     Surface(
         shape = RoundedCornerShape(6.dp),
@@ -2094,11 +2292,7 @@ private fun ReviewPill(
     ) {
         Text(
             text = text,
-            style = if (monospace) {
-                MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-            } else {
-                MaterialTheme.typography.labelSmall
-            },
+            style = MaterialTheme.typography.labelSmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -2116,12 +2310,21 @@ private fun effectiveCandidateStatus(
     else -> candidate.status
 }
 
-private fun reviewBlockLabel(context: Context, blockId: String?): String {
+private fun reviewBlockLabel(
+    context: Context,
+    blockId: String?,
+    targetBlocks: List<DistillTemplateBlock>,
+): String {
     if (blockId.isNullOrBlank()) {
         return context.getString(R.string.distill_selection_badge_general_block)
     }
-    val builtInRes = distillBuiltInBlockLabelRes(blockId)
-    return if (builtInRes != null) context.getString(builtInRes) else blockId
+    val block = targetBlocks.firstOrNull { it.id == blockId }
+    if (block != null) {
+        if (block.title.isNotBlank()) return block.title
+        distillBuiltInBlockLabelRes(block.key)?.let { return context.getString(it) }
+    }
+    distillBuiltInBlockLabelRes(blockId)?.let { return context.getString(it) }
+    return context.getString(R.string.distill_mat_unnamed_block)
 }
 
 @StringRes

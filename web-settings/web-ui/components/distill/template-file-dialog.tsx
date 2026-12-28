@@ -4,11 +4,9 @@ import { useTranslation } from "react-i18next";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { ApiError } from "~/services/api";
-import { SettingsDialogContent } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, triggerBlobDownload } from "@overlay/lib/distill";
 import {
   distillExchangeApi,
@@ -22,6 +20,11 @@ import type {
   DistillTemplate,
   DistillTier,
 } from "@overlay/lib/distill-types";
+import {
+  BlockedActionButton,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import { isEmptyBlockFormatOverride, normalizeOutputFormat } from "./template-format";
 
 function formatTierLabel(
@@ -170,19 +173,43 @@ export function TemplateFileDialog({
     }
   }
 
+  const submitBlockedReason = nameEmpty
+    ? tExchange("templateFiles.nameEmpty")
+    : !input && !output
+      ? (error ?? t("common.loading"))
+      : null;
+
   return (
-    <Dialog
+    <DistillSideSheet
       open
       onOpenChange={(open) => {
         if (!open && !saving) onClose();
       }}
+      size="lg"
+      dismissDisabled={saving}
+      title={tExchange(importing ? "templateFiles.import" : "templateFiles.export")}
+      footer={
+        <>
+          <Button
+            variant="outline"
+            disabled={saving}
+            className={TOUCH_BTN_CLASS}
+            onClick={onClose}
+          >
+            {t("common.cancel")}
+          </Button>
+          <BlockedActionButton
+            busy={saving}
+            blockedReason={submitBlockedReason}
+            onClick={() => void submit()}
+          >
+            {saving && <Loader2 className="size-4 animate-spin" />}
+            {tExchange(importing ? "templateFiles.import" : "templateFiles.download")}
+          </BlockedActionButton>
+        </>
+      }
     >
-      <SettingsDialogContent className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>
-            {tExchange(importing ? "templateFiles.import" : "templateFiles.export")}
-          </DialogTitle>
-        </DialogHeader>
+      <div className="space-y-3">
         {(output || input) && (
           <p className="text-xs text-muted-foreground">
             {tExchange(output ? "templateFiles.privacy" : "templateFiles.importNote")}
@@ -326,19 +353,7 @@ export function TemplateFileDialog({
             {error}
           </p>
         )}
-        <DialogFooter>
-          <Button variant="outline" disabled={saving} onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button
-            disabled={saving || (!input && !output) || nameEmpty}
-            onClick={() => void submit()}
-          >
-            {saving && <Loader2 className="size-4 animate-spin" />}
-            {tExchange(importing ? "templateFiles.import" : "templateFiles.download")}
-          </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+      </div>
+    </DistillSideSheet>
   );
 }

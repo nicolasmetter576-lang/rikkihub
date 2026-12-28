@@ -1,12 +1,15 @@
 package me.rerere.rikkihub.ui.pages.distill
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -23,12 +26,22 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.distill.DistillBlock
+import me.rerere.rikkihub.data.distill.DistillCreateStyleRequest
 import me.rerere.rikkihub.data.distill.DistillErrorCodes
+import me.rerere.rikkihub.data.distill.DistillJobStatus
 import me.rerere.rikkihub.data.distill.DistillSessionService
+import me.rerere.rikkihub.data.distill.DistillStyleDetail
 import me.rerere.rikkihub.data.distill.ForgeCommand
 import me.rerere.rikkihub.data.distill.ForgeDraft
 import me.rerere.rikkihub.data.distill.ForgeFailure
+import me.rerere.rikkihub.data.distill.ForgeFreshness
+import me.rerere.rikkihub.data.distill.ForgeLiveTail
+import me.rerere.rikkihub.data.distill.ForgeMethodStatus
+import me.rerere.rikkihub.data.distill.ForgePresentation
 import me.rerere.rikkihub.data.distill.ForgePreview
+import me.rerere.rikkihub.data.distill.ForgeProjection
+import me.rerere.rikkihub.data.distill.ForgeProjectionRequest
 import me.rerere.rikkihub.data.distill.ForgeReceipt
 import me.rerere.rikkihub.data.distill.ForgeSession
 import me.rerere.rikkihub.data.distill.ForgeSource
@@ -43,6 +56,8 @@ internal data class ForgeDraftConflict(
     val remoteSession: ForgeSession,
     val errorCode: String,
     val dialogOpen: Boolean = true,
+    val mergedDraft: ForgeDraft? = null,
+    val conflictedFields: Set<String> = emptySet(),
 )
 
 internal data class ForgePreviewDialogState(
@@ -52,6 +67,8 @@ internal data class ForgePreviewDialogState(
     val preview: ForgePreview? = null,
     val loading: Boolean = true,
     val error: String? = null,
+    val errorCode: String? = null,
+    val availableActions: List<ForgeAction> = emptyList(),
 )
 
 internal data class ForgeRetryConfirmState(
@@ -70,7 +87,9 @@ internal data class ForgeTransferPlacementState(
     val sourceMethod: String,
     val sourceSessionId: String,
     val command: ForgeCommand,
-    val targetBlend: ForgeSummary,
+    val targetBlend: ForgeSummary?,
+    val primaryCandidate: ForgeSource? = null,
+    val selectedPrimary: ForgeSource? = primaryCandidate,
 )
 
 internal data class ForgeMethodBuffer(
@@ -94,6 +113,27 @@ internal data class ForgeMethodBuffer(
     val pendingCreateSnapshot: ForgeDraft? = null,
     val pendingDraftOpId: String? = null,
     val pendingDraftSnapshot: ForgeDraft? = null,
+    val record: ForgeRecordCopy? = null,
+    val projection: ForgeProjection? = null,
+    val projecting: Boolean = false,
+    val freshness: ForgeFreshness? = null,
+    val liveTail: ForgeLiveTail? = null,
+    val projectionStepId: String? = null,
+    val errorCode: String? = null,
+    val errorHttpStatus: Int? = null,
+    val errorCanRetryNonStream: Boolean = false,
+    val workCopySaveError: Boolean = false,
+    val runStartedElapsedMs: Long? = null,
+    val userEdits: Long = 0,
+    val runStartUserEdits: Long? = null,
+    val seenResultSeq: Long? = null,
+    val newResultBannerStepId: String? = null,
+    val presentStepId: String? = null,
+    val cachedPreview: ForgePreview? = null,
+    val cachedPreviewAction: String? = null,
+    val pendingSaveKey: String? = null,
+    val pendingSaveOpId: String? = null,
+    val pendingRawStyleId: String? = null,
 ) {
     val activeRunId: String?
         get() = summary?.activeRunId ?: steps.lastOrNull { it.isActiveStatus() }?.runId
@@ -101,15 +141,48 @@ internal data class ForgeMethodBuffer(
     val hasActiveRun: Boolean
         get() = activeRunId != null || steps.any { it.isActiveStatus() }
 
-    /** Steps ordered chronologically with loaded full outputs/originals merged in. */
+    /** Steps ordered chronologically with loaded full outputs/originals merged in without losing live progress. */
     val mergedSteps: List<ForgeStep>
         get() = steps.map { base ->
             val cached = loadedSteps[base.id]
-            if (cached != null && cached.seq >= base.seq) cached else base
+            when {
+                cached == null -> base
+                base.isActiveStatus() && base.total > cached.total -> cached.copy(
+                    status = base.status,
+                    seq = maxOf(cached.seq, base.seq),
+                    total = base.total,
+                )
+                cached.seq >= base.seq && cached.status == base.status -> cached
+                else -> base
+            }
         }
+
+    /** Leaves out drafts that just arrived until they are either presented or offered through the banner. */
+    val shownSteps: List<ForgeStep>
+        get() {
+            val seen = seenResultSeq ?: return mergedSteps
+            return mergedSteps.filterNot { it.isRunResult() && it.seq > seen }
+        }
+
+    val userEditedSinceRunStart: Boolean
+        get() = runStartUserEdits != null && userEdits > runStartUserEdits
+
+    /** False while an existing record is still being read, so its blank placeholder must not be edited or saved. */
+    val isLoaded: Boolean
+        get() = sessionId == null || summary != null
 
     val hasContent: Boolean
         get() = sessionId != null || localDraft.hasSubstantiveInput(method)
+
+    val work: WorkCopy
+        get() {
+            val rec = record ?: return WorkCopy()
+            val stepKey = rec.activeStepId
+                ?: selectedStepId
+                ?: localDraft.resultId
+                ?: ""
+            return rec.byStep[stepKey] ?: WorkCopy()
+        }
 }
 
 internal data class ForgeShellUiState(
@@ -127,13 +200,50 @@ internal data class ForgeShellUiState(
     val retryConfirm: ForgeRetryConfirmState? = null,
     val incomingPlacement: ForgeIncomingPlacementState? = null,
     val transferPlacement: ForgeTransferPlacementState? = null,
+    val methodStatus: ForgeMethodStatus = ForgeMethodStatus(),
+    val missingTarget: ForgeMissingTarget? = null,
+    val liveTailStepId: String? = null,
+    val isolatedCopies: List<ForgeRecordCopy> = emptyList(),
+    val recoverySheetOpen: Boolean = false,
+    val moreSheetOpen: Boolean = false,
 ) {
     val activeBuffer: ForgeMethodBuffer
-        get() = buffers[method] ?: ForgeMethodBuffer(method = method, restoreGeneration = restoreGeneration)
+        get() = buffers[method] ?: ForgeMethodBuffer(
+            method = method,
+            restoreGeneration = restoreGeneration,
+            record = defaultRecordCopy(method, restoreGeneration.orEmpty()),
+        )
 }
+
+internal fun defaultSegmentForMethod(method: String): String = when (method) {
+    "extract" -> "source"
+    "blend" -> "primary"
+    else -> ""
+}
+
+private fun defaultRecordCopy(
+    method: String,
+    restoreGeneration: String,
+    sessionId: String? = null,
+    segment: String = defaultSegmentForMethod(method),
+): ForgeRecordCopy = ForgeRecordCopy(
+    restoreGeneration = restoreGeneration,
+    method = method,
+    draftUuid = newForgeDraftUuid(),
+    sessionId = sessionId,
+    segment = segment,
+)
 
 internal fun ForgeStep.isActiveStatus(): Boolean =
     status == "queued" || status == "running" || status == "stopping"
+
+private val RUN_RESULT_KINDS = setOf("compose", "revise", "revise_and_retest")
+
+internal fun ForgeStep.isRunResult(): Boolean =
+    kind in RUN_RESULT_KINDS && (status == "done" || status == "partial")
+
+private fun List<ForgeStep>.latestRunResultSeq(): Long =
+    filter { it.isRunResult() }.maxOfOrNull { it.seq } ?: 0L
 
 internal fun ForgeStep.isRetryableStatus(): Boolean =
     status == "failed" || status == "stopped" || status == "partial" || status == "unconfirmed"
@@ -146,40 +256,17 @@ internal fun ForgeDraft.hasSubstantiveInput(method: String): Boolean {
     return method == "heart" && intent.isNotBlank()
 }
 
-internal fun defaultPreviewCommandForMethod(method: String, draft: ForgeDraft, steps: List<ForgeStep>): ForgeCommand = when (method) {
-    "heart" -> ForgeCommand(
-        operationId = "",
-        restoreGeneration = "",
-        action = if (draft.choices.any { it.choice == "like" }) "compose" else "explore",
-    )
-    "extract" -> ForgeCommand(operationId = "", restoreGeneration = "", action = "find_evidence")
-    "blend" -> {
-        val analysis = steps.resolveActiveAnalysis(draft, setOf("analyze_blend"))
-            ?.takeIf { it.status == "done" }
-        if (analysis != null) {
-            ForgeCommand(operationId = "", restoreGeneration = "", action = "compose", stepId = analysis.id)
-        } else {
-            ForgeCommand(operationId = "", restoreGeneration = "", action = "analyze_blend")
-        }
-    }
-    "condense", "generalize", "branch" -> ForgeCommand(operationId = "", restoreGeneration = "", action = "revise")
-    "feedback" -> ForgeCommand(
-        operationId = "",
-        restoreGeneration = "",
-        action = if (draft.sources.any { it.kind == "prose" } && draft.feedback.isBlank() && draft.marks.isEmpty()) "derive_task" else "revise",
-    )
-    "compare" -> if (draft.tasks.isNotEmpty() && draft.analysisId != null) {
-        ForgeCommand(operationId = "", restoreGeneration = "", action = "write", taskIds = draft.tasks.map { it.id })
-    } else {
-        ForgeCommand(operationId = "", restoreGeneration = "", action = "compare")
-    }
-    "temper" -> if (draft.tasks.isEmpty()) {
-        ForgeCommand(operationId = "", restoreGeneration = "", action = "generate_tasks")
-    } else {
-        ForgeCommand(operationId = "", restoreGeneration = "", action = "write", taskIds = draft.tasks.map { it.id })
-    }
-    else -> ForgeCommand(operationId = "", restoreGeneration = "", action = "explore")
-}
+private fun ForgeShellUiState.withoutOverlays(): ForgeShellUiState = copy(
+    historySheetOpen = false,
+    modelsSheetOpen = false,
+    stepsSheetOpen = false,
+    previewDialog = null,
+    retryConfirm = null,
+    incomingPlacement = null,
+    transferPlacement = null,
+    recoverySheetOpen = false,
+    moreSheetOpen = false,
+)
 
 @Stable
 internal class ForgeShellController(
@@ -190,52 +277,97 @@ internal class ForgeShellController(
     private val onOpenStyle: (String) -> Unit,
     private val onShowMessage: (text: String, isError: Boolean, undoLabel: String?, onUndo: (() -> Unit)?) -> Unit,
     private val onSelectionChanged: (method: String, sessionId: String?) -> Unit,
+    private val onUseForAssistant: (String) -> Unit = onOpenStyle,
+    private val onCreatePlainStyle: (suspend (DistillCreateStyleRequest) -> DistillStyleDetail?)? = null,
 ) {
     private val _state = MutableStateFlow(ForgeShellUiState())
     val state: StateFlow<ForgeShellUiState> = _state.asStateFlow()
 
+    private val workCopyStore = ForgeWorkCopyStore(context, flushScope)
     private val writeMutex = Mutex()
     private val debounceJobs = HashMap<String, Job>()
+    private val projectionJobs = HashMap<String, Job>()
+    private val freshnessJobs = HashMap<String, Job>()
     private val lastLoadedSessionByMethod = HashMap<String, String>()
+    /** Receipts of drafts saved for the first time, by draft id. Only touched while holding [writeMutex]. */
+    private val createdSessions = HashMap<String, ForgeReceipt>()
     private var observeJob: Job? = null
     private var activePollJob: Job? = null
     private var started = false
+    private var isForeground = true
+    private var externalExtractRunning = false
+    private var externalExtractAttention = false
+    private var baseMethodStatus = ForgeMethodStatus()
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun start() {
         if (started) return
         started = true
+        isForeground = true
         uiScope.launch {
-            refreshLibraryGeneration()
+            val gen = refreshLibraryGeneration()
+            refreshMethodStatus()
+            if (gen != null) {
+                loadIsolatedCopies(gen)
+                restoreUnsavedCopyIfBlank(_state.value.method, gen)
+            }
         }
         observeJob = uiScope.launch {
             service.observe().collect { summaries ->
                 handleObservedSummaries(summaries)
             }
         }
-        activePollJob = uiScope.launch {
-            while (isActive) {
-                delay(ACTIVE_POLL_INTERVAL_MS)
-                val buf = _state.value.activeBuffer
-                val sid = buf.sessionId
-                if (sid != null && buf.hasActiveRun && !buf.loadingSession) {
-                    refreshActiveSessionIncremental(buf.method, sid)
+        startPollingLoop()
+    }
+
+    fun dispose() {
+        isForeground = false
+        observeJob?.cancel()
+        activePollJob?.cancel()
+        debounceJobs.values.forEach { it.cancel() }
+        debounceJobs.clear()
+        projectionJobs.values.forEach { it.cancel() }
+        projectionJobs.clear()
+        freshnessJobs.values.forEach { it.cancel() }
+        freshnessJobs.clear()
+        val records = loadedRecords()
+        val detached = _state.value.buffers.values.mapNotNull { captureDetachedFlush(it) }
+        if (records.isNotEmpty() || detached.isNotEmpty()) {
+            flushScope.launch {
+                for (rec in records) {
+                    runCatching { workCopyStore.flushRecord(rec) }
+                }
+                for (snap in detached) {
+                    runCatching { flushDetachedSnapshot(snap) }
                 }
             }
         }
     }
 
-    fun dispose() {
-        observeJob?.cancel()
+    fun onPause() {
+        isForeground = false
         activePollJob?.cancel()
-        debounceJobs.values.forEach { it.cancel() }
-        debounceJobs.clear()
+        activePollJob = null
+        val records = loadedRecords()
+        val methods = dirtyFlushableMethods()
+        flushScope.launch {
+            for (rec in records) {
+                runCatching { workCopyStore.flushRecord(rec) }
+            }
+            for (m in methods) {
+                runCatching { flushDraft(m, forceCreate = false) }
+            }
+        }
     }
 
     fun onResume() {
+        isForeground = true
+        startPollingLoop()
         uiScope.launch {
-            refreshLibraryGeneration()
+            val gen = refreshLibraryGeneration()
+            refreshMethodStatus()
+            if (gen != null) loadIsolatedCopies(gen)
             val buf = _state.value.activeBuffer
             val sid = buf.sessionId
             if (sid != null && !buf.generationStale) {
@@ -243,6 +375,887 @@ internal class ForgeShellController(
             }
         }
     }
+
+    private fun startPollingLoop() {
+        if (activePollJob?.isActive == true) return
+        activePollJob = uiScope.launch {
+            var delayMs = ACTIVE_POLL_INTERVAL_MS
+            while (isActive && isForeground) {
+                delay(delayMs)
+                if (!isForeground) break
+                val curState = _state.value
+                val buf = curState.activeBuffer
+                val sid = buf.sessionId
+                if (sid != null && buf.hasActiveRun && !buf.loadingSession && !buf.generationStale) {
+                    val ok = refreshActiveSessionIncremental(buf.method, sid, includeRunning = true)
+                    val tailStepId = curState.liveTailStepId
+                    val runId = buf.activeRunId
+                    val gen = buf.restoreGeneration ?: curState.restoreGeneration
+                    if (tailStepId != null && runId != null && gen != null) {
+                        pollLiveTail(buf.method, sid, runId, tailStepId, gen)
+                    }
+                    delayMs = if (ok) ACTIVE_POLL_INTERVAL_MS else (delayMs * 2).coerceAtMost(ACTIVE_POLL_MAX_BACKOFF_MS)
+                } else {
+                    delayMs = ACTIVE_POLL_INTERVAL_MS
+                }
+            }
+        }
+    }
+
+    fun refreshMethodStatus() {
+        uiScope.launch {
+            try {
+                val status = service.methodStatus()
+                baseMethodStatus = status
+                publishMergedMethodStatus()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                // Keep last known status badges on transient read failure.
+            }
+        }
+    }
+
+    fun mergeExternalMethodStatus(activeJobs: List<DistillActiveJobItem>) {
+        val running = activeJobs.any { it.brief.status.isActive }
+        val attention = activeJobs.any {
+            it.brief.status == DistillJobStatus.FAILED ||
+                it.brief.status == DistillJobStatus.NEEDS_VERIFICATION ||
+                it.brief.status == DistillJobStatus.TRUNCATED
+        }
+        if (running != externalExtractRunning || attention != externalExtractAttention) {
+            externalExtractRunning = running
+            externalExtractAttention = attention
+            publishMergedMethodStatus()
+        }
+    }
+
+    private fun publishMergedMethodStatus() {
+        val running = LinkedHashSet(baseMethodStatus.runningMethods)
+        val attention = LinkedHashSet(baseMethodStatus.attentionMethods)
+        if (externalExtractRunning) running.add("extract")
+        if (externalExtractAttention) attention.add("extract")
+        _state.update {
+            it.copy(
+                methodStatus = baseMethodStatus.copy(
+                    runningMethods = running,
+                    attentionMethods = attention,
+                ),
+            )
+        }
+    }
+
+    // ---- Work Copy & Record State ----
+
+    private fun loadedRecords(): List<ForgeRecordCopy> =
+        _state.value.buffers.values.filter { it.isLoaded }.mapNotNull { it.record }
+
+    private fun flushRecordInBackground(buf: ForgeMethodBuffer?) {
+        val rec = buf?.takeIf { it.isLoaded }?.record ?: return
+        flushScope.launch { runCatching { workCopyStore.flushRecord(rec) } }
+    }
+
+    fun workCopy(stepId: String?): WorkCopy {
+        val buf = _state.value.activeBuffer
+        return buf.record?.workFor(stepId) ?: WorkCopy()
+    }
+
+    fun updateWorkCopy(stepId: String?, change: (WorkCopy) -> WorkCopy) {
+        val method = _state.value.method
+        val stepKey = stepId.orEmpty()
+        var needsProjection = false
+        var persistedRecord: ForgeRecordCopy? = null
+
+        updateBuffer(method) { buf ->
+            if (!buf.isLoaded) return@updateBuffer buf
+            val gen = buf.restoreGeneration ?: _state.value.restoreGeneration.orEmpty()
+            val curRec = buf.record ?: defaultRecordCopy(method, gen, sessionId = buf.sessionId)
+            val prevWork = curRec.byStep[stepKey] ?: WorkCopy()
+            val rawNext = change(prevWork)
+            if (rawNext == prevWork) return@updateBuffer buf
+            val onlyViewChanged = rawNext.copy(activeTab = prevWork.activeTab, anchor = prevWork.anchor) == prevWork
+
+            val contentChanged = rawNext.editsByBlock != prevWork.editsByBlock ||
+                rawNext.selectedIds != prevWork.selectedIds ||
+                rawNext.originalFormat != prevWork.originalFormat
+            val nextSeq = curRec.editSeq + 1
+            val finalWork = if (contentChanged) {
+                rawNext.copy(
+                    editSeq = nextSeq,
+                    savedStyleId = null,
+                    savedDigest = null,
+                )
+            } else {
+                rawNext
+            }
+            val nextRec = curRec.copy(
+                byStep = curRec.byStep + (stepKey to finalWork),
+                activeStepId = if (stepId != null) stepId else curRec.activeStepId,
+                editSeq = nextSeq,
+            )
+            persistedRecord = nextRec
+            if (contentChanged && stepId != null && buf.sessionId != null) {
+                needsProjection = true
+            }
+            buf.copy(
+                record = nextRec,
+                userEdits = if (onlyViewChanged) buf.userEdits else buf.userEdits + 1,
+                workCopySaveError = false,
+                cachedPreview = if (contentChanged) null else buf.cachedPreview,
+                cachedPreviewAction = if (contentChanged) null else buf.cachedPreviewAction,
+            )
+        }
+
+        persistedRecord?.let { rec ->
+            workCopyStore.enqueueSave(rec) {
+                updateBuffer(method) { cur ->
+                    if (cur.record?.recordKey() == rec.recordKey()) cur.copy(workCopySaveError = true) else cur
+                }
+            }
+        }
+
+        if (needsProjection && stepId != null) {
+            requestProjection(stepId)
+        }
+    }
+
+    /** [recordKey] pins a late report from a pane that is going away to the record it was showing. */
+    fun updateAnchor(anchor: ForgeAnchor, recordKey: String? = null) {
+        val method = if (recordKey == null) {
+            _state.value.method
+        } else {
+            _state.value.buffers.values.firstOrNull { it.record?.recordKey() == recordKey }?.method ?: return
+        }
+        var persistedRecord: ForgeRecordCopy? = null
+        updateBuffer(method) { buf ->
+            if (!buf.isLoaded || (recordKey != null && buf.record?.recordKey() != recordKey)) return@updateBuffer buf
+            val gen = buf.restoreGeneration ?: _state.value.restoreGeneration.orEmpty()
+            val curRec = buf.record ?: defaultRecordCopy(method, gen, sessionId = buf.sessionId)
+            val stepKey = (curRec.activeStepId ?: buf.selectedStepId ?: buf.localDraft.resultId).orEmpty()
+            val prevWork = curRec.byStep[stepKey] ?: WorkCopy()
+            if (curRec.anchor == anchor && prevWork.anchor == anchor) return@updateBuffer buf
+            val nextRec = curRec.copy(
+                anchor = anchor,
+                byStep = curRec.byStep + (stepKey to prevWork.copy(anchor = anchor)),
+                editSeq = curRec.editSeq + 1,
+            )
+            persistedRecord = nextRec
+            buf.copy(record = nextRec)
+        }
+        persistedRecord?.let { rec ->
+            workCopyStore.enqueueSave(rec)
+        }
+    }
+
+    fun setSegment(segment: String) {
+        val method = _state.value.method
+        var persistedRecord: ForgeRecordCopy? = null
+        updateBuffer(method) { buf ->
+            val gen = buf.restoreGeneration ?: _state.value.restoreGeneration.orEmpty()
+            val curRec = buf.record ?: defaultRecordCopy(method, gen, sessionId = buf.sessionId)
+            if (curRec.segment == segment) return@updateBuffer buf
+            val nextRec = curRec.copy(segment = segment, editSeq = curRec.editSeq + 1)
+            if (buf.isLoaded) persistedRecord = nextRec
+            buf.copy(record = nextRec)
+        }
+        persistedRecord?.let { workCopyStore.enqueueSave(it) }
+    }
+
+    fun retryWorkCopySave() {
+        val method = _state.value.method
+        val rec = _state.value.buffers[method]?.record ?: return
+        uiScope.launch {
+            val res = workCopyStore.flushRecord(rec)
+            updateBuffer(method) { cur ->
+                if (cur.record?.recordKey() == rec.recordKey()) {
+                    cur.copy(workCopySaveError = res.isFailure)
+                } else cur
+            }
+        }
+    }
+
+    fun consumeMissingTarget() {
+        _state.update { if (it.missingTarget == null) it else it.copy(missingTarget = null) }
+    }
+
+    fun triggerMissingTarget(target: ForgeMissingTarget, hint: String?) {
+        _state.update { it.copy(missingTarget = target) }
+        if (!hint.isNullOrBlank()) {
+            onShowMessage(hint, false, null, null)
+        }
+    }
+
+    fun markResultPresented(stepId: String) {
+        updateBuffer(_state.value.method) { buf ->
+            if (buf.presentStepId == stepId) buf.copy(presentStepId = null) else buf
+        }
+    }
+
+    fun viewArrivedResult() {
+        val method = _state.value.method
+        val buf = _state.value.buffers[method] ?: return
+        val arrived = buf.mergedSteps.firstOrNull { it.id == buf.newResultBannerStepId } ?: return
+        selectArrivedResult(method, arrived, resultId = arrived.id, present = true)
+        requestProjection(arrived.id)
+    }
+
+    /** Keeps the draft on screen; the new one stays reachable from the version row. */
+    fun dismissArrivedResultBanner() {
+        val method = _state.value.method
+        val buf = _state.value.buffers[method] ?: return
+        val arrived = buf.mergedSteps.firstOrNull { it.id == buf.newResultBannerStepId } ?: return
+        val shown = buf.shownSteps.resolveActiveResult(buf.localDraft) ?: return
+        selectArrivedResult(method, arrived, resultId = shown.id, present = false)
+    }
+
+    private fun selectArrivedResult(method: String, arrived: ForgeStep, resultId: String, present: Boolean) {
+        var recordToSave: ForgeRecordCopy? = null
+        updateBuffer(method) { cur ->
+            val nextDraft = cur.localDraft.copy(resultId = resultId)
+            val dirty = nextDraft != cur.serverDraft
+            val nextRec = cur.record?.copy(
+                baseDraft = cur.serverDraft,
+                pendingDraft = nextDraft.takeIf { dirty },
+                activeStepId = resultId,
+                editSeq = cur.record.editSeq + 1,
+            )
+            recordToSave = nextRec
+            cur.copy(
+                localDraft = nextDraft,
+                dirty = dirty,
+                record = nextRec,
+                newResultBannerStepId = null,
+                seenResultSeq = maxOf(cur.seenResultSeq ?: 0L, arrived.seq),
+                presentStepId = if (present) resultId else null,
+            )
+        }
+        recordToSave?.let { workCopyStore.enqueueSave(it) }
+        scheduleDebouncedFlush(method)
+    }
+
+    /**
+     * Shows a draft that just arrived, unless the user changed input, edits or version since the run
+     * started. In that case what is on screen stays and the banner offers the new draft.
+     */
+    private fun settleArrivedResult(method: String, sessionId: String) {
+        updateBuffer(method) { cur ->
+            if (cur.sessionId != sessionId) return@updateBuffer cur
+            val seen = cur.seenResultSeq ?: return@updateBuffer cur
+            val idle = if (cur.hasActiveRun) cur else cur.copy(runStartUserEdits = null)
+            val arrived = cur.mergedSteps.filter { it.isRunResult() && it.seq > seen }.maxByOrNull { it.seq }
+                ?: return@updateBuffer idle
+            // Not read yet: stays hidden until the next refresh can load it.
+            if (arrived.output == null) return@updateBuffer cur
+            val shown = cur.shownSteps.resolveActiveResult(cur.localDraft)
+            val readable = arrived.effectiveAssessment().canSave
+            when {
+                !readable && shown != null -> idle.copy(seenResultSeq = arrived.seq)
+                cur.userEditedSinceRunStart -> cur.copy(newResultBannerStepId = arrived.id)
+                else -> {
+                    val nextDraft = if (readable) cur.localDraft.copy(resultId = arrived.id) else cur.localDraft
+                    idle.copy(
+                        localDraft = nextDraft,
+                        dirty = nextDraft != cur.serverDraft,
+                        record = cur.record?.copy(activeStepId = arrived.id),
+                        seenResultSeq = arrived.seq,
+                        newResultBannerStepId = null,
+                        presentStepId = arrived.id,
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- Projection, Save Visible, Freshness & Live Tail ----
+
+    fun requestProjection(stepId: String) {
+        val method = _state.value.method
+        val buf = _state.value.buffers[method] ?: return
+        val sid = buf.sessionId ?: return
+        if (buf.generationStale) return
+        val gen = buf.restoreGeneration ?: _state.value.restoreGeneration ?: return
+        val baseRev = buf.summary?.revision ?: 0L
+        val recordKey = buf.record?.recordKey()
+        val snapshotWork = buf.record?.workFor(stepId) ?: WorkCopy()
+        val expectedSeq = snapshotWork.editSeq
+
+        projectionJobs.remove(method)?.cancel()
+        updateBuffer(method) { cur ->
+            if (cur.sessionId != sid) cur else cur.copy(projecting = true)
+        }
+
+        projectionJobs[method] = uiScope.launch {
+            try {
+                val baseCmd = ForgeCommand(
+                    operationId = "",
+                    restoreGeneration = gen,
+                    baseRevision = baseRev,
+                    stepId = stepId,
+                    originalFormat = snapshotWork.originalFormat,
+                )
+                val finalProjection: ForgeProjection
+                var reconciledWork: WorkCopy? = null
+
+                if (snapshotWork.selectedIds != null && snapshotWork.editsByBlock.isNotEmpty()) {
+                    val baseProj = service.projectResult(
+                        sid,
+                        ForgeProjectionRequest(
+                            command = baseCmd,
+                            selectedIds = snapshotWork.selectedIds,
+                            editSeq = expectedSeq,
+                        ),
+                    )
+                    val mergedWork = reconcileEditsAgainstProjection(snapshotWork, baseProj.style)
+                    reconciledWork = mergedWork
+                    finalProjection = if (mergedWork.editsByBlock.isEmpty()) {
+                        baseProj
+                    } else {
+                        service.projectResult(
+                            sid,
+                            ForgeProjectionRequest(
+                                command = baseCmd.copy(edits = mergedWork.editsByBlock),
+                                selectedIds = mergedWork.selectedIds,
+                                editSeq = expectedSeq,
+                            ),
+                        )
+                    }
+                } else {
+                    finalProjection = service.projectResult(
+                        sid,
+                        ForgeProjectionRequest(
+                            command = baseCmd.copy(edits = snapshotWork.editsByBlock),
+                            selectedIds = snapshotWork.selectedIds,
+                            editSeq = expectedSeq,
+                        ),
+                    )
+                }
+
+                updateBuffer(method) { cur ->
+                    val latestWork = cur.record?.workFor(stepId) ?: WorkCopy()
+                    if (cur.sessionId != sid ||
+                        cur.record?.recordKey() != recordKey ||
+                        latestWork.editSeq != expectedSeq
+                    ) {
+                        return@updateBuffer cur.copy(projecting = false)
+                    }
+                    val nextRec = if (reconciledWork != null && reconciledWork != latestWork && cur.record != null) {
+                        cur.record.copy(byStep = cur.record.byStep + (stepId to reconciledWork))
+                    } else {
+                        cur.record
+                    }
+                    cur.copy(
+                        record = nextRec,
+                        projection = finalProjection,
+                        projectionStepId = stepId,
+                        projecting = false,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Throwable) {
+                updateBuffer(method) { cur ->
+                    if (cur.sessionId != sid) cur else cur.copy(projecting = false)
+                }
+                val code = (e as? ForgeFailure)?.code
+                if (code == "forge_revision_conflict") {
+                    refreshActiveSessionIncremental(method, sid, forceFull = true)
+                }
+            }
+        }
+    }
+
+    fun saveVisible(stepId: String) {
+        val method = _state.value.method
+        uiScope.launch {
+            if (_state.value.commandBusy) return@launch
+            val preBuf = _state.value.buffers[method] ?: return@launch
+            val sid = preBuf.sessionId ?: return@launch
+            val clickedWork = preBuf.record?.workFor(stepId) ?: WorkCopy()
+            if (clickedWork.conflictBlockIds.isNotEmpty()) {
+                triggerMissingTarget(
+                    ForgeMissingTarget("result", clickedWork.conflictBlockIds.first()),
+                    context.getString(R.string.forge_shell_hint_resolve_edit_conflict),
+                )
+                return@launch
+            }
+            val clickedSeq = clickedWork.editSeq
+            val clickedRecordKey = preBuf.record?.recordKey()
+
+            _state.update { it.copy(commandBusy = true) }
+            try {
+                val ready = if (preBuf.dirty) {
+                    readyForAction(method, forceCreate = false) ?: return@launch
+                } else {
+                    FlushResult.Ready(
+                        sessionId = sid,
+                        revision = preBuf.summary?.revision ?: 0L,
+                        restoreGeneration = preBuf.restoreGeneration ?: ensureRestoreGeneration(),
+                    )
+                }
+
+                val bufAfterFlush = _state.value.buffers[method] ?: return@launch
+                if (bufAfterFlush.sessionId != ready.sessionId || bufAfterFlush.record?.recordKey() != clickedRecordKey) {
+                    return@launch
+                }
+                val currentWorkBeforeProj = bufAfterFlush.record?.workFor(stepId) ?: WorkCopy()
+                if (currentWorkBeforeProj.editSeq != clickedSeq) {
+                    onShowMessage(context.getString(R.string.forge_shell_hint_projecting_wait), false, null, null)
+                    return@launch
+                }
+
+                val proj = if (bufAfterFlush.projection != null &&
+                    bufAfterFlush.projectionStepId == stepId &&
+                    bufAfterFlush.projection.editSeq == clickedSeq &&
+                    !bufAfterFlush.projecting
+                ) {
+                    bufAfterFlush.projection
+                } else {
+                    val freshProj = service.projectResult(
+                        ready.sessionId,
+                        ForgeProjectionRequest(
+                            command = ForgeCommand(
+                                operationId = "",
+                                restoreGeneration = ready.restoreGeneration,
+                                baseRevision = ready.revision,
+                                stepId = stepId,
+                                edits = clickedWork.editsByBlock,
+                                originalFormat = clickedWork.originalFormat,
+                            ),
+                            selectedIds = clickedWork.selectedIds,
+                            editSeq = clickedSeq,
+                        ),
+                    )
+                    val afterProjWork = _state.value.buffers[method]?.record?.workFor(stepId) ?: WorkCopy()
+                    if (afterProjWork.editSeq != clickedSeq) {
+                        // User edited while waiting for projection; do not silently save the stale screen.
+                        onShowMessage(context.getString(R.string.forge_shell_hint_projecting_wait), false, null, null)
+                        return@launch
+                    }
+                    updateBuffer(method) { cur ->
+                        if (cur.sessionId == ready.sessionId) {
+                            cur.copy(projection = freshProj, projectionStepId = stepId, projecting = false)
+                        } else cur
+                    }
+                    freshProj
+                }
+
+                val step = bufAfterFlush.mergedSteps.firstOrNull { it.id == stepId }
+                val resolvedName = resolveStyleSaveName(
+                    method = method,
+                    userSaveName = clickedWork.saveName,
+                    step = step,
+                    draft = bufAfterFlush.localDraft,
+                )
+                val saveKey = "${ready.sessionId}|$stepId|$clickedSeq|${proj.digest}|$resolvedName"
+                val opId = if (bufAfterFlush.pendingSaveKey == saveKey && !bufAfterFlush.pendingSaveOpId.isNullOrBlank()) {
+                    bufAfterFlush.pendingSaveOpId
+                } else {
+                    newOperationId()
+                }
+                updateBuffer(method) { cur ->
+                    if (cur.sessionId == ready.sessionId) cur.copy(pendingSaveKey = saveKey, pendingSaveOpId = opId) else cur
+                }
+
+                val receipt = service.saveVisible(
+                    ready.sessionId,
+                    ForgeProjectionRequest(
+                        command = ForgeCommand(
+                            operationId = opId,
+                            restoreGeneration = ready.restoreGeneration,
+                            baseRevision = ready.revision,
+                            stepId = stepId,
+                            edits = clickedWork.editsByBlock,
+                            name = resolvedName,
+                            originalFormat = clickedWork.originalFormat,
+                        ),
+                        selectedIds = clickedWork.selectedIds,
+                        editSeq = clickedSeq,
+                        expectedDigest = proj.digest,
+                    ),
+                )
+
+                val savedStyleId = receipt.styleId
+                var stillMatchesSubmitted = false
+                var recordToPersist: ForgeRecordCopy? = null
+                updateBuffer(method) { cur ->
+                    if (cur.sessionId != ready.sessionId) return@updateBuffer cur
+                    val latestWork = cur.record?.workFor(stepId) ?: WorkCopy()
+                    stillMatchesSubmitted = latestWork.editSeq == clickedSeq
+                    val nextRec = if (stillMatchesSubmitted && cur.record != null && !savedStyleId.isNullOrBlank()) {
+                        cur.record.copy(
+                            byStep = cur.record.byStep + (
+                                stepId to latestWork.copy(
+                                    savedStyleId = savedStyleId,
+                                    savedDigest = proj.digest,
+                                    saveName = resolvedName,
+                                )
+                            ),
+                        ).also { recordToPersist = it }
+                    } else {
+                        cur.record
+                    }
+                    cur.copy(
+                        record = nextRec,
+                        pendingSaveKey = null,
+                        pendingSaveOpId = null,
+                    )
+                }
+                recordToPersist?.let { workCopyStore.enqueueSave(it) }
+
+                val toastMsg = if (stillMatchesSubmitted) {
+                    context.getString(R.string.forge_shell_saved_style_toast)
+                } else {
+                    context.getString(R.string.forge_shell_saved_prev_version_toast)
+                }
+                onShowMessage(
+                    toastMsg,
+                    false,
+                    savedStyleId?.let { context.getString(R.string.forge_shell_open_style_action) },
+                    savedStyleId?.let { id -> { onOpenStyle(id) } },
+                )
+                refreshActiveSessionIncremental(method, ready.sessionId, forceFull = true)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Throwable) {
+                val code = (e as? ForgeFailure)?.code
+                if (code == "forge_projection_changed") {
+                    updateBuffer(method) { it.copy(pendingSaveKey = null, pendingSaveOpId = null) }
+                    requestProjection(stepId)
+                }
+                applyBufferError(method, e)
+            } finally {
+                _state.update { it.copy(commandBusy = false) }
+            }
+        }
+    }
+
+    fun refreshFreshness(command: ForgeCommand) {
+        val method = _state.value.method
+        if (method != "blend" && method != "temper") return
+        val buf = _state.value.buffers[method] ?: return
+        val sid = buf.sessionId ?: return
+        if (buf.generationStale || buf.dirty) return
+        val gen = buf.restoreGeneration ?: _state.value.restoreGeneration ?: return
+        val rev = buf.summary?.revision ?: 0L
+        val analysisId = command.stepId ?: buf.localDraft.analysisId ?: return
+
+        freshnessJobs.remove(method)?.cancel()
+        freshnessJobs[method] = uiScope.launch {
+            try {
+                val filled = command.copy(
+                    restoreGeneration = gen,
+                    baseRevision = rev,
+                    stepId = analysisId,
+                )
+                val result = service.analysisFreshness(sid, filled)
+                updateBuffer(method) { cur ->
+                    if (cur.sessionId == sid && (cur.summary?.revision ?: 0L) == rev) {
+                        cur.copy(freshness = result)
+                    } else cur
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                // Keep previous freshness state on transient read failure.
+            }
+        }
+    }
+
+    fun showLiveTail(stepId: String?) {
+        _state.update { it.copy(liveTailStepId = stepId) }
+        val method = _state.value.method
+        if (stepId == null) {
+            updateBuffer(method) { it.copy(liveTail = null) }
+            return
+        }
+        val buf = _state.value.buffers[method] ?: return
+        val sid = buf.sessionId ?: return
+        val runId = buf.activeRunId ?: return
+        val gen = buf.restoreGeneration ?: _state.value.restoreGeneration ?: return
+        uiScope.launch {
+            pollLiveTail(method, sid, runId, stepId, gen)
+        }
+    }
+
+    private suspend fun pollLiveTail(
+        method: String,
+        sessionId: String,
+        runId: String,
+        stepId: String,
+        generation: String,
+    ) {
+        try {
+            val tail = service.liveTail(sessionId, runId, stepId, generation)
+            updateBuffer(method) { cur ->
+                if (cur.sessionId == sessionId &&
+                    cur.activeRunId == runId &&
+                    _state.value.liveTailStepId == stepId
+                ) {
+                    cur.copy(liveTail = tail)
+                } else cur
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Throwable) {
+            if ((e as? ForgeFailure)?.code == "forge_live_ended") {
+                _state.update { if (it.liveTailStepId == stepId) it.copy(liveTailStepId = null) else it }
+                updateBuffer(method) { cur ->
+                    if (cur.sessionId == sessionId) cur.copy(liveTail = null) else cur
+                }
+                ensureStepsLoaded(method, sessionId, listOf(stepId))
+            }
+        }
+    }
+
+    // ---- Action Dispatch ----
+
+    fun dispatch(action: ForgeAction) {
+        if (action.missingTarget != null) {
+            triggerMissingTarget(action.missingTarget, action.hint)
+            return
+        }
+        when (action.verb) {
+            "stop" -> {
+                stopActiveRun()
+            }
+            "source", "evidence", "primary", "ratio" -> {
+                setSegment(action.verb)
+            }
+            "save-visible" -> {
+                val buf = _state.value.activeBuffer
+                val stepId = action.command.stepId ?: buf.mergedSteps.resolveActiveResult(buf.localDraft)?.id ?: return
+                saveVisible(stepId)
+            }
+            "assistant" -> {
+                val styleId = action.command.targetId?.takeIf { it.isNotBlank() } ?: return
+                onUseForAssistant(styleId)
+            }
+            "copy-draft" -> {
+                createPlainStyleFromRaw(action.command.stepId, action.command.name)
+            }
+            "preview" -> {
+                executeCommand("preview", action.command)
+            }
+            "runs" -> {
+                val trialKind = action.command.action in TRIAL_ACTIONS
+                val targetStepId = action.command.stepId
+                if (trialKind && !targetStepId.isNullOrBlank()) {
+                    val resultWork = workCopy(targetStepId)
+                    if (resultWork.needsMaterializing()) {
+                        materializeProjectionThen(targetStepId, resultWork) { stepId ->
+                            executeCommand("runs", action.command.copy(stepId = stepId))
+                        }
+                        return
+                    }
+                }
+                executeCommand("runs", action.command)
+            }
+            else -> {
+                executeCommand(action.verb, action.command)
+            }
+        }
+    }
+
+    fun openPreview(action: ForgeAction, alternatives: List<ForgeAction> = emptyList()) {
+        if (action.missingTarget != null) {
+            triggerMissingTarget(action.missingTarget, action.hint)
+            return
+        }
+        val method = _state.value.method
+        val cmd = action.command
+        val sourceStepId = cmd.stepId
+        if (cmd.action in TRIAL_ACTIONS && !sourceStepId.isNullOrBlank()) {
+            val resultWork = workCopy(sourceStepId)
+            if (resultWork.needsMaterializing()) {
+                // Preview exactly the text on screen, not the draft before its edits.
+                materializeProjectionThen(sourceStepId, resultWork) { stepId ->
+                    fun moved(item: ForgeAction): ForgeAction =
+                        if (item.command.stepId == sourceStepId) item.copy(command = item.command.copy(stepId = stepId)) else item
+                    openPreview(moved(action), alternatives.map(::moved))
+                }
+                return
+            }
+        }
+        uiScope.launch {
+            if (_state.value.commandBusy) return@launch
+            _state.update { it.copy(commandBusy = true) }
+            try {
+                val ready = readyForAction(method) ?: return@launch
+                val filled = cmd.copy(
+                    operationId = cmd.operationId.ifBlank { newOperationId() },
+                    restoreGeneration = ready.restoreGeneration,
+                    baseRevision = ready.revision,
+                    draft = null,
+                )
+                runPreview(method, ready.sessionId, filled, availableActions = alternatives)
+            } finally {
+                _state.update { it.copy(commandBusy = false) }
+            }
+        }
+    }
+
+    fun switchPreviewAction(action: ForgeAction) {
+        val currentDialog = _state.value.previewDialog ?: return
+        openPreview(action, currentDialog.availableActions)
+    }
+
+    private fun WorkCopy.needsMaterializing(): Boolean =
+        selectedIds != null || editsByBlock.isNotEmpty()
+
+    private fun materializeProjectionThen(
+        sourceStepId: String,
+        resultWork: WorkCopy,
+        onReady: (stepId: String) -> Unit,
+    ) {
+        val method = _state.value.method
+        val conflictBlockId = resultWork.conflictBlockIds.firstOrNull()
+        if (conflictBlockId != null) {
+            triggerMissingTarget(
+                ForgeMissingTarget("result", conflictBlockId),
+                context.getString(R.string.forge_shell_hint_resolve_edit_conflict),
+            )
+            return
+        }
+        uiScope.launch {
+            if (_state.value.commandBusy) return@launch
+            val sid = _state.value.buffers[method]?.sessionId ?: return@launch
+            _state.update { it.copy(commandBusy = true) }
+            try {
+                val ready = readyForAction(method)
+                if (ready == null) {
+                    _state.update { it.copy(commandBusy = false) }
+                    return@launch
+                }
+                var currentStepId = sourceStepId
+                var currentRev = ready.revision
+                if (resultWork.selectedIds != null) {
+                    val applyReceipt = service.mutate(
+                        id = ready.sessionId,
+                        verb = "draft",
+                        cmd = ForgeCommand(
+                            operationId = newOperationId(),
+                            restoreGeneration = ready.restoreGeneration,
+                            baseRevision = currentRev,
+                            action = "apply",
+                            stepId = currentStepId,
+                            itemIds = resultWork.selectedIds.toList(),
+                            originalFormat = resultWork.originalFormat,
+                        ),
+                    )
+                    currentStepId = applyReceipt.stepId ?: currentStepId
+                    currentRev = applyReceipt.revision
+                }
+                if (resultWork.editsByBlock.isNotEmpty()) {
+                    val editReceipt = service.mutate(
+                        id = ready.sessionId,
+                        verb = "draft",
+                        cmd = ForgeCommand(
+                            operationId = newOperationId(),
+                            restoreGeneration = ready.restoreGeneration,
+                            baseRevision = currentRev,
+                            action = "edit",
+                            stepId = currentStepId,
+                            edits = resultWork.editsByBlock,
+                        ),
+                    )
+                    currentStepId = editReceipt.stepId ?: currentStepId
+                    currentRev = editReceipt.revision
+                }
+                refreshActiveSessionIncremental(method, ready.sessionId, forceFull = true)
+                _state.update { it.copy(commandBusy = false) }
+                if (_state.value.method != method) return@launch
+                if (currentStepId != sourceStepId) {
+                    updateWorkCopy(currentStepId) {
+                        it.copy(saveName = it.saveName ?: resultWork.saveName, activeTab = resultWork.activeTab)
+                    }
+                }
+                onReady(currentStepId)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Throwable) {
+                _state.update { it.copy(commandBusy = false) }
+                refreshActiveSessionIncremental(method, sid, forceFull = true)
+                applyBufferError(method, e)
+            }
+        }
+    }
+
+    private fun createPlainStyleFromRaw(stepId: String?, preferredName: String) {
+        val creator = onCreatePlainStyle ?: return
+        val method = _state.value.method
+        val buf = _state.value.buffers[method] ?: return
+        val step = if (!stepId.isNullOrBlank()) {
+            buf.mergedSteps.firstOrNull { it.id == stepId }
+        } else {
+            buf.mergedSteps.resolveRawOnlyResult(buf.localDraft)
+        }
+        val editedRaw = step?.id?.let { buf.record?.workFor(it)?.editsByBlock?.get("raw") }
+        val rawText = editedRaw?.takeIf { it.isNotBlank() } ?: step?.output?.text.orEmpty()
+        uiScope.launch {
+            if (_state.value.commandBusy) return@launch
+            _state.update { it.copy(commandBusy = true) }
+            try {
+                val resolvedName = resolveStyleSaveName(method, preferredName.ifBlank { null }, step, buf.localDraft)
+                val rawKey = "raw|${buf.sessionId}|${step?.id.orEmpty()}|$resolvedName"
+                val opId = if (buf.pendingSaveKey == rawKey && !buf.pendingSaveOpId.isNullOrBlank()) {
+                    buf.pendingSaveOpId
+                } else {
+                    newOperationId()
+                }
+                val styleId = if (buf.pendingSaveKey == rawKey && !buf.pendingRawStyleId.isNullOrBlank()) {
+                    buf.pendingRawStyleId
+                } else {
+                    Uuid.random().toString()
+                }
+                updateBuffer(method) {
+                    it.copy(pendingSaveKey = rawKey, pendingSaveOpId = opId, pendingRawStyleId = styleId)
+                }
+                val request = if (rawText.isNotBlank()) {
+                    DistillCreateStyleRequest(
+                        operationId = opId,
+                        styleId = styleId,
+                        name = resolvedName,
+                        blocks = listOf(
+                            DistillBlock(
+                                title = context.getString(R.string.forge_shell_unclassified_block),
+                                content = rawText,
+                            ),
+                        ),
+                    )
+                } else {
+                    // D part #4: When completely empty, create an editable blank style without claiming a saved model output.
+                    DistillCreateStyleRequest(
+                        operationId = opId,
+                        styleId = styleId,
+                        name = resolvedName,
+                    )
+                }
+                val created = creator(request)
+                updateBuffer(method) {
+                    it.copy(pendingSaveKey = null, pendingSaveOpId = null, pendingRawStyleId = null)
+                }
+                if (created != null) {
+                    if (rawText.isNotBlank()) {
+                        onShowMessage(
+                            context.getString(R.string.forge_shell_saved_style_toast),
+                            false,
+                            context.getString(R.string.forge_shell_open_style_action),
+                        ) { onOpenStyle(created.id) }
+                    } else {
+                        onOpenStyle(created.id)
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Throwable) {
+                applyBufferError(method, e)
+            } finally {
+                _state.update { it.copy(commandBusy = false) }
+            }
+        }
+    }
+
+    // ---- Navigation & Session Selection ----
 
     fun syncRoute(method: String, sessionId: String?) {
         val normalized = normalizeForgeMethod(method)
@@ -266,6 +1279,7 @@ internal class ForgeShellController(
         val prevMethod = _state.value.method
         if (prevMethod != targetMethod) {
             val prevBuf = _state.value.buffers[prevMethod]
+            flushRecordInBackground(prevBuf)
             if (prevBuf != null && prevBuf.dirty && !prevBuf.generationStale && prevBuf.conflict == null &&
                 (prevBuf.sessionId != null || prevBuf.localDraft.hasSubstantiveInput(prevMethod))
             ) {
@@ -276,20 +1290,41 @@ internal class ForgeShellController(
         }
 
         val existing = _state.value.buffers[targetMethod]
+        if (explicitSessionId != null && existing != null && existing.sessionId != explicitSessionId) {
+            detachBuffer(existing)
+        }
         val targetSessionId = explicitSessionId
             ?: existing?.sessionId
             ?: lastLoadedSessionByMethod[targetMethod]
             ?: prefs.getString(methodSessionPrefKey(targetMethod), null)?.takeIf { it.isNotBlank() }
 
+        val desiredSegment = if (targetMethod == "extract" && explicitSessionId != null) {
+            "evidence"
+        } else {
+            existing?.record?.segment?.ifBlank { defaultSegmentForMethod(targetMethod) }
+                ?: defaultSegmentForMethod(targetMethod)
+        }
+
         _state.update { prev ->
-            val buf = prev.buffers[targetMethod] ?: ForgeMethodBuffer(
+            val gen = prev.restoreGeneration.orEmpty()
+            val buf = existing?.let {
+                if (targetMethod == "extract" && explicitSessionId != null) {
+                    val rec = (it.record ?: defaultRecordCopy(targetMethod, gen, sessionId = targetSessionId))
+                        .copy(segment = "evidence")
+                    it.copy(record = rec)
+                } else it
+            } ?: ForgeMethodBuffer(
                 method = targetMethod,
                 sessionId = targetSessionId,
                 restoreGeneration = prev.restoreGeneration,
+                record = defaultRecordCopy(targetMethod, gen, sessionId = targetSessionId, segment = desiredSegment),
             )
             prev.copy(
                 method = targetMethod,
                 buffers = prev.buffers + (targetMethod to buf),
+                retryConfirm = null,
+                liveTailStepId = null,
+                missingTarget = null,
             )
         }
 
@@ -306,35 +1341,61 @@ internal class ForgeShellController(
                     refreshActiveSessionIncremental(targetMethod, targetSessionId)
                 }
             }
+        } else {
+            val gen = _state.value.restoreGeneration
+            if (gen != null) {
+                uiScope.launch { restoreUnsavedCopyIfBlank(targetMethod, gen) }
+            }
         }
     }
 
-    fun startNewSession(method: String = _state.value.method, initialDraft: ForgeDraft = ForgeDraft()) {
+    fun startNewSession(
+        method: String = _state.value.method,
+        initialDraft: ForgeDraft = ForgeDraft(),
+        showNotice: Boolean = false,
+    ) {
         val targetMethod = normalizeForgeMethod(method)
         val prevBuf = _state.value.buffers[targetMethod]
-        captureDetachedFlush(prevBuf)?.let { snap ->
-            flushScope.launch { runCatching { flushDetachedSnapshot(snap) } }
-        }
+        val hadPrevContent = prevBuf?.hasContent == true
+        detachBuffer(prevBuf)
         debounceJobs.remove(targetMethod)?.cancel()
+        projectionJobs.remove(targetMethod)?.cancel()
+        freshnessJobs.remove(targetMethod)?.cancel()
         lastLoadedSessionByMethod.remove(targetMethod)
         prefs.edit().remove(methodSessionPrefKey(targetMethod)).apply()
 
+        val gen = _state.value.restoreGeneration
+        val freshRec = defaultRecordCopy(
+            method = targetMethod,
+            restoreGeneration = gen.orEmpty(),
+            sessionId = null,
+            segment = if (targetMethod == "extract" && initialDraft.sources.isNotEmpty()) "evidence" else defaultSegmentForMethod(targetMethod),
+        ).copy(
+            pendingDraft = if (initialDraft != ForgeDraft()) initialDraft else null,
+            editSeq = 1,
+        )
         val fresh = ForgeMethodBuffer(
             method = targetMethod,
             sessionId = null,
-            restoreGeneration = _state.value.restoreGeneration,
+            restoreGeneration = gen,
             serverDraft = ForgeDraft(),
             localDraft = initialDraft,
             dirty = initialDraft != ForgeDraft(),
+            record = freshRec,
         )
         _state.update { prev ->
-            prev.copy(
+            prev.withoutOverlays().copy(
                 method = targetMethod,
                 buffers = prev.buffers + (targetMethod to fresh),
-                historySheetOpen = false,
+                liveTailStepId = null,
+                missingTarget = null,
             )
         }
+        if (freshRec.pendingDraft != null) workCopyStore.enqueueSave(freshRec)
         onSelectionChanged(targetMethod, null)
+        if (showNotice && hadPrevContent) {
+            onShowMessage(context.getString(R.string.forge_shell_new_opened_toast), false, null, null)
+        }
     }
 
     fun openSession(summary: ForgeSummary) {
@@ -342,10 +1403,9 @@ internal class ForgeShellController(
         val prevMethod = _state.value.method
         val prevBuf = _state.value.buffers[prevMethod]
         if (prevBuf != null && prevBuf.sessionId != summary.id) {
+            flushRecordInBackground(prevBuf)
             if (prevMethod == targetMethod) {
-                captureDetachedFlush(prevBuf)?.let { snap ->
-                    flushScope.launch { runCatching { flushDetachedSnapshot(snap) } }
-                }
+                detachBuffer(prevBuf)
             } else if (prevBuf.dirty && !prevBuf.generationStale && prevBuf.conflict == null &&
                 (prevBuf.sessionId != null || prevBuf.localDraft.hasSubstantiveInput(prevMethod))
             ) {
@@ -357,34 +1417,64 @@ internal class ForgeShellController(
         if (prevMethod != targetMethod) {
             val existingTargetBuf = _state.value.buffers[targetMethod]
             if (existingTargetBuf != null && existingTargetBuf.sessionId != summary.id) {
-                captureDetachedFlush(existingTargetBuf)?.let { snap ->
-                    flushScope.launch { runCatching { flushDetachedSnapshot(snap) } }
-                }
+                detachBuffer(existingTargetBuf)
             }
         }
         debounceJobs.remove(targetMethod)?.cancel()
-        _state.update { it.copy(historySheetOpen = false, method = targetMethod) }
+        projectionJobs.remove(targetMethod)?.cancel()
+        freshnessJobs.remove(targetMethod)?.cancel()
+        _state.update {
+            it.withoutOverlays().copy(
+                method = targetMethod,
+                liveTailStepId = null,
+                missingTarget = null,
+            )
+        }
         rememberMethodSession(targetMethod, summary.id)
         onSelectionChanged(targetMethod, summary.id)
-        loadSessionIntoBuffer(targetMethod, summary.id, silentMissing = false)
+        loadSessionIntoBuffer(
+            method = targetMethod,
+            sessionId = summary.id,
+            silentMissing = false,
+            forceSegment = if (targetMethod == "extract") "evidence" else null,
+        )
     }
 
     fun onDraftChange(nextDraft: ForgeDraft) {
         val method = _state.value.method
         val prevBuf = _state.value.buffers[method]
+        if (prevBuf?.isLoaded == false) return
         val newlyReferencedSteps = buildList {
             nextDraft.resultId?.takeIf { it != prevBuf?.localDraft?.resultId }?.let(::add)
             nextDraft.analysisId?.takeIf { it != prevBuf?.localDraft?.analysisId }?.let(::add)
         }
+        var recordToSave: ForgeRecordCopy? = null
         updateBuffer(method) { buf ->
             if (buf.localDraft == nextDraft) {
                 buf
             } else {
                 val dirty = nextDraft != buf.serverDraft
+                val gen = buf.restoreGeneration ?: _state.value.restoreGeneration.orEmpty()
+                val curRec = buf.record ?: defaultRecordCopy(method, gen, sessionId = buf.sessionId)
+                val nextRec = curRec.copy(
+                    baseRevision = buf.summary?.revision ?: curRec.baseRevision,
+                    baseDraft = buf.serverDraft,
+                    pendingDraft = if (dirty) nextDraft else null,
+                    activeStepId = nextDraft.resultId ?: curRec.activeStepId,
+                    editSeq = curRec.editSeq + 1,
+                )
+                recordToSave = nextRec
                 buf.copy(
                     localDraft = nextDraft,
                     dirty = dirty,
+                    userEdits = buf.userEdits + 1,
+                    record = nextRec,
                     errorMessage = null,
+                    errorCode = null,
+                    errorHttpStatus = null,
+                    errorCanRetryNonStream = false,
+                    cachedPreview = null,
+                    cachedPreviewAction = null,
                     pendingCreateOpId = if (buf.pendingCreateSnapshot == nextDraft) buf.pendingCreateOpId else null,
                     pendingCreateSnapshot = if (buf.pendingCreateSnapshot == nextDraft) buf.pendingCreateSnapshot else null,
                     pendingDraftOpId = if (buf.pendingDraftSnapshot == nextDraft) buf.pendingDraftOpId else null,
@@ -392,9 +1482,19 @@ internal class ForgeShellController(
                 )
             }
         }
+        recordToSave?.let { rec ->
+            workCopyStore.enqueueSave(rec) {
+                updateBuffer(method) { cur ->
+                    if (cur.record?.recordKey() == rec.recordKey()) cur.copy(workCopySaveError = true) else cur
+                }
+            }
+        }
         val sid = _state.value.buffers[method]?.sessionId
         if (sid != null && newlyReferencedSteps.isNotEmpty()) {
             uiScope.launch { ensureStepsLoaded(method, sid, newlyReferencedSteps) }
+            if (nextDraft.resultId != null && nextDraft.resultId != prevBuf?.localDraft?.resultId) {
+                requestProjection(nextDraft.resultId)
+            }
         }
         scheduleDebouncedFlush(method)
     }
@@ -407,15 +1507,34 @@ internal class ForgeShellController(
     }
 
     fun dismissError() {
-        updateBuffer(_state.value.method) { it.copy(errorMessage = null) }
+        updateBuffer(_state.value.method) {
+            it.copy(
+                errorMessage = null,
+                errorCode = null,
+                errorHttpStatus = null,
+                errorCanRetryNonStream = false,
+            )
+        }
     }
 
     fun selectStep(stepId: String?) {
         val method = _state.value.method
-        updateBuffer(method) { it.copy(selectedStepId = stepId) }
-        val sid = _state.value.buffers[method]?.sessionId
+        updateBuffer(method) { buf ->
+            val nextRec = buf.record?.copy(activeStepId = stepId ?: buf.record.activeStepId)
+            buf.copy(selectedStepId = stepId, record = nextRec)
+        }
+        val buf = _state.value.buffers[method]
+        val sid = buf?.sessionId
         if (sid != null && stepId != null) {
-            uiScope.launch { ensureStepsLoaded(method, sid, listOf(stepId)) }
+            val step = buf.steps.firstOrNull { it.id == stepId }
+            if (step?.status == "running") {
+                showLiveTail(stepId)
+            } else {
+                showLiveTail(null)
+                uiScope.launch { ensureStepsLoaded(method, sid, listOf(stepId)) }
+            }
+        } else {
+            showLiveTail(null)
         }
     }
 
@@ -438,7 +1557,8 @@ internal class ForgeShellController(
                     page.copy(
                         start = 0,
                         end = page.end,
-                        output = (page.output ?: current.output)?.copy(text = prevText + appendedText),
+                        assessment = current.assessment ?: page.assessment,
+                        output = (current.output ?: page.output)?.copy(text = prevText + appendedText),
                     )
                 } else {
                     page
@@ -453,12 +1573,8 @@ internal class ForgeShellController(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Throwable) {
-                updateBuffer(method) { b ->
-                    b.copy(
-                        loadingStepIds = b.loadingStepIds - stepId,
-                        errorMessage = translateError(e),
-                    )
-                }
+                updateBuffer(method) { b -> b.copy(loadingStepIds = b.loadingStepIds - stepId) }
+                applyBufferError(method, e)
             }
         }
     }
@@ -466,28 +1582,55 @@ internal class ForgeShellController(
     // ---- Modal Controls & Back Interception ----
 
     fun setHistorySheetOpen(open: Boolean) {
-        _state.update { it.copy(historySheetOpen = open) }
+        _state.update { prev ->
+            if (open) prev.withoutOverlays().copy(historySheetOpen = true)
+            else prev.copy(historySheetOpen = false)
+        }
         if (open) {
+            refreshMethodStatus()
             uiScope.launch { loadTrash() }
         }
     }
 
     fun setModelsSheetOpen(open: Boolean) {
-        _state.update { it.copy(modelsSheetOpen = open) }
+        _state.update { prev ->
+            if (open) prev.withoutOverlays().copy(modelsSheetOpen = true)
+            else prev.copy(modelsSheetOpen = false)
+        }
     }
 
     fun setStepsSheetOpen(open: Boolean) {
-        _state.update { it.copy(stepsSheetOpen = open) }
+        _state.update { prev ->
+            if (open) prev.withoutOverlays().copy(stepsSheetOpen = true)
+            else prev.copy(stepsSheetOpen = false, liveTailStepId = null)
+        }
         if (open) {
             val buf = _state.value.activeBuffer
             val sid = buf.sessionId
             if (sid != null) {
-                uiScope.launch { refreshActiveSessionIncremental(buf.method, sid) }
+                uiScope.launch { refreshActiveSessionIncremental(buf.method, sid, includeRunning = true) }
             }
+        } else {
+            updateBuffer(_state.value.method) { it.copy(liveTail = null) }
+        }
+    }
+
+    fun setRecoverySheetOpen(open: Boolean) {
+        _state.update { prev ->
+            if (open) prev.withoutOverlays().copy(recoverySheetOpen = true)
+            else prev.copy(recoverySheetOpen = false)
+        }
+    }
+
+    fun setMoreSheetOpen(open: Boolean) {
+        _state.update { prev ->
+            if (open) prev.withoutOverlays().copy(moreSheetOpen = true)
+            else prev.copy(moreSheetOpen = false)
         }
     }
 
     fun openConflictDialog() {
+        _state.update { it.withoutOverlays() }
         updateBuffer(_state.value.method) { buf ->
             val conflict = buf.conflict ?: return@updateBuffer buf
             buf.copy(conflict = conflict.copy(localDraft = buf.localDraft, dialogOpen = true))
@@ -526,7 +1669,9 @@ internal class ForgeShellController(
             s.previewDialog != null ||
             s.stepsSheetOpen ||
             s.modelsSheetOpen ||
-            s.historySheetOpen
+            s.historySheetOpen ||
+            s.recoverySheetOpen ||
+            s.moreSheetOpen
     }
 
     fun dismissTopOverlay(): Boolean {
@@ -553,7 +1698,7 @@ internal class ForgeShellController(
                 true
             }
             s.stepsSheetOpen -> {
-                _state.update { it.copy(stepsSheetOpen = false) }
+                setStepsSheetOpen(false)
                 true
             }
             s.modelsSheetOpen -> {
@@ -564,23 +1709,62 @@ internal class ForgeShellController(
                 _state.update { it.copy(historySheetOpen = false) }
                 true
             }
+            s.recoverySheetOpen -> {
+                _state.update { it.copy(recoverySheetOpen = false) }
+                true
+            }
+            s.moreSheetOpen -> {
+                _state.update { it.copy(moreSheetOpen = false) }
+                true
+            }
             else -> false
         }
     }
 
-    // ---- Incoming Material Placement (Editor / Library -> Forge) ----
+    // ---- Isolated Pre-Restore Copies ----
+
+    private suspend fun loadIsolatedCopies(currentGen: String) {
+        val copies = workCopyStore.listIsolatedCopies(currentGen)
+        _state.update { it.copy(isolatedCopies = copies) }
+    }
+
+    fun copyIsolatedToNewSession(copy: ForgeRecordCopy) {
+        val rawDraft = copy.pendingDraft ?: copy.baseDraft ?: ForgeDraft()
+        val sanitized = sanitizeDraftForNewSession(rawDraft)
+        startNewSession(method = copy.method, initialDraft = sanitized, showNotice = false)
+        scheduleDebouncedFlush(copy.method)
+        onShowMessage(context.getString(R.string.forge_shell_new_opened_toast), false, null, null)
+    }
+
+    fun deleteIsolatedCopy(copy: ForgeRecordCopy) {
+        uiScope.launch {
+            workCopyStore.deleteIsolatedCopy(copy)
+            val gen = _state.value.restoreGeneration
+            if (gen != null) loadIsolatedCopies(gen)
+        }
+    }
+
+    // ---- Incoming Material Placement ----
+
+    fun hasExistingTargetSession(method: String): Boolean {
+        val normalized = normalizeForgeMethod(method)
+        val buf = _state.value.buffers[normalized]
+        if (buf != null && buf.hasContent) return true
+        val prefId = prefs.getString(methodSessionPrefKey(normalized), null)?.takeIf { it.isNotBlank() }
+        if (prefId != null && _state.value.summaries.any { it.id == prefId && it.deletedAt == null }) return true
+        return _state.value.summaries.any { it.method == normalized && it.deletedAt == null }
+    }
 
     fun acceptIncomingMaterial(material: ForgeIncomingMaterial) {
         val defaultMethod = material.suggestedMethod
             ?.let(::normalizeForgeMethod)
             ?: _state.value.method.takeIf { it != "heart" && it != "extract" }
             ?: "blend"
-        val existingBuf = _state.value.buffers[defaultMethod]
-        if (material.suggestedMethod != null && (existingBuf == null || !existingBuf.hasContent)) {
+        if (material.suggestedMethod != null && !hasExistingTargetSession(defaultMethod)) {
             applyIncomingAsNew(material, defaultMethod)
         } else {
             _state.update {
-                it.copy(
+                it.withoutOverlays().copy(
                     incomingPlacement = ForgeIncomingPlacementState(
                         material = material,
                         targetMethod = defaultMethod,
@@ -615,34 +1799,100 @@ internal class ForgeShellController(
         )
     }
 
-    fun applyIncomingToCurrent(material: ForgeIncomingMaterial, method: String, asPrimary: Boolean = false) {
+    fun applyIncomingToCurrent(
+        material: ForgeIncomingMaterial,
+        method: String,
+        asPrimary: Boolean = false,
+        replaceSingle: Boolean = false,
+    ) {
         val targetMethod = normalizeForgeMethod(method)
         _state.update { it.copy(incomingPlacement = null) }
-        selectMethod(targetMethod)
-        updateBuffer(targetMethod) { buf ->
-            val currentSources = buf.localDraft.sources
-            val nextSources = if (asPrimary) {
-                listOf(material.source) + currentSources
+        uiScope.launch {
+            // Load unopened target session from summaries/prefs before applying incoming material.
+            val existingBuf = _state.value.buffers[targetMethod]
+            val targetSessionId = existingBuf?.sessionId
+                ?: lastLoadedSessionByMethod[targetMethod]
+                ?: prefs.getString(methodSessionPrefKey(targetMethod), null)?.takeIf { id ->
+                    id.isNotBlank() && _state.value.summaries.any { it.id == id && it.deletedAt == null }
+                }
+                ?: _state.value.summaries.firstOrNull { it.method == targetMethod && it.deletedAt == null }?.id
+
+            if (targetSessionId != null && (existingBuf == null || existingBuf.sessionId != targetSessionId || existingBuf.summary == null)) {
+                try {
+                    val loaded = service.get(targetSessionId)
+                    rememberMethodSession(targetMethod, loaded.summary.id)
+                    _state.update { it.copy(method = targetMethod) }
+                    applyLoadedSession(targetMethod, loaded, overwriteLocal = false)
+                    onSelectionChanged(targetMethod, loaded.summary.id)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Throwable) {
+                    applyBufferError(targetMethod, e)
+                    return@launch
+                }
             } else {
-                currentSources + material.source
+                selectMethod(targetMethod)
             }
-            val nextDraft = buf.localDraft.copy(sources = nextSources)
-            buf.copy(
-                localDraft = nextDraft,
-                dirty = nextDraft != buf.serverDraft,
-                errorMessage = null,
+
+            updateBuffer(targetMethod) { buf ->
+                val currentSources = buf.localDraft.sources
+                val nextSources = when {
+                    // The passage being revised is not the style that gets replaced.
+                    replaceSingle && targetMethod == "feedback" ->
+                        listOf(material.source) + currentSources.filter { it.kind != material.source.kind }
+                    replaceSingle -> listOf(material.source)
+                    asPrimary -> listOf(material.source) + currentSources
+                    else -> currentSources + material.source
+                }
+                val nextDraft = buf.localDraft.copy(sources = nextSources)
+                val gen = buf.restoreGeneration ?: _state.value.restoreGeneration.orEmpty()
+                val curRec = buf.record ?: defaultRecordCopy(targetMethod, gen, sessionId = buf.sessionId)
+                val inputWork = curRec.workFor(null)
+                val nextRec = curRec.copy(
+                    baseDraft = buf.serverDraft,
+                    pendingDraft = nextDraft,
+                    byStep = if (inputWork.emptySourceIndexes.isEmpty()) curRec.byStep else {
+                        curRec.byStep + (
+                            "" to inputWork.copy(
+                                emptySourceIndexes = when {
+                                    replaceSingle -> emptySet()
+                                    asPrimary -> inputWork.emptySourceIndexes.mapTo(HashSet()) { it + 1 }
+                                    else -> inputWork.emptySourceIndexes
+                                },
+                            )
+                        )
+                    },
+                    editSeq = curRec.editSeq + 1,
+                )
+                workCopyStore.enqueueSave(nextRec)
+                buf.copy(
+                    localDraft = nextDraft,
+                    dirty = nextDraft != buf.serverDraft,
+                    userEdits = buf.userEdits + 1,
+                    record = nextRec,
+                    errorMessage = null,
+                    errorCode = null,
+                )
+            }
+            scheduleDebouncedFlush(targetMethod)
+            onShowMessage(
+                context.getString(R.string.forge_shell_incoming_added_toast, material.label.ifBlank { material.source.name }),
+                false,
+                null,
+                null,
             )
         }
-        scheduleDebouncedFlush(targetMethod)
-        onShowMessage(
-            context.getString(R.string.forge_shell_incoming_added_toast, material.label.ifBlank { material.source.name }),
-            false,
-            null,
-            null,
-        )
     }
 
     // ---- Draft Flush & Safe Leave ----
+
+    /** Hands a record over to background saving before its method slot shows another one. */
+    private fun detachBuffer(buf: ForgeMethodBuffer?) {
+        flushRecordInBackground(buf)
+        captureDetachedFlush(buf)?.let { snap ->
+            flushScope.launch { runCatching { flushDetachedSnapshot(snap) } }
+        }
+    }
 
     private data class DetachedFlushSnapshot(
         val method: String,
@@ -654,6 +1904,7 @@ internal class ForgeShellController(
         val pendingCreateSnapshot: ForgeDraft?,
         val pendingDraftOpId: String?,
         val pendingDraftSnapshot: ForgeDraft?,
+        val record: ForgeRecordCopy?,
     )
 
     private fun captureDetachedFlush(buf: ForgeMethodBuffer?): DetachedFlushSnapshot? {
@@ -669,18 +1920,20 @@ internal class ForgeShellController(
             pendingCreateSnapshot = buf.pendingCreateSnapshot,
             pendingDraftOpId = buf.pendingDraftOpId,
             pendingDraftSnapshot = buf.pendingDraftSnapshot,
+            record = buf.record,
         )
     }
 
     private suspend fun flushDetachedSnapshot(snap: DetachedFlushSnapshot) = writeMutex.withLock {
         val generation = snap.restoreGeneration ?: ensureRestoreGeneration()
-        if (snap.sessionId == null) {
+        val created = snap.record?.draftUuid?.let { createdSessions[it] }
+        if (snap.sessionId == null && created == null) {
             val opId = if (snap.pendingCreateSnapshot == snap.draft && !snap.pendingCreateOpId.isNullOrBlank()) {
                 snap.pendingCreateOpId
             } else {
                 newOperationId()
             }
-            service.mutate(
+            val receipt = service.mutate(
                 id = null,
                 verb = "create",
                 cmd = ForgeCommand(
@@ -690,6 +1943,7 @@ internal class ForgeShellController(
                     draft = snap.draft,
                 ),
             )
+            snap.record?.let { adoptCreatedSession(it, receipt, snap.draft) }
         } else {
             val opId = if (snap.pendingDraftSnapshot == snap.draft && !snap.pendingDraftOpId.isNullOrBlank()) {
                 snap.pendingDraftOpId
@@ -697,16 +1951,31 @@ internal class ForgeShellController(
                 newOperationId()
             }
             service.mutate(
-                id = snap.sessionId,
+                id = snap.sessionId ?: created?.sessionId,
                 verb = "draft",
                 cmd = ForgeCommand(
                     operationId = opId,
                     restoreGeneration = generation,
-                    baseRevision = snap.baseRevision,
+                    baseRevision = if (snap.sessionId == null && created != null) created.revision else snap.baseRevision,
                     draft = snap.draft,
                 ),
             )
         }
+    }
+
+    /** Moves the local copy of an unsaved draft to its new session, so it is not offered again as unsaved. */
+    private suspend fun adoptCreatedSession(record: ForgeRecordCopy, receipt: ForgeReceipt, draft: ForgeDraft) {
+        createdSessions[record.draftUuid] = receipt
+        workCopyStore.migrateKey(
+            record,
+            record.copy(
+                sessionId = receipt.sessionId,
+                baseRevision = receipt.revision,
+                baseDraft = draft,
+                pendingDraft = null,
+                editSeq = record.editSeq + 1,
+            ),
+        )
     }
 
     private fun dirtyFlushableMethods(): List<String> {
@@ -721,9 +1990,12 @@ internal class ForgeShellController(
     }
 
     suspend fun flushActiveDraftForLeave() {
+        val records = loadedRecords()
         val methods = dirtyFlushableMethods()
-        if (methods.isEmpty()) return
         withContext(NonCancellable) {
+            for (rec in records) {
+                runCatching { workCopyStore.flushRecord(rec) }
+            }
             for (m in methods) {
                 runCatching { flushDraft(m, forceCreate = false) }
             }
@@ -731,13 +2003,17 @@ internal class ForgeShellController(
     }
 
     fun flushBeforeLeave(onReady: () -> Unit) {
+        val records = loadedRecords()
         val methods = dirtyFlushableMethods()
-        if (methods.isEmpty()) {
+        if (records.isEmpty() && methods.isEmpty()) {
             onReady()
             return
         }
         uiScope.launch {
             val job = flushScope.launch {
+                for (rec in records) {
+                    runCatching { workCopyStore.flushRecord(rec) }
+                }
                 for (m in methods) {
                     runCatching { flushDraft(m, forceCreate = false) }
                 }
@@ -754,6 +2030,17 @@ internal class ForgeShellController(
         data object GenerationStale : FlushResult
         data class Failed(val error: Throwable) : FlushResult
     }
+
+    /** Saves the draft an action depends on, and shows why when that is not possible. */
+    private suspend fun readyForAction(method: String, forceCreate: Boolean = true): FlushResult.Ready? =
+        when (val flushed = flushDraft(method, forceCreate)) {
+            is FlushResult.Ready -> flushed
+            FlushResult.Conflict -> {
+                if (_state.value.method == method) openConflictDialog()
+                null
+            }
+            else -> null
+        }
 
     private suspend fun flushDraft(method: String, forceCreate: Boolean = false): FlushResult = writeMutex.withLock {
         debounceJobs.remove(method)?.cancel()
@@ -782,6 +2069,7 @@ internal class ForgeShellController(
                     pendingCreateOpId = opId,
                     pendingCreateSnapshot = snapshot,
                     errorMessage = null,
+                    errorCode = null,
                 )
             }
             return try {
@@ -795,10 +2083,35 @@ internal class ForgeShellController(
                         draft = snapshot,
                     ),
                 )
+                val oldRecord = buf.record ?: defaultRecordCopy(method, generation, sessionId = null)
+                fun ForgeMethodBuffer?.isSameDraft(): Boolean =
+                    this != null && sessionId == null && record?.draftUuid == buf.record?.draftUuid
+                // The slot already shows another draft: finish saving this one without touching that.
+                if (!_state.value.buffers[method].isSameDraft()) {
+                    adoptCreatedSession(oldRecord, receipt, snapshot)
+                    return FlushResult.NoSession
+                }
+                createdSessions[oldRecord.draftUuid] = receipt
                 rememberMethodSession(method, receipt.sessionId)
                 val loaded = runCatching { service.get(receipt.sessionId) }.getOrNull()
+                var migratedRecord: ForgeRecordCopy? = null
                 updateBuffer(method) { cur ->
+                    if (!cur.isSameDraft()) return@updateBuffer cur
                     val unchanged = cur.localDraft == snapshot
+                    val nextGen = loaded?.restoreGeneration ?: generation
+                    val nextRev = loaded?.summary?.revision ?: receipt.revision
+                    val nextServer = loaded?.draft ?: snapshot
+                    val curRec = cur.record ?: oldRecord
+                    val newRec = curRec.copy(
+                        restoreGeneration = nextGen,
+                        sessionId = receipt.sessionId,
+                        baseRevision = nextRev,
+                        baseDraft = nextServer,
+                        pendingDraft = if (unchanged) null else cur.localDraft,
+                        pendingOperationId = null,
+                        editSeq = curRec.editSeq + 1,
+                    )
+                    migratedRecord = newRec
                     cur.copy(
                         sessionId = receipt.sessionId,
                         summary = loaded?.summary ?: ForgeSummary(
@@ -809,17 +2122,26 @@ internal class ForgeShellController(
                             seq = receipt.seq,
                             updatedAt = System.currentTimeMillis(),
                         ),
-                        restoreGeneration = loaded?.restoreGeneration ?: generation,
-                        serverDraft = loaded?.draft ?: snapshot,
-                        localDraft = if (unchanged) (loaded?.draft ?: snapshot) else cur.localDraft,
+                        restoreGeneration = nextGen,
+                        serverDraft = nextServer,
+                        localDraft = if (unchanged) nextServer else cur.localDraft,
                         dirty = !unchanged,
                         saving = false,
+                        record = newRec,
+                        seenResultSeq = 0L,
                         pendingCreateOpId = null,
                         pendingCreateSnapshot = null,
                         pendingDraftOpId = null,
                         pendingDraftSnapshot = null,
                     )
                 }
+                val newRecord = migratedRecord
+                if (newRecord == null) {
+                    adoptCreatedSession(oldRecord, receipt, snapshot)
+                    return FlushResult.NoSession
+                }
+                // Migrate local work copy: write new sessionId key first, then delete old draftUuid key.
+                workCopyStore.migrateKey(oldRecord, newRecord)
                 if (_state.value.method == method) {
                     onSelectionChanged(method, receipt.sessionId)
                 }
@@ -859,6 +2181,7 @@ internal class ForgeShellController(
                 pendingDraftOpId = opId,
                 pendingDraftSnapshot = snapshot,
                 errorMessage = null,
+                errorCode = null,
             )
         }
         return try {
@@ -872,9 +2195,19 @@ internal class ForgeShellController(
                     draft = snapshot,
                 ),
             )
+            var recordToSave: ForgeRecordCopy? = null
             updateBuffer(method) { cur ->
                 if (cur.sessionId != sid) return@updateBuffer cur
                 val unchanged = cur.localDraft == snapshot
+                val curRec = cur.record ?: defaultRecordCopy(method, generation, sessionId = sid)
+                val nextRec = curRec.copy(
+                    baseRevision = receipt.revision,
+                    baseDraft = snapshot,
+                    pendingDraft = if (unchanged) null else cur.localDraft,
+                    pendingOperationId = null,
+                    editSeq = curRec.editSeq + 1,
+                )
+                recordToSave = nextRec
                 cur.copy(
                     summary = cur.summary?.copy(
                         revision = receipt.revision,
@@ -886,12 +2219,16 @@ internal class ForgeShellController(
                     dirty = !unchanged,
                     saving = false,
                     conflict = null,
+                    record = nextRec,
                     pendingDraftOpId = if (unchanged) null else cur.pendingDraftOpId,
                     pendingDraftSnapshot = if (unchanged) null else cur.pendingDraftSnapshot,
                 )
             }
+            recordToSave?.let { workCopyStore.enqueueSave(it) }
             if (_state.value.buffers[method]?.dirty == true) {
                 scheduleDebouncedFlush(method)
+            } else if (method == "blend" || method == "temper") {
+                scheduleFreshnessCheck(method)
             }
             FlushResult.Ready(sid, receipt.revision, generation)
         } catch (cancel: CancellationException) {
@@ -910,6 +2247,10 @@ internal class ForgeShellController(
     ): FlushResult {
         val failure = error as? ForgeFailure
         val code = failure?.code
+        // Always persist local recovery copy on any write failure.
+        _state.value.buffers[method]?.record?.let { rec ->
+            workCopyStore.enqueueSave(rec.copy(pendingDraft = localDraft, editSeq = rec.editSeq + 1))
+        }
         if (code == DistillErrorCodes.RESTORE_GENERATION_CHANGED) {
             debounceJobs.remove(method)?.cancel()
             updateBuffer(method) {
@@ -921,6 +2262,8 @@ internal class ForgeShellController(
                     pendingDraftOpId = null,
                     pendingDraftSnapshot = null,
                     errorMessage = translateError(error),
+                    errorCode = code,
+                    errorHttpStatus = failure?.status,
                 )
             }
             return FlushResult.GenerationStale
@@ -929,6 +2272,9 @@ internal class ForgeShellController(
             debounceJobs.remove(method)?.cancel()
             val remote = runCatching { service.get(sessionId) }.getOrNull()
             if (remote != null) {
+                val baseDraft = _state.value.buffers[method]?.serverDraft
+                val merge = mergeForgeDraftThreeWay(baseDraft, localDraft, remote.draft)
+                _state.update { it.withoutOverlays() }
                 updateBuffer(method) {
                     it.copy(
                         saving = false,
@@ -939,12 +2285,15 @@ internal class ForgeShellController(
                             remoteSession = remote,
                             errorCode = code,
                             dialogOpen = true,
+                            mergedDraft = merge.merged,
+                            conflictedFields = merge.conflictedFields,
                         ),
                         pendingCreateOpId = null,
                         pendingCreateSnapshot = null,
                         pendingDraftOpId = null,
                         pendingDraftSnapshot = null,
                         errorMessage = null,
+                        errorCode = null,
                     )
                 }
                 return FlushResult.Conflict
@@ -959,6 +2308,8 @@ internal class ForgeShellController(
                 pendingDraftOpId = if (dropPendingOps) null else it.pendingDraftOpId,
                 pendingDraftSnapshot = if (dropPendingOps) null else it.pendingDraftSnapshot,
                 errorMessage = translateError(error),
+                errorCode = code,
+                errorHttpStatus = failure?.status,
             )
         }
         return FlushResult.Failed(error)
@@ -996,9 +2347,14 @@ internal class ForgeShellController(
         val conflict = _state.value.buffers[method]?.conflict ?: return
         uiScope.launch {
             writeMutex.withLock {
-                updateBuffer(method) { it.copy(saving = true, errorMessage = null) }
+                updateBuffer(method) { it.copy(saving = true, errorMessage = null, errorCode = null) }
                 val rawDraft = _state.value.buffers[method]?.localDraft ?: conflict.localDraft
-                val draftToSave = sanitizeDraftForSessionSteps(rawDraft, conflict.remoteSession.steps)
+                val candidate = if (conflict.conflictedFields.isEmpty() && conflict.mergedDraft != null && rawDraft == conflict.localDraft) {
+                    conflict.mergedDraft
+                } else {
+                    rawDraft
+                }
+                val draftToSave = sanitizeDraftForSessionSteps(candidate, conflict.remoteSession.steps)
                 try {
                     val receipt = service.mutate(
                         id = conflict.sessionId,
@@ -1051,15 +2407,24 @@ internal class ForgeShellController(
         uiScope.launch {
             val latest = runCatching { service.get(conflict.sessionId) }.getOrDefault(conflict.remoteSession)
             applyLoadedSession(method, latest, overwriteLocal = true)
-            updateBuffer(method) {
-                it.copy(
+            updateBuffer(method) { cur ->
+                val nextRec = cur.record?.copy(
+                    baseRevision = latest.summary.revision,
+                    baseDraft = latest.draft,
+                    pendingDraft = null,
+                    editSeq = cur.record.editSeq + 1,
+                )
+                nextRec?.let { workCopyStore.enqueueSave(it) }
+                cur.copy(
                     conflict = null,
                     generationStale = false,
+                    record = nextRec,
                     pendingCreateOpId = null,
                     pendingCreateSnapshot = null,
                     pendingDraftOpId = null,
                     pendingDraftSnapshot = null,
                     errorMessage = null,
+                    errorCode = null,
                 )
             }
         }
@@ -1071,7 +2436,7 @@ internal class ForgeShellController(
         val localDraft = sanitizeDraftForNewSession(buf.localDraft)
         uiScope.launch {
             writeMutex.withLock {
-                updateBuffer(method) { it.copy(saving = true, errorMessage = null) }
+                updateBuffer(method) { it.copy(saving = true, errorMessage = null, errorCode = null) }
                 try {
                     val generation = ensureRestoreGeneration(forceRefresh = true)
                     val receipt = service.mutate(
@@ -1086,6 +2451,10 @@ internal class ForgeShellController(
                     )
                     rememberMethodSession(method, receipt.sessionId)
                     val loaded = service.get(receipt.sessionId)
+                    // These edits now live in the new record, so the old one must not offer them again.
+                    updateBuffer(method) { cur ->
+                        cur.copy(record = cur.record?.copy(pendingDraft = null, editSeq = cur.record.editSeq + 1))
+                    }
                     applyLoadedSession(method, loaded, overwriteLocal = true)
                     updateBuffer(method) {
                         it.copy(
@@ -1102,7 +2471,8 @@ internal class ForgeShellController(
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (e: Throwable) {
-                    updateBuffer(method) { it.copy(saving = false, errorMessage = translateError(e)) }
+                    updateBuffer(method) { it.copy(saving = false) }
+                    applyBufferError(method, e)
                 }
             }
         }
@@ -1114,15 +2484,18 @@ internal class ForgeShellController(
         debounceJobs.remove(method)?.cancel()
         uiScope.launch {
             val freshGen = ensureRestoreGeneration(forceRefresh = true)
+            loadIsolatedCopies(freshGen)
             val sid = buf.sessionId
             if (sid == null) {
                 updateBuffer(method) {
                     it.copy(
                         restoreGeneration = freshGen,
                         generationStale = false,
+                        record = defaultRecordCopy(method, freshGen, sessionId = null),
                         pendingCreateOpId = null,
                         pendingCreateSnapshot = null,
                         errorMessage = null,
+                        errorCode = null,
                     )
                 }
             } else {
@@ -1148,11 +2521,14 @@ internal class ForgeShellController(
                                 pendingDraftOpId = null,
                                 pendingDraftSnapshot = null,
                                 errorMessage = null,
+                                errorCode = null,
                             )
                         }
                     } else {
                         applyLoadedSession(method, remote, overwriteLocal = true)
-                        updateBuffer(method) { it.copy(generationStale = false, conflict = null, errorMessage = null) }
+                        updateBuffer(method) {
+                            it.copy(generationStale = false, conflict = null, errorMessage = null, errorCode = null)
+                        }
                     }
                 } else {
                     lastLoadedSessionByMethod.remove(method)
@@ -1171,11 +2547,15 @@ internal class ForgeShellController(
                             steps = emptyList(),
                             loadedSteps = emptyMap(),
                             selectedStepId = null,
+                            record = defaultRecordCopy(method, freshGen, sessionId = null).copy(
+                                pendingDraft = preservedDraft.takeIf { it != ForgeDraft() },
+                            ),
                             pendingCreateOpId = null,
                             pendingCreateSnapshot = null,
                             pendingDraftOpId = null,
                             pendingDraftSnapshot = null,
                             errorMessage = null,
+                            errorCode = null,
                         )
                     }
                     if (_state.value.method == method) {
@@ -1187,12 +2567,6 @@ internal class ForgeShellController(
     }
 
     // ---- Command Execution (Workbench & Shell Triggers) ----
-
-    fun openPreviewForCurrentMethod() {
-        val buf = _state.value.activeBuffer
-        val cmd = defaultPreviewCommandForMethod(buf.method, buf.localDraft, buf.mergedSteps)
-        executeCommand("preview", cmd)
-    }
 
     fun stopActiveRun() {
         val buf = _state.value.activeBuffer
@@ -1252,6 +2626,8 @@ internal class ForgeShellController(
                 val baseRevision = matchingBuf?.summary?.revision
                     ?: _state.value.summaries.firstOrNull { it.id == sessionId }?.revision
                     ?: 0L
+                val sessionMethod = matchingBuf?.method
+                    ?: _state.value.summaries.firstOrNull { it.id == sessionId }?.method
                 val receipt = service.mutate(
                     id = sessionId,
                     verb = "discard",
@@ -1261,11 +2637,16 @@ internal class ForgeShellController(
                         baseRevision = baseRevision,
                     ),
                 )
+                if (sessionMethod != null) {
+                    workCopyStore.isolateToTrash(generation, normalizeForgeMethod(sessionMethod), sessionId)
+                }
                 val affectedMethods = _state.value.buffers.values
                     .filter { it.sessionId == sessionId }
                     .map { it.method }
                 for (m in affectedMethods) {
                     debounceJobs.remove(m)?.cancel()
+                    projectionJobs.remove(m)?.cancel()
+                    freshnessJobs.remove(m)?.cancel()
                     if (_state.value.method == m) {
                         lastLoadedSessionByMethod.remove(m)
                         prefs.edit().remove(methodSessionPrefKey(m)).apply()
@@ -1273,8 +2654,11 @@ internal class ForgeShellController(
                             method = m,
                             sessionId = null,
                             restoreGeneration = _state.value.restoreGeneration,
+                            record = defaultRecordCopy(m, _state.value.restoreGeneration.orEmpty()),
                         )
-                        _state.update { prev -> prev.copy(buffers = prev.buffers + (m to fresh), historySheetOpen = false) }
+                        _state.update { prev ->
+                            prev.copy(buffers = prev.buffers + (m to fresh), historySheetOpen = false)
+                        }
                         onSelectionChanged(m, null)
                     } else {
                         _state.update { prev -> prev.copy(buffers = prev.buffers - m) }
@@ -1282,7 +2666,9 @@ internal class ForgeShellController(
                         prefs.edit().remove(methodSessionPrefKey(m)).apply()
                     }
                 }
+                _state.update { prev -> prev.copy(historySheetOpen = false) }
                 loadTrash()
+                refreshMethodStatus()
                 onShowMessage(
                     context.getString(R.string.forge_shell_discarded_toast),
                     false,
@@ -1320,11 +2706,13 @@ internal class ForgeShellController(
                 )
                 val restored = service.get(receipt.sessionId)
                 val m = normalizeForgeMethod(restored.summary.method)
+                workCopyStore.restoreFromTrash(restored.restoreGeneration, m, restored.summary.id)
                 rememberMethodSession(m, restored.summary.id)
-                _state.update { it.copy(method = m, historySheetOpen = false) }
-                applyLoadedSession(m, restored, overwriteLocal = true)
+                _state.update { it.withoutOverlays().copy(method = m) }
+                applyLoadedSession(m, restored, overwriteLocal = false)
                 onSelectionChanged(m, restored.summary.id)
                 loadTrash()
+                refreshMethodStatus()
                 onShowMessage(context.getString(R.string.forge_shell_restored_toast), false, null, null)
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -1334,13 +2722,21 @@ internal class ForgeShellController(
         }
     }
 
+    fun selectTransferPrimary(source: ForgeSource?) {
+        _state.update { prev ->
+            val current = prev.transferPlacement ?: return@update prev
+            prev.copy(transferPlacement = current.copy(selectedPrimary = source))
+        }
+    }
+
     fun confirmTransferPlacement(appendToExisting: Boolean) {
         val pending = _state.value.transferPlacement ?: return
         _state.update { it.copy(transferPlacement = null) }
         uiScope.launch {
             val targetId: String?
             val targetRevision: Long?
-            if (appendToExisting) {
+            val primaryDraft: ForgeDraft?
+            if (appendToExisting && pending.targetBlend != null) {
                 val blendBuf = _state.value.buffers["blend"]
                 if (blendBuf != null && blendBuf.sessionId == pending.targetBlend.id && blendBuf.dirty) {
                     val flushed = flushDraft("blend", forceCreate = false)
@@ -1352,13 +2748,19 @@ internal class ForgeShellController(
                     targetId = latestTarget?.summary?.id ?: pending.targetBlend.id
                     targetRevision = latestTarget?.summary?.revision ?: pending.targetBlend.revision
                 }
+                primaryDraft = null
             } else {
                 targetId = null
                 targetRevision = null
+                primaryDraft = pending.selectedPrimary?.let { ForgeDraft(sources = listOf(it)) } ?: pending.command.draft
             }
             executeCommand(
                 verb = "transfer",
-                rawCmd = pending.command.copy(targetId = targetId, targetRevision = targetRevision),
+                rawCmd = pending.command.copy(
+                    targetId = targetId,
+                    targetRevision = targetRevision,
+                    draft = primaryDraft,
+                ),
                 skipTransferGate = true,
             )
         }
@@ -1392,13 +2794,19 @@ internal class ForgeShellController(
                 return@launch
             }
 
-            // If caller supplied an updated draft alongside draft/materials/runs/preview, absorb it first.
-            if (rawCmd.draft != null && verb != "stop" && verb != "retry") {
+            if (verb == "copy-draft") {
+                createPlainStyleFromRaw(rawCmd.stepId, rawCmd.name)
+                return@launch
+            }
+
+            // Never absorb transfer target draft into the source (compare) buffer.
+            if (rawCmd.draft != null && verb != "stop" && verb != "retry" && verb != "transfer") {
                 updateBuffer(method) { buf ->
                     buf.copy(
                         localDraft = rawCmd.draft,
                         dirty = rawCmd.draft != buf.serverDraft,
                         errorMessage = null,
+                        errorCode = null,
                     )
                 }
             }
@@ -1413,6 +2821,9 @@ internal class ForgeShellController(
                     ?: buf.steps.lastOrNull()?.runId
                     ?: return@launch
                 val gen = buf.restoreGeneration ?: ensureRestoreGeneration()
+                val charsReceived = buf.liveTail?.total
+                    ?: buf.mergedSteps.lastOrNull { it.isActiveStatus() }?.total
+                    ?: 0
                 _state.update { it.copy(commandBusy = true) }
                 try {
                     service.mutate(
@@ -1425,8 +2836,14 @@ internal class ForgeShellController(
                         ),
                         runId = runId,
                     )
-                    onShowMessage(context.getString(R.string.forge_shell_stop_requested), false, null, null)
+                    val stopMsg = if (charsReceived > 0) {
+                        context.getString(R.string.forge_shell_stopped_chars_toast, charsReceived)
+                    } else {
+                        context.getString(R.string.forge_shell_stop_requested)
+                    }
+                    onShowMessage(stopMsg, false, null, null)
                     refreshActiveSessionIncremental(method, sid, forceFull = true)
+                    refreshMethodStatus()
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (e: Throwable) {
@@ -1449,7 +2866,7 @@ internal class ForgeShellController(
                     ?: buf.steps.lastOrNull { it.isRetryableStatus() }?.runId
                     ?: buf.steps.lastOrNull()?.runId
                 if (targetRunId.isNullOrBlank()) {
-                    updateBuffer(method) { it.copy(errorMessage = context.getString(R.string.forge_shell_err_invalid_action)) }
+                    applyBufferError(method, ForgeFailure("forge_invalid_action", 400))
                     return@launch
                 }
                 val runSteps = buf.mergedSteps.filter { it.runId == targetRunId }
@@ -1458,12 +2875,13 @@ internal class ForgeShellController(
                     val wanted = rawCmd.stepIds.toSet()
                     runSteps.filter { it.id in wanted && latestByUnit[it.unitKey]?.id == it.id }
                 } else {
-                    latestByUnit.values.filter { it.isRetryableStatus() }
+                    // Default retry covers explicitly failed or stopped units (not partial).
+                    latestByUnit.values.filter { it.status == "failed" || it.status == "stopped" }
                 }
                 val unconfirmed = targetSteps.filter { it.status == "unconfirmed" && it.id !in rawCmd.confirmedIds }
                 if (!skipUnconfirmedGate && unconfirmed.isNotEmpty()) {
                     _state.update {
-                        it.copy(
+                        it.withoutOverlays().copy(
                             retryConfirm = ForgeRetryConfirmState(
                                 sessionId = sid,
                                 runId = targetRunId,
@@ -1482,9 +2900,11 @@ internal class ForgeShellController(
                         restoreGeneration = gen,
                         baseRevision = buf.summary?.revision ?: 0L,
                     )
+                    markRunStartSnapshot(method)
                     service.mutate(id = sid, verb = "retry", cmd = filled, runId = targetRunId)
                     onShowMessage(context.getString(R.string.forge_shell_retry_started), false, null, null)
                     refreshActiveSessionIncremental(method, sid, forceFull = true)
+                    refreshMethodStatus()
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (e: Throwable) {
@@ -1499,7 +2919,7 @@ internal class ForgeShellController(
                         val serverUnconfirmed = serverLatest.filter { it.status == "unconfirmed" }
                         if (serverUnconfirmed.isNotEmpty()) {
                             _state.update {
-                                it.copy(
+                                it.withoutOverlays().copy(
                                     retryConfirm = ForgeRetryConfirmState(
                                         sessionId = sid,
                                         runId = targetRunId,
@@ -1520,7 +2940,6 @@ internal class ForgeShellController(
                 return@launch
             }
 
-            // Plain draft save when no local edit/apply action is specified.
             if (verb == "draft" && rawCmd.action.isBlank()) {
                 flushDraft(method, forceCreate = true)
                 return@launch
@@ -1528,22 +2947,24 @@ internal class ForgeShellController(
 
             _state.update { it.copy(commandBusy = true) }
             try {
-                // All remaining verbs require flushing pending local draft first (and creating the session if unsaved).
-                val flushResult = flushDraft(method, forceCreate = true)
-                val ready = when (flushResult) {
-                    is FlushResult.Ready -> flushResult
-                    FlushResult.NoSession,
-                    FlushResult.Conflict,
-                    FlushResult.GenerationStale,
-                    is FlushResult.Failed,
-                    -> return@launch
-                }
+                val ready = readyForAction(method) ?: return@launch
+
+                // Default primary style for new blend transfer from compare.
+                val defaultTransferPrimary = if (verb == "transfer" && rawCmd.targetId.isNullOrBlank() && rawCmd.draft == null) {
+                    _state.value.buffers[method]?.localDraft?.sources
+                        ?.firstOrNull { it.kind == "style" && it.styleId.isNotBlank() && it.stepId == null }
+                        ?.copy(stepId = null)
+                } else null
 
                 val filled = rawCmd.copy(
                     operationId = rawCmd.operationId.ifBlank { newOperationId() },
                     restoreGeneration = ready.restoreGeneration,
                     baseRevision = ready.revision,
-                    draft = if (verb == "materials") (rawCmd.draft ?: _state.value.buffers[method]?.localDraft) else null,
+                    draft = when (verb) {
+                        "materials" -> rawCmd.draft ?: _state.value.buffers[method]?.localDraft
+                        "transfer" -> rawCmd.draft ?: defaultTransferPrimary?.let { ForgeDraft(sources = listOf(it)) }
+                        else -> null
+                    },
                 )
 
                 if (verb == "preview") {
@@ -1554,14 +2975,17 @@ internal class ForgeShellController(
                 if (verb == "transfer" && !skipTransferGate && filled.targetId.isNullOrBlank()) {
                     val existingBlend = _state.value.buffers["blend"]?.summary
                         ?: _state.value.summaries.firstOrNull { it.method == "blend" && it.deletedAt == null }
-                    if (existingBlend != null) {
+                    val transferPrimary = filled.draft?.sources?.firstOrNull()
+                    if (existingBlend != null || transferPrimary == null) {
                         _state.update {
-                            it.copy(
+                            it.withoutOverlays().copy(
                                 transferPlacement = ForgeTransferPlacementState(
                                     sourceMethod = method,
                                     sourceSessionId = ready.sessionId,
                                     command = filled,
                                     targetBlend = existingBlend,
+                                    primaryCandidate = transferPrimary,
+                                    selectedPrimary = transferPrimary,
                                 ),
                             )
                         }
@@ -1569,8 +2993,13 @@ internal class ForgeShellController(
                     }
                 }
 
+                if (verb == "runs") {
+                    markRunStartSnapshot(method, filled.action)
+                }
+
                 val receipt = service.mutate(id = ready.sessionId, verb = verb, cmd = filled)
                 handleMutationReceipt(method, ready.sessionId, verb, receipt)
+                refreshMethodStatus()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Throwable) {
@@ -1578,9 +3007,8 @@ internal class ForgeShellController(
                 if (sid != null) {
                     handleCommandError(method, sid, rawCmd, e)
                 } else {
-                    val msg = translateError(e)
-                    updateBuffer(method) { it.copy(errorMessage = msg) }
-                    onShowMessage(msg, true, null, null)
+                    applyBufferError(method, e)
+                    onShowMessage(translateError(e), true, null, null)
                 }
             } finally {
                 _state.update { it.copy(commandBusy = false) }
@@ -1588,9 +3016,38 @@ internal class ForgeShellController(
         }
     }
 
-    private suspend fun runPreview(method: String, sessionId: String, cmd: ForgeCommand) {
+    private fun markRunStartSnapshot(method: String, action: String? = null) {
+        updateBuffer(method) { cur ->
+            val clearPinnedRound = action in setOf("explore", "find_evidence")
+            val nextRec = if (clearPinnedRound && cur.record?.byStep?.get("")?.selectedStepId != null) {
+                val prevInput = cur.record.byStep[""] ?: WorkCopy()
+                cur.record.copy(
+                    byStep = cur.record.byStep + ("" to prevInput.copy(selectedStepId = null)),
+                    editSeq = cur.record.editSeq + 1,
+                )
+            } else {
+                cur.record
+            }
+            cur.copy(
+                record = nextRec,
+                runStartedElapsedMs = SystemClock.elapsedRealtime(),
+                runStartUserEdits = cur.userEdits,
+                seenResultSeq = cur.mergedSteps.latestRunResultSeq(),
+                presentStepId = null,
+                newResultBannerStepId = null,
+                liveTail = null,
+            )
+        }
+    }
+
+    private suspend fun runPreview(
+        method: String,
+        sessionId: String,
+        cmd: ForgeCommand,
+        availableActions: List<ForgeAction> = emptyList(),
+    ) {
         _state.update {
-            it.copy(
+            it.withoutOverlays().copy(
                 previewDialog = ForgePreviewDialogState(
                     method = method,
                     sessionId = sessionId,
@@ -1598,6 +3055,7 @@ internal class ForgeShellController(
                     preview = null,
                     loading = true,
                     error = null,
+                    availableActions = availableActions,
                 ),
             )
         }
@@ -1611,12 +3069,19 @@ internal class ForgeShellController(
                         preview = preview,
                         loading = false,
                         error = null,
+                        errorCode = null,
                     ),
                 )
+            }
+            updateBuffer(method) { cur ->
+                if (cur.sessionId == sessionId) {
+                    cur.copy(cachedPreview = preview, cachedPreviewAction = cmd.action)
+                } else cur
             }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (e: Throwable) {
+            val code = (e as? ForgeFailure)?.code
             val msg = translateError(e)
             _state.update { prev ->
                 val dialog = prev.previewDialog ?: return@update prev
@@ -1624,6 +3089,7 @@ internal class ForgeShellController(
                     previewDialog = dialog.copy(
                         loading = false,
                         error = msg,
+                        errorCode = code,
                     ),
                 )
             }
@@ -1654,7 +3120,7 @@ internal class ForgeShellController(
                 if (target != null) {
                     val targetMethod = normalizeForgeMethod(target.summary.method)
                     rememberMethodSession(targetMethod, target.summary.id)
-                    _state.update { it.copy(method = targetMethod) }
+                    _state.update { it.withoutOverlays().copy(method = targetMethod) }
                     applyLoadedSession(targetMethod, target, overwriteLocal = true)
                     onSelectionChanged(targetMethod, target.summary.id)
                 } else {
@@ -1662,7 +3128,6 @@ internal class ForgeShellController(
                 }
             }
             "runs" -> {
-                onShowMessage(context.getString(R.string.forge_shell_run_started), false, null, null)
                 refreshActiveSessionIncremental(method, sessionId, forceFull = true)
             }
             else -> {
@@ -1693,12 +3158,18 @@ internal class ForgeShellController(
         cmd: ForgeCommand,
         error: Throwable,
     ) {
-        val code = (error as? ForgeFailure)?.code
+        val failure = error as? ForgeFailure
+        val code = failure?.code
         when (code) {
             DistillErrorCodes.RESTORE_GENERATION_CHANGED -> {
                 debounceJobs.remove(method)?.cancel()
                 updateBuffer(method) {
-                    it.copy(generationStale = true, errorMessage = translateError(error))
+                    it.copy(
+                        generationStale = true,
+                        errorMessage = translateError(error),
+                        errorCode = code,
+                        errorHttpStatus = failure.status,
+                    )
                 }
             }
             "forge_revision_conflict" -> {
@@ -1706,6 +3177,8 @@ internal class ForgeShellController(
                 val buf = _state.value.buffers[method]
                 val remote = runCatching { service.get(sessionId) }.getOrNull()
                 if (buf != null && remote != null) {
+                    val merge = mergeForgeDraftThreeWay(buf.serverDraft, buf.localDraft, remote.draft)
+                    _state.update { it.withoutOverlays() }
                     updateBuffer(method) {
                         it.copy(
                             conflict = ForgeDraftConflict(
@@ -1715,11 +3188,13 @@ internal class ForgeShellController(
                                 remoteSession = remote,
                                 errorCode = code,
                                 dialogOpen = true,
+                                mergedDraft = merge.merged,
+                                conflictedFields = merge.conflictedFields,
                             ),
                         )
                     }
                 } else {
-                    updateBuffer(method) { it.copy(errorMessage = translateError(error)) }
+                    applyBufferError(method, error)
                 }
             }
             "forge_preview_expired" -> {
@@ -1727,9 +3202,8 @@ internal class ForgeShellController(
                 runPreview(method, sessionId, cmd.copy(previewHash = null))
             }
             else -> {
-                val msg = translateError(error)
-                updateBuffer(method) { it.copy(errorMessage = msg) }
-                onShowMessage(msg, true, null, null)
+                applyBufferError(method, error)
+                onShowMessage(translateError(error), true, null, null)
             }
         }
     }
@@ -1742,7 +3216,11 @@ internal class ForgeShellController(
             val staleList = mutableListOf<String>()
             val updatedBuffers = prev.buffers.mapValues { (m, buf) ->
                 when {
-                    buf.restoreGeneration == null -> buf.copy(restoreGeneration = serverGen)
+                    buf.restoreGeneration == null -> buf.copy(
+                        restoreGeneration = serverGen,
+                        record = buf.record?.copy(restoreGeneration = serverGen)
+                            ?: defaultRecordCopy(m, serverGen, sessionId = buf.sessionId),
+                    )
                     buf.restoreGeneration != serverGen -> {
                         staleList.add(m)
                         buf.copy(generationStale = true)
@@ -1759,6 +3237,11 @@ internal class ForgeShellController(
         }
         for (m in staleMethods) {
             debounceJobs.remove(m)?.cancel()
+            projectionJobs.remove(m)?.cancel()
+            freshnessJobs.remove(m)?.cancel()
+        }
+        if (staleMethods.isNotEmpty()) {
+            uiScope.launch { loadIsolatedCopies(serverGen) }
         }
     }
 
@@ -1798,29 +3281,63 @@ internal class ForgeShellController(
         }
     }
 
-    private fun loadSessionIntoBuffer(method: String, sessionId: String, silentMissing: Boolean) {
+    private suspend fun restoreUnsavedCopyIfBlank(method: String, generation: String) {
+        val buf = _state.value.buffers[method]
+        if (buf != null && (buf.sessionId != null || buf.hasContent)) return
+        val restored = workCopyStore.loadLatestUnsaved(generation, method) ?: return
+        val restoredDraft = restored.pendingDraft ?: restored.baseDraft ?: ForgeDraft()
+        updateBuffer(method) { cur ->
+            if (cur.sessionId != null || cur.hasContent) return@updateBuffer cur
+            cur.copy(
+                restoreGeneration = generation,
+                localDraft = restoredDraft,
+                dirty = restoredDraft != ForgeDraft(),
+                record = restored,
+            )
+        }
+    }
+
+    private fun loadSessionIntoBuffer(
+        method: String,
+        sessionId: String,
+        silentMissing: Boolean,
+        forceSegment: String? = null,
+    ) {
         updateBuffer(method) { buf ->
             val switching = buf.sessionId != null && buf.sessionId != sessionId
+            val gen = _state.value.restoreGeneration.orEmpty()
+            val seg = forceSegment ?: defaultSegmentForMethod(method)
             if (switching) {
                 ForgeMethodBuffer(
                     method = method,
                     sessionId = sessionId,
                     restoreGeneration = _state.value.restoreGeneration,
                     loadingSession = true,
+                    record = defaultRecordCopy(method, gen, sessionId = sessionId, segment = seg),
                 )
             } else {
                 buf.copy(
                     sessionId = sessionId,
                     loadingSession = true,
                     errorMessage = null,
+                    errorCode = null,
+                    record = (buf.record ?: defaultRecordCopy(method, gen, sessionId = sessionId, segment = seg)).let {
+                        if (forceSegment != null) it.copy(segment = forceSegment) else it
+                    },
                 )
             }
         }
         uiScope.launch {
             try {
                 val session = service.get(sessionId)
+                if (_state.value.buffers[method]?.sessionId != sessionId) return@launch
                 rememberMethodSession(method, session.summary.id)
-                applyLoadedSession(method, session, overwriteLocal = false)
+                applyLoadedSession(
+                    method = method,
+                    session = session,
+                    overwriteLocal = false,
+                    forceSegment = forceSegment,
+                )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Throwable) {
@@ -1834,19 +3351,17 @@ internal class ForgeShellController(
                             method = method,
                             sessionId = null,
                             restoreGeneration = _state.value.restoreGeneration,
+                            record = defaultRecordCopy(method, _state.value.restoreGeneration.orEmpty()),
                             errorMessage = if (silentMissing) null else translateError(e),
+                            errorCode = if (silentMissing) null else (e as? ForgeFailure)?.code,
                         )
                     }
                     if (_state.value.method == method) {
                         onSelectionChanged(method, null)
                     }
                 } else {
-                    updateBuffer(method) {
-                        it.copy(
-                            loadingSession = false,
-                            errorMessage = translateError(e),
-                        )
-                    }
+                    updateBuffer(method) { it.copy(loadingSession = false) }
+                    applyBufferError(method, e)
                 }
             }
         }
@@ -1854,12 +3369,12 @@ internal class ForgeShellController(
 
     private suspend fun handleObservedSummaries(summaries: List<ForgeSummary>) {
         _state.update { it.copy(summaries = summaries) }
+        refreshMethodStatus()
         val activeBuf = _state.value.activeBuffer
         val sid = activeBuf.sessionId ?: return
         if (activeBuf.generationStale) return
         val observed = summaries.firstOrNull { it.id == sid }
         if (observed == null) {
-            // Session was deleted elsewhere; keep local draft if dirty or in conflict, else clear.
             if (!activeBuf.dirty && activeBuf.conflict == null && activeBuf.summary != null) {
                 lastLoadedSessionByMethod.remove(activeBuf.method)
                 prefs.edit().remove(methodSessionPrefKey(activeBuf.method)).apply()
@@ -1867,6 +3382,7 @@ internal class ForgeShellController(
                     ForgeMethodBuffer(
                         method = activeBuf.method,
                         restoreGeneration = _state.value.restoreGeneration,
+                        record = defaultRecordCopy(activeBuf.method, _state.value.restoreGeneration.orEmpty()),
                     )
                 }
             }
@@ -1882,6 +3398,7 @@ internal class ForgeShellController(
                 method = activeBuf.method,
                 sessionId = sid,
                 forceFull = prevSummary == null || observed.revision != prevSummary.revision || observed.activeRunId != prevSummary.activeRunId,
+                includeRunning = observed.activeRunId != null,
             )
         }
     }
@@ -1890,29 +3407,33 @@ internal class ForgeShellController(
         method: String,
         sessionId: String,
         forceFull: Boolean = false,
-    ) {
-        val current = _state.value.buffers[method] ?: return
-        if (current.sessionId != sessionId || current.generationStale) return
-        try {
+        includeRunning: Boolean = false,
+    ): Boolean {
+        val current = _state.value.buffers[method] ?: return true
+        if (current.sessionId != sessionId || current.generationStale) return true
+        return try {
             if (forceFull || current.summary == null) {
                 val full = service.get(sessionId)
+                if (_state.value.buffers[method]?.sessionId != sessionId) return true
                 applyLoadedSession(method, full, overwriteLocal = false)
             } else {
                 val maxSeq = current.steps.maxOfOrNull { it.seq } ?: 0L
-                val delta = service.steps(sessionId, afterSeq = maxSeq)
+                val delta = service.steps(sessionId, afterSeq = maxSeq, includeRunning = includeRunning || current.hasActiveRun)
                 if (delta.isNotEmpty()) {
                     mergeStepSummaries(method, sessionId, delta)
                 }
                 val observed = _state.value.summaries.firstOrNull { it.id == sessionId }
                 if (observed != null && (observed.revision != current.summary.revision || observed.activeRunId != current.summary.activeRunId)) {
                     val full = service.get(sessionId)
+                    if (_state.value.buffers[method]?.sessionId != sessionId) return true
                     applyLoadedSession(method, full, overwriteLocal = false)
                 }
             }
+            true
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Throwable) {
-            // Transient poll failure does not discard local draft or disrupt UI.
+            false
         }
     }
 
@@ -1920,10 +3441,33 @@ internal class ForgeShellController(
         method: String,
         session: ForgeSession,
         overwriteLocal: Boolean,
+        forceSegment: String? = null,
     ) {
         var generationChanged = false
+        var superseded = false
+        var recordToSave: ForgeRecordCopy? = null
+        fun ForgeMethodBuffer?.shows(sessionId: String): Boolean =
+            this != null && this.sessionId == sessionId && summary != null
+
+        val before = _state.value.buffers[method]
+        if (before != null && before.sessionId != session.summary.id) detachBuffer(before)
+        // Only the first read of a record takes the local copy. Afterwards memory is always newer.
+        val persistedCopy = if (before.shows(session.summary.id)) {
+            null
+        } else {
+            workCopyStore.loadBySession(session.restoreGeneration, method, session.summary.id)
+        }
+
         updateBuffer(method) { prev ->
-            val sameSession = prev.sessionId == session.summary.id
+            val sameSession = prev.shows(session.summary.id)
+            val switchedAway = prev.sessionId != session.summary.id && prev.sessionId != before?.sessionId
+            val olderThanLocal = sameSession && !overwriteLocal &&
+                prev.restoreGeneration == session.restoreGeneration &&
+                session.summary.revision < (prev.summary?.revision ?: 0L)
+            if (switchedAway || olderThanLocal) {
+                superseded = true
+                return@updateBuffer if (olderThanLocal) prev.copy(loadingSession = false) else prev
+            }
             if (!overwriteLocal && sameSession &&
                 prev.restoreGeneration != null &&
                 prev.restoreGeneration != session.restoreGeneration
@@ -1934,14 +3478,110 @@ internal class ForgeShellController(
                     generationStale = true,
                 )
             }
-            val keepLocal = sameSession && (prev.dirty || prev.conflict != null || prev.generationStale) && !overwriteLocal
-            val nextDraft = if (keepLocal) prev.localDraft else session.draft
+
+            val validStepIds = session.steps.mapTo(HashSet(session.steps.size)) { it.id }
+            val loadedRecord = when {
+                sameSession && prev.record != null -> prev.record.copy(
+                    restoreGeneration = session.restoreGeneration,
+                    sessionId = session.summary.id,
+                    segment = forceSegment ?: prev.record.segment.ifBlank { defaultSegmentForMethod(method) },
+                )
+                persistedCopy != null && persistedCopy.restoreGeneration == session.restoreGeneration -> {
+                    val filteredByStep = persistedCopy.byStep.filterKeys { it.isEmpty() || it in validStepIds }
+                    persistedCopy.copy(
+                        byStep = filteredByStep,
+                        activeStepId = persistedCopy.activeStepId?.takeIf { it in validStepIds },
+                        segment = forceSegment
+                            ?: prev.record?.segment?.takeIf {
+                                prev.sessionId == session.summary.id && it.isNotBlank() && it != defaultSegmentForMethod(method)
+                            }
+                            ?: persistedCopy.segment.ifBlank { defaultSegmentForMethod(method) },
+                    )
+                }
+                else -> defaultRecordCopy(
+                    method = method,
+                    restoreGeneration = session.restoreGeneration,
+                    sessionId = session.summary.id,
+                    segment = forceSegment
+                        ?: prev.record?.segment?.takeIf { prev.sessionId == session.summary.id && it.isNotBlank() }
+                        ?: defaultSegmentForMethod(method),
+                ).copy(baseRevision = session.summary.revision, baseDraft = session.draft)
+            }
+
+            var resolvedConflict = prev.conflict.takeIf { sameSession }
+            fun mergeLocal(base: ForgeDraft?, baseRevision: Long, local: ForgeDraft): ForgeDraft {
+                val merge = mergeForgeDraftThreeWay(base, local, session.draft)
+                if (merge.conflictedFields.isEmpty()) return merge.merged
+                resolvedConflict = ForgeDraftConflict(
+                    sessionId = session.summary.id,
+                    baseRevision = baseRevision,
+                    localDraft = local,
+                    remoteSession = session,
+                    errorCode = "forge_revision_conflict",
+                    dialogOpen = false,
+                    mergedDraft = merge.merged,
+                    conflictedFields = merge.conflictedFields,
+                )
+                return local
+            }
+            val unsyncedCopy = persistedCopy?.pendingDraft?.withBookTextFrom(session.draft)?.takeIf { it != session.draft }
+            val nextDraft: ForgeDraft = when {
+                overwriteLocal -> session.draft
+                sameSession && (prev.conflict != null || prev.generationStale) -> prev.localDraft
+                // The saved draft moved while there are unsaved edits, or is this buffer's own save still in flight.
+                sameSession && prev.dirty -> mergeLocal(
+                    base = if (session.draft == prev.pendingDraftSnapshot) session.draft else prev.serverDraft,
+                    baseRevision = prev.summary?.revision ?: 0L,
+                    local = prev.localDraft,
+                )
+                !sameSession && persistedCopy != null && unsyncedCopy != null -> if (persistedCopy.baseRevision == session.summary.revision) {
+                    unsyncedCopy
+                } else {
+                    mergeLocal(
+                        base = persistedCopy.baseDraft?.let { it.withBookTextFrom(session.draft) ?: it },
+                        baseRevision = persistedCopy.baseRevision,
+                        local = unsyncedCopy,
+                    )
+                }
+                else -> session.draft
+            }
+
             val mergedCache = if (sameSession) {
-                prev.loadedSteps.filterKeys { id -> session.steps.any { it.id == id } }
+                prev.loadedSteps.filterKeys { id -> id in validStepIds }
             } else {
                 emptyMap()
             }
-            prev.copy(
+
+            val nowHasActiveRun = session.summary.activeRunId != null || session.steps.any { it.isActiveStatus() }
+            val nextRunStarted = when {
+                nowHasActiveRun -> prev.runStartedElapsedMs.takeIf { sameSession } ?: SystemClock.elapsedRealtime()
+                else -> null
+            }
+            val seenResultSeq = if (sameSession) prev.seenResultSeq ?: 0L else session.steps.latestRunResultSeq()
+            // The service may already point at a draft the user has not been offered yet.
+            val finalDraft = if (sameSession && !overwriteLocal && prev.userEditedSinceRunStart &&
+                session.steps.any { it.isRunResult() && it.seq > seenResultSeq }
+            ) {
+                nextDraft.copy(
+                    resultId = prev.shownSteps.resolveActiveResult(prev.localDraft)?.id ?: prev.localDraft.resultId,
+                )
+            } else {
+                nextDraft
+            }
+
+            val dirty = finalDraft != session.draft
+            val nextRecord = loadedRecord.copy(activeStepId = finalDraft.resultId ?: loadedRecord.activeStepId).let { rec ->
+                // An open conflict still needs the draft both sides started from.
+                if (resolvedConflict != null) rec
+                else rec.copy(
+                    baseRevision = session.summary.revision,
+                    baseDraft = session.draft,
+                    pendingDraft = finalDraft.takeIf { dirty },
+                )
+            }
+            if (nextRecord != prev.record) recordToSave = nextRecord
+            val host = if (prev.sessionId == session.summary.id) prev else ForgeMethodBuffer(method = method)
+            host.copy(
                 sessionId = session.summary.id,
                 summary = session.summary,
                 restoreGeneration = if (sameSession && prev.generationStale && !overwriteLocal) {
@@ -1950,15 +3590,24 @@ internal class ForgeShellController(
                     session.restoreGeneration
                 },
                 serverDraft = session.draft,
-                localDraft = nextDraft,
-                dirty = if (keepLocal) nextDraft != session.draft else false,
+                localDraft = finalDraft,
+                dirty = dirty,
                 loadingSession = false,
                 steps = session.steps,
                 loadedSteps = mergedCache,
-                selectedStepId = prev.selectedStepId?.takeIf { id -> session.steps.any { it.id == id } },
-                generationStale = if (overwriteLocal) false else prev.generationStale,
+                selectedStepId = host.selectedStepId?.takeIf { it in validStepIds },
+                conflict = resolvedConflict,
+                generationStale = if (overwriteLocal) false else host.generationStale,
+                record = nextRecord,
+                runStartedElapsedMs = nextRunStarted,
+                runStartUserEdits = host.runStartUserEdits ?: host.userEdits.takeIf { nowHasActiveRun },
+                seenResultSeq = seenResultSeq,
+                newResultBannerStepId = host.newResultBannerStepId?.takeIf { it in validStepIds },
+                liveTail = if (nowHasActiveRun) host.liveTail else null,
             )
         }
+        if (superseded) return
+        recordToSave?.let { workCopyStore.enqueueSave(it) }
         if (generationChanged) {
             debounceJobs.remove(method)?.cancel()
             applyObservedGeneration(session.restoreGeneration)
@@ -1968,6 +3617,12 @@ internal class ForgeShellController(
         val toHydrate = selectStepIdsToHydrate(method, session.draft, session.steps, _state.value.buffers[method]?.selectedStepId)
         if (toHydrate.isNotEmpty()) {
             ensureStepsLoaded(method, session.summary.id, toHydrate)
+        }
+        settleArrivedResult(method, session.summary.id)
+        refreshShownProjection(method)
+        scheduleDebouncedFlush(method)
+        if (method == "blend" || method == "temper") {
+            scheduleFreshnessCheck(method)
         }
     }
 
@@ -1983,7 +3638,14 @@ internal class ForgeShellController(
             if (prev.sessionId != sessionId) return@updateBuffer prev
             val byId = LinkedHashMap<String, ForgeStep>(prev.steps.size + delta.size)
             for (s in prev.steps) byId[s.id] = s
-            for (s in delta) byId[s.id] = s
+            for (s in delta) {
+                val old = byId[s.id]
+                byId[s.id] = if (old != null && s.isActiveStatus() && old.seq == s.seq) {
+                    s.copy(total = maxOf(old.total, s.total))
+                } else {
+                    s
+                }
+            }
             val merged = byId.values.toList()
             nextSteps = merged
             currentDraft = prev.localDraft
@@ -1991,15 +3653,23 @@ internal class ForgeShellController(
             val updatedSummary = prev.summary?.copy(
                 seq = maxOf(prev.summary.seq, delta.maxOfOrNull { it.seq } ?: prev.summary.seq),
             )
+            val nowHasActive = updatedSummary?.activeRunId != null || merged.any { it.isActiveStatus() }
             prev.copy(
                 summary = updatedSummary,
                 steps = merged,
+                runStartedElapsedMs = if (nowHasActive) (prev.runStartedElapsedMs ?: SystemClock.elapsedRealtime()) else null,
+                runStartUserEdits = prev.runStartUserEdits ?: prev.userEdits.takeIf { nowHasActive },
             )
         }
-        val toHydrate = (delta.map { it.id } + selectStepIdsToHydrate(method, currentDraft, nextSteps, selectedId)).distinct()
+        // Only hydrate terminal or non-running changed steps so active streaming ticks stay lightweight.
+        val terminalDeltaIds = delta.filter { !it.isActiveStatus() }.map { it.id }
+        val toHydrate = (terminalDeltaIds + selectStepIdsToHydrate(method, currentDraft, nextSteps, selectedId)).distinct()
         if (toHydrate.isNotEmpty()) {
             ensureStepsLoaded(method, sessionId, toHydrate)
         }
+        settleArrivedResult(method, sessionId)
+        refreshShownProjection(method)
+        scheduleDebouncedFlush(method)
     }
 
     private fun selectStepIdsToHydrate(
@@ -2019,17 +3689,15 @@ internal class ForgeShellController(
         val latestRunId = steps.lastOrNull()?.runId
         if (latestRunId != null) {
             for (step in steps) {
-                if (step.runId == latestRunId) wanted.add(step.id)
+                if (step.runId == latestRunId && !step.isActiveStatus()) wanted.add(step.id)
             }
         }
-        // Hydrate cross-round completed/partial steps across all methods so round/result selectors
-        // and before/after trial comparisons remain populated even on long multi-round sessions.
         for (step in steps) {
             if ((step.status == "done" || step.status == "partial") && step.kind in WORKBENCH_HYDRATE_KINDS) {
                 wanted.add(step.id)
             }
         }
-        steps.takeLast(RECENT_STEPS_TO_HYDRATE).forEach { wanted.add(it.id) }
+        steps.filter { !it.isActiveStatus() }.takeLast(RECENT_STEPS_TO_HYDRATE).forEach { wanted.add(it.id) }
         val validIds = steps.mapTo(HashSet(steps.size)) { it.id }
         return wanted.filter { it in validIds }
     }
@@ -2040,7 +3708,7 @@ internal class ForgeShellController(
         val summaryById = buf.steps.associateBy { it.id }
         val needed = stepIds.filter { id ->
             val summary = summaryById[id] ?: return@filter false
-            if (summary.status == "queued") return@filter false
+            if (summary.status == "queued" || summary.status == "running") return@filter false
             val cached = buf.loadedSteps[id]
             cached == null || cached.seq < summary.seq || cached.status != summary.status
         }
@@ -2059,6 +3727,34 @@ internal class ForgeShellController(
                 // Keep summary entry if individual detail fetch fails.
             }
         }
+        refreshShownProjection(method)
+    }
+
+    private fun refreshShownProjection(method: String) {
+        if (_state.value.method != method) return
+        val buf = _state.value.buffers[method] ?: return
+        val shown = buf.shownSteps.resolveActiveResult(buf.localDraft) ?: return
+        val current = buf.projection?.takeIf { buf.projectionStepId == shown.id }
+        if (!buf.projecting && current?.editSeq != (buf.record?.workFor(shown.id)?.editSeq ?: 0L)) {
+            requestProjection(shown.id)
+        }
+    }
+
+    private fun scheduleFreshnessCheck(method: String) {
+        val buf = _state.value.buffers[method] ?: return
+        if (buf.sessionId == null || buf.dirty || buf.generationStale) return
+        val kinds = when (method) {
+            "blend" -> setOf("analyze_blend")
+            "temper" -> setOf("diagnose")
+            else -> return
+        }
+        val analysis = buf.mergedSteps.resolveActiveAnalysis(buf.localDraft, kinds) ?: return
+        refreshFreshness(
+            forgeCmd(
+                action = if (method == "blend") "compose" else "revise_and_retest",
+                stepId = analysis.id,
+            ),
+        )
     }
 
     // ---- Internal Helpers ----
@@ -2072,7 +3768,6 @@ internal class ForgeShellController(
 
         debounceJobs[method] = uiScope.launch {
             delay(if (hasSession) DRAFT_DEBOUNCE_EXISTING_MS else DRAFT_DEBOUNCE_CREATE_MS)
-            // Only the delay is replaceable. A flush cancels any timer still registered here.
             debounceJobs.remove(method)
             flushDraft(method, forceCreate = false)
         }
@@ -2088,27 +3783,84 @@ internal class ForgeShellController(
             val current = prev.buffers[method] ?: ForgeMethodBuffer(
                 method = method,
                 restoreGeneration = prev.restoreGeneration,
+                record = defaultRecordCopy(method, prev.restoreGeneration.orEmpty()),
             )
             val next = transform(current)
             if (next === current) prev else prev.copy(buffers = prev.buffers + (method to next))
         }
     }
 
+    private fun applyBufferError(method: String, error: Throwable) {
+        val failure = error as? ForgeFailure
+        val code = failure?.code
+        val httpStatus = failure?.status
+        val msg = translateForgeError(context, code, httpStatus = httpStatus)
+        updateBuffer(method) {
+            it.copy(
+                errorMessage = msg,
+                errorCode = code,
+                errorHttpStatus = httpStatus,
+                errorCanRetryNonStream = false,
+            )
+        }
+    }
+
     private fun translateError(error: Throwable): String {
-        val code = (error as? ForgeFailure)?.code
-        return translateForgeError(context, code, error.message)
+        val failure = error as? ForgeFailure
+        return translateForgeError(context, failure?.code, httpStatus = failure?.status)
+    }
+
+    private fun resolveStyleSaveName(
+        method: String,
+        userSaveName: String?,
+        step: ForgeStep?,
+        draft: ForgeDraft,
+    ): String {
+        userSaveName?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        val primarySourceName = draft.sources.firstOrNull { it.kind == "style" }?.name?.trim()?.takeIf { it.isNotBlank() }
+            ?: step?.original?.name?.trim()?.takeIf { it.isNotBlank() }
+        val suggested = step?.output?.suggestedName
+            ?.replace(Regex("""[\r\n\t]+"""), " ")
+            ?.replace(Regex("""\s{2,}"""), " ")
+            ?.trim()
+            ?.takeCodePoints(MAX_SUGGESTED_NAME_CHARS)
+            ?.takeIf { it.isNotBlank() && it != primarySourceName }
+        if (suggested != null) return suggested
+        val styleName = step?.output?.style?.name?.trim()?.takeIf { it.isNotBlank() }
+        if (primarySourceName == null && method != "heart" && styleName != null) return styleName
+        val methodName = context.getString(forgeMethodNameRes(method))
+        return if (primarySourceName != null) {
+            context.getString(R.string.forge_shell_default_style_pair_name, primarySourceName, methodName)
+        } else {
+            context.getString(R.string.forge_shell_default_new_style_name, methodName)
+        }
+    }
+
+    private fun String.takeCodePoints(limit: Int): String {
+        if (length <= limit) return this
+        var count = 0
+        var i = 0
+        while (i < length && count < limit) {
+            val cp = codePointAt(i)
+            i += Character.charCount(cp)
+            count++
+        }
+        return substring(0, i)
     }
 
     private fun newOperationId(): String = "op_${Uuid.random()}"
 
     private companion object {
         const val PREFS_NAME = "distill_ui_prefs"
+        val TRIAL_ACTIONS = setOf("write", "write_original", "rewrite")
         const val DRAFT_DEBOUNCE_EXISTING_MS = 700L
         const val DRAFT_DEBOUNCE_CREATE_MS = 1_200L
         const val ACTIVE_POLL_INTERVAL_MS = 1_500L
+        const val ACTIVE_POLL_MAX_BACKOFF_MS = 8_000L
         const val LEAVE_FLUSH_TIMEOUT_MS = 2_000L
         const val STEP_TEXT_PAGE_SIZE = 65_536
         const val RECENT_STEPS_TO_HYDRATE = 12
+        const val MAX_SUGGESTED_NAME_CHARS = 12
         val WORKBENCH_HYDRATE_KINDS = setOf(
             "explore",
             "compose",
@@ -2140,6 +3892,8 @@ internal fun rememberForgeShellController(
     onOpenStyle: (String) -> Unit,
     onShowMessage: (text: String, isError: Boolean, undoLabel: String?, onUndo: (() -> Unit)?) -> Unit,
     onSelectionChanged: (method: String, sessionId: String?) -> Unit,
+    onUseForAssistant: (String) -> Unit = onOpenStyle,
+    onCreatePlainStyle: (suspend (DistillCreateStyleRequest) -> DistillStyleDetail?)? = null,
 ): ForgeShellController {
     val uiScope = rememberCoroutineScope()
     val controller = remember(service, flushScope, context) {
@@ -2151,98 +3905,50 @@ internal fun rememberForgeShellController(
             onOpenStyle = onOpenStyle,
             onShowMessage = onShowMessage,
             onSelectionChanged = onSelectionChanged,
+            onUseForAssistant = onUseForAssistant,
+            onCreatePlainStyle = onCreatePlainStyle,
         )
     }
     DisposableEffect(controller) {
         controller.start()
         onDispose { controller.dispose() }
     }
+    // Bound to the whole page, so polling also stops when the app is left from the library or the editor.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { controller.onResume() }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { controller.onPause() }
     return controller
 }
 
-internal fun translateForgeError(context: Context, errorCode: String?, fallbackMessage: String? = null): String {
-    val res = forgeErrorLabelResOrNull(errorCode)
-    if (res != null) return context.getString(res)
-    if (!errorCode.isNullOrBlank()) {
-        val sharedRes = distillJobErrorLabelRes(errorCode)
-        if (sharedRes != R.string.distill_job_error_generic) {
-            return context.getString(sharedRes)
-        }
-    }
-    return context.getString(
-        R.string.forge_shell_err_generic,
-        errorCode?.takeIf { it.isNotBlank() } ?: fallbackMessage?.take(60) ?: "unknown",
+/**
+ * Translates any Forge error code through the single [ForgePresentation] whitelist.
+ * Never echoes raw exception messages or internal English error codes.
+ */
+internal fun translateForgeError(
+    context: Context,
+    errorCode: String?,
+    httpStatus: Int? = null,
+    canRetryNonStream: Boolean = false,
+): String {
+    val presentation = ForgePresentation.errorPresentation(
+        code = errorCode,
+        httpStatus = httpStatus,
+        canRetryNonStream = canRetryNonStream,
     )
+    return context.getString(presentation.titleRes)
 }
 
 @StringRes
-internal fun forgeErrorLabelResOrNull(errorCode: String?): Int? = when (errorCode) {
-    "forge_revision_conflict" -> R.string.forge_shell_err_revision_conflict
-    DistillErrorCodes.RESTORE_GENERATION_CHANGED -> R.string.forge_shell_err_generation_mismatch
-    DistillErrorCodes.OPERATION_CONFLICT -> R.string.forge_shell_err_operation_conflict
-    "forge_session_busy" -> R.string.forge_shell_err_busy
-    "forge_session_not_found",
-    "forge_step_not_found",
-    "forge_run_not_found",
-    "forge_candidate_not_found",
-    "forge_version_not_found",
-    -> R.string.forge_shell_err_not_found
-    DistillErrorCodes.STYLE_NOT_FOUND,
-    DistillErrorCodes.SOURCE_UNAVAILABLE,
-    DistillErrorCodes.JOB_NOT_FOUND,
-    -> R.string.forge_shell_err_source_missing
-    "forge_empty_draft",
-    "forge_empty_input",
-    "forge_empty_feedback",
-    "forge_empty_selection",
-    "forge_empty_style",
-    "forge_empty_tasks",
-    "forge_empty_edits",
-    "forge_empty_name",
-    "forge_empty_transfer",
-    "forge_insufficient_sources",
-    "forge_missing_prose",
-    "forge_nothing_to_run",
-    "forge_no_writes_to_diagnose",
-    -> R.string.forge_shell_err_empty_input
-    "forge_pending_decisions" -> R.string.forge_shell_err_unresolved_conflicts
-    "forge_analysis_stale",
-    "forge_analysis_not_ready",
-    "forge_analysis_required",
-    -> R.string.forge_shell_err_analysis_stale
-    "forge_preview_expired" -> R.string.forge_shell_err_preview_stale
-    DistillErrorCodes.UNCONFIRMED_RESULT -> R.string.forge_shell_err_unconfirmed_required
-    DistillErrorCodes.OUTPUT_INCOMPLETE,
-    DistillErrorCodes.EMPTY_OUTPUT,
-    -> R.string.forge_shell_err_parse_failed
-    "forge_invalid_action",
-    "forge_invalid_method",
-    "forge_invalid_verb",
-    "forge_invalid_block",
-    "forge_invalid_choice",
-    "forge_duplicate_choice",
-    "forge_invalid_cursor",
-    "forge_incomplete_writes",
-    "forge_invalid_item_id",
-    "forge_invalid_mark",
-    "forge_invalid_range",
-    "forge_invalid_source",
-    "forge_invalid_step_ids",
-    "forge_invalid_target_method",
-    "forge_invalid_transfer_step",
-    "forge_invalid_task_id",
-    "forge_invalid_tasks",
-    "forge_missing_draft",
-    "forge_missing_step",
-    "forge_missing_run_id",
-    "forge_step_has_no_original",
-    "forge_step_has_no_style",
-    "forge_step_not_ready",
-    "forge_step_not_retryable",
-    "forge_step_superseded",
-    "forge_run_not_retryable",
-    -> R.string.forge_shell_err_invalid_action
-    else -> null
+internal fun forgeMethodNameRes(method: String): Int = when (method) {
+    "extract" -> R.string.distill_forge_grid_method_extract
+    "blend" -> R.string.distill_forge_grid_method_blend
+    "condense" -> R.string.distill_forge_grid_method_condense
+    "generalize" -> R.string.distill_forge_grid_method_generalize
+    "heart" -> R.string.distill_forge_grid_method_heart
+    "branch" -> R.string.distill_forge_grid_method_branch
+    "feedback" -> R.string.distill_forge_grid_method_feedback
+    "compare" -> R.string.distill_forge_grid_method_compare
+    "temper" -> R.string.distill_forge_grid_method_temper
+    else -> R.string.distill_forge_grid_method_heart
 }
 
 @StringRes

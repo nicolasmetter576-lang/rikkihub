@@ -16,7 +16,7 @@
     <string name="distill_selection_status_stopping">Stopping</string>
     <string name="distill_selection_status_stopped">Stopped</string>
     <string name="distill_selection_status_awaiting_review">Awaiting review</string>
-    <string name="distill_selection_status_needs_verification">Needs verification</string>
+    <string name="distill_selection_status_needs_verification">May have sent</string>
     <string name="distill_selection_status_needs_input">Needs adjustment</string>
     <string name="distill_selection_status_ready">Ready</string>
     <string name="distill_selection_status_handing_off">Starting extraction</string>
@@ -27,7 +27,7 @@
     <string name="distill_selection_phase_reviewing">Waiting for your review</string>
     <string name="distill_selection_phase_reading">Reading selected passages</string>
     <string name="distill_selection_phase_followup_search">Running follow-up search</string>
-    <string name="distill_selection_phase_finalizing">Freezing final ranges</string>
+    <string name="distill_selection_phase_finalizing">Confirming selected passages</string>
     <string name="distill_selection_phase_done">Completed</string>
 
     <string name="distill_selection_banner_pending_review">%1$d new passages awaiting review</string>
@@ -39,8 +39,8 @@
     <string name="distill_selection_banner_open_input">Adjust query</string>
     <string name="distill_selection_banner_open_detail">Open details</string>
     <string name="distill_selection_banner_start_extract">Extract with result</string>
-    <string name="distill_selection_banner_expand_trace">Traceability</string>
-    <string name="distill_selection_banner_collapse_trace">Hide trace</string>
+    <string name="distill_selection_banner_expand_trace">View details</string>
+    <string name="distill_selection_banner_collapse_trace">Hide details</string>
     <string name="distill_selection_history_count">Selection history (%1$d)</string>
 
     <string name="distill_selection_active_exists_title">An existing AI selection task needs attention (%1$s)</string>
@@ -68,7 +68,7 @@
     <string name="distill_selection_review_every_time_desc">Pause whenever new candidates or expanded ranges go beyond what you already reviewed.</string>
 
     <string name="distill_selection_auto_handoff_switch">Start extraction automatically when done</string>
-    <string name="distill_selection_auto_handoff_desc">Freezes the final read ranges and launches extraction without tapping Start again.</string>
+    <string name="distill_selection_auto_handoff_desc">Starts extraction automatically once passages are confirmed.</string>
 
     <string name="distill_selection_focus_switch">Include manual focus passages (%1$d ranges · %2$s)</string>
     <string name="distill_selection_focus_desc">Manual focus passages are always delivered to the extraction model. Uniform or random samples never restrict AI search.</string>
@@ -98,7 +98,7 @@
     <string name="distill_selection_stopping_note">Stopping and cancelling remaining requests.</string>
     <string name="distill_selection_resume">Continue</string>
     <string name="distill_selection_retry_manual">Retry manually</string>
-    <string name="distill_selection_retry_non_stream">Retry without streaming</string>
+    <string name="distill_selection_retry_non_stream">Retry another way</string>
     <string name="distill_selection_proceed_current">Extract with current passages</string>
     <string name="distill_selection_change_model">Replace model</string>
     <string name="distill_selection_apply_model_resume">Apply model &amp; continue</string>
@@ -109,7 +109,7 @@
     <string name="distill_selection_unconfirmed_title">Unconfirmed request needs your decision</string>
     <string name="distill_selection_unconfirmed_desc">This request was sent before an interruption or disconnect and may already have been processed or billed. Resending may incur duplicate charges, or you can skip this step and continue.</string>
     <string name="distill_selection_unconfirmed_kind_search_batch">Search batch</string>
-    <string name="distill_selection_unconfirmed_kind_search_clarify">Out-of-bounds clarification</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">Recheck out-of-range passages</string>
     <string name="distill_selection_unconfirmed_kind_distill_turn">Distill reading turn</string>
     <string name="distill_selection_unconfirmed_resend">Resend step (may double-bill)</string>
     <string name="distill_selection_unconfirmed_skip">Skip step &amp; continue</string>
@@ -173,13 +173,13 @@
     <string name="distill_selection_manual_add_note_hint">Optional note (why this passage matters)</string>
     <string name="distill_selection_manual_add_focus">Mark as focus (always delivered)</string>
     <string name="distill_selection_manual_add_confirm">Add passage</string>
-    <string name="distill_selection_manual_add_invalid_range">End offset must be greater than start offset.</string>
+    <string name="distill_selection_manual_add_invalid_range">End position must be greater than start.</string>
 
     <string name="distill_selection_needs_input_title">No usable text matched yet</string>
     <string name="distill_selection_needs_input_desc">Refine your search requirements or add passages manually before continuing. Empty styles will not be generated.</string>
     <string name="distill_selection_insufficient_blocks">Blocks with insufficient material: %1$s</string>
-    <string name="distill_selection_handoff_section">Downstream extraction</string>
-    <string name="distill_selection_handoff_ready_desc">Final read ranges are frozen (%1$s). Start extraction directly with this result.</string>
+    <string name="distill_selection_handoff_section">Start extraction</string>
+    <string name="distill_selection_handoff_ready_desc">Selected %1$s, ready to extract.</string>
     <string name="distill_selection_handoff_started_item">Extraction started</string>
     <string name="distill_selection_handoff_open_job">Open job</string>
     <string name="distill_selection_handoff_retry_failed">Retry handoff</string>
@@ -224,11 +224,11 @@
     <string name="distill_selection_error_empty_query">Please enter at least one search requirement.</string>
     <string name="distill_selection_error_invalid_mode">Unsupported material mode.</string>
     <string name="distill_selection_error_seq_conflict">Updated from another device or view. Refreshed to the latest state; please review before trying again.</string>
-    <string name="distill_selection_error_invalid_state">This action is not available in the current state.</string>
+    <string name="distill_selection_error_invalid_state">This step isn\'t available right now. Refresh and try again.</string>
     <string name="distill_selection_error_candidate_not_found">Candidate passage not found.</string>
     <string name="distill_selection_error_range_outside_allowed">Range falls outside allowed or non-excluded text.</string>
-    <string name="distill_selection_error_invalid_selector_response">Selector model returned an invalid structure.</string>
-    <string name="distill_selection_error_invalid_distill_response">Extraction model returned an invalid reading directive.</string>
+    <string name="distill_selection_error_invalid_selector_response">The selector model didn\'t follow the expected format. Retry or switch models.</string>
+    <string name="distill_selection_error_invalid_distill_response">The extraction model didn\'t return a valid reading request. Retry or switch models.</string>
     <string name="distill_selection_error_no_usable_text">No usable passages were found.</string>
     <string name="distill_selection_error_unconfirmed_pending">Resolve the unconfirmed request before continuing.</string>
     <string name="distill_selection_error_handoff_failed">Failed to start downstream extraction. You can retry handoff below.</string>

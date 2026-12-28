@@ -162,9 +162,27 @@ class DistillVM(
             rememberedTargetEntryId = savedStateHandle.get<String>(KEY_TARGET_ENTRY_ID),
             returnToForgeFromLibrary = savedStateHandle.get<Boolean>(KEY_RETURN_TO_FORGE_FROM_LIBRARY) ?: false,
             returnToForgeFromWorkspace = savedStateHandle.get<Boolean>(KEY_RETURN_TO_FORGE_FROM_WORKSPACE) ?: false,
+            hasForgeReturn = !savedStateHandle.get<String>(KEY_FORGE_RETURN_POINT).isNullOrBlank(),
         )
     )
     val uiState: StateFlow<DistillUiState> = _uiState.asStateFlow()
+
+    internal data class PickingAssistantTarget(
+        val assistantId: String,
+        val entryId: String? = null,
+    )
+
+    private val _pickingForAssistant = MutableStateFlow<PickingAssistantTarget?>(
+        savedStateHandle.get<String>(KEY_PICKING_ASSISTANT_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { id ->
+                PickingAssistantTarget(
+                    assistantId = id,
+                    entryId = savedStateHandle.get<String>(KEY_PICKING_ENTRY_ID)?.takeIf { it.isNotBlank() },
+                )
+            },
+    )
+    internal val pickingForAssistant: StateFlow<PickingAssistantTarget?> = _pickingForAssistant.asStateFlow()
 
     private val _events = MutableSharedFlow<DistillUiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<DistillUiEvent> = _events.asSharedFlow()
@@ -218,8 +236,9 @@ class DistillVM(
     private val routeEpoch = AtomicLong(0L)
     private val metadataOpenEpoch = AtomicLong(0L)
 
-    @Volatile
-    private var activeDraftFlusher: Pair<String, suspend () -> Unit>? = null
+    private val activeDraftFlushers = ConcurrentHashMap<String, suspend () -> Unit>()
+    private val extractStyleIdFlow = MutableStateFlow<String?>(null)
+    private var currentExtractGeneration: String = ""
     private var routeTransitionJob: Job? = null
 
     private var lastAppliedRouteKey: String? = savedStateHandle.get<String>(KEY_APPLIED_ROUTE_KEY)
@@ -229,6 +248,7 @@ class DistillVM(
     init {
         observeLibraryAndConfig()
         observeActiveStyleDetail()
+        observeExtractStyleDetail()
         observeSearchQueries()
     }
 
@@ -391,6 +411,34 @@ class DistillVM(
         }
     }
 
+    private fun observeExtractStyleDetail() {
+        viewModelScope.launch {
+            extractStyleIdFlow.flatMapLatest { styleId ->
+                if (styleId == null) {
+                    flowOf(null to null)
+                } else {
+                    combine(
+                        repository.observeStyleDetail(styleId, includeSourceText = true),
+                        jobService.observeAttentionJobs(),
+                    ) { detail, jobs ->
+                        val matchedDetail = detail?.takeIf { it.id == styleId && it.deletedAt == null }
+                        val liveJob = jobs.asSequence()
+                            .filter { it.styleId == styleId }
+                            .maxWithOrNull(compareBy<DistillJobBrief>({ it.updatedAt }, { it.seq }))
+                        styleId to matchedDetail?.let {
+                            if (liveJob == it.activeJob) it else it.copy(activeJob = liveJob)
+                        }
+                    }
+                }
+            }.collect { (targetStyleId, detail) ->
+                _uiState.update { prev ->
+                    if (prev.extractStyleId != targetStyleId) prev
+                    else prev.copy(extractStyleDetail = detail)
+                }
+            }
+        }
+    }
+
     private fun observeSearchQueries() {
         viewModelScope.launch {
             searchQueryFlow
@@ -466,35 +514,37 @@ class DistillVM(
      * Switching tabs, changing styles, or navigating back invokes it before tearing down the pane.
      */
     fun registerDraftFlusher(draftId: String, flusher: suspend () -> Unit): () -> Unit {
-        val entry = draftId to flusher
-        activeDraftFlusher = entry
+        activeDraftFlushers[draftId] = flusher
         return {
-            if (activeDraftFlusher === entry) {
-                activeDraftFlusher = null
-            }
+            activeDraftFlushers.remove(draftId, flusher)
         }
     }
 
     private fun runAfterFlushingCurrentDraft(onReady: () -> Unit) {
         routeTransitionJob?.cancel()
-        val currentDraftId = when (val route = _uiState.value.route) {
-            is DistillRouteView.Workspace -> route.draftId
-            is DistillRouteView.Forge -> FORGE_DRAFT_FLUSHER_KEY
-            else -> null
+        val keysToFlush = when (val route = _uiState.value.route) {
+            is DistillRouteView.Workspace -> listOfNotNull(route.draftId.takeIf { it.isNotBlank() })
+            is DistillRouteView.Forge -> listOfNotNull(
+                FORGE_DRAFT_FLUSHER_KEY,
+                _uiState.value.extractDraftId.takeIf { it.isNotBlank() },
+            )
+            else -> emptyList()
         }
-        val entry = activeDraftFlusher
-        if (entry == null || currentDraftId.isNullOrBlank() || entry.first != currentDraftId) {
+        val flushers = keysToFlush.mapNotNull { activeDraftFlushers[it] }
+        if (flushers.isEmpty()) {
             onReady()
             return
         }
         routeTransitionJob = viewModelScope.launch {
             val flushJob = appScope.launch {
-                try {
-                    entry.second()
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    // Never block navigation on a failed flush; caller retains local draft/recovery.
+                for (flusher in flushers) {
+                    try {
+                        flusher()
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        // Never block navigation on a failed flush; caller retains local draft/recovery.
+                    }
                 }
             }
             withTimeoutOrNull(DRAFT_LEAVE_FLUSH_TIMEOUT_MS) { flushJob.join() }
@@ -521,12 +571,20 @@ class DistillVM(
         if (!targetAssistantId.isNullOrBlank()) {
             savedStateHandle[KEY_TARGET_ASSISTANT_ID] = targetAssistantId
             savedStateHandle[KEY_TARGET_ENTRY_ID] = targetEntryId
+            savedStateHandle[KEY_PICKING_ASSISTANT_ID] = targetAssistantId
+            savedStateHandle[KEY_PICKING_ENTRY_ID] = targetEntryId
+            _pickingForAssistant.value = PickingAssistantTarget(
+                assistantId = targetAssistantId,
+                entryId = targetEntryId?.takeIf { it.isNotBlank() },
+            )
             _uiState.update {
                 it.copy(
                     rememberedTargetAssistantId = targetAssistantId,
                     rememberedTargetEntryId = targetEntryId,
                 )
             }
+        } else {
+            clearPickingAssistant()
         }
 
         val normalizedTab = tab?.lowercase()
@@ -621,12 +679,184 @@ class DistillVM(
         }
     }
 
+    internal fun rememberForgeReturn(point: ForgeReturnPoint) {
+        val encoded = JsonInstant.encodeToString(ForgeReturnPoint.serializer(), point)
+        savedStateHandle[KEY_FORGE_RETURN_POINT] = encoded
+        _uiState.update { it.copy(hasForgeReturn = true) }
+    }
+
+    internal fun consumeForgeReturn(): ForgeReturnPoint? {
+        val raw = savedStateHandle.get<String>(KEY_FORGE_RETURN_POINT)
+        savedStateHandle.remove<String>(KEY_FORGE_RETURN_POINT)
+        _uiState.update { it.copy(hasForgeReturn = false) }
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            JsonInstant.decodeFromString(ForgeReturnPoint.serializer(), raw)
+        }.getOrNull()
+    }
+
+    internal fun returnFromForge(point: ForgeReturnPoint) {
+        val snapshot = _uiState.value
+        when (point.route) {
+            "workspace" -> {
+                val targetId = point.draftId?.takeIf { it.isNotBlank() }
+                val targetStillExists = targetId != null && snapshot.styles.any { it.id == targetId }
+                if (targetStillExists && targetId != null) {
+                    setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
+                    setRoute(
+                        DistillRouteView.Workspace(
+                            styleId = targetId,
+                            tab = DistillWorkspaceTab.fromRoute(point.tab) ?: DistillWorkspaceTab.STYLE,
+                            draftId = targetId,
+                            focusBlockIds = setOfNotNull(point.blockId),
+                        ),
+                    )
+                } else {
+                    setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
+                    setRoute(DistillRouteView.Library)
+                }
+            }
+            else -> {
+                setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
+                setRoute(DistillRouteView.Library)
+                val anchorId = point.anchor.blockId?.takeIf { it.isNotBlank() }
+                if (anchorId != null) {
+                    _events.tryEmit(DistillUiEvent.ScrollLibraryTo(anchorId, point.anchor.offset))
+                }
+            }
+        }
+    }
+
+    internal fun syncExtractResumableTarget(restoreGeneration: String) {
+        val cur = _uiState.value
+        val validIds = cur.styles.mapTo(HashSet(cur.styles.size)) { it.id }
+        val genChanged = currentExtractGeneration != restoreGeneration
+        currentExtractGeneration = restoreGeneration
+
+        val prefDraftKey = "${PREF_EXTRACT_DRAFT_PREFIX}$restoreGeneration"
+        val prefStyleKey = "${PREF_EXTRACT_STYLE_PREFIX}$restoreGeneration"
+        val prefJobKey = "${PREF_EXTRACT_JOB_PREFIX}$restoreGeneration"
+
+        val currentDraftId = if (!genChanged && cur.extractDraftId.isNotBlank()) cur.extractDraftId else null
+        val currentStyleId = if (!genChanged) cur.extractStyleId?.takeIf { it in validIds || it in pendingCreatedStyleIds } else null
+        val currentJobId = if (!genChanged) cur.extractJobId else null
+
+        if (currentDraftId != null && (cur.extractStyleId == null || currentStyleId != null)) {
+            if (extractStyleIdFlow.value != currentStyleId) extractStyleIdFlow.value = currentStyleId
+            return
+        }
+
+        val savedStyleId = prefs.getString(prefStyleKey, null)?.takeIf { it.isNotBlank() && it in validIds }
+        val savedDraftId = prefs.getString(prefDraftKey, null)?.takeIf { it.isNotBlank() }
+        val savedJobId = prefs.getString(prefJobKey, null)?.takeIf { it.isNotBlank() }
+        val activeJob = cur.activeJobs.firstOrNull { it.brief.styleId in validIds }
+
+        val resolvedStyleId: String?
+        val resolvedDraftId: String
+        val resolvedJobId: String?
+        when {
+            savedStyleId != null -> {
+                resolvedStyleId = savedStyleId
+                resolvedDraftId = savedStyleId
+                resolvedJobId = savedJobId ?: cur.activeJobs.firstOrNull { it.brief.styleId == savedStyleId }?.brief?.jobId
+            }
+            savedDraftId != null -> {
+                resolvedStyleId = null
+                resolvedDraftId = savedDraftId
+                resolvedJobId = null
+            }
+            activeJob != null -> {
+                resolvedStyleId = activeJob.brief.styleId
+                resolvedDraftId = activeJob.brief.styleId
+                resolvedJobId = activeJob.brief.jobId
+            }
+            else -> {
+                resolvedStyleId = null
+                resolvedDraftId = Uuid.random().toString()
+                resolvedJobId = null
+            }
+        }
+        persistExtractTarget(restoreGeneration, resolvedStyleId, resolvedDraftId, resolvedJobId)
+        extractStyleIdFlow.value = resolvedStyleId
+        _uiState.update {
+            it.copy(
+                extractDraftId = resolvedDraftId,
+                extractStyleId = resolvedStyleId,
+                extractJobId = resolvedJobId,
+                extractStyleDetail = it.extractStyleDetail?.takeIf { d -> d.id == resolvedStyleId },
+            )
+        }
+    }
+
+    internal fun resetExtractDraft(restoreGeneration: String) {
+        currentExtractGeneration = restoreGeneration
+        val freshDraftId = Uuid.random().toString()
+        persistExtractTarget(restoreGeneration, null, freshDraftId, null)
+        extractStyleIdFlow.value = null
+        _uiState.update {
+            it.copy(
+                extractDraftId = freshDraftId,
+                extractStyleId = null,
+                extractJobId = null,
+                extractStyleDetail = null,
+            )
+        }
+    }
+
+    private fun persistExtractTarget(
+        restoreGeneration: String,
+        styleId: String?,
+        draftId: String,
+        jobId: String?,
+    ) {
+        prefs.edit()
+            .putString("${PREF_EXTRACT_DRAFT_PREFIX}$restoreGeneration", draftId)
+            .apply {
+                if (styleId.isNullOrBlank()) remove("${PREF_EXTRACT_STYLE_PREFIX}$restoreGeneration")
+                else putString("${PREF_EXTRACT_STYLE_PREFIX}$restoreGeneration", styleId)
+                if (jobId.isNullOrBlank()) remove("${PREF_EXTRACT_JOB_PREFIX}$restoreGeneration")
+                else putString("${PREF_EXTRACT_JOB_PREFIX}$restoreGeneration", jobId)
+            }
+            .apply()
+    }
+
     fun openForge(
         method: String? = null,
         sessionId: String? = null,
         incoming: ForgeIncomingMaterial? = null,
     ) {
         initialRouteResolved = true
+        val prevSnapshot = _uiState.value
+        if (incoming != null && !prevSnapshot.hasForgeReturn) {
+            when (val curRoute = prevSnapshot.route) {
+                is DistillRouteView.Workspace -> {
+                    val firstSpan = incoming.source.ranges.firstOrNull()
+                    rememberForgeReturn(
+                        ForgeReturnPoint(
+                            route = "workspace",
+                            draftId = curRoute.styleId ?: curRoute.draftId,
+                            tab = curRoute.tab.routeKey,
+                            blockId = firstSpan?.blockId ?: incoming.source.blockIds?.firstOrNull(),
+                            start = firstSpan?.start,
+                            end = firstSpan?.end,
+                        ),
+                    )
+                }
+                DistillRouteView.Library -> {
+                    rememberForgeReturn(
+                        ForgeReturnPoint(
+                            route = "library",
+                            anchor = ForgeAnchor(
+                                sectionId = "library",
+                                blockId = prevSnapshot.scrollAnchor?.styleId,
+                                offset = prevSnapshot.scrollAnchor?.offsetPx ?: 0,
+                            ),
+                        ),
+                    )
+                }
+                else -> Unit
+            }
+        }
         val fallback = lastForgeRoute()
         val resolvedMethod = method?.let(::normalizeForgeMethod) ?: fallback.method
         val resolvedSessionId = sessionId ?: if (method == null || resolvedMethod == fallback.method) fallback.sessionId else null
@@ -758,6 +988,17 @@ class DistillVM(
      */
     fun onDraftCreated(styleId: String) {
         if (styleId.isBlank()) return
+        val cur = _uiState.value
+        if (cur.route is DistillRouteView.Forge && cur.extractDraftId == styleId) {
+            pendingCreatedStyleIds.add(styleId)
+            persistExtractTarget(currentExtractGeneration, styleId, styleId, cur.extractJobId)
+            extractStyleIdFlow.value = styleId
+            _uiState.update { prev ->
+                if (prev.extractDraftId != styleId) prev
+                else prev.copy(extractStyleId = styleId)
+            }
+            return
+        }
         _uiState.update { prev ->
             val current = prev.route as? DistillRouteView.Workspace ?: return@update prev
             if (current.draftId != styleId) return@update prev
@@ -772,7 +1013,14 @@ class DistillVM(
         }
     }
 
+    internal fun clearPickingAssistant() {
+        savedStateHandle[KEY_PICKING_ASSISTANT_ID] = null
+        savedStateHandle[KEY_PICKING_ENTRY_ID] = null
+        _pickingForAssistant.value = null
+    }
+
     fun clearTargetAssistant() {
+        clearPickingAssistant()
         savedStateHandle[KEY_TARGET_ASSISTANT_ID] = null
         savedStateHandle[KEY_TARGET_ENTRY_ID] = null
         _uiState.update {
@@ -1730,8 +1978,11 @@ class DistillVM(
 
     fun onMergeApplied(result: DistillMergeApplyResult) {
         // D1's DistillMergeService persists lastMergeAssistantId atomically; G1 only clears UI selection.
-        if (result.isSuccess && _uiState.value.multiSelectActive) {
-            _uiState.update { it.copy(multiSelectActive = false, selectedBlocks = emptyList()) }
+        if (result.isSuccess) {
+            clearPickingAssistant()
+            if (_uiState.value.multiSelectActive) {
+                _uiState.update { it.copy(multiSelectActive = false, selectedBlocks = emptyList()) }
+            }
         }
     }
 
@@ -2970,10 +3221,14 @@ class DistillVM(
         const val PREF_SORT = "library_sort"
         const val PREF_FORGE_LAST_METHOD = "forge_last_method"
         const val PREF_FORGE_LAST_SESSION_ID = "forge_last_session_id"
+        const val PREF_EXTRACT_DRAFT_PREFIX = "forge_extract_draft_"
+        const val PREF_EXTRACT_STYLE_PREFIX = "forge_extract_style_"
+        const val PREF_EXTRACT_JOB_PREFIX = "forge_extract_job_"
 
         const val KEY_ROUTE_MODE = "distill_route_mode"
         const val KEY_FORGE_METHOD = "distill_forge_method"
         const val KEY_FORGE_SESSION_ID = "distill_forge_session_id"
+        const val KEY_FORGE_RETURN_POINT = "distill_forge_return_point"
         const val KEY_RETURN_TO_FORGE_FROM_LIBRARY = "distill_return_forge_library"
         const val KEY_RETURN_TO_FORGE_FROM_WORKSPACE = "distill_return_forge_workspace"
         const val KEY_ACTIVE_STYLE_ID = "distill_active_style_id"
@@ -2983,6 +3238,8 @@ class DistillVM(
         const val KEY_APPLIED_ROUTE_KEY = "distill_applied_route_key"
         const val KEY_TARGET_ASSISTANT_ID = "distill_target_assistant_id"
         const val KEY_TARGET_ENTRY_ID = "distill_target_entry_id"
+        const val KEY_PICKING_ASSISTANT_ID = "distill_picking_assistant_id"
+        const val KEY_PICKING_ENTRY_ID = "distill_picking_entry_id"
         const val KEY_READER_STYLE_ID = "distill_reader_style_id"
         const val KEY_READER_EXPANDED = "distill_reader_expanded"
         const val KEY_READER_FULL_STYLE = "distill_reader_full_style"

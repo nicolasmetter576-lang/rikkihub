@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,14 +26,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -85,6 +91,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Fire
@@ -96,9 +103,10 @@ import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillWholeDocument
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.components.ui.SwitchSize
@@ -106,7 +114,7 @@ import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.ReadingScene
 import me.rerere.rikkihub.ui.theme.ReadingSurface
-import me.rerere.rikkihub.ui.theme.amoledOutline
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import sh.calvin.reorderable.ReorderableColumn
 
 /**
@@ -727,17 +735,16 @@ private fun BlockEditorCard(
 
     Surface(
         shape = shape,
-        color = if (block.enabled) colors.surfaceContainerLow else colors.surfaceContainerLow.copy(alpha = 0.62f),
+        color = if (block.enabled) colors.surface else colors.surfaceContainerLow.copy(alpha = 0.55f),
         modifier = Modifier
             .fillMaxWidth()
             .scale(if (isDragging) 0.98f else 1f)
             .bringIntoViewRequester(bringIntoView)
             .border(
                 width = if (isFocused) 1.dp else 0.65.dp,
-                color = if (isFocused) colors.primary.copy(alpha = 0.7f) else colors.outlineVariant,
+                color = if (isFocused) colors.primary.copy(alpha = 0.7f) else colors.outlineVariant.copy(alpha = 0.7f),
                 shape = shape,
             )
-            .amoledOutline(shape)
             .testTag("distill_block_card_${block.id}"),
     ) {
         Column(
@@ -959,16 +966,97 @@ private fun BlockEditorCard(
     }
 }
 
+/** Keeps half-typed requests of a dismissed sheet for the rest of the process; touched from the main thread only. */
+internal object SheetInputDrafts {
+    private const val MAX_DRAFTS = 32
+    private val drafts = LinkedHashMap<String, Map<String, String>>()
+
+    fun get(key: String): Map<String, String> = drafts[key].orEmpty()
+
+    fun put(key: String, fields: Map<String, String>) {
+        drafts.remove(key)
+        if (fields.values.all { it.isBlank() }) return
+        drafts[key] = fields
+        if (drafts.size > MAX_DRAFTS) drafts.remove(drafts.keys.first())
+    }
+}
+
+/** Text of an edit sheet that survives an accidental outside tap; [discard] is for an explicit cancel or save. */
+internal class SheetTextDraft(private val initial: String, restored: String?) {
+    var value by mutableStateOf(restored ?: initial)
+    internal val pending: String get() = if (value == initial) "" else value
+
+    fun discard() {
+        value = initial
+    }
+}
+
+@Composable
+internal fun rememberSheetTextDraft(key: String, initial: String): SheetTextDraft {
+    val draft = remember(key, initial) { SheetTextDraft(initial, SheetInputDrafts.get(key)[initial]) }
+    DisposableEffect(key, draft) {
+        onDispose { SheetInputDrafts.put(key, mapOf(initial to draft.pending)) }
+    }
+    return draft
+}
+
+/**
+ * Dismiss callback for sheets that sometimes refuse to close: Material has already hidden the sheet by the time
+ * it asks, so a refused dismissal must show it again instead of leaving an invisible window over the page.
+ */
+@Composable
+internal fun rememberGuardedSheetDismiss(
+    sheetState: SheetState,
+    locked: Boolean,
+    onDismiss: () -> Unit,
+): () -> Unit {
+    val scope = rememberCoroutineScope()
+    val currentLocked by rememberUpdatedState(locked)
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val dismiss: () -> Unit = {
+        if (currentLocked) {
+            scope.launch { sheetState.show() }
+        } else {
+            currentOnDismiss()
+        }
+    }
+    return dismiss
+}
+
 @Composable
 internal fun AddCustomBlockDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var title by remember { mutableStateOf("") }
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_editor_add_block)) },
-        text = {
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AppSpacing.sm)
+                .padding(bottom = AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_editor_add_block),
+                    style = MaterialTheme.typography.compactSheetTitle,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(18.dp))
+                }
+            }
+            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
@@ -976,22 +1064,26 @@ internal fun AddCustomBlockDialog(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("distill_add_block_title"),
             )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(title.trim()) },
-                enabled = title.isNotBlank(),
-                modifier = Modifier.testTag("distill_add_block_confirm"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(stringResource(R.string.add))
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = { onConfirm(title.trim()) },
+                    enabled = title.isNotBlank(),
+                    modifier = Modifier.weight(1f).testTag("distill_add_block_confirm"),
+                ) {
+                    Text(stringResource(R.string.add))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -1001,10 +1093,34 @@ private fun RenameBlockDialog(
     onDismiss: () -> Unit,
 ) {
     var title by remember(initialTitle) { mutableStateOf(initialTitle) }
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_editor_rename_block)) },
-        text = {
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AppSpacing.sm)
+                .padding(bottom = AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_editor_rename_block),
+                    style = MaterialTheme.typography.compactSheetTitle,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(18.dp))
+                }
+            }
+            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
@@ -1012,20 +1128,24 @@ private fun RenameBlockDialog(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("distill_rename_block_title"),
             )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(title.trim()) },
-                enabled = title.isNotBlank(),
-                modifier = Modifier.testTag("distill_rename_block_confirm"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(stringResource(R.string.distill_confirm))
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = { onConfirm(title.trim()) },
+                    enabled = title.isNotBlank(),
+                    modifier = Modifier.weight(1f).testTag("distill_rename_block_confirm"),
+                ) {
+                    Text(stringResource(R.string.distill_confirm))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
 }

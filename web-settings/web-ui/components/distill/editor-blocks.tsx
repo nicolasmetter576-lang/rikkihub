@@ -4,7 +4,6 @@ import {
   ArrowUp,
   CheckCircle2,
   Flame,
-  LayoutGrid,
   Plus,
   Sparkles,
   Trash2,
@@ -24,6 +23,12 @@ import {
   snapSurrogateOffset,
   type DistillBlockSelection,
 } from "./editor-buffer";
+import {
+  BlockedActionButton,
+  FurnaceGlyph,
+  TOUCH_BTN_CLASS,
+  TOUCH_ICON_CLASS,
+} from "./library-surface";
 
 export interface DistillBlocksEditorProps {
   blocks: readonly DistillBlock[];
@@ -221,7 +226,7 @@ export function DistillBlocksEditor({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  className="size-8"
+                  className={TOUCH_ICON_CLASS}
                   disabled={readOnly || isFirst}
                   onClick={() => onBlockMove(block.id, "up")}
                   aria-label={`${t("editor.moveUp")} ${displayTitle}`}
@@ -233,7 +238,7 @@ export function DistillBlocksEditor({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  className="size-8"
+                  className={TOUCH_ICON_CLASS}
                   disabled={readOnly || isLast}
                   onClick={() => onBlockMove(block.id, "down")}
                   aria-label={`${t("editor.moveDown")} ${displayTitle}`}
@@ -247,6 +252,7 @@ export function DistillBlocksEditor({
                     type="button"
                     variant="ghost"
                     size="xs"
+                    className={TOUCH_BTN_CLASS}
                     disabled={readOnly}
                     onClick={() => onAdjustBlock(block.id)}
                     title={isZh ? "AI 调整此块" : "AI adjust block"}
@@ -257,47 +263,68 @@ export function DistillBlocksEditor({
                 )}
 
                 {onAddBlockToFurnace && (
-                  <Button
+                  <BlockedActionButton
                     type="button"
                     variant="ghost"
                     size="xs"
-                    disabled={readOnly || block.content.trim().length === 0}
+                    busy={readOnly}
+                    blockedReason={
+                      block.content.trim().length === 0
+                        ? isZh
+                          ? "这一块还是空的，先写点内容再加入自由融合"
+                          : "This block is empty. Add content before adding to Free Blend."
+                        : null
+                    }
                     onClick={() => onAddBlockToFurnace(block.id)}
                     title={tf("entry.addToFurnace")}
                   >
                     <Flame className="size-3.5" />
                     <span className="hidden sm:inline">{tf("entry.addToFurnace")}</span>
-                  </Button>
+                  </BlockedActionButton>
                 )}
 
                 {onSendBlockToForge && (
-                  <Button
+                  <BlockedActionButton
                     type="button"
                     variant="ghost"
                     size="xs"
-                    disabled={readOnly || !block.enabled || block.content.trim().length === 0}
+                    busy={readOnly}
+                    blockedReason={
+                      !block.enabled
+                        ? isZh
+                          ? "请先启用此块后再送去炼"
+                          : "Enable this block before sending to Forge"
+                        : block.content.trim().length === 0
+                          ? isZh
+                            ? "这一块还是空的，先写点内容再送去炼"
+                            : "This block is empty. Add content before sending to Forge."
+                          : null
+                    }
                     onClick={() => onSendBlockToForge(block.id)}
                     title={
                       !block.enabled
                         ? isZh
-                          ? "请先启用此块后再送入炼法"
+                          ? "请先启用此块后再送去炼"
                           : "Enable this block before sending to Forge"
                         : isZh
-                          ? "送入适用炼法"
-                          : "Send block to Forge"
+                          ? "送去炼"
+                          : "Send to Forge"
                     }
                   >
-                    <LayoutGrid className="size-3.5" />
+                    <FurnaceGlyph className="size-3.5" />
                     <span className="hidden sm:inline">
-                      {isZh ? "送入炼法" : "Send to Forge"}
+                      {t("library.sendToForge", {
+                        defaultValue: isZh ? "送去炼" : "Send to Forge",
+                      })}
                     </span>
-                  </Button>
+                  </BlockedActionButton>
                 )}
 
                 <Button
                   type="button"
                   variant="ghost"
                   size="xs"
+                  className={TOUCH_BTN_CLASS}
                   disabled={readOnly}
                   onClick={() => onReExtractBlock(block.id)}
                   title={t("editor.reExtractBlock")}
@@ -311,6 +338,7 @@ export function DistillBlocksEditor({
                     type="button"
                     variant="ghost"
                     size="xs"
+                    className={TOUCH_BTN_CLASS}
                     disabled={readOnly}
                     onClick={() => onFinalizeBlock(block.id)}
                     title={t("editor.finalizeBlock", {
@@ -330,7 +358,7 @@ export function DistillBlocksEditor({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  className="size-8 text-muted-foreground hover:text-destructive"
+                  className={cn(TOUCH_ICON_CLASS, "text-muted-foreground hover:text-destructive")}
                   disabled={readOnly || blocks.length <= 1}
                   onClick={() => onBlockDelete(block.id)}
                   aria-label={`${t("editor.deleteBlock")} ${displayTitle}`}
@@ -397,7 +425,13 @@ export function DistillBlocksEditor({
       })}
 
       {!readOnly && (
-        <Button type="button" variant="outline" size="sm" onClick={onBlockAdd}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className={TOUCH_BTN_CLASS}
+          onClick={onBlockAdd}
+        >
           <Plus className="size-4" />
           <span>{t("editor.addBlock")}</span>
         </Button>

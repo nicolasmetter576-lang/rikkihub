@@ -4,17 +4,18 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
@@ -70,7 +71,6 @@ import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
-import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilterChip
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
@@ -172,13 +172,17 @@ internal fun MergeTargetSection(
                     it.id.toString().equals(selectedAssistantId, ignoreCase = true)
                 } ?: assistants.first()
                 var pickerExpanded by remember { mutableStateOf(false) }
+                var searchQuery by remember { mutableStateOf("") }
 
-                Box(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Surface(
-                        onClick = { if (enabled) pickerExpanded = true },
+                        onClick = { if (enabled) pickerExpanded = !pickerExpanded },
                         shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("distill_merge_assistant_picker"),
@@ -217,49 +221,98 @@ internal fun MergeTargetSection(
                                 }
                             }
                             Icon(
-                                HugeIcons.ArrowDown01,
+                                if (pickerExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
-                    DropdownMenu(
-                        expanded = pickerExpanded,
-                        onDismissRequest = { pickerExpanded = false },
-                    ) {
-                        assistants.forEach { assistant ->
-                            val isSelected = assistant.id == selected.id
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = assistantDisplayName(assistant),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (assistant.tavernMode) {
-                                            MergeBadge(
-                                                text = stringResource(R.string.assistant_page_tavern_mode),
-                                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+
+                    if (pickerExpanded) {
+                        val trimmedQuery = searchQuery.trim()
+                        val filteredAssistants = if (trimmedQuery.isEmpty()) {
+                            assistants
+                        } else {
+                            assistants.filter { assistant ->
+                                assistant.name.contains(trimmedQuery, ignoreCase = true)
+                            }
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (assistants.size > 5) {
+                                    OutlinedTextField(
+                                        value = searchQuery,
+                                        onValueChange = { searchQuery = it },
+                                        placeholder = { Text(stringResource(R.string.distill_merge_assistant_search_hint)) },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    )
+                                    HorizontalDivider(
+                                        thickness = 0.65.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 220.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    filteredAssistants.forEachIndexed { idx, assistant ->
+                                        val isSelected = assistant.id == selected.id
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(enabled = enabled) {
+                                                    pickerExpanded = false
+                                                    searchQuery = ""
+                                                    onSelectAssistant(assistant.id.toString())
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = assistantDisplayName(assistant),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (assistant.tavernMode) {
+                                                MergeBadge(
+                                                    text = stringResource(R.string.assistant_page_tavern_mode),
+                                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                )
+                                            }
+                                            if (isSelected) {
+                                                Icon(
+                                                    HugeIcons.Tick01,
+                                                    null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        }
+                                        if (idx < filteredAssistants.lastIndex) {
+                                            HorizontalDivider(
+                                                thickness = 0.65.dp,
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
                                             )
                                         }
                                     }
-                                },
-                                trailingIcon = {
-                                    if (isSelected) {
-                                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
-                                    }
-                                },
-                                onClick = {
-                                    pickerExpanded = false
-                                    onSelectAssistant(assistant.id.toString())
-                                },
-                            )
+                                }
+                            }
                         }
                     }
                 }
@@ -301,6 +354,8 @@ internal fun MergeTargetSection(
 internal fun MergeSourceVersionSection(
     versionMode: DistillMergeVersionMode,
     hasFinalizedOption: Boolean,
+    followAllFinalized: Boolean = true,
+    onFollowAllChange: ((Boolean) -> Unit)? = null,
     enabled: Boolean,
     onVersionModeChange: (DistillMergeVersionMode) -> Unit,
     canFinalizeFirst: Boolean = false,
@@ -346,19 +401,47 @@ internal fun MergeSourceVersionSection(
                 }
             }
         }
-        Text(
-            text = stringResource(
-                if (versionMode == DistillMergeVersionMode.FINALIZED) R.string.distill_follow_hint
-                else R.string.distill_merge_independent_note,
-            ),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (versionMode == DistillMergeVersionMode.FINALIZED && onFollowAllChange != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.distill_follow_finalized),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(R.string.distill_merge_follow_all_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = followAllFinalized,
+                    onCheckedChange = onFollowAllChange,
+                    enabled = enabled,
+                    size = SwitchSize.Small,
+                    contentDescription = stringResource(R.string.distill_follow_finalized),
+                    modifier = Modifier.testTag("distill_merge_follow_all_switch"),
+                )
+            }
+        } else {
+            Text(
+                text = stringResource(R.string.distill_merge_independent_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (!hasFinalizedOption && versionMode != DistillMergeVersionMode.FINALIZED && canFinalizeFirst && onFinalizeFirst != null) {
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -431,93 +514,126 @@ internal fun MergeInsertPositionSection(
             } else {
                 stringResource(R.string.distill_merge_insert_default)
             }
-            Box(modifier = Modifier.fillMaxWidth()) {
-                Surface(
-                    onClick = { if (enabled) expanded = true },
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+            Surface(
+                onClick = { if (enabled) expanded = !expanded },
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("distill_merge_insert_position"),
+            ) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("distill_merge_insert_position"),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.distill_merge_insert_position),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = currentLabel,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Icon(
-                            HugeIcons.ArrowDown01,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.distill_merge_insert_position),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = currentLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                }
-                DropdownMenu(
-                    expanded = expanded,
-                    onDismissRequest = { expanded = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.distill_merge_insert_default)) },
-                        trailingIcon = {
-                            if (selectedInsertBefore == null) {
-                                Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
-                            }
-                        },
-                        onClick = {
-                            expanded = false
-                            onSelectInsertBefore(null)
-                        },
+                    Icon(
+                        if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    adjacent.layoutSlots.forEach { slot ->
-                        val slotTitle = mergeSlotLabel(slot)
-                        DropdownMenuItem(
-                            text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.distill_merge_insert_before, slotTitle),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (slot.isMarker) {
-                                        MergeBadge(
-                                            text = stringResource(R.string.prompt_layout_marker),
-                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                }
+            }
+            if (expanded) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 200.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = enabled) {
+                                    expanded = false
+                                    onSelectInsertBefore(null)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_merge_insert_default),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (selectedInsertBefore == null) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (selectedInsertBefore == null) {
+                                Icon(
+                                    HugeIcons.Tick01,
+                                    null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                        adjacent.layoutSlots.forEach { slot ->
+                            HorizontalDivider(
+                                thickness = 0.65.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                            )
+                            val slotTitle = mergeSlotLabel(slot)
+                            val isSelected = selectedInsertBefore == slot.identifier
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = enabled) {
+                                        expanded = false
+                                        onSelectInsertBefore(slot.identifier)
                                     }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.distill_merge_insert_before, slotTitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (slot.isMarker) {
+                                    MergeBadge(
+                                        text = stringResource(R.string.prompt_layout_marker),
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
-                            },
-                            trailingIcon = {
-                                if (selectedInsertBefore == slot.identifier) {
-                                    Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
+                                if (isSelected) {
+                                    Icon(
+                                        HugeIcons.Tick01,
+                                        null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(15.dp),
+                                    )
                                 }
-                            },
-                            onClick = {
-                                expanded = false
-                                onSelectInsertBefore(slot.identifier)
-                            },
-                        )
+                            }
+                        }
                     }
                 }
             }
@@ -538,6 +654,7 @@ internal fun MergePreviewItemCard(
     index: Int,
     totalCount: Int,
     showStyleName: Boolean,
+    targetTavernMode: Boolean = false,
     enabled: Boolean,
     onToggleSelected: (Boolean) -> Unit,
     onMove: (Int) -> Unit,
@@ -554,6 +671,7 @@ internal fun MergePreviewItemCard(
     val isDeleted = item.action == DistillMergeItemAction.PREVIOUSLY_DELETED
     val needsResolution = item.selected && isConflict && item.resolution == null
     var expanded by remember(item.itemKey, isConflict) { mutableStateOf(isConflict) }
+    var replacePickerExpanded by remember(item.itemKey) { mutableStateOf(false) }
 
     val (badgeText, badgeBg, badgeFg) = when (item.action) {
         DistillMergeItemAction.ADD_NEW -> Triple(
@@ -583,7 +701,13 @@ internal fun MergePreviewItemCard(
         )
     }
 
-    Card(
+    val replacement = replacements.firstOrNull { it.identifier == replaceEntryId }
+    val showLiteralOption = targetTavernMode || item.renderedContent.contains("{{") || item.literalText
+
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = colors.surface,
+        border = BorderStroke(0.65.dp, colors.outlineVariant.copy(alpha = 0.7f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("distill_merge_item_${item.itemKey}"),
@@ -629,6 +753,7 @@ internal fun MergePreviewItemCard(
                             if (item.sourceVersionLabel.isNotBlank()) add(item.sourceVersionLabel)
                             add(stringResource(R.string.prompt_layout_chars, item.renderedContent.length))
                             if (!item.blockEnabled) add(stringResource(R.string.distill_merge_disabled_block))
+                            if (replacement != null) add("${stringResource(R.string.distill_follow_replace)} · ${replacement.name}")
                         }.joinToString(" · ")
                         Text(
                             text = meta,
@@ -716,67 +841,6 @@ internal fun MergePreviewItemCard(
                 }
             }
 
-            if (item.selected && item.resolution != DistillMergeConflictResolution.KEEP_EXISTING) {
-                if (item.sourceVersionMode == DistillMergeVersionMode.FINALIZED) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            stringResource(R.string.distill_follow_finalized),
-                            modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                        )
-                        Switch(
-                            checked = follow, onCheckedChange = onFollow, enabled = enabled, size = SwitchSize.Small,
-                            contentDescription = stringResource(R.string.distill_follow_finalized),
-                        )
-                    }
-                }
-                if (item.action == DistillMergeItemAction.ADD_NEW && replacements.isNotEmpty()) {
-                    var open by remember { mutableStateOf(false) }
-                    val replacement = replacements.firstOrNull { it.identifier == replaceEntryId }
-                    Box {
-                        TextButton(enabled = enabled, onClick = { open = true }) {
-                            Text(stringResource(R.string.distill_follow_replace) + replacement?.let { " · ${it.name}" }.orEmpty())
-                        }
-                        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.distill_merge_action_add)) },
-                                onClick = { open = false; onReplace(null) },
-                            )
-                            replacements.forEachIndexed { index, slot ->
-                                DropdownMenuItem(
-                                    text = { Text("${index + 1}. ${slot.name}") },
-                                    onClick = { open = false; onReplace(slot) },
-                                )
-                            }
-                        }
-                    }
-                    replacement?.let {
-                        Text(stringResource(R.string.distill_merge_compare_current), style = MaterialTheme.typography.labelSmall)
-                        Text(it.replaceableContent.orEmpty(), style = MaterialTheme.typography.bodySmall)
-                        Text(stringResource(R.string.distill_merge_compare_incoming), style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.distill_literal_entry_title),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Switch(
-                        checked = item.literalText,
-                        onCheckedChange = { if (enabled) onToggleLiteral(it) },
-                        enabled = enabled,
-                        size = SwitchSize.Small,
-                        contentDescription = stringResource(R.string.distill_literal_entry_title),
-                        modifier = Modifier.testTag("distill_merge_literal_${item.itemKey}"),
-                    )
-                }
-            }
-
             if (!expanded) {
                 val snippet = item.renderedContent.trim().replace('\n', ' ').replace('\r', ' ')
                 if (snippet.isNotEmpty()) {
@@ -792,8 +856,158 @@ internal fun MergePreviewItemCard(
                     )
                 }
             } else {
-                HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.5f))
-                if (isConflict || item.action == DistillMergeItemAction.UPDATE_EXISTING) {
+                HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.5f))
+
+                // Advanced per-item options live inside the expanded view to keep collapsed cards scannable.
+                if (item.selected && item.resolution != DistillMergeConflictResolution.KEEP_EXISTING) {
+                    if (item.sourceVersionMode == DistillMergeVersionMode.FINALIZED) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_follow_finalized),
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                            Switch(
+                                checked = follow,
+                                onCheckedChange = onFollow,
+                                enabled = enabled,
+                                size = SwitchSize.Small,
+                                contentDescription = stringResource(R.string.distill_follow_finalized),
+                            )
+                        }
+                    }
+
+                    if (showLiteralOption) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_literal_entry_title),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = item.literalText,
+                                onCheckedChange = { if (enabled) onToggleLiteral(it) },
+                                enabled = enabled,
+                                size = SwitchSize.Small,
+                                contentDescription = stringResource(R.string.distill_literal_entry_title),
+                                modifier = Modifier.testTag("distill_merge_literal_${item.itemKey}"),
+                            )
+                        }
+                    }
+
+                    if (item.action == DistillMergeItemAction.ADD_NEW && replacements.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Surface(
+                                onClick = { if (enabled) replacePickerExpanded = !replacePickerExpanded },
+                                shape = MaterialTheme.shapes.small,
+                                color = colors.surfaceContainerLow,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.distill_follow_replace) +
+                                            replacement?.let { " · ${it.name}" }.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Icon(
+                                        if (replacePickerExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = colors.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (replacePickerExpanded) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = colors.surface,
+                                    border = BorderStroke(0.65.dp, colors.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(enabled = enabled) {
+                                                    replacePickerExpanded = false
+                                                    onReplace(null)
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.distill_merge_action_add),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (replaceEntryId == null) {
+                                                Icon(HugeIcons.Tick01, null, tint = colors.primary, modifier = Modifier.size(14.dp))
+                                            }
+                                        }
+                                        replacements.forEachIndexed { idx, slot ->
+                                            HorizontalDivider(
+                                                thickness = 0.65.dp,
+                                                color = colors.outlineVariant.copy(alpha = 0.4f),
+                                            )
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable(enabled = enabled) {
+                                                        replacePickerExpanded = false
+                                                        onReplace(slot)
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = "${idx + 1}. ${slot.name}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                if (replaceEntryId == slot.identifier) {
+                                                    Icon(HugeIcons.Tick01, null, tint = colors.primary, modifier = Modifier.size(14.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (replacement != null) {
+                    MergeTextPreviewBlock(
+                        label = stringResource(R.string.distill_merge_compare_current),
+                        text = replacement.replaceableContent.orEmpty(),
+                        muted = false,
+                    )
+                    MergeTextPreviewBlock(
+                        label = stringResource(R.string.distill_merge_compare_incoming),
+                        text = item.renderedContent,
+                        highlight = true,
+                    )
+                } else if (isConflict || item.action == DistillMergeItemAction.UPDATE_EXISTING) {
                     if (!item.lastWrittenContent.isNullOrEmpty() && item.lastWrittenContent != item.currentAssistantContent) {
                         MergeTextPreviewBlock(
                             label = stringResource(R.string.distill_merge_compare_last),
@@ -1079,6 +1293,7 @@ private fun MergeLockConflictCard(
                 )
             }
         }
+        val unnamedBlock = stringResource(R.string.distill_candidate_unnamed_block)
         conflicts.forEach { conflict ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -1086,7 +1301,7 @@ private fun MergeLockConflictCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = conflict.blockTitle.ifBlank { conflict.blockId },
+                        text = conflict.blockTitle.ifBlank { unnamedBlock },
                         style = MaterialTheme.typography.titleSmall,
                         fontSize = 13.sp,
                     )
@@ -1180,17 +1395,18 @@ private fun MergeUndoOutcomeCard(undoResult: DistillMergeUndoResult) {
                     color = colors.onSurfaceVariant,
                 )
             }
+            val unnamedBlock = stringResource(R.string.distill_candidate_unnamed_block)
             if (undoResult.subsequentDiffs.isNotEmpty()) {
                 undoResult.subsequentDiffs.forEach { diff ->
                     Text(
-                        text = "• ${diff.entryName.ifBlank { diff.entryId }}",
+                        text = "• ${diff.entryName.ifBlank { unnamedBlock }}",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
                 }
             } else if (skippedItems.isNotEmpty()) {
                 skippedItems.forEach { skipped ->
-                    val label = skipped.entryName.ifBlank { skipped.entryId ?: skipped.itemKey }
+                    val label = skipped.entryName.ifBlank { unnamedBlock }
                     Text(
                         text = "• $label",
                         style = MaterialTheme.typography.bodySmall,
@@ -1216,9 +1432,10 @@ private fun MergeDiffListCard(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(text = title, style = MaterialTheme.typography.labelMedium)
+            val unnamedBlock = stringResource(R.string.distill_candidate_unnamed_block)
             diffs.forEach { diff ->
                 Text(
-                    text = "• ${diff.entryName.ifBlank { diff.entryId }}",
+                    text = "• ${diff.entryName.ifBlank { unnamedBlock }}",
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium,
                 )

@@ -3,14 +3,11 @@ import {
   AlertTriangle,
   Check,
   Copy,
-  Eye,
   FileSearch,
   History,
-  Play,
-  Sparkles,
 } from "lucide-react";
 
-import { Badge } from "~/components/ui/badge";
+import i18n from "~/i18n";
 import { Button } from "~/components/ui/button";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
@@ -19,15 +16,42 @@ import type { DistillTrialTask } from "@overlay/lib/distill-trial";
 import type {
   ForgeChoice,
   ForgeCommand,
+  ForgeDictionary,
   ForgeDraft,
+  ForgeErrorText,
   ForgeEvidence,
-  ForgeItem,
-  ForgePatch,
+  ForgeFreshness,
   ForgeSource,
   ForgeSpan,
   ForgeStep,
   ForgeStyle,
+  ForgeWorkBindings,
 } from "@overlay/lib/distill-session";
+import { assessForgeStep } from "@overlay/lib/distill-session";
+import zhCNWork from "@overlay/locales/zh-CN/distill-forge-work.json";
+import enUSWork from "@overlay/locales/en-US/distill-forge-work.json";
+
+export const FORGE_WORK_NS = "distillForgeWork";
+
+if (!i18n.hasResourceBundle("zh-CN", FORGE_WORK_NS)) {
+  i18n.addResourceBundle("zh-CN", FORGE_WORK_NS, zhCNWork, true, true);
+}
+if (!i18n.hasResourceBundle("en-US", FORGE_WORK_NS)) {
+  i18n.addResourceBundle("en-US", FORGE_WORK_NS, enUSWork, true, true);
+}
+
+export function tWork(
+  zh: boolean,
+  key: string,
+  options?: Record<string, unknown>,
+): string {
+  const fixed = i18n.getFixedT(zh ? "zh-CN" : "en-US", FORGE_WORK_NS);
+  return String(fixed(key, options as never));
+}
+
+export function tx(zh: boolean, zhText: string, enText: string): string {
+  return zh ? zhText : enText;
+}
 
 export type ForgeMethodId =
   | "extract"
@@ -55,88 +79,84 @@ export const FORGE_METHOD_META: Record<ForgeMethodId, ForgeMethodMeta> = {
     id: "extract",
     nameZh: "提炼",
     nameEn: "Extract",
-    taglineZh: "读正文取写法",
-    taglineEn: "Extract craft from prose",
-    subtitleZh: "核对原句依据，或进入完整选材提炼流程",
-    subtitleEn: "Verify original quotes or open the full extraction workspace",
+    taglineZh: "读书取写法",
+    taglineEn: "Learn from books",
+    subtitleZh: "从小说里提炼一份文风",
+    subtitleEn: "Distill a writing style from prose",
   },
   blend: {
     id: "blend",
     nameZh: "合炼",
     nameEn: "Blend",
     taglineZh: "融入新写法",
-    taglineEn: "Blend new craft into a primary style",
-    subtitleZh: "以主稿为底融入多份材料，仅在重大分歧处由你拍板",
-    subtitleEn: "Merge additional sources into a primary draft, pausing only for major conflicts",
+    taglineEn: "Mix in new craft",
+    subtitleZh: "把别的写法融进一份文风",
+    subtitleEn: "Weave other craft into a primary style",
   },
   condense: {
     id: "condense",
     nameZh: "精炼",
     nameEn: "Condense",
-    taglineZh: "删繁与排版",
-    taglineEn: "Trim redundancy & refine layout",
-    subtitleZh: "识别重复与冗余，按组取舍并本地重算成稿",
-    subtitleEn: "Review suggested cuts by group, keep unique examples, and recompute locally",
+    taglineZh: "删繁去重",
+    taglineEn: "Trim redundancy",
+    subtitleZh: "删掉重复的话，留住意思",
+    subtitleEn: "Cut repetition while keeping meaning",
   },
   generalize: {
     id: "generalize",
     nameZh: "化炼",
     nameEn: "Generalize",
-    taglineZh: "换背景留笔法",
-    taglineEn: "Lift craft beyond a specific setting",
-    subtitleZh: "识别题材与背景依赖，在原句保留与抽象笔法间逐项取舍",
-    subtitleEn: "Separate portable craft from setting-specific anchors and verify across new scenes",
+    taglineZh: "去掉背景",
+    taglineEn: "Lift the setting",
+    subtitleZh: "去掉时代和题材，只留笔法",
+    subtitleEn: "Remove era and setting, keep the craft",
   },
   heart: {
     id: "heart",
     nameZh: "心炼",
     nameEn: "Heart",
-    taglineZh: "从感觉创造文风",
-    taglineEn: "Create a style from a feeling",
-    subtitleZh: "从一句感受起步，多轮试读并跨轮挑选动人片段",
-    subtitleEn: "Start from an impression, explore rounds, and pick favorite excerpts across rounds",
+    taglineZh: "凭感觉写",
+    taglineEn: "Write by feel",
+    subtitleZh: "从一句感觉写出文风",
+    subtitleEn: "Grow a style from a feeling or image",
   },
   branch: {
     id: "branch",
     nameZh: "衍炼",
     nameEn: "Branch",
-    taglineZh: "创造文风分支",
-    taglineEn: "Create a style branch",
-    subtitleZh: "守住核心血缘，沿指定方向衍生独立分支，母本永不覆盖",
-    subtitleEn: "Keep core traits while branching in a new direction; the parent style stays untouched",
+    taglineZh: "生出分支",
+    taglineEn: "Grow a branch",
+    subtitleZh: "原稿不动，往新方向长一份",
+    subtitleEn: "Keep the parent intact, grow a new direction",
   },
   feedback: {
     id: "feedback",
     nameZh: "逆炼",
     nameEn: "Feedback",
-    taglineZh: "按批注修改",
-    taglineEn: "Refine from prose annotations",
-    subtitleZh: "批注试写或外部正文以调校文风，或从正文反推写作题目",
-    subtitleEn: "Annotate prose to calibrate craft, or derive a reusable writing prompt from text",
+    taglineZh: "按意见改",
+    taglineEn: "Revise by notes",
+    subtitleZh: "在正文上批注，让文风照着改",
+    subtitleEn: "Annotate prose to calibrate the style",
   },
   compare: {
     id: "compare",
     nameZh: "对炼",
     nameEn: "Compare",
-    taglineZh: "比较多份文风",
-    taglineEn: "Compare multiple styles",
-    subtitleZh: "按维度对照多份文风，同题实证并将选中笔法转交合炼",
-    subtitleEn: "Compare styles across dimensions, run controlled same-task trials, and send craft to Blend",
+    taglineZh: "两份对比",
+    taglineEn: "Side-by-side",
+    subtitleZh: "比一比几份文风差在哪",
+    subtitleEn: "See where styles agree and diverge",
   },
   temper: {
     id: "temper",
     nameZh: "淬炼",
     nameEn: "Temper",
-    taglineZh: "多题检验",
-    taglineEn: "Stress-test & diagnose",
-    subtitleZh: "多题试写查出反复偏离，经你批准后再修订并按需复测",
-    subtitleEn: "Test across prompts, inspect evidence, approve specific revisions, and retest on demand",
+    taglineZh: "出题考它",
+    taglineEn: "Stress-test it",
+    subtitleZh: "多写几题，看文风哪里不灵",
+    subtitleEn: "Test across prompts to spot weak rules",
   },
 };
-
-export function tx(zh: boolean, zhText: string, enText: string): string {
-  return zh ? zhText : enText;
-}
 
 export function getMethodMeta(method: string): ForgeMethodMeta {
   if (method in FORGE_METHOD_META) {
@@ -153,258 +173,472 @@ export function getMethodMeta(method: string): ForgeMethodMeta {
   };
 }
 
-// ---- Translation helpers for report kinds, detail keys, step statuses & warnings ----
+// ---- Dictionary-backed labels, whitelist, warnings, errors, block & trait names ----
 
-const ITEM_KIND_LABELS: Record<string, [string, string]> = {
-  major: ["重大分歧", "Major conflict"],
-  minor: ["微小差别", "Minor nuance"],
-  compatible: ["相容项", "Compatible"],
-  unassigned: ["待归类", "Unassigned"],
-  group: ["删并建议", "Revision group"],
-  dependency: ["背景依赖", "Setting dependency"],
-  dimension: ["对照维度", "Dimension"],
-  finding: ["诊断发现", "Finding"],
-  change: ["改动说明", "Change note"],
-  evidence: ["原句依据", "Evidence"],
-};
+const BUILTIN_BLOCK_KEYS = new Set([
+  "positioning",
+  "narration",
+  "prose",
+  "description",
+  "dialogue",
+  "examples",
+  "format",
+]);
+
+const SYNTHETIC_TRAIT_KEYS = new Set([
+  "unstructured",
+  "preamble",
+  "unknown_heading",
+]);
+
+const ENUM_VALUE_DETAIL_KEYS = new Set([
+  "cause",
+  "status",
+  "violation",
+  "escalated",
+  "locked",
+  "hasLockedTarget",
+]);
+
+export function translateBlockTitle(
+  block: { title?: string | null; key?: string | null } | null | undefined,
+  zh: boolean,
+): string {
+  const title = block?.title?.trim();
+  if (title) return title;
+  const key = block?.key?.trim().toLowerCase();
+  if (key && BUILTIN_BLOCK_KEYS.has(key)) {
+    return tWork(zh, `common.blocks.${key}`);
+  }
+  return tWork(zh, "common.untitledBlock");
+}
+
+export function resolveBlockNameById(
+  blockId: string | null | undefined,
+  blocks: readonly DistillBlock[] | null | undefined,
+  zh: boolean,
+): string {
+  if (!blockId) return tWork(zh, "common.untitledBlock");
+  const normalized = blockId.trim().toLowerCase();
+  const matched = blocks?.find(
+    (b) => b.id === blockId || (b.key && b.key.toLowerCase() === normalized),
+  );
+  if (matched) return translateBlockTitle(matched, zh);
+  if (BUILTIN_BLOCK_KEYS.has(normalized)) {
+    return tWork(zh, `common.blocks.${normalized}`);
+  }
+  return tWork(zh, "common.untitledBlock");
+}
+
+export function translatePieceTrait(trait: string | null | undefined, zh: boolean): string {
+  const trimmed = trait?.trim() ?? "";
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  if (SYNTHETIC_TRAIT_KEYS.has(lower)) {
+    return tWork(zh, `common.traits.${lower}`);
+  }
+  return trimmed;
+}
 
 export function translateItemKind(kind: string | null | undefined, zh: boolean): string {
   const key = (kind ?? "").trim().toLowerCase();
-  const pair = ITEM_KIND_LABELS[key];
-  if (pair) return zh ? pair[0] : pair[1];
-  return kind?.trim() || tx(zh, "条目", "Item");
+  if (
+    key === "major" ||
+    key === "minor" ||
+    key === "compatible" ||
+    key === "unassigned" ||
+    key === "group" ||
+    key === "dependency" ||
+    key === "dimension" ||
+    key === "finding" ||
+    key === "change" ||
+    key === "evidence"
+  ) {
+    return tWork(zh, `common.itemKind.${key}`);
+  }
+  return tWork(zh, "common.itemKind.change");
 }
-
-const STEP_KIND_LABELS: Record<string, [string, string]> = {
-  explore: ["试读探索", "Explore"],
-  compose: ["生成文风", "Compose"],
-  find_evidence: ["查找原句", "Find evidence"],
-  analyze_blend: ["合炼分析", "Blend analysis"],
-  extract_prose: ["正文提炼", "Prose extraction"],
-  revise: ["文风修订", "Revise"],
-  derive_task: ["反推出题", "Derive task"],
-  compare: ["维度对照", "Compare"],
-  write: ["试写", "Trial write"],
-  write_original: ["原版对读", "Original write"],
-  rewrite: ["再写一次", "Rewrite"],
-  diagnose: ["多题诊断", "Diagnose"],
-  revise_and_retest: ["批准修订与复测", "Revise & retest"],
-  generate_tasks: ["生成试题", "Generate tasks"],
-  edit: ["手动编辑", "Manual edit"],
-  apply: ["本地重算", "Local recompute"],
-  materials: ["材料快照", "Materials"],
-};
 
 export function translateStepKind(kind: string | null | undefined, zh: boolean): string {
   const key = (kind ?? "").trim().toLowerCase();
-  const pair = STEP_KIND_LABELS[key];
-  if (pair) return zh ? pair[0] : pair[1];
-  return kind?.trim() || tx(zh, "步骤", "Step");
+  const known = [
+    "explore",
+    "compose",
+    "find_evidence",
+    "analyze_blend",
+    "extract_prose",
+    "revise",
+    "derive_task",
+    "compare",
+    "write",
+    "write_original",
+    "rewrite",
+    "diagnose",
+    "revise_and_retest",
+    "generate_tasks",
+    "edit",
+    "apply",
+    "materials",
+  ];
+  if (known.includes(key)) {
+    return tWork(zh, `common.stepKind.${key}`);
+  }
+  return tWork(zh, "common.stepKind.revise");
 }
-
-const STEP_STATUS_LABELS: Record<string, [string, string]> = {
-  queued: ["排队中", "Queued"],
-  running: ["运行中", "Running"],
-  done: ["已完成", "Done"],
-  partial: ["部分完成", "Partial"],
-  failed: ["失败", "Failed"],
-  stopped: ["已停止", "Stopped"],
-  unconfirmed: ["待核实", "Unconfirmed"],
-};
 
 export function translateStepStatus(status: string | null | undefined, zh: boolean): string {
   const key = (status ?? "").trim().toLowerCase();
-  const pair = STEP_STATUS_LABELS[key];
-  if (pair) return zh ? pair[0] : pair[1];
-  return status?.trim() || "";
-}
-
-const DETAIL_KEY_LABELS: Record<string, [string, string]> = {
-  question: ["待决问题", "Question"],
-  impact: ["影响范围", "Impact"],
-  severity: ["严重度", "Severity"],
-  category: ["分类", "Category"],
-  decision: ["当前方案", "Decision"],
-  decisionrefs: ["关联决策", "Decision refs"],
-  decision_refs: ["关联决策", "Decision refs"],
-  autochoice: ["模型暂选", "Model default"],
-  auto_choice: ["模型暂选", "Model default"],
-  status: ["状态", "Status"],
-  violation: ["待审阅提示", "Review warning"],
-  before: ["修改前", "Before"],
-  after: ["修改后", "After"],
-  diff: ["差异", "Diff"],
-  kept: ["保留", "Kept"],
-  absorbed: ["吸收", "Absorbed"],
-  skipped: ["未采用", "Skipped"],
-  tweaked: ["微调", "Tweaked"],
-  pending: ["未完成", "Pending"],
-  common: ["共性", "Common"],
-  differences: ["差异", "Differences"],
-  conflicts: ["互斥点", "Conflicts"],
-  unique: ["独有特征", "Unique traits"],
-  missing: ["未涉及", "Not covered"],
-  object: ["依赖对象", "Dependency"],
-  dependency: ["依赖对象", "Dependency"],
-  dependencytype: ["依赖类型", "Dependency type"],
-  dependency_type: ["依赖类型", "Dependency type"],
-  mechanism: ["作用方式", "How it works"],
-  how: ["作用方式", "How it works"],
-  lost: ["失去的辨识特征", "Lost distinctiveness"],
-  lostfeature: ["失去的辨识特征", "Lost distinctiveness"],
-  lost_feature: ["失去的辨识特征", "Lost distinctiveness"],
-  distinctiveness: ["辨识度说明", "Distinctiveness"],
-  original: ["原句", "Original"],
-  abstracted: ["抽象后写法", "Generalized"],
-  applicable: ["适用场合", "Applicable scenes"],
-  destination: ["保留去向", "Kept at"],
-  duplicateof: ["重复来源", "Duplicate of"],
-  duplicate_of: ["重复来源", "Duplicate of"],
-  coverage: ["出现覆盖", "Coverage"],
-  completed: ["已完成题数", "Completed tasks"],
-  interrupted: ["中断题数", "Interrupted tasks"],
-  occurrences: ["出现次数", "Occurrences"],
-  occurrence: ["出现次数", "Occurrence"],
-  observation: ["观察项", "Observation"],
-  cause: ["可能原因", "Likely cause"],
-  requirement: ["对应要求", "Requirement"],
-  rule: ["原要求", "Original rule"],
-  lockconflict: ["锁冲突说明", "Lock conflict"],
-  lock_conflict: ["锁冲突说明", "Lock conflict"],
-  retested: ["复测结果", "Retest status"],
-  resolved: ["问题变化", "Resolution"],
-  direction: ["变化方向", "Direction"],
-  semantic: ["语义保留", "Semantic keep"],
-  literal: ["字面锁定", "Literal lock"],
-  source: ["来源", "Source"],
-  block: ["目标块", "Block"],
-  blockid: ["块 ID", "Block ID"],
-  block_id: ["块 ID", "Block ID"],
-  scope: ["范围", "Scope"],
-  range: ["可查范围", "Verifiable range"],
-  note: ["备注", "Note"],
-  summary: ["摘要", "Summary"],
-  reason: ["理由", "Reason"],
-  primary: ["主稿立场", "Primary side"],
-  secondary: ["新增材料立场", "Incoming side"],
-  allsourcescovered: ["全部来源均覆盖", "All sources covered"],
-  coveredsources: ["已覆盖来源", "Covered sources"],
-  missingsources: ["缺失来源", "Missing sources"],
-  notcoveredsources: ["未涉及来源", "Uncovered sources"],
-  partialcoverage: ["部分覆盖", "Partial coverage"],
-  unverifiedcommon: ["待核实共性", "Unverified commonality"],
-  totalsources: ["来源总数", "Total sources"],
-  verifiedsources: ["已核实来源", "Verified sources"],
-  completedtasks: ["已完成题数", "Completed tasks"],
-  interruptedtasks: ["中断题数", "Interrupted tasks"],
-  interruptedtaskids: ["中断题目", "Interrupted task IDs"],
-  matchedtasks: ["命中题数", "Matched tasks"],
-  matchedtaskids: ["命中题目", "Matched task IDs"],
-  citedtaskids: ["引用题目", "Cited task IDs"],
-  retesttaskids: ["复测题目", "Retest task IDs"],
-  untestedtaskids: ["未测题目", "Untested task IDs"],
-  observationlevel: ["观察级别", "Observation level"],
-  observationonly: ["仅观察项", "Observation only"],
-  provisionalchoice: ["模型暂选", "Provisional choice"],
-  originalseverity: ["原始严重度", "Original severity"],
-  escalated: ["已升级为人工裁决", "Escalated to manual decision"],
-  haslockedtarget: ["含锁定目标", "Has locked target"],
-  lockviolations: ["锁冲突项", "Lock violations"],
-  violatedrefs: ["偏离决策引用", "Violated decision refs"],
-  invalidrefs: ["无效引用", "Invalid refs"],
-  reasonmissing: ["缺少说明", "Reason missing"],
-  unassignedtarget: ["待归类目标", "Unassigned target"],
-  targettitle: ["目标块标题", "Target block"],
-  proposedtext: ["建议文本", "Proposed text"],
-  samplekind: ["小样性质", "Sample kind"],
-  verified: ["已核实", "Verified"],
-  unverified: ["待核实", "Unverified"],
-  origin: ["出处", "Origin"],
-  linked: ["已关联", "Linked"],
-  locked: ["已锁定", "Locked"],
-  changed: ["已改动", "Changed"],
-  issues: ["问题数", "Issues"],
-  pieceid: ["片段 ID", "Piece ID"],
-  stepid: ["步骤 ID", "Step ID"],
-  part: ["片段号", "Part"],
-  ref: ["引用号", "Ref"],
-};
-
-export function translateDetailKey(rawKey: string, zh: boolean): string {
-  const normalized = rawKey.trim().toLowerCase();
-  const pair = DETAIL_KEY_LABELS[normalized];
-  if (pair) return zh ? pair[0] : pair[1];
-  const spaced = rawKey.replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2");
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
-}
-
-const WARNING_LABELS: Record<string, [string, string]> = {
-  partial_parse: ["返回仅部分解析，已保留可用内容。", "Output was partially parsed; usable parts were kept."],
-  unverified_evidence: ["部分原句未能精确定位，已标为待核实。", "Some quotes could not be uniquely anchored and are marked unverified."],
-  lock_preserved: ["部分建议与锁定文字冲突，已优先保留锁定内容。", "Some suggestions conflicted with locked text; locks were preserved."],
-  lock_conflict: ["部分建议与锁定文字冲突，已优先保留锁定内容。", "Some suggestions conflicted with locked text; locks were preserved."],
-  lock_violated: ["模型返回触发锁定冲突，已还原锁定内容。", "Output conflicted with a lock; locked text was restored."],
-  block_lock_violation: ["整块锁定项被尝试修改，已保留原块。", "A locked block was targeted; the original block was preserved."],
-  locked_part: ["该片段已锁定，未作改动。", "This part is locked and was left unchanged."],
-  lock_missing: ["部分锁定标记未在回包中保留，已由本地还原。", "Some lock markers were omitted by the model and restored locally."],
-  decision_violation: ["部分块与已选决策存在偏差，请审阅后按需重做。", "Some blocks deviated from your chosen decisions; please review."],
-  decision_violated: ["部分块与已选决策存在偏差，请审阅后按需重做。", "Some blocks deviated from your chosen decisions; please review."],
-  unapproved_decision_ref: ["模型引用了未经批准的决策，已标记待审阅。", "Model referenced an unapproved decision; marked for review."],
-  missing_explanation: ["部分改动缺少模型说明，已显示本地真实差异。", "Some change notes were omitted; actual local diff is shown."],
-  unmapped_rewrite: ["存在整块重排，无法分段映射；可整块恢复或手动编辑。", "Whole-block rewrite detected; restore whole block or edit manually."],
-  external_prose_unknown: ["外部正文，写作条件未知。", "External prose; original writing conditions are unknown."],
-  unconfirmed_result: ["结果待核实，未自动进入后续步骤。", "Result is unconfirmed and did not auto-advance."],
-  source_missing: ["部分原件缺失或已变更，请重新选择后再查证。", "Some original source files are missing or changed; re-select to verify."],
-  stale_analysis: ["来源或锁已变化，当前分析可能过期。", "Sources or locks changed; current analysis may be stale."],
-  truncated_json_recovered: ["返回 JSON 存在截断，已尽力恢复可读部分。", "Truncated JSON output; readable entries were recovered."],
-  truncated_links_recovered: ["灵感关联存在截断，已恢复可读项。", "Truncated provenance links; readable links were recovered."],
-  unparseable_json: ["返回未能解析为结构化报告，可查看原始文本。", "Output could not be parsed as structured JSON; inspect raw text."],
-  unparseable_output: ["返回格式无法完全解析，已保留原文供阅读编辑。", "Output format could not be fully parsed; raw text preserved."],
-  empty_output: ["模型未返回有效文本。", "Model returned empty output."],
-  forge_parse_empty: ["未解析到有效条目。", "No valid items could be parsed."],
-  no_changes: ["本轮未产生实际改动。", "No effective changes were produced."],
-  no_matched_blocks: ["未能匹配到目标文风块。", "No target style blocks were matched."],
-  has_unassigned_segments: ["存在未归入现有模板块的内容，已列为待归类项。", "Some content did not fit existing blocks and is listed as unassigned."],
-  dimension_missing_sources: ["部分维度未覆盖全部来源，已标注缺失来源。", "Some dimensions did not cover all sources; gaps are marked."],
-  overlapping_patch_skipped: ["检测到重叠补丁，已跳过冲突项以防错位。", "Overlapping patch skipped to avoid offset corruption."],
-  overlapping_patches_merged: ["相邻或重叠的修改组已合并处理。", "Overlapping revision patches were merged."],
-  keep_conflict: ["变化方向与保留要求存在冲突，请检查受影响项。", "Variation direction conflicted with a keep requirement."],
-  forced_free_mode: ["未提供指定底稿，已按自由创作模式出题。", "No base draft provided; task defaulted to free-writing mode."],
-  implicit_delete_rejected: ["已阻止未经明确标记的隐式删除。", "Implicit deletion without explicit delete marker was blocked."],
-  implicit_block_delete_rejected: ["已阻止未经确认的整块清空。", "Unconfirmed whole-block deletion was blocked."],
-  unauthorized_part: ["模型试图改动未授权范围，已忽略。", "Model attempted to alter an unauthorized part; ignored."],
-};
-
-export function translateWarning(code: string, zh: boolean): string {
-  const trimmed = code.trim();
-  const colonIdx = trimmed.indexOf(":");
-  const baseKey = (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).toLowerCase();
-  const suffix = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : "";
-  const pair = WARNING_LABELS[baseKey];
-  if (pair) {
-    const label = zh ? pair[0] : pair[1];
-    return suffix ? `${label} (${suffix})` : label;
+  if (
+    key === "queued" ||
+    key === "running" ||
+    key === "done" ||
+    key === "partial" ||
+    key === "failed" ||
+    key === "stopped" ||
+    key === "unconfirmed"
+  ) {
+    return tWork(zh, `common.status.${key}`);
   }
-  return code;
+  return "";
 }
 
-const CHOICE_LABELS: Record<string, [string, string]> = {
-  keep_primary: ["沿用主稿", "Keep primary"],
-  adopt: ["采纳新增", "Adopt incoming"],
-  custom: ["自己写取舍", "Custom rule"],
-  skip: ["跳过受影响块", "Skip affected block"],
-  like: ["喜欢", "Like"],
-  discard: ["舍弃", "Discard"],
-};
-
-export function translateChoiceValue(choice: string | null | undefined, zh: boolean): string {
-  const key = (choice ?? "").trim().toLowerCase();
-  const pair = CHOICE_LABELS[key];
-  if (pair) return zh ? pair[0] : pair[1];
-  return choice ?? "";
+export function resolveAllowedDetailKeys(
+  dictionary: ForgeDictionary | null | undefined,
+  method: string,
+  stepKind: string,
+  itemKind: string,
+): string[] {
+  if (!dictionary?.allowed) return [];
+  const exact = dictionary.allowed[`${method}/${stepKind}/${itemKind}`];
+  if (Array.isArray(exact)) return exact;
+  const wildcard = dictionary.allowed[`${method}/${stepKind}/*`];
+  if (Array.isArray(wildcard)) return wildcard;
+  return [];
 }
 
-// ---- Safe data constructors & normalization ----
+function parseNonNegativeInt(raw: string | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw.trim())) return null;
+  const n = Number.parseInt(raw.trim(), 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+export interface FormattedDetailEntry {
+  key: string;
+  label: string;
+  value: string;
+}
+
+export function formatAllowedDetails(
+  details: Record<string, string> | null | undefined,
+  dictionary: ForgeDictionary | null | undefined,
+  method: string,
+  stepKind: string,
+  itemKind: string,
+  zh: boolean,
+): FormattedDetailEntry[] {
+  if (!details || !dictionary) return [];
+  const allowed = resolveAllowedDetailKeys(dictionary, method, stepKind, itemKind);
+  if (allowed.length === 0) return [];
+
+  const out: FormattedDetailEntry[] = [];
+  const isTemperFinding =
+    method === "temper" && stepKind === "diagnose" && itemKind === "finding";
+  let emittedTaskCount = false;
+
+  for (const key of allowed) {
+    if (isTemperFinding && (key === "matchedTasks" || key === "completedTasks")) {
+      if (emittedTaskCount) continue;
+      emittedTaskCount = true;
+      const matched = parseNonNegativeInt(details.matchedTasks);
+      const completed = parseNonNegativeInt(details.completedTasks);
+      if (matched !== null && completed !== null && completed > 0) {
+        const countText =
+          matched === 1
+            ? tWork(zh, "common.taskCountsOne")
+            : tWork(zh, "common.taskCountsMany", { matched, completed });
+        const label =
+          dictionary.labels.matchedTasks ??
+          dictionary.labels.completedTasks ??
+          "";
+        out.push({ key: "taskCounts", label, value: countText });
+      }
+      continue;
+    }
+
+    const rawVal = details[key]?.trim();
+    if (!rawVal) continue;
+
+    if (key === "hasLockedTarget") {
+      if (rawVal.toLowerCase() !== "true") continue;
+      const translated =
+        dictionary.values["hasLockedTarget:true"] ??
+        tWork(zh, "common.hasLockedTarget");
+      const label = dictionary.labels[key] ?? "";
+      out.push({ key, label, value: translated });
+      continue;
+    }
+
+    if (ENUM_VALUE_DETAIL_KEYS.has(key)) {
+      const translated =
+        dictionary.values[`${key}:${rawVal}`] ??
+        dictionary.values[`${key}:${rawVal.toLowerCase()}`];
+      if (!translated) continue;
+      const label = dictionary.labels[key] ?? "";
+      out.push({ key, label, value: translated });
+      continue;
+    }
+
+    const label = dictionary.labels[key];
+    if (!label) continue;
+    out.push({ key, label, value: rawVal });
+  }
+
+  return out;
+}
+
+export function translateWarningFromDictionary(
+  warning: string,
+  dictionary: ForgeDictionary | null | undefined,
+  zh: boolean,
+): string {
+  const trimmed = warning.trim();
+  const colonIdx = trimmed.indexOf(":");
+  const baseCode = (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).toLowerCase();
+  if (dictionary?.warnings) {
+    const exact = dictionary.warnings[baseCode];
+    if (exact) return exact;
+    if (dictionary.warnings.unknown) return dictionary.warnings.unknown;
+  }
+  return tWork(zh, "common.stepWarningGeneric");
+}
+
+export function resolveErrorPresentation(
+  step: Pick<ForgeStep, "status" | "errorCode" | "errorHttpStatus" | "canRetryNonStream">,
+  dictionary: ForgeDictionary | null | undefined,
+  zh: boolean,
+): ForgeErrorText {
+  const errors = dictionary?.errors;
+  const rawCode = (step.errorCode ?? "").trim();
+  const colonIdx = rawCode.indexOf(":");
+  const baseCode = (colonIdx >= 0 ? rawCode.slice(0, colonIdx) : rawCode).toLowerCase();
+
+  if (step.status === "unconfirmed") {
+    if (errors?.unconfirmed_result) return errors.unconfirmed_result;
+    if (errors?.unconfirmed_steps) return errors.unconfirmed_steps;
+    return {
+      title: tWork(zh, "common.errors.unconfirmedTitle"),
+      reason: tWork(zh, "common.errors.unconfirmedReason"),
+      actionLabel: tWork(zh, "common.errors.unconfirmedAction"),
+      action: "confirm",
+    };
+  }
+
+  if (step.status === "stopped") {
+    if (errors?.stopped_by_user) return errors.stopped_by_user;
+    return {
+      title: tWork(zh, "common.errors.stoppedTitle"),
+      reason: tWork(zh, "common.errors.stoppedReason"),
+      actionLabel: tWork(zh, "common.errors.stoppedAction"),
+      action: "retry",
+    };
+  }
+
+  if (errors) {
+    if (step.canRetryNonStream && errors.retry_non_stream) {
+      return errors.retry_non_stream;
+    }
+    if (baseCode && errors[baseCode]) {
+      return errors[baseCode];
+    }
+    const status = step.errorHttpStatus ?? null;
+    if (status === 401 && errors.http_401) return errors.http_401;
+    if (status === 403 && errors.http_403) return errors.http_403;
+    if (status === 429 && errors.http_429) return errors.http_429;
+    if (status !== null && status >= 500 && status <= 599 && errors.http_5xx) {
+      return errors.http_5xx;
+    }
+    if (errors.unknown) return errors.unknown;
+  }
+
+  return {
+    title: tWork(zh, "common.errors.unknownTitle"),
+    reason: tWork(zh, "common.errors.unknownReason"),
+    actionLabel: tWork(zh, "common.errors.unknownAction"),
+    action: "retry",
+  };
+}
+
+// ---- Suggested short name ----
+
+export function resolveSuggestedSaveName(
+  step: ForgeStep,
+  draft: ForgeDraft,
+  styles: readonly DistillStyleSummary[],
+  method: string,
+  zh: boolean,
+): string {
+  const meta = getMethodMeta(method);
+  const methodLabel = zh ? meta.nameZh : meta.nameEn;
+  const primarySource = draft.sources[0];
+  const sourceName = primarySource
+    ? sourceDisplayName(primarySource, styles, 0, zh).trim()
+    : "";
+  const originalStyleName = step.original?.name?.trim() || "";
+
+  const rawSuggested = step.output?.suggestedName?.trim() ?? "";
+  if (rawSuggested) {
+    const singleLine = rawSuggested.replace(/[\r\n]+/g, " ").trim();
+    const chars = Array.from(singleLine);
+    const trimmed = chars.length > 12 ? chars.slice(0, 12).join("").trim() : singleLine;
+    if (
+      trimmed &&
+      trimmed !== sourceName &&
+      trimmed !== originalStyleName
+    ) {
+      return trimmed;
+    }
+  }
+
+  if (sourceName) {
+    return `${sourceName} · ${methodLabel}`;
+  }
+  return `${tWork(zh, "common.newStylePrefix")} · ${methodLabel}`;
+}
+
+// ---- Shared feedback readiness predicate (matches Kotlin ForgeDraft.hasFeedback) ----
+
+export function hasDraftFeedback(draft: ForgeDraft): boolean {
+  if (draft.feedback.trim().length > 0) return true;
+  if (draft.direction.trim().length > 0) return true;
+  if (draft.intent.trim().length > 0) return true;
+  if (draft.choices.length > 0) return true;
+  return draft.marks.some(
+    (m) =>
+      m.kind === "comment" ||
+      m.kind === "keep" ||
+      m.kind === "delete" ||
+      (m.comment ?? "").trim().length > 0,
+  );
+}
+
+// ---- Assessment & Step Selection ----
+
+const ANALYSIS_STEP_KINDS = new Set(["analyze_blend", "compare", "diagnose"]);
+const RESULT_PRODUCING_KINDS = new Set([
+  "compose",
+  "revise",
+  "revise_and_retest",
+  "edit",
+  "apply",
+]);
+
+export function getLatestAttemptsByUnit(
+  steps: readonly ForgeStep[],
+  kinds?: readonly string[],
+): ForgeStep[] {
+  const byUnit = new Map<string, ForgeStep>();
+  const order: string[] = [];
+
+  for (const step of steps) {
+    if (kinds && !kinds.includes(step.kind)) continue;
+    const unitKey = step.runId && step.unitKey ? `${step.runId}::${step.unitKey}` : step.id;
+    const prev = byUnit.get(unitKey);
+    if (!prev) {
+      byUnit.set(unitKey, step);
+      order.push(unitKey);
+    } else if (
+      step.attempt > prev.attempt ||
+      (step.attempt === prev.attempt && step.seq >= prev.seq)
+    ) {
+      byUnit.set(unitKey, step);
+    }
+  }
+
+  return order.map((k) => byUnit.get(k)!).sort((a, b) => a.seq - b.seq);
+}
+
+export function findLatestAttemptStep(
+  steps: readonly ForgeStep[],
+  kinds: readonly string[],
+  selectedStepId?: string | null,
+): ForgeStep | null {
+  if (selectedStepId) {
+    const exact = steps.find((s) => s.id === selectedStepId && kinds.includes(s.kind));
+    if (exact) return exact;
+  }
+  const latestUnits = getLatestAttemptsByUnit(steps, kinds);
+  return latestUnits.length > 0 ? latestUnits[latestUnits.length - 1] : null;
+}
+
+export function isUsableAnalysisStep(step: ForgeStep): boolean {
+  if (step.status !== "done" && step.status !== "partial") return false;
+  if (!step.output) return false;
+  const assessment = assessForgeStep(step);
+  if (ANALYSIS_STEP_KINDS.has(step.kind)) {
+    return assessment.canUseAnalysis;
+  }
+  if (step.kind === "revise") {
+    return (
+      assessment.usableItemIds.length > 0 ||
+      assessment.canConcludeEmpty ||
+      assessment.canSave
+    );
+  }
+  return true;
+}
+
+export function findActiveAnalysisStep(
+  steps: readonly ForgeStep[],
+  draft: ForgeDraft,
+  kinds: readonly string[],
+  selectedStepId?: string | null,
+): ForgeStep | null {
+  const candidates = getLatestAttemptsByUnit(steps, kinds).filter(isUsableAnalysisStep);
+  if (selectedStepId) {
+    const picked = candidates.find((s) => s.id === selectedStepId);
+    if (picked) return picked;
+  }
+  if (draft.analysisId) {
+    const byDraft = candidates.find((s) => s.id === draft.analysisId);
+    if (byDraft) return byDraft;
+  }
+  return candidates.length > 0 ? candidates[candidates.length - 1] : null;
+}
+
+export function isReadableResultStep(step: ForgeStep): boolean {
+  if (step.status !== "done" && step.status !== "partial") return false;
+  if (step.output?.style) return true;
+  if (RESULT_PRODUCING_KINDS.has(step.kind) && Boolean(step.output?.text?.trim())) {
+    return true;
+  }
+  return false;
+}
+
+export function findResultSteps(steps: readonly ForgeStep[]): ForgeStep[] {
+  return steps.filter(isReadableResultStep);
+}
+
+export function findActiveResultStep(
+  steps: readonly ForgeStep[],
+  draft: ForgeDraft,
+  selectedStepId?: string | null,
+): ForgeStep | null {
+  const readable = findResultSteps(steps);
+  if (selectedStepId) {
+    const picked = readable.find((s) => s.id === selectedStepId);
+    if (picked) return picked;
+  }
+  if (draft.resultId) {
+    const byDraft = readable.find((s) => s.id === draft.resultId);
+    if (byDraft) return byDraft;
+  }
+  for (let i = readable.length - 1; i >= 0; i -= 1) {
+    if (readable[i].output?.style) return readable[i];
+  }
+  return readable.length > 0 ? readable[readable.length - 1] : null;
+}
+
+// ---- Safe data constructors & utilities ----
 
 export function makeForgeSource(input: {
   kind: "style" | "prose" | "prompt" | "text";
@@ -486,43 +720,51 @@ export function sourceDisplayName(
     if (matched?.name?.trim()) return matched.name.trim();
   }
   const kind = source.kind ?? "style";
-  if (kind === "prose") return tx(zh, `外部正文 ${index + 1}`, `External prose ${index + 1}`);
-  if (kind === "prompt") return tx(zh, `提示词片段 ${index + 1}`, `Prompt excerpt ${index + 1}`);
-  if (kind === "text") return tx(zh, `粘贴文本 ${index + 1}`, `Pasted text ${index + 1}`);
+  if (kind === "prose") return tx(zh, `正文 ${index + 1}`, `Prose ${index + 1}`);
+  if (kind === "prompt") return tx(zh, `提示词 ${index + 1}`, `Prompt ${index + 1}`);
+  if (kind === "text") return tx(zh, `文本 ${index + 1}`, `Text ${index + 1}`);
   return tx(zh, `文风 ${index + 1}`, `Style ${index + 1}`);
 }
 
-export function styleBlocksToText(style: ForgeStyle | null | undefined): string {
+export function styleBlocksToText(
+  style: ForgeStyle | null | undefined,
+  editsByBlock?: Record<string, string> | null,
+): string {
   if (!style) return "";
-  if (style.rendered?.trim()) return style.rendered;
+  const hasEdits = Boolean(editsByBlock && Object.keys(editsByBlock).length > 0);
+  if (!hasEdits && style.rendered?.trim()) return style.rendered;
   const blocks = style.blocks ?? [];
-  return blocks
-    .filter((block) => block.enabled !== false && block.content.trim().length > 0)
-    .map((block) => {
-      const title = block.title?.trim();
-      return title ? `## ${title}\n${block.content.trim()}` : block.content.trim();
-    })
-    .join("\n\n");
-}
-
-export function styleBlocksToRawMarkdown(blocks: readonly DistillBlock[]): string {
   return blocks
     .filter((block) => block.enabled !== false)
     .map((block) => {
+      const content = (editsByBlock?.[block.id] ?? block.content).trim();
+      if (!content) return "";
       const title = block.title?.trim();
-      return title ? `## ${title}\n\n${block.content}` : block.content;
+      return title ? `## ${title}\n${content}` : content;
     })
+    .filter(Boolean)
     .join("\n\n");
 }
 
-// ---- UTF-16 boundary snapping ----
+export function styleBlocksToRawMarkdown(
+  blocks: readonly DistillBlock[],
+  editsByBlock?: Record<string, string> | null,
+): string {
+  return blocks
+    .filter((block) => block.enabled !== false)
+    .map((block) => {
+      const content = editsByBlock?.[block.id] ?? block.content;
+      const title = block.title?.trim();
+      return title ? `## ${title}\n\n${content}` : content;
+    })
+    .join("\n\n");
+}
 
 export function snapUtf16Offset(text: string, offset: number, expandForward: boolean): number {
   const clamped = Math.max(0, Math.min(text.length, offset));
   if (clamped <= 0 || clamped >= text.length) return clamped;
   const code = text.charCodeAt(clamped);
   const prev = text.charCodeAt(clamped - 1);
-  // Surrogate pair boundary check: high surrogate 0xD800..0xDBFF, low surrogate 0xDC00..0xDFFF
   if (prev >= 0xd800 && prev <= 0xdbff && code >= 0xdc00 && code <= 0xdfff) {
     return expandForward ? clamped + 1 : clamped - 1;
   }
@@ -532,118 +774,26 @@ export function snapUtf16Offset(text: string, offset: number, expandForward: boo
 export function countVisibleChars(text: string): number {
   if (!text) return 0;
   const stripped = text
-    // Fenced code markers
     .replace(/```[^\n]*/g, "")
-    // Links & images: keep label
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    // Heading / quote / list markers at line start
     .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+|\d+\.[ \t]+)/gm, "")
-    // Horizontal rules
     .replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, "")
-    // Emphasis / strikethrough / inline code markers
     .replace(/\*\*|__|~~|`/g, "")
     .replace(/(^|[\s(])[*_](?=\S)|(?<=\S)[*_](?=[\s).,!?;:]|$)/g, "$1")
-    // All whitespace
     .replace(/\s+/g, "");
   return Array.from(stripped).length;
 }
 
-export function countStyleVisibleChars(blocks: readonly DistillBlock[]): number {
+export function countStyleVisibleChars(
+  blocks: readonly DistillBlock[],
+  editsByBlock?: Record<string, string> | null,
+): number {
   return blocks
     .filter((block) => block.enabled !== false)
-    .reduce((sum, block) => sum + countVisibleChars(block.content), 0);
+    .reduce((sum, block) => sum + countVisibleChars(editsByBlock?.[block.id] ?? block.content), 0);
 }
 
-// ---- Local patch preview engine (non-overlapping reverse-offset apply on base text) ----
-
-export interface LocalPatchPreviewResult {
-  blocks: DistillBlock[];
-  unmappedBlockIds: Set<string>;
-  overlappingItemIds: Set<string>;
-}
-
-export function previewPatchesOnStyle(
-  original: ForgeStyle | null | undefined,
-  items: readonly ForgeItem[],
-  selectedItemIds: ReadonlySet<string>,
-): LocalPatchPreviewResult {
-  const baseBlocks = original?.blocks ?? [];
-  const unmappedBlockIds = new Set<string>();
-  const overlappingItemIds = new Set<string>();
-
-  if (baseBlocks.length === 0) {
-    return { blocks: [], unmappedBlockIds, overlappingItemIds };
-  }
-
-  const patchesByBlock = new Map<string, Array<{ itemId: string; patch: ForgePatch }>>();
-
-  for (const item of items) {
-    if (!selectedItemIds.has(item.id)) continue;
-    const patches = item.patches ?? [];
-    if (patches.length === 0) {
-      for (const target of item.targets ?? []) {
-        unmappedBlockIds.add(target);
-      }
-      continue;
-    }
-    for (const patch of patches) {
-      const list = patchesByBlock.get(patch.blockId) ?? [];
-      list.push({ itemId: item.id, patch });
-      patchesByBlock.set(patch.blockId, list);
-    }
-  }
-
-  const nextBlocks = baseBlocks.map((block) => {
-    const entries = patchesByBlock.get(block.id);
-    if (!entries || entries.length === 0) return block;
-
-    const valid: Array<{ itemId: string; start: number; end: number; after: string }> = [];
-    for (const { itemId, patch } of entries) {
-      let start = patch.start;
-      let end = patch.end;
-      if (start < 0 || end < start || end > block.content.length) {
-        if (patch.before) {
-          const idx = block.content.indexOf(patch.before);
-          if (idx >= 0) {
-            start = idx;
-            end = idx + patch.before.length;
-          } else {
-            unmappedBlockIds.add(block.id);
-            continue;
-          }
-        } else {
-          unmappedBlockIds.add(block.id);
-          continue;
-        }
-      }
-      valid.push({ itemId, start, end, after: patch.after });
-    }
-
-    // Sort ascending to detect overlaps, then apply in descending offset order.
-    valid.sort((a, b) => a.start - b.start || a.end - b.end);
-    const nonOverlapping: typeof valid = [];
-    for (const cur of valid) {
-      const prev = nonOverlapping[nonOverlapping.length - 1];
-      if (prev && cur.start < prev.end) {
-        overlappingItemIds.add(cur.itemId);
-        overlappingItemIds.add(prev.itemId);
-        continue;
-      }
-      nonOverlapping.push(cur);
-    }
-
-    let content = block.content;
-    for (let i = nonOverlapping.length - 1; i >= 0; i -= 1) {
-      const p = nonOverlapping[i];
-      content = content.slice(0, p.start) + p.after + content.slice(p.end);
-    }
-    return { ...block, content };
-  });
-
-  return { blocks: nextBlocks, unmappedBlockIds, overlappingItemIds };
-}
-
-// ---- Simple line diff for local comparison ----
+// ---- Simple line diff ----
 
 export interface DiffLine {
   kind: "same" | "removed" | "added";
@@ -727,55 +877,6 @@ export function computeSimpleLineDiff(beforeText: string, afterText: string): Di
   return out;
 }
 
-// ---- Step lookup helpers ----
-
-export function isStepTerminalSuccess(step: ForgeStep): boolean {
-  return step.status === "done" || step.status === "partial";
-}
-
-export function findLatestStep(
-  steps: readonly ForgeStep[],
-  predicate: (step: ForgeStep) => boolean,
-): ForgeStep | null {
-  for (let i = steps.length - 1; i >= 0; i -= 1) {
-    if (predicate(steps[i])) return steps[i];
-  }
-  return null;
-}
-
-export function findActiveResultStep(
-  steps: readonly ForgeStep[],
-  draft: ForgeDraft,
-  selectedStepId?: string | null,
-): ForgeStep | null {
-  if (selectedStepId) {
-    const picked = steps.find((s) => s.id === selectedStepId && Boolean(s.output?.style));
-    if (picked) return picked;
-  }
-  if (draft.resultId) {
-    const byDraft = steps.find((s) => s.id === draft.resultId && Boolean(s.output?.style));
-    if (byDraft) return byDraft;
-  }
-  return findLatestStep(steps, (s) => Boolean(s.output?.style));
-}
-
-export function findActiveAnalysisStep(
-  steps: readonly ForgeStep[],
-  draft: ForgeDraft,
-  kinds: readonly string[],
-  selectedStepId?: string | null,
-): ForgeStep | null {
-  if (selectedStepId) {
-    const picked = steps.find((s) => s.id === selectedStepId && kinds.includes(s.kind));
-    if (picked) return picked;
-  }
-  if (draft.analysisId) {
-    const byDraft = steps.find((s) => s.id === draft.analysisId && kinds.includes(s.kind));
-    if (byDraft) return byDraft;
-  }
-  return findLatestStep(steps, (s) => kinds.includes(s.kind) && Boolean(s.output));
-}
-
 export function getEffectiveTasks(
   draft: ForgeDraft,
   selectedIds?: ReadonlySet<string> | null,
@@ -785,138 +886,223 @@ export function getEffectiveTasks(
   return list.filter((task) => selectedIds.has(task.id));
 }
 
-// ---- Shared visual building blocks ----
+export function selectResultStepInWork(
+  ui: ForgeWorkBindings,
+  draftResultId: string | null | undefined,
+  nextStepId: string,
+): void {
+  ui.updateWork(null, (w) => ({ ...w, selectedStepId: nextStepId }));
+  if (draftResultId && draftResultId !== nextStepId) {
+    ui.updateWork(draftResultId, (w) => ({ ...w, selectedStepId: nextStepId }));
+  }
+  ui.updateWork(nextStepId, (w) => ({ ...w, selectedStepId: nextStepId }));
+}
 
-export function MethodBanner({
-  method,
-  zh,
-  badge,
+// ---- Missing-target focus hook ----
+
+export function useMissingTarget(
+  ui: ForgeWorkBindings,
+  sectionId: string,
+  ref: React.RefObject<HTMLElement | null>,
+  onMatch?: (itemId: string | null | undefined) => void,
+): boolean {
+  const [highlighted, setHighlighted] = React.useState(false);
+  const onMatchRef = React.useRef(onMatch);
+  onMatchRef.current = onMatch;
+
+  React.useEffect(() => {
+    if (ui.missingTarget?.sectionId !== sectionId) return;
+    const itemId = ui.missingTarget.itemId;
+    onMatchRef.current?.(itemId);
+    const node = ref.current;
+    if (node) {
+      node.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (
+        node instanceof HTMLTextAreaElement ||
+        node instanceof HTMLInputElement ||
+        node instanceof HTMLSelectElement
+      ) {
+        node.focus({ preventScroll: true });
+      }
+    }
+    setHighlighted(true);
+    ui.consumeTarget();
+    const timer = window.setTimeout(() => setHighlighted(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [ref, sectionId, ui]);
+
+  return highlighted;
+}
+
+// ---- Shared theme-tokenized UI building blocks ----
+
+export function SectionHeader({
   title,
-  subtitle,
-  actions,
+  hint,
+  action,
+  className,
 }: {
-  method: string;
-  zh: boolean;
-  badge?: string;
-  title?: string;
-  subtitle?: string;
-  actions?: React.ReactNode;
+  title: React.ReactNode;
+  hint?: React.ReactNode;
+  action?: React.ReactNode;
+  className?: string;
 }) {
-  const meta = getMethodMeta(method);
-  const methodLabel = zh ? meta.nameZh : meta.nameEn;
-  const heading = title ?? (zh ? meta.taglineZh : meta.taglineEn);
-  const desc = subtitle ?? (zh ? meta.subtitleZh : meta.subtitleEn);
-
   return (
-    <div className="relative overflow-hidden rounded-xl border border-teal-800/15 bg-gradient-to-br from-teal-950/[0.06] via-card to-amber-900/[0.04] px-4 py-3.5 dark:border-teal-300/15 dark:from-teal-900/25 dark:via-card dark:to-amber-950/20">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold tracking-wider text-teal-800 dark:text-teal-300">
-            <span>{methodLabel}</span>
-            {badge ? (
-              <>
-                <span className="opacity-40">/</span>
-                <span className="font-medium text-amber-800 dark:text-amber-300">{badge}</span>
-              </>
-            ) : null}
-          </div>
-          <h2 className="font-serif text-lg font-semibold leading-snug tracking-wide text-foreground sm:text-xl">
-            {heading}
-          </h2>
-          {desc ? (
-            <p className="text-xs leading-relaxed text-muted-foreground sm:text-[13px]">{desc}</p>
-          ) : null}
-        </div>
-        {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
+    <div
+      className={cn(
+        "flex flex-wrap items-baseline justify-between gap-2 pt-1",
+        className,
+      )}
+    >
+      <div className="flex flex-wrap items-baseline gap-2">
+        <h3 className="text-[14.5px] leading-[19px] font-semibold text-foreground">
+          {title}
+        </h3>
+        {hint ? (
+          <span className="text-xs font-normal text-muted-foreground">{hint}</span>
+        ) : null}
       </div>
+      {action ? <div className="shrink-0">{action}</div> : null}
     </div>
   );
 }
 
-export function ActionBar({
-  zh,
-  busy,
-  estimateLabel,
-  targetSummary,
-  warning,
-  primaryLabel,
-  primaryVariant = "teal",
-  primaryDisabled = false,
-  onPrimary,
-  onPreview,
-  previewDisabled = false,
-  leftSlot,
-  extraActions,
+export function SegmentSwitch<T extends string>({
+  options,
+  value,
+  onChange,
+  className,
 }: {
-  zh: boolean;
-  busy: boolean;
-  estimateLabel?: string;
-  targetSummary?: string;
-  warning?: string | null;
-  primaryLabel: string;
-  primaryVariant?: "teal" | "ember";
-  primaryDisabled?: boolean;
-  onPrimary: () => void;
-  onPreview?: () => void;
-  previewDisabled?: boolean;
-  leftSlot?: React.ReactNode;
-  extraActions?: React.ReactNode;
+  options: ReadonlyArray<{ value: T; label: string }>;
+  value: T;
+  onChange: (next: T) => void;
+  className?: string;
 }) {
   return (
-    <div className="space-y-2 rounded-xl border bg-card/80 px-3.5 py-3">
-      {warning ? (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
-        >
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <span className="leading-relaxed">{warning}</span>
-        </div>
-      ) : null}
-      {(estimateLabel || targetSummary) ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          {estimateLabel ? (
-            <span className="inline-flex items-center gap-1 font-medium text-foreground/90">
-              <Sparkles className="size-3.5 text-teal-700 dark:text-teal-300" />
-              {estimateLabel}
-            </span>
-          ) : null}
-          {targetSummary ? <span className="break-words">{targetSummary}</span> : null}
-        </div>
-      ) : null}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">{leftSlot}</div>
-        <div className="flex flex-wrap items-center gap-2">
-          {extraActions}
-          {onPreview ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busy || previewDisabled}
-              onClick={onPreview}
-              className="min-h-9"
-            >
-              <Eye className="size-3.5" />
-              {tx(zh, "预览输入", "Preview inputs")}
-            </Button>
-          ) : null}
-          <Button
+    <div
+      role="tablist"
+      className={cn(
+        "flex h-8 w-full items-stretch rounded-lg bg-muted p-0.5 text-[13px]",
+        className,
+      )}
+    >
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
             type="button"
-            size="sm"
-            disabled={busy || primaryDisabled}
-            onClick={onPrimary}
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(opt.value)}
             className={cn(
-              "min-h-9 px-4 font-semibold text-white shadow-xs",
-              primaryVariant === "ember"
-                ? "bg-gradient-to-r from-[#a94c27] to-[#963723] hover:from-[#8f3f1f] hover:to-[#7d2e17]"
-                : "bg-[#13645c] hover:bg-[#0d5049]",
+              "flex-1 truncate rounded-md px-2 font-medium transition-colors",
+              active
+                ? "bg-background text-foreground shadow-2xs"
+                : "text-muted-foreground hover:text-foreground",
             )}
           >
-            <Play className="size-3.5" />
-            {primaryLabel}
-          </Button>
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function InlineErrorCard({
+  error,
+  zh,
+  defaultExpanded = false,
+  className,
+}: {
+  error: ForgeErrorText;
+  zh: boolean;
+  defaultExpanded?: boolean;
+  className?: string;
+}) {
+  const [expanded, setExpanded] = React.useState(defaultExpanded);
+
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "rounded-lg bg-muted/60 px-3 py-2.5 text-[13.5px] leading-[21px] text-foreground",
+        className,
+      )}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-2 text-left font-semibold"
+      >
+        <span className="size-2 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
+        <span className="min-w-0 flex-1 break-words">{error.title}</span>
+        <span className="shrink-0 text-xs font-medium text-primary">
+          {expanded ? tWork(zh, "common.hideFix") : tWork(zh, "common.howToFix")}
+        </span>
+      </button>
+      {expanded ? (
+        <div className="mt-1.5 space-y-1 pl-4 text-xs leading-relaxed text-muted-foreground">
+          <p className="whitespace-pre-wrap break-words select-text">{error.reason}</p>
+          {error.actionLabel ? (
+            <p className="font-medium text-foreground">{error.actionLabel}</p>
+          ) : null}
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function FreshnessBanner({
+  freshness,
+  blocks,
+  tasks,
+  zh,
+}: {
+  freshness: ForgeFreshness | null | undefined;
+  blocks?: readonly DistillBlock[] | null;
+  tasks?: readonly DistillTrialTask[] | null;
+  zh: boolean;
+}) {
+  if (!freshness || freshness.fresh) return null;
+
+  let detail = "";
+  const reason = freshness.reason ?? "";
+  if (reason === "content" && freshness.blockId) {
+    const blockName = resolveBlockNameById(freshness.blockId, blocks, zh);
+    detail = tWork(zh, "common.freshness.contentBlock", { block: blockName });
+  } else if (reason === "task" && freshness.taskId) {
+    const taskTitle =
+      tasks?.find((t) => t.id === freshness.taskId)?.title?.trim() ||
+      tWork(zh, "tasks.title");
+    detail = tWork(zh, "common.freshness.taskNamed", { task: taskTitle });
+  } else if (
+    reason === "source" ||
+    reason === "content" ||
+    reason === "range" ||
+    reason === "lock" ||
+    reason === "template" ||
+    reason === "direction" ||
+    reason === "task" ||
+    reason === "identity" ||
+    reason === "analysis"
+  ) {
+    detail = tWork(zh, `common.freshness.${reason}`);
+  }
+
+  return (
+    <div
+      role="status"
+      className="flex items-start gap-2 rounded-lg border-l-[3px] border-l-primary bg-primary/[0.08] px-3 py-2 text-xs leading-relaxed text-foreground"
+    >
+      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-primary" />
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <p className="font-medium">{detail || tWork(zh, "common.freshness.title")}</p>
+        {detail ? (
+          <p className="text-muted-foreground">{tWork(zh, "common.freshness.title")}</p>
+        ) : null}
       </div>
     </div>
   );
@@ -930,79 +1116,148 @@ export function StepRoundBar({
   onSelect,
 }: {
   zh: boolean;
-  label: string;
+  label?: string;
   steps: readonly ForgeStep[];
   activeStepId: string | null;
   onSelect: (stepId: string) => void;
 }) {
   if (steps.length <= 1) return null;
   return (
-    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-muted/30 px-3 py-2">
-      <span className="mr-1 inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
-        <History className="size-3.5" />
-        {label}
-      </span>
+    <div className="flex flex-wrap items-center gap-1.5 py-1">
+      {label ? (
+        <span className="mr-0.5 inline-flex items-center gap-1 text-xs text-muted-foreground">
+          <History className="size-3.5" />
+          {label}
+        </span>
+      ) : null}
       {steps.map((step, index) => {
         const selected = step.id === activeStepId;
-        const statusText = translateStepStatus(step.status, zh);
+        const statusText =
+          step.status && step.status !== "done"
+            ? translateStepStatus(step.status, zh)
+            : "";
         return (
-          <Button
+          <button
             key={step.id}
             type="button"
-            size="sm"
-            variant={selected ? "default" : "outline"}
+            aria-pressed={selected}
             onClick={() => onSelect(step.id)}
             className={cn(
-              "h-7 px-2.5 text-xs",
-              selected && "bg-[#13645c] text-white hover:bg-[#0e524b]",
+              "inline-flex h-[30px] items-center rounded-lg px-2.5 text-[13px] font-medium transition-colors",
+              selected
+                ? "bg-primary/15 text-primary"
+                : "bg-muted text-muted-foreground hover:text-foreground",
             )}
           >
-            <span>
-              {tx(zh, `第 ${index + 1} 轮`, `Round ${index + 1}`)}
-              {step.kind ? ` · ${translateStepKind(step.kind, zh)}` : ""}
-            </span>
-            {step.status && step.status !== "done" ? (
-              <span className="ml-1 opacity-80">({statusText})</span>
-            ) : null}
-          </Button>
+            <span>{tWork(zh, "common.roundLabel", { n: index + 1 })}</span>
+            {statusText ? <span className="ml-1 text-[11px] opacity-80">· {statusText}</span> : null}
+          </button>
         );
       })}
     </div>
   );
 }
 
+export function StepPayloadNotice({
+  step,
+  dictionary,
+  blocks,
+  zh,
+}: {
+  step: ForgeStep | null;
+  dictionary: ForgeDictionary | null | undefined;
+  blocks?: readonly DistillBlock[] | null;
+  zh: boolean;
+}) {
+  if (!step) return null;
+
+  // Finding B: never treat streaming/queued live capture as terminal warning.
+  if (step.status === "queued" || step.status === "running") {
+    return null;
+  }
+
+  if (
+    step.status === "failed" ||
+    step.status === "unconfirmed" ||
+    step.status === "stopped"
+  ) {
+    const error = resolveErrorPresentation(step, dictionary, zh);
+    return <InlineErrorCard error={error} zh={zh} />;
+  }
+
+  const assessment = assessForgeStep(step);
+  const warnings = step.output?.warnings ?? [];
+  const hasMissing = assessment.missingBlockIds.length > 0;
+  const hasUnchanged = assessment.unchangedItemIds.length > 0;
+  const showPartialBanner = step.status === "partial" && assessment.incomplete && !hasMissing;
+
+  if (!hasMissing && !hasUnchanged && !showPartialBanner && warnings.length === 0) {
+    return null;
+  }
+
+  const missingNames = hasMissing
+    ? assessment.missingBlockIds
+        .map((id) => resolveBlockNameById(id, blocks ?? step.output?.style?.blocks, zh))
+        .join("、")
+    : "";
+
+  const translatedWarnings = Array.from(
+    new Set(warnings.map((w) => translateWarningFromDictionary(w, dictionary, zh))),
+  );
+
+  return (
+    <div className="space-y-1.5 rounded-lg bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+      {hasMissing ? (
+        <p className="font-medium text-foreground">
+          {tWork(zh, "common.missingBlocksNotice", { blocks: missingNames })}
+        </p>
+      ) : null}
+      {showPartialBanner ? (
+        <p className="font-medium text-foreground">{tWork(zh, "common.partialKeptNotice")}</p>
+      ) : null}
+      {hasUnchanged ? (
+        <p>{tWork(zh, "common.unchangedItemsNotice", { count: assessment.unchangedItemIds.length })}</p>
+      ) : null}
+      {translatedWarnings.map((text, index) => (
+        <p key={`${index}-${text}`} className="select-text break-words">
+          {text}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 export function DetailMapView({
   details,
+  dictionary,
+  method,
+  stepKind,
+  itemKind,
   zh,
-  omitKeys,
 }: {
   details: Record<string, string> | null | undefined;
+  dictionary: ForgeDictionary | null | undefined;
+  method: string;
+  stepKind: string;
+  itemKind: string;
   zh: boolean;
-  omitKeys?: ReadonlySet<string>;
 }) {
-  const entries = React.useMemo(() => {
-    if (!details) return [];
-    return Object.entries(details).filter(([key, val]) => {
-      if (!val || !val.trim()) return false;
-      if (omitKeys?.has(key) || omitKeys?.has(key.toLowerCase())) return false;
-      return true;
-    });
-  }, [details, omitKeys]);
+  const entries = React.useMemo(
+    () => formatAllowedDetails(details, dictionary, method, stepKind, itemKind, zh),
+    [details, dictionary, itemKind, method, stepKind, zh],
+  );
 
   if (entries.length === 0) return null;
 
   return (
-    <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-      {entries.map(([key, val]) => (
-        <div
-          key={key}
-          className="rounded-lg border bg-muted/25 px-3 py-2 text-xs leading-relaxed"
-        >
-          <dt className="font-semibold text-muted-foreground">
-            {translateDetailKey(key, zh)}
-          </dt>
-          <dd className="mt-1 whitespace-pre-wrap break-words select-text text-foreground">
-            {val}
+    <dl className="space-y-1.5 pt-1 text-xs leading-relaxed">
+      {entries.map((entry) => (
+        <div key={entry.key} className="flex flex-wrap gap-x-1.5 gap-y-0.5">
+          {entry.label ? (
+            <dt className="font-medium text-muted-foreground">{entry.label}：</dt>
+          ) : null}
+          <dd className="min-w-0 flex-1 whitespace-pre-wrap break-words select-text text-foreground">
+            {entry.value}
           </dd>
         </div>
       ))}
@@ -1037,8 +1292,8 @@ export function EvidenceListView({
         const srcName = srcObj
           ? sourceDisplayName(srcObj, styles, srcIdx, zh)
           : ev.source && ev.source > 0
-            ? tx(zh, `来源 ${ev.source}`, `Source ${ev.source}`)
-            : tx(zh, "当前稿", "Current draft");
+            ? tWork(zh, "common.sourceFallback", { n: ev.source })
+            : tWork(zh, "common.currentDraft");
         const unverified = (ev.start ?? -1) < 0;
         const key = `${ev.source}-${ev.blockId}-${ev.start}-${index}`;
 
@@ -1046,33 +1301,17 @@ export function EvidenceListView({
           <div
             key={key}
             className={cn(
-              "rounded-lg border px-3 py-2.5 text-xs leading-relaxed",
-              unverified
-                ? "border-amber-500/40 bg-amber-500/[0.06]"
-                : "border-border bg-muted/20",
+              "space-y-1.5 border-l-2 py-1 pl-3 text-xs leading-relaxed",
+              unverified ? "border-l-border" : "border-l-primary/50",
             )}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Badge variant="outline" className="text-[11px] font-medium">
-                  {srcName}
-                </Badge>
+              <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                <span className="font-medium text-foreground">{srcName}</span>
                 {unverified ? (
-                  <Badge
-                    variant="outline"
-                    className="border-amber-500/50 bg-amber-500/15 text-[11px] text-amber-900 dark:text-amber-200"
-                  >
-                    <AlertTriangle className="size-3" />
-                    {tx(zh, "待核实（未精确定位）", "Unverified (not anchored)")}
-                  </Badge>
+                  <span>{tWork(zh, "common.unverifiedQuote")}</span>
                 ) : (
-                  <span className="text-[11px] text-teal-700 dark:text-teal-300">
-                    {tx(
-                      zh,
-                      `已核实 [${ev.start}, ${ev.end})`,
-                      `Verified [${ev.start}, ${ev.end})`,
-                    )}
-                  </span>
+                  <span className="text-primary">{tWork(zh, "common.verifiedQuote")}</span>
                 )}
               </div>
               <div className="flex items-center gap-1">
@@ -1081,7 +1320,7 @@ export function EvidenceListView({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="h-6 px-2 text-[11px]"
+                    className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
                     onClick={async () => {
                       await copyTextToClipboard(ev.quote);
                       setCopiedKey(key);
@@ -1089,13 +1328,13 @@ export function EvidenceListView({
                     }}
                   >
                     {copiedKey === key ? (
-                      <Check className="size-3 text-teal-600" />
+                      <Check className="size-3 text-primary" />
                     ) : (
                       <Copy className="size-3" />
                     )}
                     {copiedKey === key
-                      ? tx(zh, "已复制", "Copied")
-                      : tx(zh, "复制原句", "Copy quote")}
+                      ? tWork(zh, "common.copied")
+                      : tWork(zh, "common.copyQuote")}
                   </Button>
                 ) : null}
                 {onPickQuote ? (
@@ -1103,42 +1342,40 @@ export function EvidenceListView({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="h-6 px-2 text-[11px]"
+                    className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
                     onClick={() => onPickQuote(ev)}
                   >
                     <FileSearch className="size-3" />
-                    {tx(zh, "查看定位", "Locate")}
+                    {tWork(zh, "extract.anchorDetailTitle")}
                   </Button>
                 ) : null}
               </div>
             </div>
 
             {ev.quote ? (
-              <blockquote className="mt-2 border-l-2 border-teal-700/50 pl-3 font-serif text-sm leading-relaxed whitespace-pre-wrap break-words select-text text-foreground dark:border-teal-400/50">
+              <blockquote className="font-serif text-[15px] leading-[25px] whitespace-pre-wrap break-words select-text text-foreground">
                 {ev.quote}
               </blockquote>
             ) : null}
 
             {ev.sample ? (
-              <div className="mt-2 rounded-md border border-dashed bg-background/70 px-3 py-2">
-                <div className="mb-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <span className="font-medium text-foreground/80">
-                    {tx(zh, "示意小样", "Illustrative sample")}
+              <div className="rounded-lg bg-muted/40 px-3 py-2">
+                <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <span className="font-medium text-foreground">
+                    {tWork(zh, "common.exampleTag")}
                   </span>
                   {showSampleTag ? (
-                    <span>
-                      · {tx(zh, "仅示意，非同条件实测", "Illustrative only, not a controlled trial")}
-                    </span>
+                    <span>· {tWork(zh, "common.exampleNonTrialNote")}</span>
                   ) : null}
                 </div>
-                <p className="font-serif text-sm leading-relaxed whitespace-pre-wrap break-words select-text">
+                <p className="font-serif text-[15px] leading-[25px] whitespace-pre-wrap break-words select-text text-foreground">
                   {ev.sample}
                 </p>
               </div>
             ) : null}
 
             {ev.finding ? (
-              <p className="mt-2 whitespace-pre-wrap break-words select-text text-xs text-muted-foreground">
+              <p className="whitespace-pre-wrap break-words select-text text-xs text-muted-foreground">
                 {ev.finding}
               </p>
             ) : null}
@@ -1149,78 +1386,11 @@ export function EvidenceListView({
   );
 }
 
-export function WarningsBanner({
-  warnings,
-  zh,
-}: {
-  warnings: readonly string[] | null | undefined;
-  zh: boolean;
-}) {
-  const list = warnings ?? [];
-  if (list.length === 0) return null;
-  return (
-    <div className="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2.5 text-xs text-amber-900 dark:text-amber-200">
-      {list.map((warn, index) => (
-        <div key={`${warn}-${index}`} className="flex items-start gap-2">
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <span className="leading-relaxed break-words select-text">
-            {translateWarning(warn, zh)}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-export function StepPayloadNotice({
-  step,
-  zh,
-}: {
-  step: ForgeStep | null;
-  zh: boolean;
-}) {
-  if (!step) return null;
-  if (step.status === "done" && !step.output?.partial && !(step.output?.warnings?.length)) {
-    return null;
-  }
-  return (
-    <div className="space-y-2">
-      {step.status !== "done" ? (
-        <div
-          className={cn(
-            "flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-xs",
-            step.status === "failed" || step.status === "unconfirmed"
-              ? "border-destructive/40 bg-destructive/10 text-destructive"
-              : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200",
-          )}
-        >
-          <Badge variant="outline" className="text-[11px]">
-            {translateStepStatus(step.status, zh)}
-          </Badge>
-          {step.errorCode ? (
-            <span className="font-mono text-[11px]">{step.errorCode}</span>
-          ) : null}
-          {step.output?.partial ? (
-            <span>
-              {tx(
-                zh,
-                "本步仅保留可读部分，未自动进入后续流程。",
-                "Only readable partial output was kept; did not auto-advance.",
-              )}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
-      <WarningsBanner warnings={step.output?.warnings} zh={zh} />
-    </div>
-  );
-}
-
-// ---- Lightweight safe Markdown renderer for previewing condensed/generated drafts ----
+// ---- Safe, lightweight Markdown renderer (no raw HTML, theme tokens, select-text) ----
 
 function renderInlineMarkdown(line: string): React.ReactNode {
   const parts: React.ReactNode[] = [];
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`|~~[^~]+~~)/g;
+  const regex = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|~~[^~]+~~|\*[^*\s][^*]*\*)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null = regex.exec(line);
   let key = 0;
@@ -1229,7 +1399,10 @@ function renderInlineMarkdown(line: string): React.ReactNode {
       parts.push(line.slice(lastIndex, match.index));
     }
     const token = match[0];
-    if (token.startsWith("**") && token.endsWith("**")) {
+    if (
+      (token.startsWith("**") && token.endsWith("**")) ||
+      (token.startsWith("__") && token.endsWith("__"))
+    ) {
       parts.push(
         <strong key={key++} className="font-semibold text-foreground">
           {token.slice(2, -2)}
@@ -1237,15 +1410,21 @@ function renderInlineMarkdown(line: string): React.ReactNode {
       );
     } else if (token.startsWith("`") && token.endsWith("`")) {
       parts.push(
-        <code key={key++} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">
+        <code key={key++} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.88em]">
           {token.slice(1, -1)}
         </code>,
       );
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
       parts.push(
-        <del key={key++} className="text-muted-foreground line-through">
+        <del key={key++} className="text-muted-foreground opacity-80 line-through">
           {token.slice(2, -2)}
         </del>,
+      );
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      parts.push(
+        <em key={key++} className="italic">
+          {token.slice(1, -1)}
+        </em>,
       );
     }
     lastIndex = match.index + token.length;
@@ -1257,6 +1436,75 @@ function renderInlineMarkdown(line: string): React.ReactNode {
   return parts;
 }
 
+type MarkdownChunk =
+  | { type: "code"; text: string }
+  | { type: "hr" }
+  | { type: "heading"; level: number; text: string }
+  | { type: "quote"; text: string }
+  | { type: "ul"; text: string }
+  | { type: "ol"; marker: string; text: string }
+  | { type: "blank" }
+  | { type: "para"; text: string };
+
+function parseSimpleMarkdown(text: string): MarkdownChunk[] {
+  const lines = text.split("\n");
+  const chunks: MarkdownChunk[] = [];
+  let inCode = false;
+  let codeLines: string[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```")) {
+      if (inCode) {
+        chunks.push({ type: "code", text: codeLines.join("\n") });
+        codeLines = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(rawLine);
+      continue;
+    }
+    if (!trimmed) {
+      chunks.push({ type: "blank" });
+      continue;
+    }
+    if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
+      chunks.push({ type: "hr" });
+      continue;
+    }
+    const hMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (hMatch) {
+      chunks.push({ type: "heading", level: hMatch[1].length, text: hMatch[2] });
+      continue;
+    }
+    if (trimmed.startsWith(">")) {
+      chunks.push({ type: "quote", text: trimmed.replace(/^>\s?/, "") });
+      continue;
+    }
+    const ulMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
+    if (ulMatch) {
+      chunks.push({ type: "ul", text: ulMatch[1] });
+      continue;
+    }
+    const olMatch = /^(\d+)\.\s+(.+)$/.exec(trimmed);
+    if (olMatch) {
+      chunks.push({ type: "ol", marker: olMatch[1], text: olMatch[2] });
+      continue;
+    }
+    chunks.push({ type: "para", text: rawLine });
+  }
+
+  if (inCode && codeLines.length > 0) {
+    chunks.push({ type: "code", text: codeLines.join("\n") });
+  }
+
+  return chunks;
+}
+
 export function SimpleMarkdownView({
   text,
   className,
@@ -1264,56 +1512,66 @@ export function SimpleMarkdownView({
   text: string;
   className?: string;
 }) {
-  const lines = React.useMemo(() => text.split("\n"), [text]);
+  const chunks = React.useMemo(() => parseSimpleMarkdown(text), [text]);
   return (
-    <div className={cn("space-y-1.5 text-sm leading-relaxed select-text break-words", className)}>
-      {lines.map((line, index) => {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          return <div key={index} className="h-1.5" />;
+    <div
+      className={cn(
+        "space-y-1.5 text-[14.5px] leading-[23px] select-text break-words text-foreground",
+        className,
+      )}
+    >
+      {chunks.map((chunk, index) => {
+        switch (chunk.type) {
+          case "blank":
+            return <div key={index} className="h-1.5" />;
+          case "hr":
+            return <hr key={index} className="my-2 border-border" />;
+          case "code":
+            return (
+              <pre
+                key={index}
+                className="overflow-x-auto rounded-lg bg-muted/60 px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words"
+              >
+                {chunk.text}
+              </pre>
+            );
+          case "heading":
+            return (
+              <h4
+                key={index}
+                className="pt-1 text-[15px] leading-[21px] font-semibold text-foreground"
+              >
+                {renderInlineMarkdown(chunk.text)}
+              </h4>
+            );
+          case "quote":
+            return (
+              <blockquote
+                key={index}
+                className="border-l-2 border-primary/50 pl-3 font-serif text-muted-foreground"
+              >
+                {renderInlineMarkdown(chunk.text)}
+              </blockquote>
+            );
+          case "ul":
+            return (
+              <div key={index} className="flex gap-2 pl-1">
+                <span className="select-none text-muted-foreground">•</span>
+                <span className="min-w-0 flex-1">{renderInlineMarkdown(chunk.text)}</span>
+              </div>
+            );
+          case "ol":
+            return (
+              <div key={index} className="flex gap-2 pl-1">
+                <span className="select-none font-medium text-muted-foreground">
+                  {chunk.marker}.
+                </span>
+                <span className="min-w-0 flex-1">{renderInlineMarkdown(chunk.text)}</span>
+              </div>
+            );
+          case "para":
+            return <p key={index}>{renderInlineMarkdown(chunk.text)}</p>;
         }
-        const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
-        if (hMatch) {
-          return (
-            <h4
-              key={index}
-              className="pt-1 font-serif text-base font-semibold text-foreground"
-            >
-              {renderInlineMarkdown(hMatch[2])}
-            </h4>
-          );
-        }
-        if (trimmed.startsWith("> ")) {
-          return (
-            <blockquote
-              key={index}
-              className="border-l-2 border-teal-700/50 pl-3 font-serif text-muted-foreground dark:border-teal-400/50"
-            >
-              {renderInlineMarkdown(trimmed.slice(2))}
-            </blockquote>
-          );
-        }
-        const ulMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
-        if (ulMatch) {
-          return (
-            <div key={index} className="flex gap-2 pl-1">
-              <span className="select-none text-teal-700 dark:text-teal-300">•</span>
-              <span className="min-w-0 flex-1">{renderInlineMarkdown(ulMatch[1])}</span>
-            </div>
-          );
-        }
-        const olMatch = /^(\d+)\.\s+(.+)$/.exec(trimmed);
-        if (olMatch) {
-          return (
-            <div key={index} className="flex gap-2 pl-1">
-              <span className="select-none font-medium text-teal-700 dark:text-teal-300">
-                {olMatch[1]}.
-              </span>
-              <span className="min-w-0 flex-1">{renderInlineMarkdown(olMatch[2])}</span>
-            </div>
-          );
-        }
-        return <p key={index}>{renderInlineMarkdown(line)}</p>;
       })}
     </div>
   );
@@ -1336,24 +1594,22 @@ export function LocalDiffView({
 
   if (!changed) {
     return (
-      <div className="rounded-lg border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-        {tx(zh, "正文与原稿相比无实质差异。", "No text difference from the original draft.")}
-      </div>
+      <p className="py-1.5 text-xs text-muted-foreground">
+        {tWork(zh, "result.noTextDiff")}
+      </p>
     );
   }
 
   return (
-    <div className="max-h-80 overflow-y-auto rounded-lg border bg-background font-mono text-xs leading-relaxed select-text">
+    <div className="max-h-80 overflow-y-auto rounded-lg bg-muted/30 py-1.5 text-[13.5px] leading-[22px] select-text">
       {lines.map((line, index) => (
         <div
           key={index}
           className={cn(
             "whitespace-pre-wrap break-words px-3 py-0.5",
-            line.kind === "removed" &&
-              "bg-rose-500/12 text-rose-900 line-through dark:bg-rose-500/20 dark:text-rose-200",
-            line.kind === "added" &&
-              "bg-teal-600/12 text-teal-950 dark:bg-teal-500/20 dark:text-teal-100",
-            line.kind === "same" && "text-muted-foreground",
+            line.kind === "removed" && "text-muted-foreground opacity-80 line-through",
+            line.kind === "added" && "bg-primary/[0.08] text-primary",
+            line.kind === "same" && "text-foreground/85",
           )}
         >
           <span className="mr-2 inline-block w-3 select-none opacity-60">

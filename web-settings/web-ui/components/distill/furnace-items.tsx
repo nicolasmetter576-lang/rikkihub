@@ -19,16 +19,27 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Slider } from "~/components/ui/slider";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
-import { SettingsDialogContent, SettingsField, SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { createId } from "@overlay/lib/id";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
+import {
+  clearDistillLocalDraft,
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
 import type { DistillStyleSummary } from "@overlay/lib/distill-types";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import {
   buildFurnaceInputsFromSelection,
   clampFurnaceWeight,
@@ -310,14 +321,19 @@ function FurnacePartDetail({
           )}
         </div>
 
-        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <span>{t("items.targetBlockLabel")}</span>
+        <label className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          <span className="shrink-0">{t("items.targetBlockLabel")}</span>
           <select
             disabled={disabled}
             aria-label={t("items.targetBlockLabel")}
+            title={
+              part.targetId
+                ? targets.find((tg) => tg.id === part.targetId)?.title
+                : t("items.targetUnassigned")
+            }
             value={part.targetId ?? ""}
             onChange={(event) => handleChangeTarget(event.target.value || null)}
-            className="h-7 max-w-40 rounded-md border bg-background px-1.5 text-xs text-foreground"
+            className="h-9 min-w-0 flex-1 rounded-md border bg-background px-2 text-xs text-foreground sm:h-7 sm:max-w-60"
           >
             <option value="">{t("items.targetUnassigned")}</option>
             {targets.map((target) => (
@@ -1655,26 +1671,30 @@ function ManualSplitDialog({
   const validParts = React.useMemo(() => toInputParts(drafts, targets), [drafts, targets]);
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <SettingsDialogContent className="sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>{t("addDialog.manualSplitTitle")}</DialogTitle>
-        </DialogHeader>
-        <ManualSplitEditor parts={drafts} targets={targets} onChange={setDrafts} />
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={onClose}>
+    <DistillSideSheet
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      size="lg"
+      title={t("addDialog.manualSplitTitle")}
+      footer={
+        <>
+          <Button type="button" variant="outline" className={TOUCH_BTN_CLASS} onClick={onClose}>
             {td("common.cancel")}
           </Button>
-          <Button
+          <BlockedActionButton
             type="button"
-            disabled={validParts.length === 0}
+            blockedReason={validParts.length === 0 ? t("addDialog.textRequired") : null}
             onClick={() => onApply(validParts)}
           >
             {t("addDialog.manualSplitSubmit")}
-          </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+          </BlockedActionButton>
+        </>
+      }
+    >
+      <ManualSplitEditor parts={drafts} targets={targets} onChange={setDrafts} />
+    </DistillSideSheet>
   );
 }
 
@@ -1715,18 +1735,56 @@ export function FurnaceAddMaterialDialog({
   const [manualParts, setManualParts] = React.useState<ManualPartDraft[]>([]);
   const [aiSplitOpen, setAiSplitOpen] = React.useState(false);
 
+  const pasteDraftKey = "furnace:add-paste";
+  const hasPasteDraft =
+    pasteName.trim().length > 0 ||
+    pasteText.trim().length > 0 ||
+    manualParts.some((p) => p.text.trim().length > 0);
+
   React.useEffect(() => {
     if (!open) return;
     setTab(initialTab);
     setSearch("");
     setPickedBlocks([]);
-    setPasteName("");
-    setPasteText("");
-    setSplitMode("as_is");
-    setAsIsTargetId("");
-    setManualParts([]);
+    const saved = readDistillLocalDraft<{
+      pasteName: string;
+      pasteText: string;
+      splitMode: "as_is" | "manual" | "ai";
+      asIsTargetId: string;
+      manualParts: ManualPartDraft[];
+    }>(pasteDraftKey);
+    if (saved) {
+      setPasteName(saved.pasteName ?? "");
+      setPasteText(saved.pasteText ?? "");
+      setSplitMode(saved.splitMode ?? "as_is");
+      setAsIsTargetId(saved.asIsTargetId ?? "");
+      setManualParts(Array.isArray(saved.manualParts) ? saved.manualParts : []);
+    } else {
+      setPasteName("");
+      setPasteText("");
+      setSplitMode("as_is");
+      setAsIsTargetId("");
+      setManualParts([]);
+    }
     setAiSplitOpen(false);
   }, [initialTab, open]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    if (!hasPasteDraft) {
+      clearDistillLocalDraft(pasteDraftKey);
+      return;
+    }
+    writeDistillLocalDraft(pasteDraftKey, {
+      pasteName,
+      pasteText,
+      splitMode,
+      asIsTargetId,
+      manualParts,
+    });
+  }, [asIsTargetId, hasPasteDraft, manualParts, open, pasteName, pasteText, splitMode]);
+
+  useBeforeUnloadGuard(open && hasPasteDraft);
 
   const filteredStyles = React.useMemo(() => {
     const q = search.trim().toLocaleLowerCase();
@@ -1795,16 +1853,17 @@ export function FurnaceAddMaterialDialog({
     if (splitMode === "manual") {
       const parts = toInputParts(manualParts, targets);
       if (parts.length === 0) {
-        toast.error(t("addDialog.textRequired"));
+        toast.info(t("addDialog.textRequired"));
         return;
       }
       await onAddInputs([{ kind: "text", title: pasteName.trim(), parts }]);
+      clearDistillLocalDraft(pasteDraftKey);
       onOpenChange(false);
       return;
     }
 
     if (!pasteText.trim()) {
-      toast.error(t("addDialog.textRequired"));
+      toast.info(t("addDialog.textRequired"));
       return;
     }
 
@@ -1827,23 +1886,77 @@ export function FurnaceAddMaterialDialog({
         ],
       },
     ]);
+    clearDistillLocalDraft(pasteDraftKey);
     onOpenChange(false);
   };
 
+  const pasteBlockedReason =
+    splitMode === "manual"
+      ? toInputParts(manualParts, targets).length === 0
+        ? t("addDialog.textRequired")
+        : null
+      : !pasteText.trim()
+        ? t("addDialog.textRequired")
+        : null;
+
   return (
     <>
-      <Dialog
-        open={open}
+      <DistillSideSheet
+        open={open && !aiSplitOpen}
         onOpenChange={(next) => {
           if (!next && !aiSplitOpen && !busy) onOpenChange(false);
         }}
+        size="lg"
+        dismissDisabled={busy}
+        title={t("addDialog.title")}
+        footer={
+          tab === "library" ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                className={TOUCH_BTN_CLASS}
+                onClick={() => onOpenChange(false)}
+              >
+                {td("common.cancel")}
+              </Button>
+              <BlockedActionButton
+                type="button"
+                busy={busy}
+                blockedReason={
+                  pickedBlocks.length === 0 ? td("multiselect.emptySelection") : null
+                }
+                onClick={() => void handleSubmitPickedBlocks()}
+              >
+                {t("addDialog.selectedBlocksCount", { count: pickedBlocks.length })}
+              </BlockedActionButton>
+            </>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                className={TOUCH_BTN_CLASS}
+                onClick={() => onOpenChange(false)}
+              >
+                {td("common.cancel")}
+              </Button>
+              <BlockedActionButton
+                type="button"
+                busy={busy}
+                blockedReason={pasteBlockedReason}
+                onClick={() => void handleSubmitPaste()}
+              >
+                {splitMode === "ai" ? t("addDialog.startAiSplit") : t("addDialog.submitPaste")}
+              </BlockedActionButton>
+            </>
+          )
+        }
       >
-        <SettingsDialogContent className="sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t("addDialog.title")}</DialogTitle>
-          </DialogHeader>
-
-          <SettingsSegmented
+        <div className="space-y-3">
+          <DistillSegmented
             value={tab}
             onChange={setTab}
             options={[
@@ -1862,7 +1975,7 @@ export function FurnaceAddMaterialDialog({
                   onChange={(event) => setSearch(event.target.value)}
                   placeholder={t("addDialog.searchPlaceholder")}
                   aria-label={t("addDialog.searchPlaceholder")}
-                  className="h-8 pl-8 text-sm"
+                  className="h-9 pl-8 text-sm sm:h-8"
                 />
               </div>
 
@@ -1875,7 +1988,7 @@ export function FurnaceAddMaterialDialog({
                   {t("addDialog.noSearchMatch")}
                 </p>
               ) : (
-                <div className="max-h-[48dvh] space-y-2 overflow-y-auto pr-0.5">
+                <div className="space-y-2">
                   {filteredStyles.map((style) => {
                     const name = style.name.trim() || td("library.untitled");
                     const contentBlocks = style.blocks.filter(
@@ -1891,6 +2004,7 @@ export function FurnaceAddMaterialDialog({
                             type="button"
                             variant="outline"
                             size="xs"
+                            className={TOUCH_BTN_CLASS}
                             disabled={busy || contentBlocks.length === 0}
                             onClick={() => void handleAddWholeStyle(style.id)}
                           >
@@ -1898,7 +2012,7 @@ export function FurnaceAddMaterialDialog({
                           </Button>
                         </div>
                         {contentBlocks.length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
+                          <div className="flex flex-wrap gap-1.5">
                             {contentBlocks.map((block) => {
                               const picked = pickedBlocks.some(
                                 (p) => p.styleId === style.id && p.blockId === block.id,
@@ -1913,7 +2027,7 @@ export function FurnaceAddMaterialDialog({
                                     togglePickedBlock(style, block.id, block.key ?? null, label)
                                   }
                                   className={cn(
-                                    "rounded-md border px-2 py-0.5 text-xs transition-colors",
+                                    "min-h-9 rounded-md border px-2.5 py-1 text-xs transition-colors sm:min-h-7",
                                     picked
                                       ? "border-primary bg-primary/15 font-medium text-primary"
                                       : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -1934,19 +2048,6 @@ export function FurnaceAddMaterialDialog({
                   })}
                 </div>
               )}
-
-              <DialogFooter>
-                <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>
-                  {td("common.cancel")}
-                </Button>
-                <Button
-                  type="button"
-                  disabled={busy || pickedBlocks.length === 0}
-                  onClick={() => void handleSubmitPickedBlocks()}
-                >
-                  {t("addDialog.selectedBlocksCount", { count: pickedBlocks.length })}
-                </Button>
-              </DialogFooter>
             </div>
           ) : (
             <div className="space-y-3">
@@ -1961,7 +2062,7 @@ export function FurnaceAddMaterialDialog({
 
               <div className="space-y-1.5">
                 <span className="text-sm font-medium">{t("addDialog.splitModeLabel")}</span>
-                <SettingsSegmented
+                <DistillSegmented
                   value={splitMode}
                   onChange={handleSwitchSplitMode}
                   options={[
@@ -1987,7 +2088,7 @@ export function FurnaceAddMaterialDialog({
                         value={asIsTargetId}
                         disabled={busy}
                         onChange={(event) => setAsIsTargetId(event.target.value)}
-                        className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+                        className="h-10 w-full rounded-md border bg-background px-2 text-sm sm:h-9"
                       >
                         <option value="">{t("items.targetUnassigned")}</option>
                         {targets.map((tg) => (
@@ -2015,21 +2116,11 @@ export function FurnaceAddMaterialDialog({
                   </SettingsField>
                 </>
               )}
-
-              <DialogFooter>
-                <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>
-                  {td("common.cancel")}
-                </Button>
-                <Button type="button" disabled={busy} onClick={() => void handleSubmitPaste()}>
-                  {splitMode === "ai" ? t("addDialog.startAiSplit") : t("addDialog.submitPaste")}
-                </Button>
-              </DialogFooter>
             </div>
           )}
-        </SettingsDialogContent>
-      </Dialog>
+        </div>
+      </DistillSideSheet>
 
-      {/* Rendered after AddMaterialDialog so Escape closes TextSplitDialog first */}
       {aiSplitOpen && (
         <TextSplitDialog
           text={pasteText}
@@ -2043,7 +2134,10 @@ export function FurnaceAddMaterialDialog({
             if (parts.length > 0) {
               void Promise.resolve(
                 onAddInputs([{ kind: "text", title: pasteName.trim(), parts }]),
-              ).then(() => onOpenChange(false));
+              ).then(() => {
+                clearDistillLocalDraft(pasteDraftKey);
+                onOpenChange(false);
+              });
             }
           }}
           onDismiss={() => setAiSplitOpen(false)}

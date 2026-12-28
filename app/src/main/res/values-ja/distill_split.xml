@@ -86,7 +86,7 @@
     <string name="distill_recipe_file_err_newer">このレシピファイルは新しいバージョン用です。アプリを更新してからインポートしてください。</string>
     <string name="distill_recipe_file_err_invalid">ファイルが破損しているか形式が異なります。有効なレシピファイル（.rikkirecipe.json）を選択してください。</string>
     <string name="distill_recipe_file_err_is_style">これはスタイルファイルです。スタイルライブラリ → その他 → インポートから読み込んでください。</string>
-    <string name="distill_recipe_file_err_is_template">これはテンプレートファイルです。設定 → 執筆 → 抽出のテンプレート管理から読み込んでください。</string>
+    <string name="distill_recipe_file_err_is_template">これはテンプレートファイルです。設定 → 執筆 → 錬成炉のテンプレート管理から読み込んでください。</string>
     <string name="distill_recipe_file_err_not_found">レシピが見つからないか、削除されています。</string>
     <string name="distill_recipe_file_err_save_failed">ファイルの保存に失敗しました。編集内容は残っていますので再試行してください。</string>
     <string name="distill_recipe_file_err_import_failed">レシピのインポートに失敗しました。もう一度お試しください。</string>

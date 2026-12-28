@@ -1,12 +1,13 @@
 import * as React from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  ArrowUpDown,
   BookMarked,
   CheckSquare,
   Columns2,
   Flame,
-  LayoutGrid,
   List,
   Loader2,
   MoreHorizontal,
@@ -25,20 +26,18 @@ import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { StyleFileDialog } from "./style-file-dialog";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
-import {
-  CreateNameDialog,
-  SettingsDialogContent,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
 import {
   buildFurnaceInputsFromSelection,
   type FurnaceInput,
@@ -50,6 +49,11 @@ import {
   isDistillJobActive,
   isDistillJobAttention,
 } from "@overlay/lib/distill";
+import {
+  FORGE_QUERY_KEYS,
+  writeLastDistillSurface,
+  type ForgeMethod,
+} from "@overlay/lib/distill-session";
 import {
   buildCombineBlockSelections,
   buildSelectionMergeSources,
@@ -82,10 +86,20 @@ import type {
   DistillStyleSummary,
   DistillWorkspaceTab,
 } from "@overlay/lib/distill-types";
+import { DistillEditorForgeDialog, buildEditorForgeTitle, type EditorForgePrepareResult } from "./editor-forge-dialog";
 import { LibraryCard } from "./library-card";
 import { LibraryMetaDialog } from "./library-meta-dialog";
 import { LibraryReader } from "./library-reader";
 import { LibrarySelectionBar } from "./library-selection-bar";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  FurnaceGlyph,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+  TOUCH_ICON_CLASS,
+} from "./library-surface";
 import { RecipeDialog } from "./recipe-dialog";
 
 export interface LibraryViewProps {
@@ -127,8 +141,11 @@ export function LibraryView({
   onAddToFurnace,
   onStyleUpdated,
 }: LibraryViewProps) {
-  const { t } = useTranslation("distill");
+  const { t, i18n } = useTranslation("distill");
   const { t: tf } = useTranslation("distillFurnace");
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? "").toLowerCase().startsWith("zh");
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { publish, review } = useDistillPublication();
   const fileInput = React.useRef<HTMLInputElement>(null);
   const [fileAction, setFileAction] = React.useState<File | DistillStyleSummary | null>(null);
@@ -150,6 +167,7 @@ export function LibraryView({
   const [selectedItems, setSelectedItems] = React.useState<DistillSelectionItem[]>([]);
   const [selectionCollapsed, setSelectionCollapsed] = React.useState(false);
   const [comboDialogOpen, setComboDialogOpen] = React.useState(false);
+  const [comboNameInput, setComboNameInput] = React.useState("");
   const [comboSaving, setComboSaving] = React.useState(false);
 
   const [readerStyleId, setReaderStyleId] = React.useState<string | null>(null);
@@ -157,6 +175,14 @@ export function LibraryView({
   const [recipesDialogOpen, setRecipesDialogOpen] = React.useState(false);
   const [pickBlocksStyle, setPickBlocksStyle] = React.useState<DistillStyleSummary | null>(null);
   const [pickedBlockIds, setPickedBlockIds] = React.useState<string[]>([]);
+  const [forgeSendStyle, setForgeSendStyle] = React.useState<DistillStyleDetail | null>(null);
+  const directMergeBusyRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (comboDialogOpen) {
+      setComboNameInput(t("multiselect.comboDefaultName"));
+    }
+  }, [comboDialogOpen, t]);
 
   React.useEffect(() => {
     if (!pickBlocksStyle) {
@@ -496,6 +522,192 @@ export function LibraryView({
     return Array.from(byStyleId.values());
   }, [activeJobs, styles, t]);
 
+  // When entered from an assistant, one-tap card applies directly if unambiguous & conflict-free.
+  const handleDirectUseForAssistant = React.useCallback(
+    async (style: DistillStyleSummary) => {
+      if (!mergeTarget?.assistantId) {
+        onOpenMerge([{ styleId: style.id, versionMode: "current", blockIds: null }]);
+        return;
+      }
+      if (mergeTarget.entryId) {
+        onOpenMerge([{ styleId: style.id, versionMode: "current", blockIds: null }]);
+        return;
+      }
+      if (directMergeBusyRef.current) return;
+      directMergeBusyRef.current = true;
+      const versionMode = style.finalizedVersionId ? "finalized" : "current";
+      const sourceSpec: DistillMergeSourceSpec = {
+        styleId: style.id,
+        versionMode,
+        blockIds: null,
+      };
+      try {
+        const previewRes = await distillApi.previewMerge({
+          sources: [sourceSpec],
+          target: { mode: "existing", assistantId: mergeTarget.assistantId },
+        });
+        if (previewRes.type !== "ready") {
+          onOpenMerge([sourceSpec]);
+          return;
+        }
+        const pv = previewRes.preview;
+        const needsUserReview =
+          pv.hasUnresolvedConflicts ||
+          pv.items.some(
+            (item) =>
+              item.action === "conflict_manual_edit" || item.action === "previously_deleted",
+          );
+        const actionable = pv.items.filter(
+          (item) => item.selected && (item.action === "add_new" || item.action === "update_existing"),
+        );
+        if (needsUserReview || actionable.length === 0) {
+          onOpenMerge([sourceSpec]);
+          return;
+        }
+        const applied = await distillApi.commitMerge({
+          operationId: pv.operationId,
+          orderedItemKeys: pv.items.map((item) => item.itemKey),
+          itemChoices: pv.items.map((item) => ({
+            itemKey: item.itemKey,
+            selected: item.selected,
+            resolution: item.resolution ?? null,
+            literalText: item.literalText,
+            followFinalized: item.followFinalized,
+          })),
+        });
+        if (applied.status === "applied" || applied.status === "replayed") {
+          const appliedCount = applied.appliedItems.filter(
+            (item) => item.outcome !== "skipped" && item.outcome !== "unchanged",
+          ).length;
+          toast.success(
+            t("merge.mergedToast", {
+              name:
+                (applied.targetAssistantName || pv.targetAssistantName).trim() ||
+                t("common.unnamed"),
+              count: appliedCount || actionable.length,
+            }),
+            applied.undoOperationId
+              ? {
+                  duration: 7000,
+                  action: {
+                    label: t("merge.undoMerge"),
+                    onClick: () => {
+                      void distillApi
+                        .undoMerge({
+                          mergeOperationId: applied.operationId,
+                          undoOperationId: applied.undoOperationId,
+                        })
+                        .then(() => toast.success(t("merge.undoSuccess")))
+                        .catch((undoErr) =>
+                          toast.error(extractErrorMessage(undoErr, t("merge.undoFailed"))),
+                        );
+                    },
+                  },
+                }
+              : undefined,
+          );
+          const returnDest = mergeTarget.returnTo;
+          onClearMergeTarget?.();
+          if (returnDest) {
+            void navigate(returnDest);
+          }
+          return;
+        }
+        onOpenMerge([sourceSpec]);
+      } catch {
+        onOpenMerge([sourceSpec]);
+      } finally {
+        directMergeBusyRef.current = false;
+      }
+    },
+    [mergeTarget, navigate, onClearMergeTarget, onOpenMerge, t],
+  );
+
+  const handleOpenSendToForge = React.useCallback(
+    async (style: DistillStyleSummary) => {
+      try {
+        const detail = await distillApi.getStyle(style.id);
+        setForgeSendStyle(detail);
+      } catch (err) {
+        toast.error(extractErrorMessage(err, t("common.loadFailed")));
+      }
+    },
+    [t],
+  );
+
+  const prepareLibraryForgeSource = React.useCallback(
+    async (
+      scope: "style" | "blocks" | "selection",
+      requestedBlockIds: readonly string[],
+    ): Promise<EditorForgePrepareResult> => {
+      if (!forgeSendStyle) {
+        return { ok: false, reason: "empty" };
+      }
+      const blocks = forgeSendStyle.blocks;
+      const baseSource = {
+        kind: "style",
+        styleId: forgeSendStyle.id,
+        revision: forgeSendStyle.revision,
+        versionId: null,
+        candidateId: null,
+        name: forgeSendStyle.name,
+      } as const;
+      if (scope === "blocks") {
+        const chosen = blocks.filter(
+          (b) => requestedBlockIds.includes(b.id) && b.enabled && b.content.trim().length > 0,
+        );
+        if (chosen.length === 0) {
+          return {
+            ok: false,
+            reason: "empty",
+            message: isZh
+              ? "请至少选择一个已启用且非空的类块。"
+              : "Select at least one enabled, non-empty block.",
+          };
+        }
+        return {
+          ok: true,
+          material: {
+            source: { ...baseSource, blockIds: chosen.map((b) => b.id), ranges: [] },
+            title: buildEditorForgeTitle(forgeSendStyle.name, "blocks", chosen, [], isZh),
+          },
+        };
+      }
+      const enabledNonEmpty = blocks.filter((b) => b.enabled && b.content.trim().length > 0);
+      if (enabledNonEmpty.length === 0) {
+        return {
+          ok: false,
+          reason: "empty",
+          message: isZh
+            ? "该文风暂无可送入的已启用正文。"
+            : "No enabled content blocks to send.",
+        };
+      }
+      return {
+        ok: true,
+        material: {
+          source: { ...baseSource, blockIds: null, ranges: [] },
+          title: buildEditorForgeTitle(forgeSendStyle.name, "style", enabledNonEmpty, [], isZh),
+        },
+      };
+    },
+    [forgeSendStyle, isZh],
+  );
+
+  const handleLibraryForgeSessionCreated = React.useCallback(
+    (method: ForgeMethod, sessionId: string) => {
+      setForgeSendStyle(null);
+      void queryClient.invalidateQueries({
+        queryKey: FORGE_QUERY_KEYS.library(method, false),
+      });
+      writeLastDistillSurface({ view: "forge", method, sessionId });
+      void navigate(
+        `/distill?method=${encodeURIComponent(method)}&session=${encodeURIComponent(sessionId)}`,
+      );
+    },
+    [navigate, queryClient],
+  );
+
   const renderCard = (style: DistillStyleSummary, index: number, column: 0 | 1) => (
     <LibraryCard
       key={style.id}
@@ -508,11 +720,13 @@ export function LibraryView({
       blockFilter={blockFilter}
       manualSort={sort === "manual_order" && !hasFilters}
       selectionMode={selectionMode}
+      pickingForAssistant={Boolean(mergeTarget?.assistantId)}
       selectedItems={selectedItems}
       coverFailed={Boolean(style.coverId && failedCovers.has(style.coverId))}
       onCoverError={handleCoverError}
       onMeasureHeight={handleMeasureHeight}
       onOpenStyle={(id) => onOpenStyle(id, "style")}
+      onDirectUseForAssistant={(item) => void handleDirectUseForAssistant(item)}
       onOpenTrial={(id) => onOpenStyle(id, "trial")}
       onOpenJob={(id) => onOpenStyle(id, "source")}
       onToggleExpand={handleToggleExpand}
@@ -524,6 +738,7 @@ export function LibraryView({
       onExport={setFileAction}
       onDuplicate={(item) => void handleDuplicateStyle(item)}
       onMerge={(item) => onOpenMerge([{ styleId: item.id, versionMode: "current", blockIds: null }])}
+      onSendToForge={onOpenForge ? (item) => void handleOpenSendToForge(item) : undefined}
       onAddToFurnace={
         onAddToFurnace
           ? (item) => {
@@ -546,27 +761,56 @@ export function LibraryView({
 
   return (
     <div className="rk-management flex h-dvh flex-col overflow-hidden">
+      <a
+        href="#distill-library-main"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:shadow-md"
+      >
+        {isZh ? "跳到文风列表" : "Skip to styles"}
+      </a>
       {review}
-      {/* Top navigation bar */}
+      {/* Top navigation bar: strictly single-row at 360px (Back, Title, New, More) */}
       <header className="rk-tool-bar shrink-0 border-b">
-        <div className="mx-auto flex min-h-12 w-full max-w-[1160px] flex-wrap items-center gap-1.5 px-3 py-1 sm:px-4">
-          <Button variant="ghost" size="sm" asChild>
-            <Link to={mergeTarget?.returnTo || chatPath}>
+        <div className="mx-auto flex min-h-12 w-full max-w-[1440px] items-center gap-1.5 px-2.5 py-1 sm:px-4">
+          <Button
+            variant="ghost"
+            size="sm"
+            asChild
+            className={cn(TOUCH_BTN_CLASS, "shrink-0 px-2 sm:px-3")}
+          >
+            <Link
+              to={mergeTarget?.returnTo || chatPath}
+              aria-label={t("nav.backToChat")}
+              title={t("nav.backToChat")}
+            >
               <ArrowLeft className="size-4" />
-              <span>{t("nav.backToChat")}</span>
+              <span className="hidden sm:inline">{t("nav.backToChat")}</span>
             </Link>
           </Button>
-          <h1 className="mr-auto text-sm font-semibold sm:text-base">{t("nav.library")}</h1>
+          <h1 className="mr-auto min-w-0 truncate text-sm font-semibold sm:text-base">
+            {t("nav.library")}
+          </h1>
 
           {onOpenForge && (
-            <Button type="button" variant="outline" size="sm" onClick={onOpenForge}>
-              <LayoutGrid className="size-4 text-primary" />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="hidden sm:inline-flex"
+              onClick={onOpenForge}
+            >
+              <FurnaceGlyph className="size-4 text-primary" />
               <span>{t("nav.title")}</span>
             </Button>
           )}
 
           {onOpenFurnace && (
-            <Button type="button" variant="outline" size="sm" onClick={onOpenFurnace}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="hidden md:inline-flex"
+              onClick={onOpenFurnace}
+            >
               <Flame className="size-4 text-primary" />
               <span>
                 {furnaceItemCount > 0
@@ -581,6 +825,7 @@ export function LibraryView({
             variant={selectionMode ? "secondary" : "ghost"}
             size="sm"
             aria-pressed={selectionMode}
+            className="hidden sm:inline-flex"
             onClick={() => {
               setSelectionMode((active) => {
                 if (active) setSelectedItems([]);
@@ -597,6 +842,7 @@ export function LibraryView({
             type="button"
             variant="ghost"
             size="icon-sm"
+            className="hidden md:inline-flex"
             onClick={handleToggleLayout}
             aria-label={layout === "single" ? t("library.layoutMasonry") : t("library.layoutSingle")}
             title={layout === "single" ? t("library.layoutMasonry") : t("library.layoutSingle")}
@@ -604,10 +850,26 @@ export function LibraryView({
             {layout === "single" ? <Columns2 className="size-4" /> : <List className="size-4" />}
           </Button>
 
-          <Button variant="ghost" size="icon-sm" asChild title={t("nav.settings")}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            asChild
+            className="hidden md:inline-flex"
+            title={t("nav.settings")}
+          >
             <Link to="/settings/distill" aria-label={t("nav.settings")}>
               <Settings className="size-4" />
             </Link>
+          </Button>
+
+          <Button
+            type="button"
+            size="sm"
+            className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS, "shrink-0")}
+            onClick={() => onCreateNew("source")}
+          >
+            <Plus className="size-4" />
+            <span>{t("library.newDistill")}</span>
           </Button>
 
           <input
@@ -623,11 +885,65 @@ export function LibraryView({
           />
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon-sm" aria-label={t("library.moreActions")}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className={cn(TOUCH_ICON_CLASS, "shrink-0")}
+                aria-label={t("library.moreActions")}
+              >
                 <MoreHorizontal className="size-4" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
+            <DropdownMenuContent align="end" className="w-52">
+              {onOpenForge && (
+                <DropdownMenuItem className="sm:hidden" onSelect={onOpenForge}>
+                  <FurnaceGlyph className="size-4 text-primary" />
+                  <span>{t("nav.title")}</span>
+                </DropdownMenuItem>
+              )}
+              {onOpenFurnace && (
+                <DropdownMenuItem className="md:hidden" onSelect={onOpenFurnace}>
+                  <Flame className="size-4 text-primary" />
+                  <span>
+                    {furnaceItemCount > 0
+                      ? tf("entry.furnaceWithCount", { count: furnaceItemCount })
+                      : tf("entry.furnace")}
+                  </span>
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem
+                className="sm:hidden"
+                onSelect={() => {
+                  setSelectionMode((active) => {
+                    if (active) setSelectedItems([]);
+                    return !active;
+                  });
+                  setSelectionCollapsed(false);
+                }}
+              >
+                <CheckSquare className="size-4" />
+                <span>{selectionMode ? t("multiselect.exit") : t("multiselect.enter")}</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem className="md:hidden" onSelect={handleToggleLayout}>
+                {layout === "single" ? <Columns2 className="size-4" /> : <List className="size-4" />}
+                <span>
+                  {layout === "single" ? t("library.layoutMasonry") : t("library.layoutSingle")}
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className="sm:hidden"
+                onSelect={() =>
+                  setSort((prev) =>
+                    prev === "manual_order" ? "recently_updated" : "manual_order",
+                  )
+                }
+              >
+                <ArrowUpDown className="size-4" />
+                <span>
+                  {sort === "manual_order" ? t("library.sortRecent") : t("library.sortManual")}
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator className="md:hidden" />
               <DropdownMenuItem onSelect={() => fileInput.current?.click()}>
                 <Upload className="size-4" />
                 {t("styleFiles.import")}
@@ -642,19 +958,22 @@ export function LibraryView({
                 <PenLine className="size-4" />
                 {t("library.newBlank")}
               </DropdownMenuItem>
+              <DropdownMenuSeparator className="md:hidden" />
+              <DropdownMenuItem asChild className="md:hidden">
+                <Link to="/settings/distill">
+                  <Settings className="size-4" />
+                  <span>{t("nav.settings")}</span>
+                </Link>
+              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button type="button" size="sm" onClick={() => onCreateNew("source")}>
-            <Plus className="size-4" />
-            <span>{t("library.newDistill")}</span>
-          </Button>
         </div>
       </header>
 
       {/* Merge target context banner when entered from Assistant Prompt Layout */}
       {mergeTarget?.assistantId && (
         <div className="shrink-0 border-b bg-primary/10 px-3 py-1.5 text-xs text-primary sm:px-4">
-          <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-2">
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2">
             <span className="truncate font-medium">
               {t("merge.forAssistantBanner", {
                 name: mergeTarget.assistantName || mergeTarget.assistantId,
@@ -665,7 +984,7 @@ export function LibraryView({
                 type="button"
                 variant="ghost"
                 size="xs"
-                className="h-6 text-primary"
+                className={cn(TOUCH_BTN_CLASS, "text-primary")}
                 onClick={onClearMergeTarget}
               >
                 {t("merge.clearTarget")}
@@ -678,7 +997,7 @@ export function LibraryView({
       {/* Active / needs-check jobs bar */}
       {attentionJobs.length > 0 && (
         <div className="shrink-0 border-b bg-muted/40 px-3 py-1.5 sm:px-4">
-          <div className="mx-auto flex max-w-[1160px] flex-wrap items-center gap-1.5 text-xs">
+          <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-1.5 text-xs">
             <span className="font-medium text-muted-foreground">
               {t("library.activeJobsCount", { count: attentionJobs.length })}
             </span>
@@ -687,7 +1006,7 @@ export function LibraryView({
                 key={item.styleId}
                 type="button"
                 onClick={() => onOpenStyle(item.styleId, "source")}
-                className="inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary hover:text-primary"
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-md border bg-background px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary hover:text-primary"
               >
                 {isDistillJobActive(item.status) && (
                   <Loader2 className="size-3 text-primary motion-safe:animate-spin" />
@@ -708,7 +1027,7 @@ export function LibraryView({
 
       {/* Search & filter controls */}
       <div className="shrink-0 border-b bg-background px-3 py-2 sm:px-4">
-        <div className="mx-auto max-w-[1160px] space-y-2">
+        <div className="mx-auto max-w-[1440px] space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative min-w-44 flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -718,14 +1037,14 @@ export function LibraryView({
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder={t("library.searchPlaceholder")}
                 aria-label={t("library.searchPlaceholder")}
-                className="h-8 pl-8 pr-8 text-sm"
+                className="h-10 pl-8 pr-9 text-sm sm:h-8"
               />
               {query && (
                 <button
                   type="button"
                   onClick={() => setQuery("")}
                   aria-label={t("library.clearSearch")}
-                  className="absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+                  className="absolute top-1/2 right-1 inline-flex size-8 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground sm:size-6"
                 >
                   <X className="size-3.5" />
                 </button>
@@ -736,7 +1055,7 @@ export function LibraryView({
               type="button"
               variant={favoritesOnly ? "secondary" : "outline"}
               size="sm"
-              className="h-8"
+              className={cn(TOUCH_BTN_CLASS)}
               aria-pressed={favoritesOnly}
               onClick={() => setFavoritesOnly((prev) => !prev)}
             >
@@ -744,17 +1063,19 @@ export function LibraryView({
               <span>{t("library.filterFavorites")}</span>
             </Button>
 
-            <SettingsSegmented
-              value={sort === "manual_order" ? "manual_order" : "recently_updated"}
-              onChange={(next) => setSort(next)}
-              options={[
-                { value: "recently_updated", label: t("library.sortRecent") },
-                { value: "manual_order", label: t("library.sortManual") },
-              ]}
-            />
+            <div className="hidden sm:block">
+              <DistillSegmented
+                value={sort === "manual_order" ? "manual_order" : "recently_updated"}
+                onChange={(next) => setSort(next)}
+                options={[
+                  { value: "recently_updated", label: t("library.sortRecent") },
+                  { value: "manual_order", label: t("library.sortManual") },
+                ]}
+              />
+            </div>
           </div>
 
-          {/* Content / Block filter strip */}
+          {/* Content / Block filter strip (soft active tint, never competing solid primary) */}
           {blockFilters.length > 0 && (
             <div
               className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none]"
@@ -766,9 +1087,9 @@ export function LibraryView({
                 aria-pressed={blockFilter === null}
                 onClick={() => setBlockFilter(null)}
                 className={cn(
-                  "shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+                  "shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors sm:py-1",
                   blockFilter === null
-                    ? "bg-primary text-primary-foreground"
+                    ? "bg-primary/15 text-primary dark:bg-primary/25 dark:text-foreground"
                     : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
@@ -789,9 +1110,9 @@ export function LibraryView({
                     aria-pressed={active}
                     onClick={() => setBlockFilter(active ? null : candidate)}
                     className={cn(
-                      "shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+                      "shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors sm:py-1",
                       active
-                        ? "bg-primary text-primary-foreground"
+                        ? "bg-primary/15 text-primary dark:bg-primary/25 dark:text-foreground"
                         : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
                     )}
                   >
@@ -848,6 +1169,7 @@ export function LibraryView({
 
       {/* Main scrollable library container */}
       <main
+        id="distill-library-main"
         ref={scrollContainerRef}
         onWheel={() => { pendingAnchorRef.current = null; }}
         onTouchStart={() => { pendingAnchorRef.current = null; }}
@@ -855,7 +1177,7 @@ export function LibraryView({
         data-testid="distill-library-scroll"
         className="min-h-0 flex-1 overflow-y-auto px-3 py-2 sm:px-4"
       >
-        <div className="mx-auto max-w-[1160px] pb-8">
+        <div className="mx-auto max-w-[1440px] pb-8">
           {Boolean(error) && (
             <div
               role="alert"
@@ -866,6 +1188,7 @@ export function LibraryView({
                 type="button"
                 variant="outline"
                 size="xs"
+                className={TOUCH_BTN_CLASS}
                 onClick={() => void onRefresh()}
               >
                 <RefreshCw className="size-3.5" />
@@ -879,21 +1202,47 @@ export function LibraryView({
               <Loader2 className="size-4 motion-safe:animate-spin" />
               <span>{t("common.loading")}</span>
             </div>
-          ) : styles.length === 0 ? (
+          ) : Boolean(error) && styles.length === 0 ? null : styles.length === 0 ? (
             <div className="mx-auto max-w-md py-16 text-center space-y-4">
               <h2 className="text-base font-semibold">{t("library.emptyTitle")}</h2>
               <p className="text-sm text-muted-foreground">{t("library.emptyDesc")}</p>
               <div className="flex flex-wrap justify-center gap-2">
-                <Button type="button" onClick={() => onCreateNew("source")}>
-                  <Plus className="size-4" />
+                <Button
+                  type="button"
+                  variant="outline"
+                  className={TOUCH_BTN_CLASS}
+                  onClick={() => onCreateNew("source")}
+                >
+                  <Plus className="size-4 text-primary" />
                   <span>{t("library.emptyActionPaste")}</span>
                 </Button>
-                <Button type="button" variant="outline" onClick={() => onCreateNew("style")}>
+                {onOpenForge && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className={TOUCH_BTN_CLASS}
+                    onClick={onOpenForge}
+                  >
+                    <FurnaceGlyph className="size-4 text-primary" />
+                    <span>{t("library.emptyActionHeart")}</span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  className={TOUCH_BTN_CLASS}
+                  onClick={() => onCreateNew("style")}
+                >
                   <PenLine className="size-4" />
                   <span>{t("library.emptyActionManual")}</span>
                 </Button>
                 {onOpenFurnace && (
-                  <Button type="button" variant="outline" onClick={onOpenFurnace}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className={TOUCH_BTN_CLASS}
+                    onClick={onOpenFurnace}
+                  >
                     <Flame className="size-4 text-primary" />
                     <span>
                       {furnaceItemCount > 0
@@ -912,6 +1261,7 @@ export function LibraryView({
                   type="button"
                   variant="outline"
                   size="sm"
+                  className={TOUCH_BTN_CLASS}
                   onClick={() => {
                     setQuery("");
                     setFavoritesOnly(false);
@@ -940,7 +1290,7 @@ export function LibraryView({
               </div>
             </div>
           ) : (
-            <div data-testid="distill-library-single" className="divide-y-0">
+            <div data-testid="distill-library-single" className="mx-auto max-w-4xl divide-y-0">
               {filteredStyles.map((style, index) => renderCard(style, index, 0))}
             </div>
           )}
@@ -1028,103 +1378,82 @@ export function LibraryView({
         }}
       />
 
-      {/* Save selection as new combined style */}
-      <CreateNameDialog
+      {/* Save selection as new combined style (non-blocking side panel / bottom drawer) */}
+      <DistillSideSheet
         open={comboDialogOpen}
-        onOpenChange={setComboDialogOpen}
+        onOpenChange={(next) => {
+          if (!comboSaving) setComboDialogOpen(next);
+        }}
         title={t("multiselect.comboTitle")}
-        placeholder={t("multiselect.comboPlaceholder")}
-        initialName={t("multiselect.comboDefaultName")}
-        submitLabel={t("common.save")}
-        submittingLabel={t("common.saving")}
-        loading={comboSaving}
-        onSubmit={handleSaveCombo}
-      />
-
-      {/* Pick specific blocks of a style to add to Furnace */}
-      {pickBlocksStyle && onAddToFurnace && (
-        <Dialog open onOpenChange={(open) => { if (!open) setPickBlocksStyle(null); }}>
-          <SettingsDialogContent className="sm:max-w-md">
-            <DialogHeader>
-              <DialogTitle>{tf("entry.pickBlocksTitle")}</DialogTitle>
-              <DialogDescription>
-                {tf("entry.pickBlocksDesc", {
-                  name: pickBlocksStyle.name.trim() || t("library.untitled"),
-                })}
-              </DialogDescription>
-            </DialogHeader>
-            {(() => {
-              const available = pickBlocksStyle.blocks.filter(
-                (b) => b.enabled && (b.hasContent || b.preview.trim().length > 0),
-              );
-              if (available.length === 0) {
-                return (
-                  <p className="text-sm text-muted-foreground">{tf("entry.noContentBlocks")}</p>
-                );
+        size="sm"
+        dismissDisabled={comboSaving}
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={comboSaving}
+              className={TOUCH_BTN_CLASS}
+              onClick={() => setComboDialogOpen(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <BlockedActionButton
+              type="button"
+              busy={comboSaving}
+              blockedReason={
+                !comboNameInput.trim() ? t("multiselect.comboPlaceholder") : null
               }
-              return (
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => setPickedBlockIds(available.map((b) => b.id))}
-                    >
-                      {tf("entry.selectAllBlocks")}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => setPickedBlockIds([])}
-                    >
-                      {tf("entry.clearBlockSelection")}
-                    </Button>
-                  </div>
-                  <div className="max-h-60 space-y-1 overflow-y-auto">
-                    {available.map((block) => {
-                      const checked = pickedBlockIds.includes(block.id);
-                      const label = resolveBlockDisplayTitle(block, t);
-                      return (
-                        <label
-                          key={block.id}
-                          className="flex cursor-pointer items-start gap-2 rounded-md border px-2.5 py-2 text-xs hover:bg-accent/40"
-                        >
-                          <Checkbox
-                            checked={checked}
-                            onCheckedChange={(val) => {
-                              setPickedBlockIds((prev) =>
-                                val === true
-                                  ? prev.includes(block.id)
-                                    ? prev
-                                    : [...prev, block.id]
-                                  : prev.filter((id) => id !== block.id),
-                              );
-                            }}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className="font-medium text-foreground">{label}</p>
-                            {block.preview && (
-                              <p className="line-clamp-1 text-[11px] text-muted-foreground">
-                                {block.preview}
-                              </p>
-                            )}
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })()}
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setPickBlocksStyle(null)}>
-                {t("common.cancel")}
-              </Button>
+              onClick={() => void handleSaveCombo(comboNameInput)}
+            >
+              {comboSaving ? t("common.saving") : t("common.save")}
+            </BlockedActionButton>
+          </>
+        }
+      >
+        <form
+          className="space-y-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (comboNameInput.trim()) void handleSaveCombo(comboNameInput);
+          }}
+        >
+          <Input
+            value={comboNameInput}
+            onChange={(event) => setComboNameInput(event.target.value)}
+            placeholder={t("multiselect.comboPlaceholder")}
+            autoFocus
+          />
+        </form>
+      </DistillSideSheet>
+
+      {/* Pick specific blocks of a style to add to Free Blend (non-blocking side sheet) */}
+      {pickBlocksStyle && onAddToFurnace && (
+        <DistillSideSheet
+          open
+          onOpenChange={(next) => {
+            if (!next) setPickBlocksStyle(null);
+          }}
+          title={tf("entry.pickBlocksTitle")}
+          description={tf("entry.pickBlocksDesc", {
+            name: pickBlocksStyle.name.trim() || t("library.untitled"),
+          })}
+          size="sm"
+          footer={
+            <>
               <Button
                 type="button"
-                disabled={pickedBlockIds.length === 0}
+                variant="outline"
+                className={TOUCH_BTN_CLASS}
+                onClick={() => setPickBlocksStyle(null)}
+              >
+                {t("common.cancel")}
+              </Button>
+              <BlockedActionButton
+                type="button"
+                blockedReason={
+                  pickedBlockIds.length === 0 ? t("multiselect.emptySelection") : null
+                }
                 onClick={() => {
                   const availableIds = pickBlocksStyle.blocks
                     .filter((b) => b.enabled && (b.hasContent || b.preview.trim().length > 0))
@@ -1146,10 +1475,100 @@ export function LibraryView({
                 <span>
                   {tf("entry.pickBlocksSubmit", { count: pickedBlockIds.length })}
                 </span>
-              </Button>
-            </DialogFooter>
-          </SettingsDialogContent>
-        </Dialog>
+              </BlockedActionButton>
+            </>
+          }
+        >
+          {(() => {
+            const available = pickBlocksStyle.blocks.filter(
+              (b) => b.enabled && (b.hasContent || b.preview.trim().length > 0),
+            );
+            if (available.length === 0) {
+              return (
+                <p className="text-sm text-muted-foreground">{tf("entry.noContentBlocks")}</p>
+              );
+            }
+            return (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    onClick={() => setPickedBlockIds(available.map((b) => b.id))}
+                  >
+                    {tf("entry.selectAllBlocks")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className={TOUCH_BTN_CLASS}
+                    onClick={() => setPickedBlockIds([])}
+                  >
+                    {tf("entry.clearBlockSelection")}
+                  </Button>
+                </div>
+                <div className="space-y-1.5">
+                  {available.map((block) => {
+                    const checked = pickedBlockIds.includes(block.id);
+                    const label = resolveBlockDisplayTitle(block, t);
+                    return (
+                      <label
+                        key={block.id}
+                        className="flex min-h-11 cursor-pointer items-start gap-2.5 rounded-md border px-2.5 py-2 text-xs hover:bg-accent/40"
+                      >
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(val) => {
+                            setPickedBlockIds((prev) =>
+                              val === true
+                                ? prev.includes(block.id)
+                                  ? prev
+                                  : [...prev, block.id]
+                                : prev.filter((id) => id !== block.id),
+                            );
+                          }}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-medium text-foreground">{label}</p>
+                          {block.preview && (
+                            <p className="line-clamp-1 text-[11px] text-muted-foreground">
+                              {block.preview}
+                            </p>
+                          )}
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+        </DistillSideSheet>
+      )}
+
+      {/* Send style from Library directly to Forge */}
+      {forgeSendStyle && (
+        <DistillEditorForgeDialog
+          open
+          onOpenChange={(next) => {
+            if (!next) setForgeSendStyle(null);
+          }}
+          blocks={forgeSendStyle.blocks}
+          styleName={forgeSendStyle.name}
+          hasUnsavedChanges={false}
+          hasActiveConflict={false}
+          allowExtract={!forgeSendStyle.unfiled}
+          initialScope="style"
+          initialBlockIds={[]}
+          capturedSelectionSpans={[]}
+          onOpenConflict={() => {}}
+          onRefreshStyle={onRefresh}
+          onPrepareSource={prepareLibraryForgeSource}
+          onSessionCreated={handleLibraryForgeSessionCreated}
+        />
       )}
 
       {/* My Recipes dialog opened from Library overflow menu */}

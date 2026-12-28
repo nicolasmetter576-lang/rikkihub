@@ -1,6 +1,12 @@
 <resources>
     <string name="distill_forge_grid_nav_label">Neun Schmiedeweisen</string>
     <string name="distill_forge_grid_cell_a11y">%1$s, %2$s</string>
+    <string name="distill_forge_grid_cell_a11y_status">%1$s, %2$s, %3$s</string>
+    <string name="distill_forge_grid_row_a11y">%1$s, %2$s, %3$s</string>
+    <string name="distill_forge_grid_row_a11y_status">%1$s, %2$s, %3$s, %4$s</string>
+    <string name="distill_forge_grid_switch_method">Wechseln</string>
+    <string name="distill_forge_grid_status_running">Läuft</string>
+    <string name="distill_forge_grid_status_attention">Prüfen</string>
 
     <string name="distill_forge_grid_method_extract">Extrahieren</string>
     <string name="distill_forge_grid_method_blend">Mischen</string>
@@ -12,13 +18,23 @@
     <string name="distill_forge_grid_method_compare">Vergleich</string>
     <string name="distill_forge_grid_method_temper">Härten</string>
 
-    <string name="distill_forge_grid_desc_extract">Stilmerkmale aus Texten gewinnen</string>
-    <string name="distill_forge_grid_desc_blend">Neue Schreibweisen einarbeiten</string>
-    <string name="distill_forge_grid_desc_condense">Straffen und sauber gliedern</string>
-    <string name="distill_forge_grid_desc_generalize">Vom Schauplatz lösen, Stil bewahren</string>
-    <string name="distill_forge_grid_desc_heart">Einen Stil aus einem Gefühl erschaffen</string>
-    <string name="distill_forge_grid_desc_branch">Eine Stilvariante abzweigen</string>
-    <string name="distill_forge_grid_desc_feedback">Nach Anmerkungen überarbeiten</string>
-    <string name="distill_forge_grid_desc_compare">Mehrere Stile vergleichen</string>
-    <string name="distill_forge_grid_desc_temper">Mit mehreren Aufgaben prüfen</string>
+    <string name="distill_forge_grid_short_extract">Aus Text</string>
+    <string name="distill_forge_grid_short_blend">Stil mischen</string>
+    <string name="distill_forge_grid_short_condense">Kürzen</string>
+    <string name="distill_forge_grid_short_generalize">Ohne Kulisse</string>
+    <string name="distill_forge_grid_short_heart">Nach Gefühl</string>
+    <string name="distill_forge_grid_short_branch">Abzweigen</string>
+    <string name="distill_forge_grid_short_feedback">Nach Notiz</string>
+    <string name="distill_forge_grid_short_compare">Vergleichen</string>
+    <string name="distill_forge_grid_short_temper">Prüfen</string>
+
+    <string name="distill_forge_grid_desc_extract">Einen Schreibstil aus Texten gewinnen</string>
+    <string name="distill_forge_grid_desc_blend">Andere Schreibweisen in einen Stil einarbeiten</string>
+    <string name="distill_forge_grid_desc_condense">Wiederholungen streichen, Sinn behalten</string>
+    <string name="distill_forge_grid_desc_generalize">Epoche und Genre lösen, Handwerk behalten</string>
+    <string name="distill_forge_grid_desc_heart">Aus einem Gefühl einen Stil erschaffen</string>
+    <string name="distill_forge_grid_desc_branch">Original behalten, neue Richtung abzweigen</string>
+    <string name="distill_forge_grid_desc_feedback">Im Text anmerken und den Stil danach ändern</string>
+    <string name="distill_forge_grid_desc_compare">Unterschiede zwischen Stilen vergleichen</string>
+    <string name="distill_forge_grid_desc_temper">Mit mehreren Aufgaben Schwachstellen testen</string>
 </resources>

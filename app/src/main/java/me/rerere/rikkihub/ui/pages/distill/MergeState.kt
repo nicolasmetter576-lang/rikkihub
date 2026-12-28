@@ -171,6 +171,26 @@ internal data class DistillMergeSheetState(
         item.sourceVersionMode == DistillMergeVersionMode.FINALIZED &&
             (followByKey[item.itemKey] ?: (item.existingEntryId == null || item.followFinalized))
 
+    fun allFollowFinalized(identity: DistillMergePreviewIdentity): Boolean {
+        val finalizedItems = effectiveItems(identity).filter {
+            it.sourceVersionMode == DistillMergeVersionMode.FINALIZED
+        }
+        if (finalizedItems.isEmpty()) return followByKey.values.all { it }
+        return finalizedItems.all { follows(it) }
+    }
+
+    fun withFollowAll(
+        identity: DistillMergePreviewIdentity,
+        enabled: Boolean,
+    ): DistillMergeSheetState {
+        val finalizedItems = effectiveItems(identity).filter {
+            it.sourceVersionMode == DistillMergeVersionMode.FINALIZED
+        }
+        if (finalizedItems.isEmpty()) return this
+        val updates = finalizedItems.associate { it.itemKey to enabled }
+        return copy(followByKey = followByKey + updates)
+    }
+
     fun selectedCount(identity: DistillMergePreviewIdentity): Int =
         effectiveItems(identity).count { it.selected }
 

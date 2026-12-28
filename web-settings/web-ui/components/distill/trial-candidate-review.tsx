@@ -16,16 +16,8 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
-import { SettingsDialogContent } from "@overlay/components/settings/settings-ui";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import type { DistillBlock, DistillCandidate } from "@overlay/lib/distill-types";
 import {
@@ -33,6 +25,11 @@ import {
   type DistillTrialGroup,
   type DistillTrialRound,
 } from "@overlay/lib/distill-trial";
+import {
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 interface CandidateBlockDiffRow {
   key: string;
@@ -406,47 +403,20 @@ export function TrialRoundStyleDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <SettingsDialogContent className="sm:max-w-3xl">
-        <DialogHeader>
-          <DialogTitle>{t("round.styleSnapshotTitle", { n: round.ordinal })}</DialogTitle>
-          <DialogDescription>{t("round.styleSnapshotDesc")}</DialogDescription>
-        </DialogHeader>
-
-        <div className="space-y-2.5">
-          {round.blocks.map((block) => {
-            const locked = lockedSet.has(block.id);
-            return (
-              <div key={block.id} className="space-y-1 rounded-lg border bg-card p-3">
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="font-semibold">
-                    {resolveBlockDisplayTitle(block, tDistill)}
-                  </span>
-                  {locked && (
-                    <Badge variant="secondary" className="text-[10px]">
-                      <Lock className="mr-0.5 size-2.5" />
-                      {t("round.lockedBadge")}
-                    </Badge>
-                  )}
-                  {!block.enabled && (
-                    <Badge variant="outline" className="text-[10px] text-muted-foreground">
-                      {t("round.disabledBadge")}
-                    </Badge>
-                  )}
-                </div>
-                <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground/90">
-                  {block.content || "—"}
-                </p>
-              </div>
-            );
-          })}
-        </div>
-
-        <DialogFooter className="flex-wrap gap-2">
+    <DistillSideSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="lg"
+      dismissDisabled={adopting}
+      title={t("round.styleSnapshotTitle", { n: round.ordinal })}
+      description={t("round.styleSnapshotDesc")}
+      footer={
+        <>
           <Button
             type="button"
             variant="outline"
             size="sm"
+            className={TOUCH_BTN_CLASS}
             disabled={!combinedText}
             onClick={() => void handleCopyAll()}
           >
@@ -457,6 +427,7 @@ export function TrialRoundStyleDialog({
             <Button
               type="button"
               size="sm"
+              className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
               disabled={adopting}
               onClick={() => onAdoptRound(round)}
             >
@@ -468,11 +439,46 @@ export function TrialRoundStyleDialog({
               <span>{t("round.adoptRoundStyle")}</span>
             </Button>
           )}
-          <Button type="button" variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className={TOUCH_BTN_CLASS}
+            onClick={() => onOpenChange(false)}
+          >
             {t("common.close")}
           </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+        </>
+      }
+    >
+      <div className="space-y-2.5">
+        {round.blocks.map((block) => {
+          const locked = lockedSet.has(block.id);
+          return (
+            <div key={block.id} className="space-y-1 rounded-lg border bg-card p-3">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="font-semibold">
+                  {resolveBlockDisplayTitle(block, tDistill)}
+                </span>
+                {locked && (
+                  <Badge variant="secondary" className="text-[10px]">
+                    <Lock className="mr-0.5 size-2.5" />
+                    {t("round.lockedBadge")}
+                  </Badge>
+                )}
+                {!block.enabled && (
+                  <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                    {t("round.disabledBadge")}
+                  </Badge>
+                )}
+              </div>
+              <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground/90">
+                {block.content || "—"}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+    </DistillSideSheet>
   );
 }

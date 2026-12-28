@@ -1,16 +1,16 @@
 package me.rerere.rikkihub.ui.pages.distill
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -32,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -39,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert02
+import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.InformationCircle
 import me.rerere.hugeicons.stroke.Pause
@@ -60,13 +63,13 @@ import me.rerere.rikkihub.data.distill.DistillSelectionState
 import me.rerere.rikkihub.data.distill.DistillSelectionStatus
 import me.rerere.rikkihub.data.distill.DistillSelectionUnconfirmedStep
 import me.rerere.rikkihub.data.distill.DistillTemplateBlock
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 
 @Composable
 internal fun SelectionStatusChip(
@@ -338,8 +341,7 @@ internal fun DistillAiSelectionOverviewPanel(
         if (state.status == DistillSelectionStatus.AWAITING_REVIEW) {
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -616,6 +618,7 @@ internal fun DistillAiSelectionOverviewPanel(
                         isSettingsDefaultMode = false,
                         onSelectionChange = onSelectorModelDraftChange,
                         onOpenProviders = onOpenProviders,
+                        inlineInSheet = true,
                     )
                     HorizontalDivider()
                     Text(
@@ -630,6 +633,7 @@ internal fun DistillAiSelectionOverviewPanel(
                         isSettingsDefaultMode = false,
                         onSelectionChange = onDistillModelDraftChange,
                         onOpenProviders = onOpenProviders,
+                        inlineInSheet = true,
                     )
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -683,8 +687,7 @@ internal fun NeedsInputCalloutCard(
     val context = LocalContext.current
     Surface(
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(
@@ -749,8 +752,7 @@ private fun UnconfirmedStepCard(
     val context = LocalContext.current
     Surface(
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("distill_selection_unconfirmed_card"),
@@ -890,7 +892,8 @@ private fun DownstreamHandoffCard(
 
             distinctJobs.forEach { item: DistillSelectionHandoffItem ->
                 val itemTitle = if (isSeparate) {
-                    sourceTitleById[item.materialId] ?: item.materialId
+                    sourceTitleById[item.materialId]?.takeIf { it.isNotBlank() }
+                        ?: stringResource(R.string.distill_untitled)
                 } else {
                     stringResource(R.string.distill_selection_handoff_started_item)
                 }
@@ -1184,7 +1187,8 @@ internal fun DistillAiSelectionTracePanel(
                     )
                 } else {
                     state.readRecords.forEach { rec ->
-                        val title = sourceTitleById[rec.materialId] ?: rec.materialId
+                        val title = sourceTitleById[rec.materialId]?.takeIf { it.isNotBlank() }
+                            ?: stringResource(R.string.distill_untitled)
                         val blockPart = rec.blockId?.let {
                             " · ${resolveSelectionBlockName(context, it, targetBlocks)}"
                         }.orEmpty()
@@ -1235,7 +1239,8 @@ internal fun DistillAiSelectionTracePanel(
                     )
                 } else {
                     state.finalRanges.forEach { entry ->
-                        val title = sourceTitleById[entry.materialId] ?: entry.materialId
+                        val title = sourceTitleById[entry.materialId]?.takeIf { it.isNotBlank() }
+                            ?: stringResource(R.string.distill_untitled)
                         val blockLabel = entry.blockId?.let {
                             resolveSelectionBlockName(context, it, targetBlocks)
                         } ?: stringResource(R.string.distill_selection_badge_general_block)
@@ -1295,10 +1300,11 @@ internal fun DistillAiSelectionTracePanel(
 }
 
 @Composable
-internal fun UnconfirmedResendDialog(
+internal fun UnconfirmedResendPanel(
     step: DistillSelectionUnconfirmedStep,
     onConfirmResend: () -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val label = buildList {
         add(stringResource(distillSelectionUnconfirmedKindLabelRes(step.kind)))
@@ -1306,111 +1312,239 @@ internal fun UnconfirmedResendDialog(
         step.label.takeIf { it.isNotBlank() }?.let { add(it) }
     }.joinToString(" · ")
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_selection_unconfirmed_dialog_title)) },
-        text = {
+    Column(
+        modifier = modifier.fillMaxSize(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.ArrowLeft01,
+                    contentDescription = stringResource(R.string.back),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                text = stringResource(R.string.distill_selection_unconfirmed_dialog_title),
+                style = MaterialTheme.typography.compactSheetTitle,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Text(
                 text = stringResource(
                     R.string.distill_selection_unconfirmed_dialog_body,
                     label,
                 ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
             )
-        },
-        confirmButton = {
-            Button(
-                onClick = onConfirmResend,
-                modifier = Modifier.testTag("distill_selection_unconfirmed_dialog_confirm"),
-            ) {
-                Text(stringResource(R.string.distill_selection_unconfirmed_dialog_confirm))
-            }
-        },
-        dismissButton = {
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             TextButton(onClick = onDismiss) {
                 Text(stringResource(R.string.distill_selection_cancel))
             }
-        },
-    )
+            Button(
+                onClick = onConfirmResend,
+                modifier = Modifier
+                    .padding(start = 8.dp)
+                    .testTag("distill_selection_unconfirmed_dialog_confirm"),
+            ) {
+                Text(stringResource(R.string.distill_selection_unconfirmed_dialog_confirm))
+            }
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun RefineQueryDialog(
+internal fun RefineQueryPanel(
     initialGeneralQuery: String,
     initialBlockQueries: Map<String, String>,
     targetBlocks: List<DistillTemplateBlock>,
     busy: Boolean,
     onSubmit: (generalQuery: String, blockQueries: Map<String, String>) -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imeVisible = WindowInsets.isImeVisible
     var general by remember(initialGeneralQuery) { mutableStateOf(initialGeneralQuery) }
     var blockMap by remember(initialBlockQueries) { mutableStateOf(initialBlockQueries) }
     val hasAny = general.isNotBlank() || blockMap.values.any { it.isNotBlank() }
 
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(stringResource(R.string.distill_selection_edit_query)) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 360.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+    Column(
+        modifier = modifier.fillMaxSize(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(
+                onClick = { if (!busy) onDismiss() },
+                enabled = !busy,
+                modifier = Modifier.size(36.dp),
             ) {
+                Icon(
+                    imageVector = HugeIcons.ArrowLeft01,
+                    contentDescription = stringResource(R.string.back),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                text = stringResource(R.string.distill_selection_edit_query),
+                style = MaterialTheme.typography.compactSheetTitle,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutlinedTextField(
+                value = general,
+                onValueChange = { general = it },
+                label = { Text(stringResource(R.string.distill_selection_general_query_label)) },
+                placeholder = { Text(stringResource(R.string.distill_selection_general_query_hint)) },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            targetBlocks.forEach { block ->
+                val blockName = selectionBlockDisplayName(block.id, targetBlocks)
                 OutlinedTextField(
-                    value = general,
-                    onValueChange = { general = it },
-                    label = { Text(stringResource(R.string.distill_selection_general_query_label)) },
-                    placeholder = { Text(stringResource(R.string.distill_selection_general_query_hint)) },
-                    minLines = 2,
-                    maxLines = 4,
+                    value = blockMap[block.id].orEmpty(),
+                    onValueChange = { v -> blockMap = blockMap + (block.id to v) },
+                    label = { Text(blockName) },
+                    placeholder = {
+                        Text(stringResource(R.string.distill_selection_block_query_hint, blockName))
+                    },
+                    minLines = 1,
+                    maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                targetBlocks.forEach { block ->
-                    val blockName = selectionBlockDisplayName(block.id, targetBlocks)
-                    OutlinedTextField(
-                        value = blockMap[block.id].orEmpty(),
-                        onValueChange = { v -> blockMap = blockMap + (block.id to v) },
-                        label = { Text(blockName) },
-                        placeholder = {
-                            Text(stringResource(R.string.distill_selection_block_query_hint, blockName))
-                        },
-                        minLines = 1,
-                        maxLines = 3,
-                        modifier = Modifier.fillMaxWidth(),
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.md, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (imeVisible) {
+                TextButton(
+                    onClick = { keyboardController?.hide() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_mat_hide_keyboard),
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSubmit(general.trim(), blockMap) },
-                enabled = !busy && hasAny,
-                modifier = Modifier.testTag("distill_selection_refine_query_submit"),
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.distill_selection_run_followup_search))
+                TextButton(onClick = onDismiss, enabled = !busy) {
+                    Text(stringResource(R.string.distill_selection_cancel))
+                }
+                Button(
+                    onClick = {
+                        keyboardController?.hide()
+                        onSubmit(general.trim(), blockMap)
+                    },
+                    enabled = !busy && hasAny,
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .testTag("distill_selection_refine_query_submit"),
+                ) {
+                    Text(stringResource(R.string.distill_selection_run_followup_search))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text(stringResource(R.string.distill_selection_cancel))
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
-internal fun ReuseSelectionDialog(
+internal fun ReuseSelectionPanel(
     report: DistillSelectionReuseReport?,
     loading: Boolean,
     busy: Boolean,
     onConfirmReuse: () -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(stringResource(R.string.distill_selection_reuse_dialog_title)) },
-        text = {
+    Column(
+        modifier = modifier.fillMaxSize(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(
+                onClick = { if (!busy) onDismiss() },
+                enabled = !busy,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.ArrowLeft01,
+                    contentDescription = stringResource(R.string.back),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                text = stringResource(R.string.distill_selection_reuse_dialog_title),
+                style = MaterialTheme.typography.compactSheetTitle,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             if (loading) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1420,75 +1554,74 @@ internal fun ReuseSelectionDialog(
                     Text(stringResource(R.string.distill_selection_preview_loading))
                 }
             } else if (report != null) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Text(
+                    text = stringResource(
+                        R.string.distill_selection_reuse_valid_count,
+                        report.validMaterialIds.size,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (report.staleSources.isEmpty()) {
                     Text(
                         text = stringResource(
-                            R.string.distill_selection_reuse_valid_count,
-                            report.validMaterialIds.size,
+                            if (report.reusable) R.string.distill_selection_reuse_all_valid
+                            else R.string.distill_selection_reuse_not_reusable,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = stringResource(
+                            R.string.distill_selection_reuse_stale_count,
+                            report.staleSources.size,
                         ),
                         style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
                     )
-                    if (report.staleSources.isEmpty()) {
-                        Text(
-                            text = stringResource(
-                                if (report.reusable) R.string.distill_selection_reuse_all_valid
-                                else R.string.distill_selection_reuse_not_reusable,
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(
-                                R.string.distill_selection_reuse_stale_count,
-                                report.staleSources.size,
-                            ),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                        val context = LocalContext.current
-                        report.staleSources.forEach { stale ->
-                            val reasonText = stale.reasons.joinToString("、") { reason ->
-                                context.getString(distillSelectionStaleReasonLabelRes(reason))
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = stale.title,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = reasonText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                    val context = LocalContext.current
+                    report.staleSources.forEach { stale ->
+                        val reasonText = stale.reasons.joinToString("、") { reason ->
+                            context.getString(distillSelectionStaleReasonLabelRes(reason))
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stale.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = reasonText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onDismiss, enabled = !busy) {
+                Text(stringResource(R.string.distill_selection_close))
+            }
             if (!loading && report != null && report.reusable) {
                 Button(
                     onClick = onConfirmReuse,
                     enabled = !busy,
-                    modifier = Modifier.testTag("distill_selection_reuse_confirm_button"),
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .testTag("distill_selection_reuse_confirm_button"),
                 ) {
                     Text(stringResource(R.string.distill_selection_reuse_confirm))
                 }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text(stringResource(R.string.distill_selection_close))
-            }
-        },
-    )
+        }
+    }
 }

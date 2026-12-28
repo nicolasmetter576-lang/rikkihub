@@ -51,11 +51,8 @@ import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
 import {
-  ConfirmDeleteDialog,
-  CreateNameDialog,
   SettingsPageHeader,
   SettingsReadStatus,
-  SettingsSegmented,
 } from "@overlay/components/settings/settings-ui";
 import { queueSetting } from "@overlay/hooks/use-settings-draft";
 import { createId } from "@overlay/lib/id";
@@ -66,6 +63,17 @@ import {
 } from "@overlay/lib/distill";
 import "@overlay/lib/distill-exchange";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
+import {
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import {
   DISTILL_BUILTIN_BRIEF_ID,
   DISTILL_TEMPLATE_IDS,
@@ -398,12 +406,59 @@ export function DistillTemplateSettings({
   >(null);
 
   const [selectedId, setSelectedId] = React.useState<string>("");
+  // Keep the settings overview compact (<= 1 screen); clicking a template enters an
+  // in-page template editor sub-view and restores scroll position when going back.
+  const [editingTemplateId, setEditingTemplateId] = React.useState<string | null>(null);
+  const overviewScrollYRef = React.useRef<number>(0);
+
+  const templateDraftsKey = "settings:template-drafts";
+  const initialStoredDrafts = React.useMemo(
+    () =>
+      readDistillLocalDraft<{
+        drafts: Record<string, DistillTemplate>;
+        bases: Record<string, DistillTemplate>;
+      }>(templateDraftsKey),
+    [],
+  );
   const [dirtyDraftsById, setDirtyDraftsById] = React.useState<Record<string, DistillTemplate>>(
-    () => ({}),
+    () => initialStoredDrafts?.drafts ?? {},
   );
+  const latestTemplateDrafts = React.useRef(dirtyDraftsById);
+  latestTemplateDrafts.current = dirtyDraftsById;
   const [dirtyBasesById, setDirtyBasesById] = React.useState<Record<string, DistillTemplate>>(
-    () => ({}),
+    () => initialStoredDrafts?.bases ?? {},
   );
+
+  React.useEffect(() => {
+    const hasDirty = Object.keys(dirtyDraftsById).length > 0;
+    writeDistillLocalDraft(
+      templateDraftsKey,
+      hasDirty ? { drafts: dirtyDraftsById, bases: dirtyBasesById } : undefined,
+    );
+  }, [dirtyBasesById, dirtyDraftsById]);
+
+  useBeforeUnloadGuard(Object.keys(dirtyDraftsById).length > 0);
+
+  const openTemplateEditor = React.useCallback((templateId: string) => {
+    if (typeof window !== "undefined") {
+      overviewScrollYRef.current = window.scrollY;
+    }
+    setSelectedId(templateId);
+    setEditingTemplateId(templateId);
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+    }
+  }, []);
+
+  const closeTemplateEditor = React.useCallback(() => {
+    setEditingTemplateId(null);
+    if (typeof window !== "undefined") {
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: overviewScrollYRef.current, behavior: "instant" as ScrollBehavior });
+      });
+    }
+  }, []);
+
   const [savingTemplate, setSavingTemplate] = React.useState(false);
   const [restoringTemplate, setRestoringTemplate] = React.useState(false);
   const [deletingTemplate, setDeletingTemplate] = React.useState(false);
@@ -415,12 +470,22 @@ export function DistillTemplateSettings({
   const [savingConfig, setSavingConfig] = React.useState(false);
 
   const [duplicateSource, setDuplicateSource] = React.useState<DistillTemplate | null>(null);
+  const [duplicateName, setDuplicateName] = React.useState("");
+  const [duplicatingTemplate, setDuplicatingTemplate] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<DistillTemplate | null>(null);
   const [restoreUndo, setRestoreUndo] = React.useState<RestoreUndoState | null>(null);
   const [templateConflict, setTemplateConflict] = React.useState<TemplateConflictState | null>(
     null,
   );
   const [expandedBlockIds, setExpandedBlockIds] = React.useState<Set<string>>(() => new Set());
+
+  const startDuplicate = React.useCallback(
+    (source: DistillTemplate) => {
+      setDuplicateName(t("template.duplicateName", { name: source.name }));
+      setDuplicateSource(source);
+    },
+    [t],
+  );
 
   const mountedRef = React.useRef(true);
   React.useEffect(() => {
@@ -803,7 +868,11 @@ export function DistillTemplateSettings({
       });
       if (result.type === "saved") {
         setTemplateConflict(null);
-        clearDirtyDraft(result.template.id);
+        if (latestTemplateDrafts.current[selectedTemplate.id] === draft) {
+          clearDirtyDraft(result.template.id);
+        } else if (latestTemplateDrafts.current[selectedTemplate.id]) {
+          setDirtyBasesById((prev) => ({ ...prev, [selectedTemplate.id]: result.template }));
+        }
         await onTemplatesChanged();
         toast.success(t("template.saved"));
       } else if (result.type === "conflict") {
@@ -822,7 +891,8 @@ export function DistillTemplateSettings({
   };
 
   const handleDuplicateTemplate = async (name: string) => {
-    if (!duplicateSource) return;
+    if (!duplicateSource || duplicatingTemplate) return;
+    setDuplicatingTemplate(true);
     const trimmed = name.trim() || t("template.duplicateName", { name: duplicateSource.name });
     const sourceToCopy = dirtyDraftsById[duplicateSource.id] ?? duplicateSource;
     const now = Date.now();
@@ -848,6 +918,7 @@ export function DistillTemplateSettings({
         setDuplicateSource(null);
         await onTemplatesChanged();
         setSelectedId(result.template.id);
+        setEditingTemplateId(result.template.id);
         clearDirtyDraft(result.template.id);
         toast.success(t("template.saved"));
       } else {
@@ -855,6 +926,8 @@ export function DistillTemplateSettings({
       }
     } catch (err) {
       toast.error(formatDistillApiError(t, err, "template.saveFailed", isZh));
+    } finally {
+      setDuplicatingTemplate(false);
     }
   };
 
@@ -938,6 +1011,9 @@ export function DistillTemplateSettings({
       await onTemplatesChanged();
       if (selectedId === deletedId) {
         setSelectedId(DISTILL_BUILTIN_BRIEF_ID);
+      }
+      if (editingTemplateId === deletedId) {
+        setEditingTemplateId(null);
       }
       toast.success(t("settings.saved"));
     } catch (err) {
@@ -1057,8 +1133,8 @@ export function DistillTemplateSettings({
           <span>{t("common.back")}</span>
         </Button>
       )}
-      <Button asChild variant="outline" size="sm">
-        <Link to="/distill">
+      <Button asChild variant="outline" size="sm" className={TOUCH_BTN_CLASS}>
+        <Link to="/distill?view=library">
           <BookText className="size-4" />
           <span>{t("settings.openLibrary")}</span>
         </Link>
@@ -1095,17 +1171,37 @@ export function DistillTemplateSettings({
       writingStyleDiffers(activeDraft.outputFormat, activeTemplateBase.outputFormat),
   );
 
+  const isEditingTemplateView = Boolean(editingTemplateId && activeDraft);
+
   return (
     <div className="space-y-6">
       <SettingsPageHeader
-        title={t("settings.title")}
-        description={t("settings.description")}
-        actions={headerActions}
+        title={isEditingTemplateView && activeDraft ? activeDraft.name : t("settings.title")}
+        description={
+          isEditingTemplateView ? t("template.unaffectedNote") : t("settings.description")
+        }
+        actions={
+          isEditingTemplateView ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className={TOUCH_BTN_CLASS}
+              onClick={closeTemplateEditor}
+            >
+              <ArrowLeft className="size-4" />
+              <span>{isZh ? "返回设置" : "Back to Settings"}</span>
+            </Button>
+          ) : (
+            headerActions
+          )
+        }
       />
 
       <SettingsReadStatus error={error} retry={onRetry} stale />
 
-      {/* Section 1: Default model, default baseline granularity, and default output format */}
+      {/* Default model, default baseline granularity, and default output format (Overview) */}
+      {!isEditingTemplateView && (
       <section className="space-y-4 rounded-xl border p-3.5">
         {configConflict && (
           <div
@@ -1343,7 +1439,7 @@ export function DistillTemplateSettings({
         <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-sm font-medium">{t("settings.defaultGranularity")}</span>
-            <SettingsSegmented<DistillTier>
+            <DistillSegmented<DistillTier>
               value={defaultBuiltInTier}
               onChange={(tier) =>
                 void applyConfig({
@@ -1362,6 +1458,7 @@ export function DistillTemplateSettings({
             type="button"
             variant="outline"
             size="sm"
+            className={TOUCH_BTN_CLASS}
             onClick={() => setDefaultFormatOpen((prev) => !prev)}
           >
             {defaultFormatOpen ? (
@@ -1384,15 +1481,21 @@ export function DistillTemplateSettings({
           </div>
         )}
       </section>
+      )}
 
-      {/* Section 1b: Optional Model Habit Reference */}
-      <DistillHabitReferencePanel config={effectiveConfig} onConfigUpdated={onConfigUpdated} />
+      {/* Optional Model Habit Reference (Overview) */}
+      {!isEditingTemplateView && (
+        <DistillHabitReferencePanel config={effectiveConfig} onConfigUpdated={onConfigUpdated} />
+      )}
 
-      {/* Section 2: Templates list & full editor */}
+      {/* Templates list (Overview) OR Full Template Editor Sub-view */}
       <section className="space-y-3 rounded-xl border p-3.5">
+        {!isEditingTemplateView && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-semibold">{t("template.title")}</h2>
+            <h2 className="text-base font-semibold">
+              {t("template.title")} ({templates.length})
+            </h2>
             <p className="text-xs text-muted-foreground">{t("template.unaffectedNote")}</p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -1401,7 +1504,8 @@ export function DistillTemplateSettings({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => setDuplicateSource(selectedTemplate)}
+                className={TOUCH_BTN_CLASS}
+                onClick={() => startDuplicate(selectedTemplate)}
               >
                 <Copy className="size-4" />
                 <span>{t("template.duplicate")}</span>
@@ -1434,6 +1538,85 @@ export function DistillTemplateSettings({
             </DropdownMenu>
           </div>
         </div>
+        )}
+
+        {/* Inline duplicate template bar (zero centered modal) */}
+        {duplicateSource && (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleDuplicateTemplate(duplicateName);
+            }}
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-primary/35 bg-primary/5 p-3"
+          >
+            <span className="text-xs font-semibold text-foreground">{t("template.duplicate")}</span>
+            <Input
+              value={duplicateName}
+              disabled={duplicatingTemplate}
+              onChange={(event) => setDuplicateName(event.target.value)}
+              placeholder={t("common.unnamed")}
+              className="h-9 min-w-[180px] flex-1 bg-background text-sm"
+              autoFocus
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className={TOUCH_BTN_CLASS}
+              disabled={duplicatingTemplate}
+              onClick={() => setDuplicateSource(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+              disabled={duplicatingTemplate}
+            >
+              {duplicatingTemplate && <Loader2 className="size-4 motion-safe:animate-spin" />}
+              <span>{t("common.confirm")}</span>
+            </Button>
+          </form>
+        )}
+
+        {/* Inline delete confirmation bar (zero centered modal) */}
+        {deleteTarget && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs"
+          >
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold text-destructive">{t("template.delete")}</p>
+              <p className="text-muted-foreground">
+                {t("template.deleteConfirm", { name: deleteTarget.name })}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className={TOUCH_BTN_CLASS}
+                disabled={deletingTemplate}
+                onClick={() => setDeleteTarget(null)}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className={TOUCH_BTN_CLASS}
+                disabled={deletingTemplate}
+                onClick={() => void handleDeleteTemplate()}
+              >
+                {deletingTemplate && <Loader2 className="size-4 motion-safe:animate-spin" />}
+                <span>{t("template.delete")}</span>
+              </Button>
+            </div>
+          </div>
+        )}
 
         {restoreUndo && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
@@ -1480,96 +1663,102 @@ export function DistillTemplateSettings({
           </div>
         )}
 
-        {loading && templates.length === 0 ? (
-          <p className="flex items-center gap-2 py-4 text-xs text-muted-foreground" role="status">
-            <Loader2 className="size-3.5 motion-safe:animate-spin" />
-            <span>{t("common.loading")}</span>
-          </p>
-        ) : (
-          <ul className="divide-y overflow-hidden rounded-lg border">
-            {templates.map((template) => {
-              const isDefault = template.id === effectiveConfig.defaultTemplateId;
-              const isSelected = template.id === selectedTemplate?.id;
-              const hasUnsaved = Boolean(dirtyDraftsById[template.id]);
-              return (
-                <li
-                  key={template.id}
-                  className={cn(
-                    "flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm transition-colors",
-                    isSelected && "bg-primary/5",
-                  )}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(template.id)}
-                    aria-pressed={isSelected}
-                    className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-left"
+        {!isEditingTemplateView &&
+          (loading && templates.length === 0 ? (
+            <p className="flex items-center gap-2 py-4 text-xs text-muted-foreground" role="status">
+              <Loader2 className="size-3.5 motion-safe:animate-spin" />
+              <span>{t("common.loading")}</span>
+            </p>
+          ) : (
+            <ul className="divide-y overflow-hidden rounded-lg border">
+              {templates.map((template) => {
+                const isDefault = template.id === effectiveConfig.defaultTemplateId;
+                const hasUnsaved = Boolean(dirtyDraftsById[template.id]);
+                return (
+                  <li
+                    key={template.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm transition-colors hover:bg-muted/30"
                   >
-                    <span className="truncate font-medium">{template.name}</span>
-                    <Badge
-                      variant={template.builtIn ? "secondary" : "outline"}
-                      className="text-[11px]"
+                    <button
+                      type="button"
+                      onClick={() => openTemplateEditor(template.id)}
+                      className="flex min-h-10 min-w-0 flex-1 flex-wrap items-center gap-1.5 text-left sm:min-h-8"
                     >
-                      {template.builtIn ? t("template.builtinBadge") : t("template.customBadge")}
-                    </Badge>
-                    <Badge variant="outline" className="text-[11px] font-normal">
-                      {template.tier === "professional" ? professionalLabel : t(`template.${template.tier}`)}
-                    </Badge>
-                    {hasUnsaved && (
-                      <Badge variant="outline" className="text-[11px] text-amber-700 dark:text-amber-300">
-                        {t("editor.dirtyUnsaved")}
+                      <span className="truncate font-medium">{template.name}</span>
+                      <Badge
+                        variant={template.builtIn ? "secondary" : "outline"}
+                        className="text-[11px]"
+                      >
+                        {template.builtIn ? t("template.builtinBadge") : t("template.customBadge")}
                       </Badge>
-                    )}
-                    {isDefault && (
-                      <Badge variant="default" className="text-[11px]">
-                        <Star className="size-3" />
-                        <span>{t("settings.defaultTemplate")}</span>
+                      <Badge variant="outline" className="text-[11px] font-normal">
+                        {template.tier === "professional"
+                          ? professionalLabel
+                          : t(`template.${template.tier}`)}
                       </Badge>
-                    )}
-                  </button>
+                      <span className="text-xs text-muted-foreground">
+                        {t("library.blockCount", { count: template.blocks.length })}
+                      </span>
+                      {hasUnsaved && (
+                        <Badge
+                          variant="outline"
+                          className="text-[11px] text-amber-700 dark:text-amber-300"
+                        >
+                          {t("editor.dirtyUnsaved")}
+                        </Badge>
+                      )}
+                      {isDefault && (
+                        <Badge variant="secondary" className="text-[11px] text-primary">
+                          <Star className="size-3" />
+                          <span>{t("settings.defaultTemplate")}</span>
+                        </Badge>
+                      )}
+                    </button>
 
-                  <div className="flex shrink-0 items-center gap-1">
-                    {!isDefault && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      {!isDefault && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          className={TOUCH_BTN_CLASS}
+                          onClick={() => void applyConfig({ defaultTemplateId: template.id })}
+                        >
+                          <Check className="size-3" />
+                          <span>{t("settings.defaultTemplate")}</span>
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         size="xs"
-                        variant="outline"
-                        onClick={() => void applyConfig({ defaultTemplateId: template.id })}
+                        variant="ghost"
+                        className={TOUCH_BTN_CLASS}
+                        title={t("template.duplicate")}
+                        aria-label={t("template.duplicate")}
+                        onClick={() => startDuplicate(template)}
                       >
-                        <Check className="size-3" />
-                        <span>{t("settings.defaultTemplate")}</span>
+                        <Copy className="size-3.5" />
                       </Button>
-                    )}
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      title={t("template.duplicate")}
-                      aria-label={t("template.duplicate")}
-                      onClick={() => setDuplicateSource(template)}
-                    >
-                      <Copy className="size-3.5" />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      title={tExchange("templateFiles.export")}
-                      aria-label={tExchange("templateFiles.export")}
-                      onClick={() => setTemplateFileAction(template)}
-                    >
-                      <Download className="size-3.5" />
-                    </Button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        title={tExchange("templateFiles.export")}
+                        aria-label={tExchange("templateFiles.export")}
+                        onClick={() => setTemplateFileAction(template)}
+                      >
+                        <Download className="size-3.5" />
+                      </Button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ))}
 
-        {/* Active template detail / editor */}
-        {activeDraft && (
-          <div className="space-y-4 border-t pt-4">
+        {/* Active template detail / editor sub-view */}
+        {isEditingTemplateView && activeDraft && (
+          <div className="space-y-4">
             {/* Template header & controls */}
             <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="min-w-0 flex-[1_1_14rem] space-y-1.5">
@@ -1594,7 +1783,7 @@ export function DistillTemplateSettings({
 
               <div className="flex flex-wrap items-center gap-2">
                 {!isReadOnly && (
-                  <SettingsSegmented<DistillTier>
+                  <DistillSegmented<DistillTier>
                     value={activeDraft.tier}
                     onChange={(tier) => updateDraft((prev) => ({ ...prev, tier }))}
                     options={[
@@ -1609,17 +1798,25 @@ export function DistillTemplateSettings({
                   <Button
                     type="button"
                     size="sm"
-                    onClick={() => setDuplicateSource(activeDraft)}
+                    className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                    onClick={() => startDuplicate(activeDraft)}
                   >
                     <Copy className="size-4" />
                     <span>{t("template.duplicate")}</span>
                   </Button>
                 ) : (
                   <>
-                    <Button
+                    <BlockedActionButton
                       type="button"
                       size="sm"
-                      disabled={!draftDirty || savingTemplate}
+                      busy={savingTemplate}
+                      blockedReason={
+                        !draftDirty
+                          ? isZh
+                            ? "当前模板还没有未保存的修改"
+                            : "No unsaved template changes"
+                          : null
+                      }
                       onClick={() => void handleSaveTemplate(false)}
                     >
                       {savingTemplate ? (
@@ -1628,11 +1825,12 @@ export function DistillTemplateSettings({
                         <Save className="size-4" />
                       )}
                       <span>{savingTemplate ? t("common.saving") : t("common.save")}</span>
-                    </Button>
+                    </BlockedActionButton>
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
+                      className={TOUCH_BTN_CLASS}
                       disabled={restoringTemplate}
                       onClick={() => void handleRestoreDefault()}
                     >
@@ -1647,7 +1845,7 @@ export function DistillTemplateSettings({
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="text-destructive hover:text-destructive"
+                      className={cn("text-destructive hover:text-destructive", TOUCH_BTN_CLASS)}
                       onClick={() => setDeleteTarget(selectedTemplate)}
                     >
                       <Trash2 className="size-4" />
@@ -1844,7 +2042,7 @@ export function DistillTemplateSettings({
                                   isZh,
                                 )}
                               </span>
-                              <SettingsSegmented<"follow" | DistillTier>
+                              <DistillSegmented<"follow" | DistillTier>
                                 value={tierValue}
                                 onChange={(nextTier) =>
                                   handleUpdateBlock(block.id, (b, tplTier) =>
@@ -1953,33 +2151,6 @@ export function DistillTemplateSettings({
         )}
       </section>
 
-      <CreateNameDialog
-        open={duplicateSource !== null}
-        onOpenChange={(open) => {
-          if (!open) setDuplicateSource(null);
-        }}
-        title={t("template.duplicate")}
-        initialName={
-          duplicateSource ? t("template.duplicateName", { name: duplicateSource.name }) : ""
-        }
-        placeholder={t("common.unnamed")}
-        submitLabel={t("common.confirm")}
-        onSubmit={handleDuplicateTemplate}
-      />
-
-      <ConfirmDeleteDialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
-        }}
-        title={t("template.delete")}
-        description={
-          deleteTarget ? t("template.deleteConfirm", { name: deleteTarget.name }) : ""
-        }
-        loading={deletingTemplate}
-        onConfirm={handleDeleteTemplate}
-      />
-
       <input
         ref={templateFileInputRef}
         type="file"
@@ -1999,6 +2170,7 @@ export function DistillTemplateSettings({
           onImported={(imported) => {
             setTemplateFileAction(null);
             setSelectedId(imported.id);
+            setEditingTemplateId(imported.id);
             void onTemplatesChanged();
             toast.success(tExchange("templateFiles.importedToast", { name: imported.name }));
           }}

@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.distill
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,7 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,7 +34,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -43,9 +42,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -60,7 +61,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowLeft01
+import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Eye
 import me.rerere.hugeicons.stroke.PencilEdit01
@@ -72,7 +75,6 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.distill.DistillAdoptCandidateRequest
 import me.rerere.rikkihub.data.distill.DistillAdoptResult
-import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillCandidate
 import me.rerere.rikkihub.data.distill.DistillCandidateConflictException
 import me.rerere.rikkihub.data.distill.DistillCandidateStatus
@@ -96,7 +98,6 @@ import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.Button
-import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
@@ -191,13 +192,26 @@ internal fun DistillTrialWorkspace(
 
     var library by remember(styleId) { mutableStateOf<DistillTrialLibrary?>(null) }
     var loadingLibrary by remember(styleId) { mutableStateOf(true) }
+    var libraryLoadError by remember(styleId) { mutableStateOf(false) }
     var busy by remember(styleId) { mutableStateOf(false) }
     var libraryRefreshTick by remember(styleId) { mutableIntStateOf(0) }
 
-    // Session-retained setup draft (selected tasks, identity, models, mode drafts)
+    // Session-retained setup draft + size-capped rememberSaveable mirror for AI-generated drafts
     var setupDraft by remember(styleId) { mutableStateOf(DistillTrialSessionStore.setup(styleId)) }
+    var savedGeneratedDrafts by rememberSaveable(styleId, stateSaver = TrialGeneratedDraftsSaver) {
+        mutableStateOf(setupDraft.generatedDrafts)
+    }
     fun updateSetup(transform: (TrialSetupDraft) -> TrialSetupDraft) {
-        setupDraft = DistillTrialSessionStore.updateSetup(styleId, transform)
+        val updated = DistillTrialSessionStore.updateSetup(styleId, transform)
+        setupDraft = updated
+        if (updated.generatedDrafts != savedGeneratedDrafts) {
+            savedGeneratedDrafts = updated.generatedDrafts
+        }
+    }
+    LaunchedEffect(styleId) {
+        if (setupDraft.generatedDrafts.isEmpty() && savedGeneratedDrafts.isNotEmpty()) {
+            updateSetup { it.copy(generatedDrafts = savedGeneratedDrafts) }
+        }
     }
 
     // Operation ID kept stable across preview -> confirm start or failure retry
@@ -212,9 +226,11 @@ internal fun DistillTrialWorkspace(
         if (!silent && library == null) loadingLibrary = true
         try {
             library = trialService.library(styleId)
+            libraryLoadError = false
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (library == null) libraryLoadError = true
             if (!silent) {
                 onNotify(context.getString(distillTrialErrorLabelRes(extractTrialErrorCode(e))), true, null, null)
             }
@@ -375,16 +391,41 @@ internal fun DistillTrialWorkspace(
                                     }
                                 }
                             },
-                            onNewGroupFromCurrent = { questions, model ->
-                                updateSetup { prev ->
-                                    prev.copy(
-                                        selectedQuestions = questions.map { SelectedTrialQuestion(it, customizedForRun = false) },
-                                        writingModel = model,
+                            onNewGroupFromCurrent = { prevGroupId, questions, model ->
+                                val prevDraftSnapshot = setupDraft
+                                val prevSourceSnapshot = sourceChoice
+                                uiScope.launch {
+                                    val origin = DistillTrialSessionStore.loadGroupOrigin(context, prevGroupId)
+                                    updateSetup { prev ->
+                                        prev.copy(
+                                            selectedQuestions = questions.map { SelectedTrialQuestion(it, customizedForRun = false) },
+                                            writingModel = model,
+                                            useAssistant = origin?.useAssistant ?: prev.useAssistant,
+                                            assistantId = if (origin != null) origin.assistantId else prev.assistantId,
+                                            identity = origin?.identity ?: prev.identity,
+                                        )
+                                    }
+                                    if (origin != null) {
+                                        sourceChoice = when {
+                                            origin.candidateId != null -> DistillTrialSourceChoice.Candidate(origin.candidateId)
+                                            origin.versionId != null -> DistillTrialSourceChoice.Version(origin.versionId)
+                                            else -> DistillTrialSourceChoice.Current
+                                        }
+                                    }
+                                    startOpId = newTrialOperationId()
+                                    activeSection = DistillTrialSection.TRIALS
+                                    subScreen = TrialSubScreen.Hub
+                                    onNotify(
+                                        context.getString(R.string.distill_trial_new_group_restored),
+                                        false,
+                                        context.getString(R.string.distill_undo),
+                                        {
+                                            updateSetup { prevDraftSnapshot }
+                                            sourceChoice = prevSourceSnapshot
+                                            startOpId = newTrialOperationId()
+                                        },
                                     )
                                 }
-                                startOpId = newTrialOperationId()
-                                activeSection = DistillTrialSection.TRIALS
-                                subScreen = TrialSubScreen.Hub
                             },
                             onGroupSummaryChanged = { libraryRefreshTick++ },
                             onBack = {
@@ -459,39 +500,67 @@ internal fun DistillTrialWorkspace(
                         )
                     }
                     TrialSubScreen.AiGenerate -> {
+                        val selectedQuestionIds = remember(setupDraft.selectedQuestions) {
+                            setupDraft.selectedQuestions.mapTo(HashSet()) { it.task.id }
+                        }
                         DistillTrialGenerateView(
                             styleId = styleId,
                             settings = settings,
                             configDefaultModel = configDefaultModel,
                             generatorModel = setupDraft.generatorModel,
+                            drafts = setupDraft.generatedDrafts,
+                            selectedQuestionIds = selectedQuestionIds,
+                            selectedCount = setupDraft.selectedQuestions.size,
                             busy = busy,
                             onGeneratorModelChange = { next -> updateSetup { it.copy(generatorModel = next) } },
                             onOpenProviders = onOpenProviders,
                             onGenerate = { genReq ->
-                                try {
-                                    trialService.generate(genReq)
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    onNotify(context.getString(distillTrialErrorLabelRes(extractTrialErrorCode(e))), true, null, null)
-                                    null
+                                trialService.generate(genReq)
+                            },
+                            onAppendDrafts = { fresh ->
+                                updateSetup { prev -> prev.copy(generatedDrafts = prev.generatedDrafts + fresh) }
+                            },
+                            onUpdateDraft = { edited ->
+                                updateSetup { prev ->
+                                    prev.copy(
+                                        generatedDrafts = prev.generatedDrafts.map { if (it.id == edited.id) edited else it },
+                                        selectedQuestions = prev.selectedQuestions.map { entry ->
+                                            if (entry.task.id == edited.id) entry.copy(task = edited) else entry
+                                        },
+                                    )
+                                }
+                                if (edited.id in selectedQuestionIds) startOpId = newTrialOperationId()
+                            },
+                            onRemoveDraft = { draftId ->
+                                updateSetup { prev ->
+                                    prev.copy(generatedDrafts = prev.generatedDrafts.filterNot { it.id == draftId })
                                 }
                             },
                             onUseDraftNow = { draft ->
                                 updateSetup { prev ->
-                                    val withoutDup = prev.selectedQuestions.filterNot { it.task.id == draft.id }
-                                    prev.copy(selectedQuestions = withoutDup + SelectedTrialQuestion(draft, customizedForRun = true))
+                                    val already = prev.selectedQuestions.any { it.task.id == draft.id }
+                                    val nextSelected = if (already) {
+                                        prev.selectedQuestions.filterNot { it.task.id == draft.id }
+                                    } else {
+                                        prev.selectedQuestions + SelectedTrialQuestion(draft, customizedForRun = true)
+                                    }
+                                    prev.copy(selectedQuestions = nextSelected)
                                 }
                                 startOpId = newTrialOperationId()
-                                activeSection = DistillTrialSection.TRIALS
-                                subScreen = TrialSubScreen.Hub
                             },
                             onSaveDraftToLibrary = { draft, targetStyleId ->
                                 if (busy) return@DistillTrialGenerateView
                                 busy = true
                                 uiScope.launch {
                                     try {
-                                        trialService.saveTask(draft.copy(id = Uuid.random().toString(), styleId = targetStyleId, revision = 0, builtIn = false))
+                                        trialService.saveTask(
+                                            draft.copy(
+                                                id = Uuid.random().toString(),
+                                                styleId = targetStyleId,
+                                                revision = 0,
+                                                builtIn = false,
+                                            ),
+                                        )
                                         reloadLibrary(silent = true)
                                         onNotify(context.getString(R.string.distill_trial_task_saved_toast), false, null, null)
                                     } catch (e: CancellationException) {
@@ -501,6 +570,14 @@ internal fun DistillTrialWorkspace(
                                     } finally {
                                         busy = false
                                     }
+                                }
+                            },
+                            onGoToTrialSetup = {
+                                if (setupDraft.selectedQuestions.isEmpty()) {
+                                    onNotify(context.getString(R.string.distill_trial_need_questions), false, null, null)
+                                } else {
+                                    activeSection = DistillTrialSection.TRIALS
+                                    subScreen = TrialSubScreen.Hub
                                 }
                             },
                             onBack = { subScreen = TrialSubScreen.Hub },
@@ -516,8 +593,18 @@ internal fun DistillTrialWorkspace(
                                 busy = true
                                 uiScope.launch {
                                     try {
-                                        val started = trialService.start(
-                                            screen.startRequest.copy(previewHash = screen.preview.previewHash),
+                                        val reqToRun = screen.startRequest.copy(previewHash = screen.preview.previewHash)
+                                        val started = trialService.start(reqToRun)
+                                        DistillTrialSessionStore.saveGroupOrigin(
+                                            context = context,
+                                            config = TrialGroupOriginConfig(
+                                                groupId = started.id,
+                                                useAssistant = reqToRun.assistantId != null,
+                                                assistantId = reqToRun.assistantId,
+                                                identity = reqToRun.identity,
+                                                candidateId = reqToRun.candidateId,
+                                                versionId = reqToRun.versionId,
+                                            ),
                                         )
                                         startOpId = newTrialOperationId()
                                         reloadLibrary(silent = true)
@@ -542,18 +629,38 @@ internal fun DistillTrialWorkspace(
                                 sampleCount = library?.samples?.count { !it.deleted } ?: 0,
                                 onSelect = { activeSection = it },
                             )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
 
                             if (loadingLibrary && library == null) {
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                                     CircularProgressIndicator(modifier = Modifier.size(26.dp))
                                 }
+                            } else if (library == null && libraryLoadError) {
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(AppSpacing.lg), contentAlignment = Alignment.Center) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.distill_trial_library_load_failed),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                        OutlinedButton(onClick = { libraryRefreshTick++ }) {
+                                            Text(stringResource(R.string.distill_retry))
+                                        }
+                                    }
+                                }
                             } else {
                                 val lib = library ?: DistillTrialLibrary(emptyList(), emptyList(), emptyList())
                                 when (activeSection) {
                                     DistillTrialSection.TRIALS -> {
+                                        val quickTasks = remember(lib.tasks) {
+                                            lib.tasks.filterNot { it.deleted }.take(3)
+                                        }
                                         TrialRunsAndSetupSection(
                                             groups = lib.groups,
+                                            quickTasks = quickTasks,
                                             setupDraft = setupDraft,
                                             sourceChoice = sourceChoice,
                                             openCandidates = observedCandidates.filter {
@@ -571,6 +678,18 @@ internal fun DistillTrialWorkspace(
                                             },
                                             onSetupChange = { transform ->
                                                 updateSetup(transform)
+                                                startOpId = newTrialOperationId()
+                                            },
+                                            onQuickToggleTask = { task ->
+                                                updateSetup { prev ->
+                                                    val exists = prev.selectedQuestions.any { it.task.id == task.id }
+                                                    val next = if (exists) {
+                                                        prev.selectedQuestions.filterNot { it.task.id == task.id }
+                                                    } else {
+                                                        prev.selectedQuestions + SelectedTrialQuestion(task, customizedForRun = false)
+                                                    }
+                                                    prev.copy(selectedQuestions = next)
+                                                }
                                                 startOpId = newTrialOperationId()
                                             },
                                             onOpenTaskBank = { activeSection = DistillTrialSection.TASKS },
@@ -595,6 +714,7 @@ internal fun DistillTrialWorkspace(
                                                 startOpId = newTrialOperationId()
                                             },
                                             onOpenProviders = onOpenProviders,
+                                            onExplainBlocked = { msg -> onNotify(msg, false, null, null) },
                                             onPreviewStart = {
                                                 val req = buildStartRequest(startOpId, previewHash = null) ?: return@TrialRunsAndSetupSection
                                                 if (busy) return@TrialRunsAndSetupSection
@@ -619,13 +739,23 @@ internal fun DistillTrialWorkspace(
                                                 uiScope.launch {
                                                     try {
                                                         val preview = req.assistantId?.let { trialService.preview(req) }
-                                                        if (preview != null) {
-                                                            if (preview.temporarilyEnabled.isNotEmpty()) {
-                                                                subScreen = TrialSubScreen.StartPreview(req, preview)
-                                                                return@launch
-                                                            }
+                                                        if (preview != null && preview.temporarilyEnabled.isNotEmpty()) {
+                                                            subScreen = TrialSubScreen.StartPreview(req, preview)
+                                                            return@launch
                                                         }
-                                                        val started = trialService.start(req.copy(previewHash = preview?.previewHash))
+                                                        val finalReq = req.copy(previewHash = preview?.previewHash)
+                                                        val started = trialService.start(finalReq)
+                                                        DistillTrialSessionStore.saveGroupOrigin(
+                                                            context = context,
+                                                            config = TrialGroupOriginConfig(
+                                                                groupId = started.id,
+                                                                useAssistant = finalReq.assistantId != null,
+                                                                assistantId = finalReq.assistantId,
+                                                                identity = finalReq.identity,
+                                                                candidateId = finalReq.candidateId,
+                                                                versionId = finalReq.versionId,
+                                                            ),
+                                                        )
                                                         startOpId = newTrialOperationId()
                                                         reloadLibrary(silent = true)
                                                         subScreen = TrialSubScreen.Group(started.id)
@@ -801,7 +931,13 @@ internal fun DistillTrialWorkspace(
                                                 }
                                             },
                                             onOpenAiGenerate = { subScreen = TrialSubScreen.AiGenerate },
-                                            onGoToTrialSetup = { activeSection = DistillTrialSection.TRIALS },
+                                            onGoToTrialSetup = {
+                                                if (setupDraft.selectedQuestions.isEmpty()) {
+                                                    onNotify(context.getString(R.string.distill_trial_need_questions), false, null, null)
+                                                } else {
+                                                    activeSection = DistillTrialSection.TRIALS
+                                                }
+                                            },
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
@@ -1025,23 +1161,11 @@ internal fun DistillTrialWorkspace(
                         busy = true
                         uiScope.launch {
                             try {
-                                val isSpanMode = st.spanEdits.isNotEmpty() && !st.expandedToWholeBlock && !expand
-                                val updated = updater(
-                                    styleId,
-                                    cand.id,
-                                    itemId,
-                                    if (st.createNewBlock) null else st.targetBlockId,
-                                    true,
-                                    if (isSpanMode) null else st.content,
-                                    null,
-                                    cand.revision,
-                                    if (isSpanMode) st.spanEdits else null,
-                                    expand,
-                                )
+                                val updated = updater.saveItem(styleId, cand.id, cand.revision, itemId, st, expand)
                                 if (updated != null && snapshotCandidateExtra?.id == updated.id) {
                                     snapshotCandidateExtra = updated
                                 }
-                                onNotify(context.getString(R.string.distill_trial_task_saved_toast), false, null, null)
+                                onNotify(context.getString(R.string.distill_candidate_edit_saved), false, null, null)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: DistillCandidateConflictException) {
@@ -1055,6 +1179,14 @@ internal fun DistillTrialWorkspace(
                     }
                 }
             },
+            onSaveCandidateItemEditSilent = onUpdateCandidateItem?.let { updater ->
+                { candId, expectedRev, itemId, st, expand ->
+                    updater.saveItem(styleId, candId, expectedRev, itemId, st, expand).also { updated ->
+                        if (updated != null && snapshotCandidateExtra?.id == updated.id) snapshotCandidateExtra = updated
+                    }
+                }
+            },
+            flushScope = uiScope,
             onDiscardCandidate = { candId ->
                 if (busy) return@CandidateReviewSheet
                 busy = true
@@ -1101,6 +1233,7 @@ internal fun DistillTrialWorkspace(
             onReExtractMissing = {
                 candidateSheetTargetId = null
                 snapshotCandidateExtra = null
+                onNotify(context.getString(R.string.distill_trial_reextract_unavailable), false, null, null)
             },
             onDismissConflict = { candidateConflict = null },
             onCopyText = onCopyText,
@@ -1120,47 +1253,52 @@ private fun TrialSectionTabBar(
     sampleCount: Int,
     onSelect: (DistillTrialSection) -> Unit,
 ) {
-    Row(
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(0.65.dp, colors.outlineVariant.copy(alpha = 0.55f)),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = AppSpacing.sm, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .height(32.dp),
     ) {
-        DistillTrialSection.entries.forEach { sec ->
-            val selected = sec == active
-            val label = when (sec) {
-                DistillTrialSection.TRIALS -> {
-                    val base = stringResource(R.string.distill_trial_tab_runs)
-                    if (groupCount > 0) "$base ($groupCount)" else base
+        Row(
+            modifier = Modifier.fillMaxSize().padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            DistillTrialSection.entries.forEach { sec ->
+                val selected = sec == active
+                val label = when (sec) {
+                    DistillTrialSection.TRIALS -> {
+                        val base = stringResource(R.string.distill_trial_tab_runs)
+                        if (groupCount > 0) "$base ($groupCount)" else base
+                    }
+                    DistillTrialSection.TASKS -> stringResource(R.string.distill_trial_tab_tasks)
+                    DistillTrialSection.SAMPLES -> {
+                        val base = stringResource(R.string.distill_trial_tab_samples)
+                        if (sampleCount > 0) "$base ($sampleCount)" else base
+                    }
                 }
-                DistillTrialSection.TASKS -> stringResource(R.string.distill_trial_tab_tasks)
-                DistillTrialSection.SAMPLES -> {
-                    val base = stringResource(R.string.distill_trial_tab_samples)
-                    if (sampleCount > 0) "$base ($sampleCount)" else base
-                }
-            }
-            Surface(
-                onClick = { onSelect(sec) },
-                shape = MaterialTheme.shapes.small,
-                color = if (selected) MaterialTheme.colorScheme.primaryContainer
-                else MaterialTheme.colorScheme.surfaceContainerLow,
-                contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("distill_trial_tab_${sec.key}"),
-            ) {
-                Box(
-                    modifier = Modifier.padding(vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
+                Surface(
+                    onClick = { onSelect(sec) },
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = if (selected) colors.primaryContainer else colors.surfaceContainerLow,
+                    contentColor = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .testTag("distill_trial_tab_${sec.key}"),
                 ) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -1171,6 +1309,7 @@ private fun TrialSectionTabBar(
 @Composable
 private fun TrialRunsAndSetupSection(
     groups: List<DistillTrialSummary>,
+    quickTasks: List<DistillTrialTask>,
     setupDraft: TrialSetupDraft,
     sourceChoice: DistillTrialSourceChoice,
     openCandidates: List<DistillCandidate>,
@@ -1182,27 +1321,74 @@ private fun TrialRunsAndSetupSection(
     onOpenGroup: (String) -> Unit,
     onSourceChoiceChange: (DistillTrialSourceChoice) -> Unit,
     onSetupChange: ((TrialSetupDraft) -> TrialSetupDraft) -> Unit,
+    onQuickToggleTask: (DistillTrialTask) -> Unit,
     onOpenTaskBank: () -> Unit,
     onAddTempTask: () -> Unit,
     onOpenAiGenerate: () -> Unit,
     onEditSelectedForRun: (DistillTrialTask) -> Unit,
     onRemoveSelected: (String) -> Unit,
     onOpenProviders: () -> Unit,
+    onExplainBlocked: (String) -> Unit,
     onPreviewStart: () -> Unit,
     onStartDirect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
     var assistantMenuOpen by remember { mutableStateOf(false) }
     var candidateMenuOpen by remember { mutableStateOf(false) }
     var versionMenuOpen by remember { mutableStateOf(false) }
+    var sourceExpanded by remember { mutableStateOf(sourceChoice !is DistillTrialSourceChoice.Current) }
+    var identityExpanded by remember { mutableStateOf(false) }
+    var modelExpanded by remember { mutableStateOf(false) }
+
+    val selectedIds = remember(setupDraft.selectedQuestions) {
+        setupDraft.selectedQuestions.mapTo(HashSet()) { it.task.id }
+    }
+
+    val sourceSummary = when (sourceChoice) {
+        DistillTrialSourceChoice.Current -> stringResource(R.string.distill_trial_source_current)
+        is DistillTrialSourceChoice.Candidate -> {
+            val idx = openCandidates.indexOfFirst { it.id == sourceChoice.candidateId }
+            if (idx >= 0) stringResource(R.string.distill_trial_source_candidate_named, idx + 1)
+            else stringResource(R.string.distill_trial_source_candidate)
+        }
+        is DistillTrialSourceChoice.Version -> {
+            val ver = versions.firstOrNull { it.id == sourceChoice.versionId }
+            if (ver != null) {
+                val num = stringResource(R.string.distill_trial_version_number, ver.versionNumber)
+                if (ver.name.isNotBlank()) "$num · ${ver.name}" else num
+            } else {
+                stringResource(R.string.distill_trial_source_version)
+            }
+        }
+    }
+
+    val identitySummary = if (setupDraft.useAssistant) {
+        val selectedAssistant = settings.assistants.firstOrNull {
+            it.id.toString() == setupDraft.assistantId
+        } ?: settings.assistants.firstOrNull()
+        selectedAssistant?.let { a -> a.name.ifBlank { stringResource(assistantNameFallback(a.id)) } }
+            ?: stringResource(R.string.distill_trial_no_assistants)
+    } else if (setupDraft.identity.trim() == me.rerere.rikkihub.data.distill.DistillMergeDefaults.DEFAULT_PARTNER_IDENTITY ||
+        setupDraft.identity.isBlank()
+    ) {
+        stringResource(R.string.distill_trial_identity_default_summary)
+    } else {
+        stringResource(R.string.distill_trial_identity_custom_summary)
+    }
+
+    val modelSummary = setupDraft.writingModel?.modelName?.takeIf { it.isNotBlank() }
+        ?: configDefaultModel?.modelName?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.distill_trial_model_default_summary)
 
     Column(modifier = modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(AppSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Existing trial groups (zero empty-box bloat when none)
+            // Existing trial groups (frameless list with hairline dividers)
             if (groups.isNotEmpty()) {
                 item("groups_header") {
                     Text(
@@ -1211,19 +1397,18 @@ private fun TrialRunsAndSetupSection(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                items(groups, key = { it.id }) { group ->
-                    val shape = MaterialTheme.shapes.medium
-                    Surface(
-                        onClick = { onOpenGroup(group.id) },
-                        shape = shape,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .amoledOutline(shape)
-                            .testTag("distill_trial_group_row_${group.id}"),
-                    ) {
+                itemsIndexed(groups, key = { _, g -> g.id }) { idx, group ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (idx > 0) {
+                            HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.45f))
+                        }
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .clickable { onOpenGroup(group.id) }
+                                .padding(horizontal = 4.dp, vertical = 10.dp)
+                                .testTag("distill_trial_group_row_${group.id}"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -1246,8 +1431,8 @@ private fun TrialRunsAndSetupSection(
                                     )
                                     Text(
                                         text = formatTrialTime(group.updatedAt),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
                                     )
                                 }
                             }
@@ -1257,31 +1442,153 @@ private fun TrialRunsAndSetupSection(
                         }
                     }
                 }
+                item("groups_divider") {
+                    HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
+                }
             }
 
-            // New Trial Group Setup Card
-            item("setup_header") {
-                Text(
-                    text = stringResource(R.string.distill_trial_setup_title),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-
-            // 1. Style Source (Current / Candidate / Version)
-            item("setup_source") {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+            // 1. Selected Questions FIRST (highest priority action — visible immediately without scrolling)
+            item("setup_questions") {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_trial_selected_questions, setupDraft.selectedQuestions.size),
+                        style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (setupDraft.selectedQuestions.isEmpty()) {
                         Text(
-                            text = stringResource(R.string.distill_trial_source_label),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
+                            text = stringResource(R.string.distill_trial_selected_empty),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
                         )
+                        if (quickTasks.isNotEmpty()) {
+                            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    quickTasks.forEachIndexed { idx, task ->
+                                        CliChoiceChip(
+                                            label = task.displayTitle("#", idx),
+                                            selected = task.id in selectedIds,
+                                            onClick = { onQuickToggleTask(task) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            setupDraft.selectedQuestions.forEachIndexed { idx, entry ->
+                                if (idx > 0) {
+                                    HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.45f))
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 2.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Text(
+                                                text = entry.task.displayTitle("#", idx),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            TrialCompactBadge(
+                                                text = stringResource(distillTrialModeLabelRes(entry.task.mode)),
+                                                highlighted = false,
+                                            )
+                                            if (entry.customizedForRun) {
+                                                TrialCompactBadge(
+                                                    text = stringResource(R.string.distill_trial_customized_badge),
+                                                    highlighted = true,
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = entry.task.prompt,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onEditSelectedForRun(entry.task) },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(HugeIcons.PencilEdit01, stringResource(R.string.distill_trial_task_edit_once), modifier = Modifier.size(15.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { onRemoveSelected(entry.task.id) },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(HugeIcons.Cancel01, stringResource(R.string.delete), modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenTaskBank,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                            modifier = Modifier.testTag("distill_trial_pick_from_bank"),
+                        ) {
+                            Text(stringResource(R.string.distill_trial_pick_from_bank), style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = onAddTempTask,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Icon(HugeIcons.Add01, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.distill_trial_add_temp_task), style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAiGenerate,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.distill_trial_ai_generate), style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+
+            // 2. Compact 42dp expandable settings rows (Style Source / Writing Identity / Writing Model)
+            item("setup_options") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
+
+                    // Style Source row
+                    TrialExpandableSettingRow(
+                        title = stringResource(R.string.distill_trial_source_label),
+                        summary = sourceSummary,
+                        expanded = sourceExpanded,
+                        onToggle = { sourceExpanded = !sourceExpanded },
+                    )
+                    if (sourceExpanded) {
                         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                             FlowRow(
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
@@ -1329,10 +1636,12 @@ private fun TrialRunsAndSetupSection(
                                         val selectedVer = (sourceChoice as? DistillTrialSourceChoice.Version)?.let { sv ->
                                             versions.firstOrNull { it.id == sv.versionId }
                                         }
+                                        val selectedVerLabel = selectedVer?.let { v ->
+                                            val num = stringResource(R.string.distill_trial_version_number, v.versionNumber)
+                                            if (v.name.isNotBlank()) "$num · ${v.name}" else num
+                                        } ?: stringResource(R.string.distill_trial_source_version)
                                         CliChoiceChip(
-                                            label = selectedVer?.let { v ->
-                                                if (v.name.isNotBlank()) "v${v.versionNumber} · ${v.name}" else "v${v.versionNumber}"
-                                            } ?: stringResource(R.string.distill_trial_source_version),
+                                            label = selectedVerLabel,
                                             selected = sourceChoice is DistillTrialSourceChoice.Version,
                                             onClick = {
                                                 if (versions.isNotEmpty()) versionMenuOpen = true
@@ -1343,7 +1652,8 @@ private fun TrialRunsAndSetupSection(
                                             onDismissRequest = { versionMenuOpen = false },
                                         ) {
                                             versions.forEach { ver ->
-                                                val vLabel = if (ver.name.isNotBlank()) "v${ver.versionNumber} · ${ver.name}" else "v${ver.versionNumber}"
+                                                val num = stringResource(R.string.distill_trial_version_number, ver.versionNumber)
+                                                val vLabel = if (ver.name.isNotBlank()) "$num · ${ver.name}" else num
                                                 DropdownMenuItem(
                                                     text = { Text(vLabel) },
                                                     onClick = {
@@ -1358,53 +1668,52 @@ private fun TrialRunsAndSetupSection(
                             }
                         }
                     }
-                }
-            }
+                    HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.45f))
 
-            // 2. Identity & Assistant Snapshot
-            item("setup_identity") {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.distill_trial_identity_label),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_trial_identity_temp),
-                                    selected = !setupDraft.useAssistant,
-                                    onClick = { onSetupChange { it.copy(useAssistant = false) } },
-                                )
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_trial_identity_assistant),
-                                    selected = setupDraft.useAssistant,
-                                    onClick = {
-                                        val firstId = setupDraft.assistantId ?: settings.assistants.firstOrNull()?.id?.toString()
-                                        onSetupChange { it.copy(useAssistant = true, assistantId = firstId) }
-                                    },
-                                )
+                    // Writing Identity row
+                    TrialExpandableSettingRow(
+                        title = stringResource(R.string.distill_trial_identity_label),
+                        summary = identitySummary,
+                        expanded = identityExpanded,
+                        isError = setupDraft.useAssistant && settings.assistants.isEmpty(),
+                        onToggle = { identityExpanded = !identityExpanded },
+                    )
+                    if (identityExpanded) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CliChoiceChip(
+                                        label = stringResource(R.string.distill_trial_identity_temp),
+                                        selected = !setupDraft.useAssistant,
+                                        onClick = { onSetupChange { it.copy(useAssistant = false) } },
+                                    )
+                                    CliChoiceChip(
+                                        label = stringResource(R.string.distill_trial_identity_assistant),
+                                        selected = setupDraft.useAssistant,
+                                        onClick = {
+                                            val firstId = setupDraft.assistantId ?: settings.assistants.firstOrNull()?.id?.toString()
+                                            onSetupChange { it.copy(useAssistant = true, assistantId = firstId) }
+                                        },
+                                    )
+                                }
                             }
-                        }
-                        if (!setupDraft.useAssistant) {
-                            OutlinedTextField(
-                                value = setupDraft.identity,
-                                onValueChange = { next -> onSetupChange { it.copy(identity = next) } },
-                                placeholder = { Text(stringResource(R.string.distill_trial_identity_hint)) },
-                                minLines = 2,
-                                maxLines = 5,
-                                modifier = Modifier.fillMaxWidth().testTag("distill_trial_identity_input"),
-                            )
-                        } else {
-                            if (settings.assistants.isEmpty()) {
+                            if (!setupDraft.useAssistant) {
+                                OutlinedTextField(
+                                    value = setupDraft.identity,
+                                    onValueChange = { next -> onSetupChange { it.copy(identity = next) } },
+                                    placeholder = { Text(stringResource(R.string.distill_trial_identity_hint)) },
+                                    minLines = 2,
+                                    maxLines = 5,
+                                    modifier = Modifier.fillMaxWidth().testTag("distill_trial_identity_input"),
+                                )
+                            } else if (settings.assistants.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.distill_trial_no_assistants),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = colors.error,
                                 )
                             } else {
                                 val selectedAssistant = settings.assistants.firstOrNull {
@@ -1445,157 +1754,56 @@ private fun TrialRunsAndSetupSection(
                                 }
                                 Text(
                                     text = stringResource(R.string.distill_trial_identity_assistant_note),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
                                 )
                             }
                         }
                     }
-                }
-            }
+                    HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.45f))
 
-            // 3. Writing Model Selector (reuses SourceModelPickerContent!)
-            item("setup_model") {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.distill_trial_model_label),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        SourceModelPickerContent(
-                            settings = settings,
-                            selection = setupDraft.writingModel,
-                            configDefault = configDefaultModel,
-                            isSettingsDefaultMode = false,
-                            onSelectionChange = { next -> onSetupChange { it.copy(writingModel = next) } },
-                            onOpenProviders = onOpenProviders,
-                        )
-                    }
-                }
-            }
-
-            // 4. Selected Questions Checklist
-            item("setup_questions") {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.distill_trial_selected_questions, setupDraft.selectedQuestions.size),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (setupDraft.selectedQuestions.isEmpty()) {
-                            Text(
-                                text = stringResource(R.string.distill_trial_selected_empty),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    // Writing Model row
+                    TrialExpandableSettingRow(
+                        title = stringResource(R.string.distill_trial_model_label),
+                        summary = modelSummary,
+                        expanded = modelExpanded,
+                        onToggle = { modelExpanded = !modelExpanded },
+                    )
+                    if (modelExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+                            SourceModelPickerContent(
+                                settings = settings,
+                                selection = setupDraft.writingModel,
+                                configDefault = configDefaultModel,
+                                isSettingsDefaultMode = false,
+                                onSelectionChange = { next -> onSetupChange { it.copy(writingModel = next) } },
+                                onOpenProviders = onOpenProviders,
                             )
-                        } else {
-                            setupDraft.selectedQuestions.forEachIndexed { idx, entry ->
-                                val shape = MaterialTheme.shapes.small
-                                Surface(
-                                    shape = shape,
-                                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                    modifier = Modifier.fillMaxWidth().amoledOutline(shape),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            ) {
-                                                Text(
-                                                    text = entry.task.displayTitle("#", idx),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f, fill = false),
-                                                )
-                                                TrialCompactBadge(
-                                                    text = stringResource(distillTrialModeLabelRes(entry.task.mode)),
-                                                    highlighted = false,
-                                                )
-                                                if (entry.customizedForRun) {
-                                                    TrialCompactBadge(
-                                                        text = stringResource(R.string.distill_trial_customized_badge),
-                                                        highlighted = true,
-                                                    )
-                                                }
-                                            }
-                                            Text(
-                                                text = entry.task.prompt,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { onEditSelectedForRun(entry.task) },
-                                            modifier = Modifier.size(28.dp),
-                                        ) {
-                                            Icon(HugeIcons.PencilEdit01, stringResource(R.string.distill_trial_task_edit_once), modifier = Modifier.size(15.dp))
-                                        }
-                                        IconButton(
-                                            onClick = { onRemoveSelected(entry.task.id) },
-                                            modifier = Modifier.size(28.dp),
-                                        ) {
-                                            Icon(HugeIcons.Cancel01, stringResource(R.string.delete), modifier = Modifier.size(15.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = onOpenTaskBank,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                modifier = Modifier.testTag("distill_trial_pick_from_bank"),
-                            ) {
-                                Text(stringResource(R.string.distill_trial_pick_from_bank), style = MaterialTheme.typography.labelMedium)
-                            }
-                            OutlinedButton(
-                                onClick = onAddTempTask,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                            ) {
-                                Icon(HugeIcons.Add01, null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.distill_trial_add_temp_task), style = MaterialTheme.typography.labelMedium)
-                            }
-                            OutlinedButton(
-                                onClick = onOpenAiGenerate,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                            ) {
-                                Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.distill_trial_ai_generate), style = MaterialTheme.typography.labelMedium)
-                            }
                         }
                     }
                 }
             }
         }
 
-        // Sticky thumb-reachable start bar
+        // Sticky thumb-reachable start bar (dimmed-but-clickable when prerequisites are missing)
         val canStart = !busy &&
             styleReady &&
             setupDraft.selectedQuestions.isNotEmpty() &&
             (!setupDraft.useAssistant || settings.assistants.isNotEmpty())
+
+        val handleBlockedClick: () -> Unit = {
+            when {
+                !styleReady -> onExplainBlocked(context.getString(R.string.distill_trial_need_style_ready))
+                setupDraft.selectedQuestions.isEmpty() -> {
+                    onExplainBlocked(context.getString(R.string.distill_trial_need_questions))
+                    onOpenTaskBank()
+                }
+                setupDraft.useAssistant && settings.assistants.isEmpty() -> {
+                    identityExpanded = true
+                    onExplainBlocked(context.getString(R.string.distill_trial_no_assistants))
+                }
+            }
+        }
 
         Column(
             modifier = Modifier
@@ -1603,17 +1811,21 @@ private fun TrialRunsAndSetupSection(
                 .composerSurface()
                 .navigationBarsPadding(),
         ) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
-                    onClick = onPreviewStart,
-                    enabled = canStart,
-                    modifier = Modifier.weight(1f).testTag("distill_trial_preview_btn"),
+                    onClick = { if (canStart) onPreviewStart() else handleBlockedClick() },
+                    enabled = !busy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .alpha(if (canStart) 1f else 0.45f)
+                        .testTag("distill_trial_preview_btn"),
                 ) {
                     Icon(HugeIcons.Eye, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
@@ -1624,9 +1836,13 @@ private fun TrialRunsAndSetupSection(
                     )
                 }
                 Button(
-                    onClick = onStartDirect,
-                    enabled = canStart,
-                    modifier = Modifier.weight(1.2f).testTag("distill_trial_start_btn"),
+                    onClick = { if (canStart) onStartDirect() else handleBlockedClick() },
+                    enabled = !busy,
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .height(40.dp)
+                        .alpha(if (canStart) 1f else 0.45f)
+                        .testTag("distill_trial_start_btn"),
                 ) {
                     Icon(HugeIcons.Play, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
@@ -1638,6 +1854,46 @@ private fun TrialRunsAndSetupSection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TrialExpandableSettingRow(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    isError: Boolean = false,
+    onToggle: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Medium,
+        )
+        Text(
+            text = summary,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isError) colors.error else colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+            contentDescription = null,
+            tint = colors.onSurfaceVariant,
+            modifier = Modifier.size(16.dp),
+        )
     }
 }
 

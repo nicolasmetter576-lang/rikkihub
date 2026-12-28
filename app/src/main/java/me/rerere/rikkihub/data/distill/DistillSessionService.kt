@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.distill
 
 import android.content.Context
+import android.util.AtomicFile
 import android.util.Log
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
@@ -31,6 +32,7 @@ import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.service.DistillForegroundService
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.encodeBuffered
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -55,6 +57,8 @@ private object StepStatus {
     val ACTIVE = setOf(QUEUED, RUNNING)
     val RETRYABLE = setOf(FAILED, STOPPED, PARTIAL, UNCONFIRMED)
 }
+
+private val RESULT_STATUSES = setOf(StepStatus.DONE, StepStatus.PARTIAL)
 
 private val VALID_METHODS = setOf(
     "extract",
@@ -219,6 +223,23 @@ class DistillSessionService internal constructor(
     private val planner = ForgePlanner(trialInputs, settingsStore, repository, sources)
     private val executor = ForgeExecutor(providerManager, usageRecorder, settingsStore, trialInputs)
 
+    private val storageScopeId by lazy {
+        val file = AtomicFile(File(context.noBackupFilesDir, "forge-instance"))
+        try {
+            Uuid.parse(file.readFully().decodeToString()).toString()
+        } catch (_: java.io.FileNotFoundException) {
+            val id = Uuid.random().toString()
+            val stream = file.startWrite()
+            try {
+                stream.write(id.encodeToByteArray())
+                file.finishWrite(stream)
+            } catch (error: Throwable) {
+                file.failWrite(stream)
+                throw error
+            }
+            id
+        }
+    }
     private val processToken: String = Uuid.random().toString()
     private val activeRuns = ConcurrentHashMap<String, ActiveRun>()
     private val stepMetaCache = ConcurrentHashMap<String, StepMeta>()
@@ -247,6 +268,8 @@ class DistillSessionService internal constructor(
         val parentId: String?,
         val model: DistillModelSelection?,
         val total: Int,
+        val errorHttpStatus: Int?,
+        val canRetryNonStream: Boolean,
     )
 
     private data class PreparedPlan(
@@ -256,6 +279,7 @@ class DistillSessionService internal constructor(
         val analysisStepId: String?,
         val contentFingerprint: String,
         val analysisFingerprint: String,
+        val unchangedPrimary: ForgeStyle? = null,
     )
 
     private data class ClaimedStep(
@@ -300,6 +324,34 @@ class DistillSessionService internal constructor(
     }
 
     // ---- 查询与订阅 ----
+
+    suspend fun clientContext(): ForgeClientContext = withContext(Dispatchers.IO) {
+        ForgeClientContext(storageScopeId, currentRestoreGeneration(), listOf(
+            "methodStatus", "liveTail", "assessment", "projection", "freshness", "presentation", "instance",
+        ))
+    }
+
+    suspend fun requireInstance(expected: String?) {
+        if (expected != null && expected != withContext(Dispatchers.IO) { storageScopeId }) {
+            fail("forge_instance_changed", 409)
+        }
+    }
+
+    fun presentation(lang: String): ForgeDictionary = ForgePresentation.dictionary(context, lang)
+
+    suspend fun methodStatus(): ForgeMethodStatus = withTx {
+        val running = mutableSetOf<String>()
+        val attention = mutableSetOf<String>()
+        val priority = listOf("unconfirmed", "failed", "running", "queued", "stopped", "partial", "done")
+        val states = dao.forgeMethodStatuses().groupBy { it.sessionId }.mapValues { (_, rows) ->
+            val statuses = rows.mapNotNull { it.status }.toSet()
+            val method = rows.first().method
+            if (statuses.any { it in StepStatus.ACTIVE }) running += method
+            if (StepStatus.UNCONFIRMED in statuses || StepStatus.FAILED in statuses) attention += method
+            priority.firstOrNull { it in statuses } ?: "draft"
+        }
+        ForgeMethodStatus(running, attention, states)
+    }
 
     fun observe(): Flow<List<ForgeSummary>> = dao.observeSessions()
         .map { rows ->
@@ -355,10 +407,26 @@ class DistillSessionService internal constructor(
         )
     }
 
-    suspend fun steps(id: String, afterSeq: Long = 0): List<ForgeStep> = withTx {
+    suspend fun liveTail(sessionId: String, runId: String, stepId: String, generation: String): ForgeLiveTail = withTx {
+        if (generation != currentRestoreGeneration()) fail(DistillErrorCodes.RESTORE_GENERATION_CHANGED, 409)
+        val session = requireSession(sessionId, allowDeleted = false)
+        val row = requireStepInSession(session.id, stepId)
+        val active = activeRuns[session.id]
+        if (active == null || active.runId != runId || session.activeRunId != runId ||
+            active.generation != generation || row.runId != runId || row.processToken != processToken ||
+            row.restoreGeneration != generation || row.status != StepStatus.RUNNING
+        ) fail("forge_live_ended", 409)
+        val text = active.captures[stepId]?.visibleText.orEmpty()
+        val start = DistillEditing.snapSurrogateOffset(text, (text.length - 2048).coerceAtLeast(0), biasForward = true)
+        ForgeLiveTail(runId, stepId, row.attempt, text.length, text.substring(start))
+    }
+
+    suspend fun steps(id: String, afterSeq: Long = 0, includeRunning: Boolean = false): List<ForgeStep> = withTx {
         val session = requireSession(id, allowDeleted = true)
         dao.sessionSteps(session.id)
-            .filter { afterSeq <= 0L || it.seq > afterSeq }
+            .filter { afterSeq <= 0L || it.seq > afterSeq ||
+                includeRunning && it.runId == session.activeRunId && it.status in StepStatus.ACTIVE
+            }
             .sortedWith(STEP_ORDER)
             .map { toStepSummary(it) }
     }
@@ -430,7 +498,17 @@ class DistillSessionService internal constructor(
             start = actualStart,
             end = actualEnd,
             total = total,
-        )
+            errorHttpStatus = storedOutput?.errorHttpStatus,
+            canRetryNonStream = storedOutput?.canRetryNonStream == true,
+        ).let { detail ->
+            if (!firstPage) return@let detail
+            val expected = if (row.kind == "compose" && input?.original == null) {
+                input?.request?.target?.blocks.orEmpty()
+                    .filter { it.enabled && it.key != DistillBlockKey.EXAMPLES }
+                    .mapTo(LinkedHashSet()) { it.id }
+            } else emptySet()
+            detail.copy(assessment = assessOutput(detail.copy(output = baseOutput), expected))
+        }
     }
 
     suspend fun operation(operationId: String): ForgeReceipt? = withTx {
@@ -465,6 +543,7 @@ class DistillSessionService internal constructor(
         verb: String,
         cmd: ForgeCommand,
         runId: String? = null,
+        legacyRetryAll: Boolean = false,
     ): ForgeReceipt {
         if (cmd.operationId.isBlank()) fail(DistillErrorCodes.OPERATION_CONFLICT, 400)
         return when (verb) {
@@ -473,7 +552,7 @@ class DistillSessionService internal constructor(
             "materials" -> handleDraft(requireId(id), cmd, isMaterials = true)
             "runs" -> handleRuns(requireId(id), cmd)
             "stop" -> handleStop(requireId(id), cmd, runId)
-            "retry" -> handleRetry(requireId(id), cmd, runId)
+            "retry" -> handleRetry(requireId(id), cmd, runId, legacyRetryAll)
             "save-style" -> handleSaveStyle(requireId(id), cmd)
             "transfer" -> handleTransfer(requireId(id), cmd)
             "discard" -> handleDiscard(requireId(id), cmd)
@@ -585,20 +664,13 @@ class DistillSessionService internal constructor(
         val targetStepId = cmd.stepId?.takeIf { it.isNotBlank() } ?: fail("forge_missing_step", 400)
         if (cmd.edits.isEmpty()) fail("forge_empty_edits", 400)
         val sourceRow = requireStepInSession(session.id, targetStepId, allSteps)
+        if (sourceRow.status !in RESULT_STATUSES) fail("forge_step_not_ready", 409)
         val sourceInput = decodeStepInput(sourceRow.inputBlobId)
         val sourceOutput = decodeStepOutput(sourceRow.outputBlobId)
         val baseStyle = sourceOutput?.output?.style ?: fail("forge_step_has_no_style", 400)
-        val blockIds = baseStyle.blocks.mapTo(HashSet()) { it.id }
-        if (cmd.edits.keys.any { it !in blockIds }) fail("forge_invalid_block", 400)
-
         val now = nowMs()
-        val editedBlocks = baseStyle.blocks.map { block ->
-            val edited = cmd.edits[block.id]
-            if (edited != null) block.copy(content = edited, revision = block.revision + 1L, updatedAt = now)
-            else block
-        }
-        val rendered = renderStyleText(editedBlocks, baseStyle.format)
-        val editedStyle = baseStyle.copy(blocks = editedBlocks, rendered = rendered)
+        val editedStyle = editStyle(baseStyle, cmd.edits, now)
+        val rendered = editedStyle.rendered
         val originalStyle = sourceInput?.original ?: baseStyle
 
         val nextRevision = session.revision + 1L
@@ -676,27 +748,17 @@ class DistillSessionService internal constructor(
         cmd: ForgeCommand,
         generation: String,
         fingerprint: String,
+        unchangedPrimary: ForgeStyle? = null,
     ): ForgeReceipt {
         val targetStepId = cmd.stepId?.takeIf { it.isNotBlank() } ?: fail("forge_missing_step", 400)
         val sourceRow = requireStepInSession(session.id, targetStepId, allSteps)
-        val sourceInput = decodeStepInput(sourceRow.inputBlobId)
-        val sourceOutput = decodeStepOutput(sourceRow.outputBlobId)
-        val originalStyle = sourceInput?.original ?: fail("forge_step_has_no_original", 400)
-        val items = sourceOutput?.output?.items.orEmpty()
-        val applicableItemIds = items
-            .filter { it.kind in setOf("group", "dependency", "change") || it.patches.isNotEmpty() }
-            .mapTo(HashSet()) { it.id }
-        if (cmd.itemIds.any { it.isBlank() || it !in applicableItemIds }) fail("forge_invalid_item_id", 400)
-
-        val appliedRaw = try {
-            ForgeRevision.apply(originalStyle, items, cmd.itemIds.toSet(), cmd.originalFormat)
-        } catch (error: ForgeFailure) {
-            throw error
-        } catch (error: TrialFailure) {
-            throw mapFailure(error)
-        }
-        val rendered = appliedRaw.rendered.ifEmpty { renderStyleText(appliedRaw.blocks, appliedRaw.format) }
-        val appliedStyle = if (appliedRaw.rendered == rendered) appliedRaw else appliedRaw.copy(rendered = rendered)
+        if (sourceRow.status !in RESULT_STATUSES) fail("forge_step_not_ready", 409)
+        val kind = if (unchangedPrimary == null) "apply" else "compose"
+        val originalStyle = unchangedPrimary ?: decodeStepInput(sourceRow.inputBlobId)?.original
+            ?: fail("forge_step_has_no_original", 400)
+        val items = if (unchangedPrimary != null) emptyList() else decodeStepOutput(sourceRow.outputBlobId)?.output?.items.orEmpty()
+        val appliedStyle = applySelection(originalStyle, items, cmd.itemIds.toSet(), cmd.originalFormat)
+        val rendered = appliedStyle.rendered
 
         val now = nowMs()
         val nextRevision = session.revision + 1L
@@ -727,9 +789,9 @@ class DistillSessionService internal constructor(
                 id = newStepId,
                 sessionId = session.id,
                 runId = localRunId,
-                unitKey = "apply",
+                unitKey = kind,
                 attempt = 1,
-                kind = "apply",
+                kind = kind,
                 status = StepStatus.DONE,
                 baseRevision = nextRevision,
                 seq = nextSeq,
@@ -791,6 +853,10 @@ class DistillSessionService internal constructor(
             if (prepared.preview.pending.isNotEmpty()) fail("forge_pending_decisions", 409)
             if (cmd.previewHash != null && cmd.previewHash != prepared.preview.previewHash) {
                 fail("forge_preview_expired", 409)
+            }
+            prepared.unchangedPrimary?.let { primary ->
+                val localCommand = cmd.copy(stepId = prepared.analysisStepId, draft = null, itemIds = emptyList())
+                return@withTx applyLocalPatchesInTx(session, draft, allSteps, localCommand, generation, fingerprint, primary)
             }
             if (prepared.requests.isEmpty()) fail("forge_nothing_to_run", 400)
 
@@ -943,6 +1009,7 @@ class DistillSessionService internal constructor(
         id: String,
         cmd: ForgeCommand,
         runId: String?,
+        legacyRetryAll: Boolean,
     ): ForgeReceipt = withContext(NonCancellable) {
         var signal: LaunchSignal? = null
         val receipt = withTx {
@@ -973,7 +1040,10 @@ class DistillSessionService internal constructor(
                 }
             } else {
                 latestByUnit.values
-                    .filter { it.status in StepStatus.RETRYABLE }
+                    .filter { row ->
+                        if (legacyRetryAll) row.status in StepStatus.RETRYABLE
+                        else row.status == StepStatus.FAILED || row.status == StepStatus.STOPPED
+                    }
                     .sortedWith(STEP_ORDER)
                     .also { if (it.isEmpty()) fail("forge_run_not_retryable", 409) }
             }
@@ -1059,6 +1129,76 @@ class DistillSessionService internal constructor(
         receipt
     }
 
+    private fun applySelection(
+        original: ForgeStyle,
+        items: List<ForgeItem>,
+        selected: Set<String>,
+        originalFormat: Boolean,
+    ): ForgeStyle {
+        val available = items.filter { it.kind in setOf("group", "dependency", "change") || it.patches.isNotEmpty() }
+            .groupingBy { it.id }.eachCount()
+        if (selected.any { it.isBlank() || available[it] != 1 }) fail("forge_invalid_item_id", 400)
+        val applied = try {
+            ForgeRevision.apply(original, items, selected, originalFormat)
+        } catch (error: TrialFailure) {
+            throw mapFailure(error)
+        }
+        return if (applied.rendered.isNotEmpty()) applied
+        else applied.copy(rendered = renderStyleText(applied.blocks, applied.format))
+    }
+
+    private fun editStyle(style: ForgeStyle, edits: Map<String, String>, timestamp: Long?): ForgeStyle {
+        val counts = style.blocks.groupingBy { it.id }.eachCount()
+        if (edits.keys.any { counts[it] != 1 }) fail("forge_invalid_block", 400)
+        val blocks = style.blocks.map { block ->
+            val content = edits[block.id] ?: return@map block
+            block.copy(content = content, revision = block.revision + 1, updatedAt = timestamp ?: block.updatedAt)
+        }
+        return style.copy(blocks = blocks, rendered = renderStyleText(blocks, style.format))
+    }
+
+    private suspend fun projectInTx(session: DistillSessionEntity, request: ForgeProjectionRequest): ForgeProjection {
+        val cmd = request.command
+        if (cmd.baseRevision != session.revision) fail("forge_revision_conflict", 409)
+        val row = requireStepInSession(session.id, cmd.stepId ?: fail("forge_missing_step"))
+        val step = toFullStep(row)
+        val output = step.output ?: fail("forge_step_has_no_style")
+        if (!assessOutput(step).canSave) fail("forge_step_not_ready", 409)
+        val selected = request.selectedIds
+        val base = if (selected == null) {
+            output.style ?: fail("forge_step_has_no_style")
+        } else {
+            if (session.method !in setOf("condense", "generalize") || step.kind !in setOf("revise", "apply")) {
+                fail("forge_invalid_projection")
+            }
+            applySelection(step.original ?: fail("forge_step_has_no_original"), output.items, selected, cmd.originalFormat)
+        }
+        val style = if (cmd.edits.isEmpty()) base else editStyle(base, cmd.edits, null)
+        // 摘要只覆盖同一份投影，不能把写库时间或另存后分配的新 ID 算进去。
+        return ForgeProjection(style, sha256(style), request.editSeq)
+    }
+
+    suspend fun projectResult(id: String, request: ForgeProjectionRequest): ForgeProjection = withTx {
+        requireMatchingGeneration(request.command)
+        projectInTx(requireSession(id, allowDeleted = false), request)
+    }
+
+    suspend fun saveVisible(id: String, request: ForgeProjectionRequest): ForgeReceipt = withTx {
+        val cmd = request.command
+        val generation = requireMatchingGeneration(cmd)
+        if (cmd.operationId.isBlank() || request.expectedDigest.isNullOrBlank()) fail("forge_invalid_projection")
+        val normalized = request.copy(
+            command = cmd.copy(edits = cmd.edits.toSortedMap()),
+            selectedIds = request.selectedIds?.toSortedSet(),
+        )
+        val fingerprint = sha256(listOf(id, "save-visible", sha256(normalized)))
+        replayOperation(cmd.operationId, generation, fingerprint)?.let { return@withTx it }
+        val session = requireSession(id, allowDeleted = false)
+        val projection = projectInTx(session, request)
+        if (projection.digest != request.expectedDigest) fail("forge_projection_changed", 409)
+        saveStyleInTx(session, cmd, cmd.stepId ?: fail("forge_missing_step"), projection.style, generation, fingerprint)
+    }
+
     private suspend fun handleSaveStyle(id: String, cmd: ForgeCommand): ForgeReceipt = withTx {
         val generation = requireMatchingGeneration(cmd)
         val fingerprint = commandFingerprint(id, "save-style", null, cmd)
@@ -1072,10 +1212,21 @@ class DistillSessionService internal constructor(
         val stepId = cmd.stepId?.takeIf { it.isNotBlank() } ?: draft.resultId ?: fail("forge_missing_step", 400)
         // 保存结果事务内强制检查步骤属于本记录。
         val step = requireStepInSession(session.id, stepId)
-        if (step.status != StepStatus.DONE) fail("forge_step_not_ready", 409)
-        val output = decodeStepOutput(step.outputBlobId)
-        val style = output?.output?.style ?: fail("forge_step_has_no_style", 400)
+        val detail = toFullStep(step)
+        val style = detail.output?.style ?: fail("forge_step_has_no_style", 400)
         if (style.blocks.isEmpty()) fail("forge_empty_style", 400)
+        if (!assessOutput(detail).canSave) fail("forge_step_not_ready", 409)
+        saveStyleInTx(session, cmd, step.id, style, generation, fingerprint)
+    }
+
+    private suspend fun saveStyleInTx(
+        session: DistillSessionEntity,
+        cmd: ForgeCommand,
+        stepId: String,
+        style: ForgeStyle,
+        generation: String,
+        fingerprint: String,
+    ): ForgeReceipt {
 
         val styleName = cmd.name.trim()
             .ifBlank { style.name.trim() }
@@ -1104,12 +1255,12 @@ class DistillSessionService internal constructor(
             sessionId = session.id,
             revision = nextRevision,
             seq = nextSeq,
-            stepId = step.id,
+            stepId = stepId,
             styleId = newStyleId,
             replayed = false,
         )
         rememberOperation(cmd.operationId, session.id, generation, fingerprint, savedReceipt, now)
-        savedReceipt
+        return savedReceipt
     }
 
     private suspend fun handleTransfer(id: String, cmd: ForgeCommand): ForgeReceipt = withTx {
@@ -1129,9 +1280,7 @@ class DistillSessionService internal constructor(
 
         val fullStep = toFullStep(stepRow)
         if (stepRow.kind != "compare") fail("forge_invalid_transfer_step", 400)
-        val validItemIds = fullStep.output?.items.orEmpty()
-            .filter { it.kind == "dimension" }
-            .mapTo(HashSet()) { it.id }
+        val validItemIds = assessOutput(fullStep).usableItemIds.toSet()
         if (cmd.itemIds.any { it.isBlank() || it !in validItemIds }) fail("forge_invalid_item_id", 400)
 
         val stepInput = decodeStepInput(stepRow.inputBlobId) ?: fail("forge_analysis_stale", 409)
@@ -1343,7 +1492,7 @@ class DistillSessionService internal constructor(
                 }
                 throw cancel
             } catch (error: Throwable) {
-                Log.w(TAG, "Session run failed unexpectedly: sessionId=$sessionId runId=$runId", error)
+                Log.w(TAG, "Session run failed unexpectedly")
                 withContext(NonCancellable) {
                     abandonRun(active, (error as? ForgeFailure)?.code ?: DistillErrorCodes.UNKNOWN_ERROR)
                 }
@@ -1492,6 +1641,8 @@ class DistillSessionService internal constructor(
         if (outcome.visibleText.isNotBlank()) {
             try {
                 parsed = planner.parse(claimed.context, claimed.request, outcome.visibleText)
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Throwable) {
                 parseError = error
             }
@@ -1517,6 +1668,11 @@ class DistillSessionService internal constructor(
             out.copy(
                 text = effectiveText,
                 style = normalizedStyle,
+                suggestedName = when {
+                    normalizedStyle == null -> null
+                    claimed.context.method == "heart" -> out.suggestedName
+                    else -> ForgeReviewSupport.suggestedName(rawText)
+                }?.takeUnless { it == normalizedStyle?.name || it == claimed.context.styles.firstOrNull()?.name },
                 usage = outcome.usage,
                 receipt = outcome.receipt,
                 finishReason = outcome.finishReasonRaw,
@@ -1585,13 +1741,18 @@ class DistillSessionService internal constructor(
             latestDraft = latestDraft,
             runId = active.runId,
             anchorBaseRevision = step.baseRevision,
-            anchorResultId = claimed.context.draft.resultId,
+            frozen = claimed.context,
             anchorFingerprint = claimed.input.contentFingerprint,
         )
-        val nextDraft = if (finalStatus == StepStatus.DONE && unchanged) {
-            autoUpdateDraftOnDone(latestDraft, step.id, step.kind, mergedOutput)
-        } else {
-            latestDraft
+        val nextDraft = when {
+            !unchanged -> latestDraft
+            finalStatus == StepStatus.DONE -> autoUpdateDraftOnDone(latestDraft, step.id, step.kind, mergedOutput)
+            // 一处都没改成时，成稿只是母稿原样，不能顶掉之前选中的结果。
+            finalStatus == StepStatus.PARTIAL && step.kind in setOf("compose", "revise", "revise_and_retest") &&
+                mergedOutput.style?.blocks?.any { it.content.isNotBlank() } == true &&
+                mergedOutput.style.blocks.map { it.id to it.content } !=
+                claimed.input.original?.blocks?.map { it.id to it.content } -> latestDraft.copy(resultId = step.id)
+            else -> latestDraft
         }
         if (nextDraft != latestDraft) {
             val nextRevision = session.revision + 1L
@@ -1719,7 +1880,7 @@ class DistillSessionService internal constructor(
             if (activeSession != null && runningStep != null) {
                 val now = nowMs()
                 val nextSeq = activeSession.seq + 1L
-                val outputBlobId = if (hasCapturePayload(capture)) {
+                val outputBlobId = if (hasCapturePayload(capture) || canRetryNonStream || httpStatus != null) {
                     writeStepOutputBlob(buildCaptureOutputPayload(capture, canRetryNonStream, httpStatus))
                 } else {
                     runningStep.outputBlobId
@@ -1757,7 +1918,7 @@ class DistillSessionService internal constructor(
             val finalCode = active.cancelErrorCode.get() ?: step.errorCode ?: code
             val now = nowMs()
             val nextSeq = session.seq + 1L
-            val outputBlobId = if (hasCapturePayload(capture)) {
+            val outputBlobId = if (hasCapturePayload(capture) || canRetryNonStream || httpStatus != null) {
                 writeStepOutputBlob(buildCaptureOutputPayload(capture, canRetryNonStream, httpStatus))
             } else {
                 step.outputBlobId
@@ -1908,7 +2069,7 @@ class DistillSessionService internal constructor(
                     latestDraft = currentDraft,
                     runId = active.runId,
                     anchorBaseRevision = anchorRow.baseRevision,
-                    anchorResultId = frozenCtx.draft.resultId,
+                    frozen = frozenCtx,
                     anchorFingerprint = anchorInput.contentFingerprint,
                 )
             ) {
@@ -1952,7 +2113,7 @@ class DistillSessionService internal constructor(
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Throwable) {
-            Log.w(TAG, "planner.next failed: sessionId=${active.sessionId} runId=${active.runId}", error)
+            Log.w(TAG, "Planning next stage failed")
             return false
         }
         if (nextRequests.isEmpty()) return false
@@ -1979,7 +2140,7 @@ class DistillSessionService internal constructor(
                     latestDraft = currentDraft,
                     runId = active.runId,
                     anchorBaseRevision = stageInput.anchorBaseRevision,
-                    anchorResultId = stageInput.frozenCtx.draft.resultId,
+                    frozen = stageInput.frozenCtx,
                     anchorFingerprint = stageInput.anchorInput.contentFingerprint,
                 )
             ) {
@@ -2222,18 +2383,19 @@ class DistillSessionService internal constructor(
         // 显式指定候选步校验
         if (cmd.stepId != null && action in UNIVERSAL_WRITE_ACTIONS) {
             val candidateStep = requireStepInSession(session.id, cmd.stepId, allSteps)
-            if (candidateStep.status != StepStatus.DONE) fail("forge_step_not_ready", 409)
-            val candidateOutput = decodeStepOutput(candidateStep.outputBlobId)
-            if (candidateOutput?.output?.style == null) fail("forge_step_has_no_style", 400)
+            val detail = toFullStep(candidateStep)
+            if (detail.output?.style == null) fail("forge_step_has_no_style", 400)
+            if (!assessOutput(detail).canUseStyle) fail("forge_step_not_ready", 409)
         }
 
         val candidateTargetId = cmd.stepId?.takeIf { it.isNotBlank() } ?: draft.resultId?.takeIf { it.isNotBlank() }
         val candidateStepRow = candidateTargetId?.let { cid ->
-            allSteps.firstOrNull { it.id == cid && it.status == StepStatus.DONE }
+            allSteps.firstOrNull { it.id == cid && it.status in RESULT_STATUSES }
         }
-        val candidateStyle = candidateStepRow?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
+        val candidateStyle = candidateStepRow?.takeIf { isUsableReference(it) }
+            ?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
         val resultStepStyle = draft.resultId?.takeIf { it.isNotBlank() }?.let { rid ->
-            allSteps.firstOrNull { it.id == rid && it.status == StepStatus.DONE }
+            allSteps.firstOrNull { it.id == rid && isUsableReference(it) }
                 ?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
         }
         val candOriginal = candidateTargetId?.let { resolveCandidateOriginal(it, allSteps) }
@@ -2253,10 +2415,14 @@ class DistillSessionService internal constructor(
             else -> candOriginal ?: candidateStyle ?: resultStepStyle
         }
 
-        verifySourceReferences(draft.sources, allSteps, allowMissingMotherStyle = allowMissingMother)
+        val resultOnly = action in setOf("write", "rewrite") && candidateStyle != null &&
+            (method != "compare" || cmd.stepId != null) &&
+            !(method == "temper" && draft.sources.firstOrNull()?.ranges?.isNotEmpty() == true)
+        val requiredSources = if (resultOnly) emptyList() else draft.sources
+        verifySourceReferences(requiredSources, allSteps, allowMissingMotherStyle = allowMissingMother)
         val template = resolveTemplate(draft.templateId)
         val resolvedStyles = resolveStyles(
-            list = draft.sources,
+            list = requiredSources,
             allSteps = allSteps,
             allowMissingMother = allowMissingMother,
             fallbackMotherStyle = fallbackMotherStyle,
@@ -2267,6 +2433,21 @@ class DistillSessionService internal constructor(
             resolvedStyles
         }
 
+        if (action in setOf("analyze_blend", "compose", "revise", "diagnose", "revise_and_retest") &&
+            method !in setOf("heart", "feedback") && draft.marks.any { it.kind == "lock" }
+        ) {
+            val target = if (method == "temper") candidateStyle ?: resultStepStyle else null
+            if (target == null) {
+                ForgeReviewSupport.checkLocks(draft.sources, styles, draft.marks)
+            } else {
+                val primary = draft.sources.firstOrNull()
+                val mapped = if (primary != null && primary.ranges.isNotEmpty()) {
+                    val slices = ForgeReview.resolveTemperAuthorizedSlices(target, primary, false, styles.firstOrNull())
+                    primary.copy(ranges = slices.map { ForgeSpan(it.blockId, it.start, it.end, it.text) })
+                } else primary
+                ForgeReviewSupport.checkLocks(listOfNotNull(mapped), listOf(target), draft.marks)
+            }
+        }
         val contentFp = contentFingerprint(method, draft)
         val analysisFp = resolvedAnalysisFingerprint(
             method = method,
@@ -2307,18 +2488,18 @@ class DistillSessionService internal constructor(
                         ?: draft.analysisId
                         ?: fail("forge_analysis_required", 400)
                     val analysisRow = requireStepInSession(session.id, analysisStepId, allSteps)
-                    if (analysisRow.kind != "analyze_blend" || analysisRow.status != StepStatus.DONE) {
+                    val analysisStep = toFullStep(analysisRow)
+                    if (analysisRow.kind != "analyze_blend" || !assessOutput(analysisStep).canUseAnalysis) {
                         fail("forge_analysis_not_ready", 409)
                     }
                     verifyAnalysisFreshness(
                         sessionId = session.id,
                         method = "blend",
                         analysisRow = analysisRow,
-                        currentAnalysisFp = analysisFp,
+                        currentAnalysisFp = analysisFp, draft = draft, styles = styles, template = template,
                         allSteps = allSteps,
                     )
-                    val analysisOutput = decodeStepOutput(analysisRow.outputBlobId)?.output
-                        ?: fail("forge_analysis_not_ready", 409)
+                    val analysisOutput = analysisStep.output ?: fail("forge_analysis_not_ready", 409)
                     val (undecided, applicable) = validateBlendDecisions(
                         analysisRow = analysisRow,
                         analysisItems = analysisOutput.items,
@@ -2351,11 +2532,7 @@ class DistillSessionService internal constructor(
                         !cmd.stepId.isNullOrBlank() ||
                         !draft.resultId.isNullOrBlank()
                     if (!hasStyleTarget) fail("forge_insufficient_sources", 400)
-                    val hasFeedback = draft.feedback.isNotBlank() ||
-                        draft.direction.isNotBlank() ||
-                        draft.intent.isNotBlank() ||
-                        draft.choices.isNotEmpty() ||
-                        draft.marks.any { it.kind == "comment" || it.kind == "keep" || it.kind == "delete" || it.comment.isNotBlank() }
+                    val hasFeedback = draft.hasFeedback()
                     if (!hasFeedback) fail("forge_empty_feedback", 400)
                 }
             }
@@ -2371,7 +2548,7 @@ class DistillSessionService internal constructor(
                     val diagnoseCandidateId = when {
                         !cmd.stepId.isNullOrBlank() -> {
                             val explicit = requireStepInSession(session.id, cmd.stepId, allSteps)
-                            if (explicit.status != StepStatus.DONE) fail("forge_step_not_ready", 409)
+                            if (!isUsableReference(explicit)) fail("forge_step_not_ready", 409)
                             when {
                                 decodeStepOutput(explicit.outputBlobId)?.output?.style != null -> explicit.id
                                 explicit.kind == "diagnose" -> decodeStepInput(explicit.inputBlobId)?.parentId
@@ -2381,7 +2558,7 @@ class DistillSessionService internal constructor(
                         else -> draft.resultId?.takeIf { it.isNotBlank() }
                     }
                     val diagnoseTargetStyle = if (diagnoseCandidateId != null) {
-                        allSteps.firstOrNull { it.id == diagnoseCandidateId && it.status == StepStatus.DONE }
+                        allSteps.firstOrNull { it.id == diagnoseCandidateId && it.status in RESULT_STATUSES }
                             ?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
                     } else {
                         styles.firstOrNull()
@@ -2447,22 +2624,21 @@ class DistillSessionService internal constructor(
                             ?: draft.analysisId
                             ?: fail("forge_analysis_required", 400)
                         val analysisRow = requireStepInSession(session.id, analysisStepId, allSteps)
-                        if (analysisRow.kind != "diagnose" || analysisRow.status != StepStatus.DONE) {
+                        val assessment = assessOutput(toFullStep(analysisRow))
+                        if (analysisRow.kind != "diagnose" || !assessment.canUseAnalysis) {
                             fail("forge_analysis_not_ready", 409)
                         }
                         verifyAnalysisFreshness(
                             sessionId = session.id,
                             method = "temper",
                             analysisRow = analysisRow,
-                            currentAnalysisFp = analysisFp,
+                            currentAnalysisFp = analysisFp, draft = draft, styles = styles, template = template,
                             allSteps = allSteps,
                         )
-                        val analysisOutput = decodeStepOutput(analysisRow.outputBlobId)?.output
-                            ?: fail("forge_analysis_not_ready", 409)
-                        val validFindingIds = analysisOutput.items
-                            .filter { it.kind == "finding" }
-                            .mapTo(HashSet()) { it.id }
-                        if (cmd.itemIds.any { it.isBlank() || it !in validFindingIds }) {
+                        val validFindingIds = assessment.usableItemIds.toSet()
+                        if (cmd.itemIds.distinct().size != cmd.itemIds.size ||
+                            cmd.itemIds.any { it.isBlank() || it !in validFindingIds }
+                        ) {
                             fail("forge_invalid_item_id", 400)
                         }
                         verifiedAnalysisStep = analysisRow
@@ -2472,7 +2648,8 @@ class DistillSessionService internal constructor(
                                 draft = draft,
                                 taskIds = cmd.taskIds,
                                 baselineDiagnoseRow = analysisRow,
-                                targetCandidateId = draft.resultId?.takeIf { it.isNotBlank() },
+                                targetCandidateId = decodeStepInput(analysisRow.inputBlobId)?.parentId
+                                    ?: draft.resultId?.takeIf { it.isNotBlank() },
                                 targetStyle = resultStepStyle ?: styles.firstOrNull(),
                                 requireSameStyle = false,
                                 allSteps = allSteps,
@@ -2484,24 +2661,25 @@ class DistillSessionService internal constructor(
                         var retestTargetCandidateId: String? = null
                         if (!cmd.stepId.isNullOrBlank()) {
                             val explicit = requireStepInSession(session.id, cmd.stepId, allSteps)
-                            if (explicit.status != StepStatus.DONE) fail("forge_step_not_ready", 409)
+                            if (!isUsableReference(explicit)) fail("forge_step_not_ready", 409)
                             when {
                                 explicit.kind == "diagnose" -> {
                                     verifyAnalysisFreshness(
                                         sessionId = session.id,
                                         method = "temper",
                                         analysisRow = explicit,
-                                        currentAnalysisFp = analysisFp,
+                                        currentAnalysisFp = analysisFp, draft = draft, styles = styles, template = template,
                                         allSteps = allSteps,
                                     )
                                     baselineDiagnoseRow = explicit
                                     verifiedAnalysisStep = explicit
-                                    retestTargetCandidateId = draft.resultId?.takeIf { it.isNotBlank() }
+                                    retestTargetCandidateId = decodeStepInput(explicit.inputBlobId)?.parentId
+                                        ?: draft.resultId?.takeIf { it.isNotBlank() }
                                 }
                                 decodeStepOutput(explicit.outputBlobId)?.output?.style != null -> {
                                     retestTargetCandidateId = explicit.id
                                     baselineDiagnoseRow = draft.analysisId?.takeIf { it.isNotBlank() }?.let { aid ->
-                                        allSteps.firstOrNull { it.id == aid && it.kind == "diagnose" && it.status == StepStatus.DONE }
+                                        allSteps.firstOrNull { it.id == aid && it.kind == "diagnose" && isUsableReference(it) }
                                     }
                                 }
                                 else -> fail("forge_step_has_no_style", 400)
@@ -2509,11 +2687,11 @@ class DistillSessionService internal constructor(
                         } else {
                             retestTargetCandidateId = draft.resultId?.takeIf { it.isNotBlank() }
                             baselineDiagnoseRow = draft.analysisId?.takeIf { it.isNotBlank() }?.let { aid ->
-                                allSteps.firstOrNull { it.id == aid && it.kind == "diagnose" && it.status == StepStatus.DONE }
+                                allSteps.firstOrNull { it.id == aid && it.kind == "diagnose" && isUsableReference(it) }
                             }
                         }
                         val retestTargetStyle = if (retestTargetCandidateId != null) {
-                            allSteps.firstOrNull { it.id == retestTargetCandidateId && it.status == StepStatus.DONE }
+                            allSteps.firstOrNull { it.id == retestTargetCandidateId && it.status in RESULT_STATUSES }
                                 ?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
                         } else {
                             styles.firstOrNull()
@@ -2581,15 +2759,22 @@ class DistillSessionService internal constructor(
             writeInputs = writeInputs,
         )
 
-        if (pending.isNotEmpty()) {
-            val hash = computePreviewHash(method, action, emptyList(), emptyList(), 0, pending)
+        // 明确没有分歧时直接保留核实过的主稿，不为一次原样复制请求模型。
+        val unchangedPrimary = if (method == "blend" && action == "compose" &&
+            history.any { it.id == verifiedAnalysisStep?.id && assessOutput(it).canConcludeEmpty }
+        ) styles.firstOrNull() else null
+        if (pending.isNotEmpty() || unchangedPrimary != null) {
+            val reusable = if (unchangedPrimary == null) 0 else 1
+            val hash = if (unchangedPrimary != null) {
+                sha256(listOf(method, action, verifiedAnalysisStep?.id.orEmpty(), analysisFp, sha256(unchangedPrimary)))
+            } else computePreviewHash(method, action, emptyList(), emptyList(), 0, pending)
             return PreparedPlan(
                 context = ctx,
                 requests = emptyList(),
                 preview = ForgePreview(
                     previewHash = hash,
                     count = 0,
-                    reusable = 0,
+                    reusable = reusable,
                     requests = emptyList(),
                     models = emptyList(),
                     pending = pending,
@@ -2597,6 +2782,7 @@ class DistillSessionService internal constructor(
                 analysisStepId = verifiedAnalysisStep?.id,
                 contentFingerprint = contentFp,
                 analysisFingerprint = analysisFp,
+                unchangedPrimary = unchangedPrimary,
             )
         }
 
@@ -2674,6 +2860,7 @@ class DistillSessionService internal constructor(
         allSteps: List<DistillSessionStepEntity>,
     ): Pair<List<String>, List<ForgeChoice>> {
         val allItemIds = analysisItems.mapTo(HashSet()) { it.id }
+        if (allItemIds.size != analysisItems.size) fail("forge_analysis_not_ready", 409)
         val hasOtherAnalysis = allSteps.any {
             it.kind == "analyze_blend" &&
                 it.id != analysisRow.id &&
@@ -2701,33 +2888,155 @@ class DistillSessionService internal constructor(
         return undecided to decided.values.toList()
     }
 
+    suspend fun analysisFreshness(id: String, cmd: ForgeCommand): ForgeFreshness = withTx {
+        requireMatchingGeneration(cmd)
+        val session = requireSession(id, allowDeleted = false)
+        if (session.revision != cmd.baseRevision) fail("forge_revision_conflict", 409)
+        val draft = readDraft(session)
+        val rows = dao.sessionSteps(id)
+        val step = requireStepInSession(id, cmd.stepId ?: draft.analysisId ?: fail("forge_analysis_required"), rows)
+        val kind = when (session.method) {
+            "blend" -> "analyze_blend"
+            "temper" -> "diagnose"
+            else -> fail("forge_invalid_method")
+        }
+        if (step.kind != kind || !assessOutput(toFullStep(step)).canUseAnalysis) {
+            return@withTx ForgeFreshness(false, "analysis")
+        }
+        try {
+            val result = draft.resultId?.let { rid ->
+                rows.firstOrNull { it.id == rid && isUsableReference(it) }
+                    ?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
+            }
+            val allowMissing = session.method == "temper" && result != null
+            verifySourceReferences(draft.sources, rows, allowMissingMotherStyle = allowMissing)
+            val styles = resolveStyles(draft.sources, rows, allowMissing, draft.resultId?.let { resolveCandidateOriginal(it, rows) })
+            val template = resolveTemplate(draft.templateId)
+            val fp = resolvedAnalysisFingerprint(session.method, draft, styles, template, result)
+            analysisBasis(id, session.method, step, fp, draft, styles, template, rows)
+        } catch (error: ForgeFailure) {
+            val reason = when (error.code) {
+                "forge_range_mismatch", "forge_range_unauthorized", "forge_invalid_range",
+                DistillErrorCodes.RANGES_NEED_REVIEW -> "range"
+                "lock_out_of_sync" -> "lock"
+                else -> "source"
+            }
+            ForgeFreshness(false, reason)
+        }
+    }
+
     private suspend fun verifyAnalysisFreshness(
         sessionId: String,
         method: String,
         analysisRow: DistillSessionStepEntity,
         currentAnalysisFp: String,
+        draft: ForgeDraft,
+        styles: List<ForgeStyle>,
+        template: DistillTemplate,
         allSteps: List<DistillSessionStepEntity>,
     ) {
-        val analysisInput = decodeStepInput(analysisRow.inputBlobId) ?: fail("forge_analysis_stale", 409)
-        val recordedCtx = resolveStepContext(sessionId, analysisRow, analysisInput, allSteps)
-            ?: fail("forge_analysis_stale", 409)
-        val recordedFp = analysisInput.analysisFingerprint.ifBlank {
-            val recordedResultStyle = recordedCtx.draft.resultId?.takeIf { it.isNotBlank() }?.let { rid ->
-                recordedCtx.history.firstOrNull { it.id == rid }?.output?.style
-                    ?: allSteps.firstOrNull { it.id == rid && it.status == StepStatus.DONE }
-                        ?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
+        val check = analysisBasis(sessionId, method, analysisRow, currentAnalysisFp, draft, styles, template, allSteps)
+        if (!check.fresh) fail("forge_analysis_stale", 409)
+    }
+
+    private suspend fun analysisBasis(
+        sessionId: String,
+        method: String,
+        row: DistillSessionStepEntity,
+        currentFp: String,
+        draft: ForgeDraft,
+        styles: List<ForgeStyle>,
+        template: DistillTemplate,
+        allSteps: List<DistillSessionStepEntity>,
+    ): ForgeFreshness {
+        val input = decodeStepInput(row.inputBlobId) ?: return ForgeFreshness(false, "analysis")
+        val old = resolveStepContext(sessionId, row, input, allSteps)
+            ?: return if (input.analysisFingerprint == currentFp) ForgeFreshness(true) else ForgeFreshness(false, "analysis")
+        val previous = old.draft
+        if (old.method != method) return ForgeFreshness(false, "analysis")
+        if (previous.marks != draft.marks) return ForgeFreshness(false, "lock")
+        val currentSources = stripPreSlicedMaterialRanges(draft.sources)
+        val count = if (method == "temper") 1 else previous.sources.size
+        if (method == "blend" && (previous.sources.size != currentSources.size ||
+                old.styles.size != count || styles.size != count)
+        ) return ForgeFreshness(false, "source")
+        if (method == "blend") {
+            if (previous.keep.trim() != draft.keep.trim() || previous.direction.trim() != draft.direction.trim()) {
+                return ForgeFreshness(false, "direction")
             }
-            resolvedAnalysisFingerprint(
-                method = method,
-                draft = recordedCtx.draft,
-                styles = recordedCtx.styles,
-                template = recordedCtx.template,
-                resultStyle = recordedResultStyle,
-            )
+            if (count == 0) return ForgeFreshness(false, "source")
         }
-        if (recordedFp != currentAnalysisFp) {
-            fail("forge_analysis_stale", 409)
+        for (index in 0 until count) {
+            val before = previous.sources.getOrNull(index)
+            val after = currentSources.getOrNull(index)
+            if (before?.ranges != after?.ranges || before?.blockIds?.toSet() != after?.blockIds?.toSet()) {
+                return ForgeFreshness(false, "range")
+            }
+            if (before?.copy(revision = 0, name = "", text = "", blockIds = null) !=
+                after?.copy(revision = 0, name = "", text = "", blockIds = null)
+            ) {
+                return ForgeFreshness(false, "source")
+            }
+            if (method == "temper" && input.parentId != null) continue
+            val oldStyle = old.styles.getOrNull(index) ?: return ForgeFreshness(false, "source")
+            val newStyle = styles.getOrNull(index) ?: return ForgeFreshness(false, "source")
+            if (oldStyle.styleId != newStyle.styleId || oldStyle.versionId != newStyle.versionId) {
+                return ForgeFreshness(false, "source")
+            }
+            val left = ForgeReviewSupport.resolveAuthorizedSlices(index + 1, before ?: ForgeSource(), oldStyle)
+            val right = ForgeReviewSupport.resolveAuthorizedSlices(index + 1, after ?: ForgeSource(), newStyle)
+            if (left.isEmpty() != right.isEmpty()) return ForgeFreshness(false, "range")
+            if (index == 0 && method == "blend") {
+                val ids = left.mapTo(HashSet()) { it.blockId }
+                if (ids.isEmpty() && old.template.enabledBlocks() != template.enabledBlocks()) {
+                    return ForgeFreshness(false, "template")
+                }
+                if (oldStyle.format != newStyle.format) return ForgeFreshness(false, "template")
+                val oldFormats = oldStyle.blocks.associate { it.id to it.formatOverride }
+                val changed = newStyle.blocks.firstOrNull { it.id in ids && it.formatOverride != oldFormats[it.id] }
+                if (changed != null) return ForgeFreshness(false, "template", changed.id)
+            }
+            if (left != right) {
+                val pos = left.indices.firstOrNull { left[it] != right.getOrNull(it) } ?: left.size
+                return ForgeFreshness(false, "content", right.getOrNull(pos)?.blockId ?: left.getOrNull(pos)?.blockId)
+            }
         }
+        if (method == "temper") {
+            if (previous.identity != draft.identity || previous.assistantId != draft.assistantId) {
+                return ForgeFreshness(false, "identity")
+            }
+            // 诊断可以点名评一份没设为当前结果的稿，这里只看用户后来有没有换过选中的稿。
+            if (previous.resultId != draft.resultId) return ForgeFreshness(false, "source")
+            if (input.parentId != null) {
+                val candidate = allSteps.firstOrNull { it.id == input.parentId && isUsableReference(it) }
+                    ?.let { decodeStepOutput(it.outputBlobId)?.output?.style }
+                    ?: return ForgeFreshness(false, "source")
+                val before = ForgeReview.resolveTemperAuthorizedSlices(
+                    input.original ?: candidate, previous.sources.firstOrNull(), false, old.styles.firstOrNull(),
+                )
+                val after = ForgeReview.resolveTemperAuthorizedSlices(
+                    candidate, currentSources.firstOrNull(), false, styles.firstOrNull(),
+                )
+                if (before != after) return ForgeFreshness(false, "range")
+            }
+            val pieces = input.request?.parts.orEmpty().filter { it.sample == "piece" }
+            if (pieces.isEmpty() && input.analysisFingerprint != currentFp) return ForgeFreshness(false, "analysis")
+            val tasks = draft.tasks.filterNot { it.deleted }.associateBy { it.id }
+            val originalTasks = previous.tasks.associateBy { it.id }
+            for (piece in pieces) {
+                val id = piece.blockId
+                val a = originalTasks[id]
+                val b = tasks[id]
+                if (a == null || b == null || !sameTaskContent(a, b) || a.focus != b.focus || a.title != b.title) {
+                    return ForgeFreshness(false, "task", taskId = id)
+                }
+                val write = allSteps.firstOrNull { it.id == piece.stepId && it.kind == "write" && it.status == StepStatus.DONE }
+                if (write == null || decodeStepOutput(write.outputBlobId)?.output?.text != piece.quote) {
+                    return ForgeFreshness(false, "task", taskId = id)
+                }
+            }
+        }
+        return ForgeFreshness(true)
     }
 
     private fun sameTaskContent(a: DistillTrialTask, b: DistillTrialTask): Boolean =
@@ -2877,7 +3186,14 @@ class DistillSessionService internal constructor(
         }
     }
 
-    /** 只汇总本记录内相关的已完成步骤，绝不递归或全库复制。 */
+    private suspend fun isUsableReference(row: DistillSessionStepEntity): Boolean {
+        if (row.status == StepStatus.DONE) return true
+        if (row.status != StepStatus.PARTIAL) return false
+        val assessment = assessOutput(toFullStep(row))
+        return assessment.canUseStyle || assessment.canUseAnalysis
+    }
+
+    /** 只汇总本记录内可用的关联步骤，试写复用仍须完整完成。 */
     private suspend fun buildHistory(
         method: String,
         action: String,
@@ -2890,18 +3206,18 @@ class DistillSessionService internal constructor(
         val selected = LinkedHashMap<String, DistillSessionStepEntity>()
         val byId = allSteps.associateBy { it.id }
 
-        fun includeIfDone(stepId: String?) {
+        suspend fun includeIfUsable(stepId: String?) {
             val row = stepId?.let { byId[it] } ?: return
-            if (row.status == StepStatus.DONE) selected[row.id] = row
+            if (isUsableReference(row)) selected[row.id] = row
         }
 
-        includeIfDone(cmd.stepId)
-        cmd.stepIds.forEach(::includeIfDone)
-        includeIfDone(draft.resultId)
-        includeIfDone(draft.analysisId)
+        includeIfUsable(cmd.stepId)
+        cmd.stepIds.forEach { includeIfUsable(it) }
+        includeIfUsable(draft.resultId)
+        includeIfUsable(draft.analysisId)
         verifiedAnalysisStep?.let {
             selected[it.id] = it
-            includeIfDone(decodeStepInput(it.inputBlobId)?.parentId)
+            includeIfUsable(decodeStepInput(it.inputBlobId)?.parentId)
         }
 
         when (method) {
@@ -2919,7 +3235,7 @@ class DistillSessionService internal constructor(
                     if (verifiedWriteRows != null) {
                         verifiedWriteRows.forEach { row ->
                             selected[row.id] = row
-                            includeIfDone(decodeStepInput(row.inputBlobId)?.parentId)
+                            includeIfUsable(decodeStepInput(row.inputBlobId)?.parentId)
                         }
                     } else {
                         if (verifiedAnalysisStep != null) {
@@ -3057,7 +3373,7 @@ class DistillSessionService internal constructor(
             }
             if (source.stepId != null) {
                 val step = stepById[source.stepId] ?: fail("forge_step_not_found", 404)
-                if (step.status != StepStatus.DONE) fail("forge_step_not_ready", 409)
+                if (!isUsableReference(step)) fail("forge_step_not_ready", 409)
             }
             if (source.kind == "style" && source.stepId == null && source.styleId.isNotBlank()) {
                 val style = dao.getStyle(source.styleId)?.takeIf { it.deletedAt == null }
@@ -3090,7 +3406,13 @@ class DistillSessionService internal constructor(
                 val step = stepById[source.stepId] ?: fail("forge_step_not_found", 404)
                 val base = decodeStepOutput(step.outputBlobId)?.output?.style
                     ?: fail("forge_step_has_no_style", 400)
-                applySourceBlockFilter(base, source.blockIds)
+                val counts = base.blocks.groupingBy { it.id }.eachCount()
+                if (source.blockIds?.any { counts[it] != 1 } == true) fail("forge_block_not_authorized", 400)
+                val filtered = applySourceBlockFilter(base, source.blockIds)
+                if (source.ranges.isNotEmpty() &&
+                    ForgeReviewSupport.resolveAuthorizedSlices(1, source, filtered).isEmpty()
+                ) fail(DistillErrorCodes.RANGES_NEED_REVIEW, 409)
+                filtered
             } else {
                 if (source.materialId != null) {
                     if (isPhysicalMaterialFileName(source.materialId)) fail("forge_invalid_source", 400)
@@ -3348,15 +3670,41 @@ class DistillSessionService internal constructor(
         latestDraft: ForgeDraft,
         runId: String,
         anchorBaseRevision: Long,
-        anchorResultId: String?,
+        frozen: ForgeContext,
         anchorFingerprint: String,
     ): Boolean {
+        // 改文风库不会增加会话版本。运行中母稿换过正文时，只保留这次回包，不能自动切稿或续发。
+        for ((index, source) in frozen.draft.sources.withIndex()) {
+            if (source.kind != "style" || source.stepId != null || source.versionId != null ||
+                source.candidateId != null || source.styleId.isBlank()
+            ) continue
+            val baseline = frozen.styles.getOrNull(index) ?: continue
+            if (baseline.styleId != source.styleId) continue
+            // 母稿不在文风库里不等于正文变过，独立成稿本来就能脱离母稿继续用。
+            val row = dao.getStyle(source.styleId)?.takeIf { it.deletedAt == null } ?: continue
+            if (row.revision == baseline.revision) continue
+            val current = try {
+                sources.resolve(source)
+            } catch (_: ForgeFailure) {
+                return false
+            } catch (_: TrialFailure) {
+                return false
+            }
+            if (current.format != baseline.format || current.blocks.size != baseline.blocks.size ||
+                current.blocks.indices.any { current.blocks[it].toFormatInput() != baseline.blocks[it].toFormatInput() }
+            ) return false
+        }
         if (session.revision == anchorBaseRevision) return true
+        if (latestDraft.analysisId != frozen.draft.analysisId &&
+            latestDraft.analysisId?.let { dao.sessionStep(it) }?.let {
+                it.sessionId == session.id && it.runId == runId
+            } != true
+        ) return false
         val normalizedResultId = if (
             latestDraft.resultId != null &&
             dao.sessionStep(latestDraft.resultId)?.let { it.sessionId == session.id && it.runId == runId } == true
         ) {
-            anchorResultId
+            frozen.draft.resultId
         } else {
             latestDraft.resultId
         }
@@ -3558,9 +3906,9 @@ class DistillSessionService internal constructor(
         }
         latestSameRun.values.forEach { extraRows[it.id] = it }
 
-        fun includeParent(id: String?) {
+        suspend fun includeParent(id: String?) {
             val row = id?.takeIf { it.isNotBlank() }?.let { byId[it] } ?: return
-            if (row.sessionId == sessionId && row.id != step.id && row.status == StepStatus.DONE) {
+            if (row.sessionId == sessionId && row.id != step.id && isUsableReference(row)) {
                 extraRows[row.id] = row
             }
         }
@@ -3665,6 +4013,8 @@ class DistillSessionService internal constructor(
             parentId = input?.parentId,
             model = input?.model,
             total = total,
+            errorHttpStatus = output?.errorHttpStatus,
+            canRetryNonStream = output?.canRetryNonStream == true,
         )
         if (stepMetaCache.size >= STEP_META_CACHE_MAX) stepMetaCache.clear()
         stepMetaCache[key] = meta
@@ -3698,6 +4048,8 @@ class DistillSessionService internal constructor(
             start = 0,
             end = 0,
             total = liveTotal,
+            errorHttpStatus = meta.errorHttpStatus,
+            canRetryNonStream = meta.canRetryNonStream,
         )
     }
 

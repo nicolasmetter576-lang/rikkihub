@@ -32,9 +32,10 @@ import { getModelDisplayName } from "~/lib/display";
 import { ApiError } from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
-import { ConfirmDeleteDialog } from "@overlay/components/settings/settings-ui";
 import { distillApi } from "@overlay/lib/distill";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import { cn } from "~/lib/utils";
+import { BlockedActionButton, TOUCH_BTN_CLASS } from "./library-surface";
 import type {
   DistillConfig,
   DistillHabitConfig,
@@ -504,6 +505,24 @@ export function DistillHabitReferencePanel({
         </div>
       </div>
 
+      {habitQuery.isError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+        >
+          <span>{formatDistillApiError(tDistill, habitQuery.error, "common.loadFailed", isZh)}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => void habitQuery.refetch()}
+          >
+            <RefreshCw className="size-3" />
+            <span>{tDistill("common.retry")}</span>
+          </Button>
+        </div>
+      )}
+
       {expanded && (
         <div className="space-y-4 border-t pt-3">
           <p className="text-xs text-muted-foreground">{t("description")}</p>
@@ -640,7 +659,12 @@ export function DistillHabitReferencePanel({
                       key={count}
                       type="button"
                       size="xs"
-                      variant={samplesPerPrompt === count ? "default" : "outline"}
+                      variant={samplesPerPrompt === count ? "secondary" : "outline"}
+                      aria-pressed={samplesPerPrompt === count}
+                      className={cn(
+                        TOUCH_BTN_CLASS,
+                        samplesPerPrompt === count && "border-primary/40 bg-primary/15 text-primary",
+                      )}
                       disabled={running || busy}
                       onClick={() => void handleUpdateHabitConfig({ samplesPerPrompt: count })}
                     >
@@ -684,14 +708,24 @@ export function DistillHabitReferencePanel({
                   </Button>
                 </>
               ) : (
-                <Button
+                <BlockedActionButton
                   type="button"
+                  variant="secondary"
                   size="sm"
-                  disabled={!canGenerate}
+                  busy={running || busy}
+                  blockedReason={
+                    !effectiveProvider || !effectiveModel
+                      ? t("modelMissing")
+                      : effectiveIsSiwc
+                        ? t("modelSiwcBlocked")
+                        : effectiveMissing
+                          ? t("modelMissing")
+                          : null
+                  }
                   onClick={() => void handleGenerate(false)}
                 >
                   <span>{t("generate")}</span>
-                </Button>
+                </BlockedActionButton>
               )}
 
               {running && (
@@ -839,6 +873,41 @@ export function DistillHabitReferencePanel({
                         </div>
                       </div>
 
+                      {deleteKey === profile.key && (
+                        <div
+                          role="alert"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="font-semibold text-destructive">{t("deleteTitle")}</p>
+                            <p className="text-muted-foreground">{t("deleteDesc")}</p>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              className={TOUCH_BTN_CLASS}
+                              disabled={deleting}
+                              onClick={() => setDeleteKey(null)}
+                            >
+                              {tDistill("common.cancel")}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="destructive"
+                              className={TOUCH_BTN_CLASS}
+                              disabled={deleting}
+                              onClick={() => void handleDeleteProfile()}
+                            >
+                              {deleting && <Loader2 className="size-3 motion-safe:animate-spin" />}
+                              <span>{t("delete")}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
                       {isProfileOpen && (
                         <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-md bg-background/80 p-2.5 text-xs leading-relaxed text-muted-foreground">
                           {body}
@@ -920,17 +989,6 @@ export function DistillHabitReferencePanel({
           )}
         </div>
       )}
-
-      <ConfirmDeleteDialog
-        open={deleteKey !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteKey(null);
-        }}
-        title={t("deleteTitle")}
-        description={t("deleteDesc")}
-        loading={deleting}
-        onConfirm={handleDeleteProfile}
-      />
     </section>
   );
 }

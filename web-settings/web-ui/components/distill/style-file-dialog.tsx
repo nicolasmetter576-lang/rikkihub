@@ -6,12 +6,10 @@ import { useTranslation } from "react-i18next";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import api, { ApiError } from "~/services/api";
-import { SettingsDialogContent } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, triggerBlobDownload } from "@overlay/lib/distill";
 import {
   ExchangeFileInvalidError,
@@ -20,6 +18,11 @@ import {
 } from "@overlay/lib/distill-exchange";
 import { DISTILL_SPLIT_NS } from "@overlay/lib/distill-split";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import {
+  BlockedActionButton,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import { TextSplitDialog } from "./text-split-dialog";
 import {
   DISTILL_TRIAL_QUERY_KEYS,
@@ -288,22 +291,50 @@ export function StyleFileDialog({
     (originalInput ?? input)?.document.blocks.map((block) => block.content).join("\n\n") ??
     "";
 
+  const submitBlockedReason = hasBlankSample
+    ? tExchange("styleSamples.emptyTextError")
+    : output?.markdown?.trim() === ""
+      ? t("styleFiles.empty")
+      : !input && !output
+        ? (error ?? t("common.loading"))
+        : null;
+
   return (
     <>
-      <Dialog
+      <DistillSideSheet
         open={!showAiSplit}
         onOpenChange={(open) => {
           if (!open && !saving && !showAiSplit) onClose();
         }}
+        size="lg"
+        dismissDisabled={saving}
+        title={t(importing ? "styleFiles.import" : "styleFiles.export")}
+        footer={
+          <>
+            <Button
+              variant="outline"
+              disabled={saving}
+              onClick={onClose}
+              className={TOUCH_BTN_CLASS}
+            >
+              {t("common.cancel")}
+            </Button>
+            <BlockedActionButton
+              busy={saving}
+              blockedReason={submitBlockedReason}
+              onClick={() => void submit()}
+            >
+              {saving && <Loader2 className="size-4 animate-spin" />}
+              {t(importing ? "styleFiles.import" : "styleFiles.download")}
+            </BlockedActionButton>
+          </>
+        }
       >
-      <SettingsDialogContent className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{t(importing ? "styleFiles.import" : "styleFiles.export")}</DialogTitle>
-        </DialogHeader>
+        <div className="space-y-3">
         {action instanceof File ? (
           input && (
             <select
-              className="h-9 w-full shrink-0 rounded-md border bg-background px-2 text-sm"
+              className="h-10 w-full shrink-0 rounded-md border bg-background px-2 text-sm sm:h-9"
               aria-label={t("styleFiles.target")}
               value={target?.id ?? ""}
               disabled={saving}
@@ -323,7 +354,7 @@ export function StyleFileDialog({
           )
         ) : (
           <select
-            className="h-9 w-full shrink-0 rounded-md border bg-background px-2 text-sm"
+            className="h-10 w-full shrink-0 rounded-md border bg-background px-2 text-sm sm:h-9"
             aria-label={t("styleFiles.blocks")}
             value={mode}
             onChange={(event) => {
@@ -550,25 +581,8 @@ export function StyleFileDialog({
             {error}
           </p>
         )}
-        <DialogFooter>
-          <Button variant="outline" disabled={saving} onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button
-            disabled={
-              saving ||
-              (!input && !output) ||
-              output?.markdown?.trim() === "" ||
-              hasBlankSample
-            }
-            onClick={() => void submit()}
-          >
-            {saving && <Loader2 className="size-4 animate-spin" />}
-            {t(importing ? "styleFiles.import" : "styleFiles.download")}
-          </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+        </div>
+      </DistillSideSheet>
       {showAiSplit && input?.textOnly && (
         <TextSplitDialog
           text={splitSourceText}

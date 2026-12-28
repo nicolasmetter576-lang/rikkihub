@@ -3,8 +3,8 @@
     <string name="distill_selection_review_context_none">후보만</string>
     <string name="distill_selection_review_context_chars">앞뒤 %1$d자</string>
     <string name="distill_selection_review_all_sources">전체 자료</string>
-    <string name="distill_selection_review_start_offset_label">시작 오프셋</string>
-    <string name="distill_selection_review_end_offset_label">끝 오프셋</string>
+    <string name="distill_selection_review_start_offset_label">시작 위치</string>
+    <string name="distill_selection_review_end_offset_label">끝 위치</string>
     <string name="distill_selection_review_expand_before">앞 확장 %1$d</string>
     <string name="distill_selection_review_shrink_before">앞 축소 %1$d</string>
     <string name="distill_selection_review_shrink_after">뒤 축소 %1$d</string>

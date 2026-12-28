@@ -35,7 +35,7 @@
   "copyFailed": "Copy failed",
   "delete": "Delete",
   "deleteTitle": "Delete this habit reference?",
-  "deleteDesc": "Only this saved reference will be removed. Other models and distill settings are unaffected.",
+  "deleteDesc": "Only this saved reference will be removed. Other models and Forge settings are unaffected.",
   "deleted": "Habit reference deleted",
   "reused": "Reused saved habit reference",
   "saved": "Updated",

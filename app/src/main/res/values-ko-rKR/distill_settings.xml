@@ -1,0 +1,36 @@
+<resources>
+    <string name="distill_settings_home_group_defaults">기본 설정</string>
+    <string name="distill_settings_home_group_library">템플릿 및 문체</string>
+    <string name="distill_settings_model_unconfigured">모델 미설정</string>
+    <string name="distill_settings_model_unavailable_short">모델 사용 불가 · 눌러서 변경</string>
+    <string name="distill_settings_templates_summary">%1$s · 총 %2$d개</string>
+    <string name="distill_settings_templates_new">새로 만들기</string>
+    <string name="distill_settings_templates_unsaved_badge">저장 안 됨</string>
+    <string name="distill_settings_library_count">%1$d개</string>
+    <string name="distill_settings_habit_saved_off">%1$d개 저장됨 · 꺼짐</string>
+    <string name="distill_settings_habit_need_model">먼저 위에서 사용할 작성 모델을 선택하세요.</string>
+    <string name="distill_settings_format_live_preview">실시간 서식 미리보기</string>
+    <string name="distill_settings_format_sample_block_1_title">문장</string>
+    <string name="distill_settings_format_sample_block_1_bullet">- 짧은 문장을 중심으로 동작을 이어 간다.\n- 망설임은 직접 말하지 않고 작은 동작으로 드러낸다.</string>
+    <string name="distill_settings_format_sample_block_1_prose">짧은 문장을 기본으로 연속 동작을 쉼표로 자연스럽게 잇는다.\n망설임이나 거절은 직접 말하지 않고 작은 동작으로 드러낸다.</string>
+    <string name="distill_settings_format_sample_block_2_title">묘사</string>
+    <string name="distill_settings_format_sample_block_2_bullet">- 빛과 소리를 먼저 그린 뒤 인물을 등장시킨다.\n- 장면마다 작은 소품 하나를 반복해 배치한다.</string>
+    <string name="distill_settings_format_sample_block_2_prose">빛과 소리를 먼저 그린 뒤 인물의 동작으로 옮겨 간다.\n장면마다 일상적인 소품 하나를 반복해 등장시킨다.</string>
+    <string name="distill_settings_format_insert_title">+ 블록 이름</string>
+    <string name="distill_settings_format_insert_index">+ 번호</string>
+    <string name="distill_settings_format_block_excluded_preview">작성 어시스턴트 출력에서 제외됨</string>
+    <string name="distill_settings_format_full_preview">전체 미리보기</string>
+    <string name="distill_settings_block_detail_level">블록 상세도</string>
+    <string name="distill_settings_block_detail_keep_note">전환해도 단계별 수정 내용은 유지됩니다.</string>
+    <string name="distill_settings_duplicate_to_edit">복사해서 편집</string>
+    <string name="distill_settings_save_missing_name">먼저 템플릿 이름을 입력하세요.</string>
+    <string name="distill_settings_save_missing_blocks">블록을 하나 이상 남겨 두세요.</string>
+    <string name="distill_settings_save_no_changes">저장할 변경 사항이 없습니다.</string>
+    <string name="distill_settings_export_save_first">내보내기 전에 변경 사항을 먼저 저장하세요.</string>
+    <string name="distill_settings_add_block_missing_name">먼저 블록 이름을 입력하세요.</string>
+    <string name="distill_settings_template_block_detail_override">블록 상세도: %1$s</string>
+    <string name="distill_settings_template_saved_variants">%1$d가지 상세 버전</string>
+    <string name="distill_settings_back_to_edit">편집으로 돌아가기</string>
+    <string name="distill_settings_confirm_delete">삭제 확인</string>
+    <string name="distill_settings_discard_unsaved">수정 취소</string>
+</resources>

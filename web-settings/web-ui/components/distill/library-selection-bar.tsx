@@ -3,8 +3,10 @@ import { ChevronDown, ChevronUp, Flame, FolderPlus, GitMerge, X } from "lucide-r
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
+import { cn } from "~/lib/utils";
 import type { DistillSelectionItem } from "@overlay/lib/distill-types";
 import "@overlay/lib/distill-furnace";
+import { BlockedActionButton, TOUCH_BTN_CLASS } from "./library-surface";
 
 export interface LibrarySelectionBarProps {
   selected: readonly DistillSelectionItem[];
@@ -43,7 +45,7 @@ export function LibrarySelectionBar({
       aria-label={t("multiselect.selectedListLabel")}
       className="sticky bottom-0 z-20 shrink-0 border-t bg-background/95 px-3 py-2 shadow-sm backdrop-blur supports-[backdrop-filter]:bg-background/85 sm:px-4"
     >
-      <div className="mx-auto max-w-[1160px] space-y-2">
+      <div className="mx-auto max-w-[1440px] space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -52,7 +54,7 @@ export function LibrarySelectionBar({
             aria-label={
               collapsed ? t("multiselect.expandSelected") : t("multiselect.collapseSelected")
             }
-            className="inline-flex items-center gap-1 text-sm font-medium text-foreground hover:text-primary"
+            className="inline-flex min-h-10 items-center gap-1 text-sm font-medium text-foreground hover:text-primary sm:min-h-8"
           >
             <span>{t("multiselect.count", { count: selected.length })}</span>
             {selected.length > 0 &&
@@ -64,12 +66,24 @@ export function LibrarySelectionBar({
           </button>
 
           {selected.length > 0 && (
-            <Button type="button" variant="ghost" size="xs" onClick={onClear}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className={TOUCH_BTN_CLASS}
+              onClick={onClear}
+            >
               {t("multiselect.clear")}
             </Button>
           )}
 
-          <Button type="button" variant="ghost" size="xs" className="ml-auto" onClick={onExit}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className={cn(TOUCH_BTN_CLASS, "ml-auto")}
+            onClick={onExit}
+          >
             {t("multiselect.exit")}
           </Button>
         </div>
@@ -96,7 +110,7 @@ export function LibrarySelectionBar({
                     type="button"
                     onClick={() => onRemoveItem(item.key)}
                     aria-label={t("multiselect.removeItem", { label })}
-                    className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-background hover:text-foreground"
+                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-background hover:text-foreground sm:size-5"
                   >
                     <X className="size-3" />
                   </button>
@@ -107,39 +121,40 @@ export function LibrarySelectionBar({
         )}
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button
+          <BlockedActionButton
             type="button"
             variant="outline"
             size="sm"
             className="flex-1 sm:flex-none"
-            disabled={selected.length === 0}
+            blockedReason={selected.length === 0 ? t("multiselect.emptySelection") : null}
             onClick={onSaveCombo}
           >
             <FolderPlus className="size-4" />
             <span>{t("multiselect.saveCombo")}</span>
-          </Button>
-          <Button
+          </BlockedActionButton>
+          <BlockedActionButton
             type="button"
             variant="outline"
             size="sm"
             className="flex-1 sm:flex-none"
-            disabled={selected.length === 0}
+            blockedReason={selected.length === 0 ? t("multiselect.emptySelection") : null}
             onClick={onMerge}
           >
             <GitMerge className="size-4" />
             <span>{t("multiselect.merge")}</span>
-          </Button>
+          </BlockedActionButton>
           {onAddToFurnace && (
-            <Button
+            <BlockedActionButton
               type="button"
+              variant="secondary"
               size="sm"
               className="flex-1 sm:flex-none"
-              disabled={selected.length === 0}
+              blockedReason={selected.length === 0 ? t("multiselect.emptySelection") : null}
               onClick={onAddToFurnace}
             >
-              <Flame className="size-4" />
+              <Flame className="size-4 text-primary" />
               <span>{tf("entry.addToFurnace")}</span>
-            </Button>
+            </BlockedActionButton>
           )}
         </div>
       </div>

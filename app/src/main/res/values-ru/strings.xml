@@ -5853,7 +5853,7 @@
     <string name="forge_shell_title">Печь стилей</string>
     <string name="distill_title">Стиль</string>
     <string name="distill_library_title">Библиотека стилей</string>
-    <string name="distill_settings_title">Настройки стиля</string>
+    <string name="distill_settings_title">Настройки Печи стилей</string>
     <string name="distill_tab_source">Исходник</string>
     <string name="distill_tab_style">Стиль</string>
     <string name="distill_tab_merge">Добавить</string>
@@ -5884,7 +5884,7 @@
     <string name="distill_status_draft">Черновик</string>
     <string name="distill_status_modified">Изменён</string>
     <string name="distill_status_running">Извлечение…</string>
-    <string name="distill_status_needs_check">Требует проверки</string>
+    <string name="distill_status_needs_check">Мог быть отправлен</string>
     <string name="distill_active_jobs">Активные задачи (%1$d)</string>
     <string name="distill_move_up">Вверх</string>
     <string name="distill_move_down">Вниз</string>
@@ -5997,15 +5997,15 @@
     <string name="distill_format_block_separator">Разделитель блоков</string>
     <string name="distill_format_clear_override">Сбросить к общим</string>
     <string name="distill_format_custom_heading_label">Шаблон заголовка</string>
-    <string name="distill_format_custom_heading_hint">Поддерживает {{title}} и {{index}}</string>
+    <string name="distill_format_custom_heading_hint">{{title}} заменяется названием блока, а {{index}} — его номером.</string>
     <string name="distill_format_custom_separator_label">Свой разделитель</string>
     <string name="distill_format_distinction_note">Блок 7 «Формат» описывает оформление самого романа. «Формат вывода» задаёт оформление готового описания стиля.</string>
     <string name="distill_format_follow_global">Как в шаблоне</string>
     <string name="distill_format_heading_none">Скрыть</string>
-    <string name="distill_format_heading_h2">H2 (##)</string>
-    <string name="distill_format_heading_h3">H3 (###)</string>
+    <string name="distill_format_heading_h2">## Заголовок</string>
+    <string name="distill_format_heading_h3">### Заголовок</string>
     <string name="distill_format_heading_bold">Жирный</string>
-    <string name="distill_format_heading_bracket">Скобки (【】)</string>
+    <string name="distill_format_heading_bracket">【Заголовок】</string>
     <string name="distill_format_heading_plain">Обычный текст</string>
     <string name="distill_format_heading_custom">Свой</string>
     <string name="distill_format_heading_spacing">Отступ после заголовка</string>
@@ -6028,9 +6028,9 @@
     <string name="distill_format_spacing_blank">Пустая строка</string>
     <string name="distill_format_spacing_colon">Двоеточие (：)</string>
     <string name="distill_format_writing_follow">По шаблону</string>
-    <string name="distill_format_writing_cohesive">Связное руководство</string>
+    <string name="distill_format_writing_cohesive">Связный текст</string>
     <string name="distill_format_writing_itemized">По пунктам</string>
-    <string name="distill_format_writing_style">Форма изложения</string>
+    <string name="distill_format_writing_style">Стиль изложения</string>
     <string name="distill_job_error_siwc">ChatGPT (SIWC) доступен только в мобильном чате. Черновик сохранён — выберите другую модель здесь.</string>
     <string name="distill_job_error_model_unavailable">Выбранная модель недоступна. Выберите другую модель и повторите.</string>
     <string name="distill_job_error_stream_incompatible">Этот шлюз не поддерживает потоковый вывод. Черновик сохранён — повторите без стриминга.</string>
@@ -6050,7 +6050,7 @@
     <string name="distill_job_retained_output">Сохранённый вывод</string>
     <string name="distill_job_needs_verification_desc">Предыдущий процесс завершился или данные были восстановлены до подтверждения итога. Автоповтор не выполнялся — проверьте вывод и при необходимости повторите вручную.</string>
     <string name="distill_job_partial_kept_hint">Полученный текст сохранён как незавершённый кандидат. Его можно скопировать, изменить диапазон или модель и повторить вручную.</string>
-    <string name="distill_job_pause_single_batch_note">Пауза отмечена. Удалённую генерацию одного пакета нельзя поставить на паузу — полученный ответ сохранится как кандидат.</string>
+    <string name="distill_job_pause_single_batch_note">Одиночный запрос нельзя поставить на паузу — всё полученное сохранится.</string>
     <string name="distill_job_receipt_verified_full">Доставка исходника подтверждена (%1$s / %2$s Б)</string>
     <string name="distill_job_receipt_verified_full_plain">Доставка исходника подтверждена</string>
     <string name="distill_job_receipt_partial">Получена только часть исходника (%1$s / %2$s Б)</string>
@@ -6058,7 +6058,7 @@
     <string name="distill_job_receipt_zero">Исходник не получен (0 / %1$s Б)</string>
     <string name="distill_job_receipt_zero_plain">Исходник не получен</string>
     <string name="distill_job_receipt_unverified_hint">В защищённом режиме архив сессии не сохраняется, поэтому байты доставки нельзя проверить. Просмотр, правка, принятие и добавление работают как обычно.</string>
-    <string name="distill_job_retry_non_stream">Повторить без стриминга</string>
+    <string name="distill_job_retry_non_stream">Повторить иначе</string>
     <string name="distill_job_status_queued">В очереди</string>
     <string name="distill_job_status_pausing">Пауза…</string>
     <string name="distill_job_status_paused">На паузе</string>
@@ -6127,7 +6127,7 @@
     <string name="distill_merge_resolution_keep">Оставить правку</string>
     <string name="distill_merge_resolution_replace">Заменить</string>
     <string name="distill_merge_resolution_both">Оставить оба</string>
-    <string name="distill_merge_stale_generation">После создания предпросмотра выполнялось восстановление настроек или базы. Обновите предпросмотр перед применением.</string>
+    <string name="distill_merge_stale_generation">Данные только что были восстановлены, поэтому предпросмотр устарел. Черновик сохранён; обновите предпросмотр перед применением.</string>
     <string name="distill_merge_subsequent_modified_note">Некоторые пункты были изменены повторно после этого добавления</string>
     <string name="distill_merge_target_existing">Существующий</string>
     <string name="distill_merge_target_new">Новый ассистент</string>
@@ -6164,7 +6164,7 @@
     <string name="distill_candidate_adopted_badge">Принято</string>
     <string name="distill_candidate_assign_block">Назначить блоку</string>
     <string name="distill_candidate_backup_note">Перед принятием текущий черновик сохраняется как версия; невыбранные блоки не затрагиваются.</string>
-    <string name="distill_candidate_bare_badge">Сплошной текст</string>
+    <string name="distill_candidate_bare_badge">Без заголовка (один блок)</string>
     <string name="distill_candidate_conflict_title">Обнаружены ручные правки</string>
     <string name="distill_candidate_conflict_desc">Некоторые блоки были изменены после создания кандидата. Выберите, оставить ли текущий черновик или заменить его кандидатом.</string>
     <string name="distill_candidate_conflict_keep_candidate">Взять кандидата</string>
@@ -6220,7 +6220,7 @@
     <string name="distill_version_duplicate">Сохранить как новый стиль</string>
     <string name="distill_version_empty">Сохранённых версий пока нет.</string>
     <string name="distill_version_finalize_blocks">Зафиксировать выбранные блоки</string>
-    <string name="distill_version_finalize_note">Фиксация закрепляет версию в библиотеке и никогда не меняет ассистентов автоматически.</string>
+    <string name="distill_version_finalize_note">Утверждение сохраняет эту версию. Связанные записи ассистента, отслеживающие утверждённые версии, обновятся только после проверки и подтверждения.</string>
     <string name="distill_version_kind_manual">Вручную</string>
     <string name="distill_version_kind_finalized">Финал</string>
     <string name="distill_version_kind_before_adopt">До принятия</string>
@@ -6272,7 +6272,7 @@
     <string name="distill_prompt_conflict_restore_entry">Сохранить как новую запись</string>
     <string name="distill_prompt_conflict_review">Проверить</string>
     <string name="distill_settings_section_default_format">Формат вывода по умолчанию</string>
-    <string name="distill_settings_section_model">Модель извлечения по умолчанию</string>
+    <string name="distill_settings_section_model">Модель по умолчанию</string>
     <string name="distill_settings_section_templates">Шаблоны</string>
     <string name="distill_habit_title">Справка привычек модели</string>
     <string name="distill_habit_desc">Пишет несколько текстов по фиксированным темам без стиля, собирает статистику слов и конструкций и обобщает привычки модели. Прикрепляется только к извлечению, не к письму и не к экспорту.</string>
@@ -6328,9 +6328,9 @@
     <string name="distill_source_selection_required_hint">Закрепите непустой фрагмент выше или переключитесь на весь текст</string>
     <string name="distill_source_supplement_hint">Необязательно: на что обратить внимание (ритм, диалоги и т. д.)</string>
     <string name="distill_source_supplement_label">Дополнительные указания</string>
-    <string name="distill_source_target_full">Все блоки шаблона</string>
+    <string name="distill_source_target_full">Все блоки</string>
     <string name="distill_source_target_label">Целевые блоки</string>
-    <string name="distill_source_target_partial">Только выбранные блоки</string>
+    <string name="distill_source_target_partial">Выбранные</string>
     <string name="distill_source_template_label">Шаблон и формат</string>
     <string name="distill_source_text_label">Исходный текст</string>
     <string name="distill_source_text_placeholder">Вставьте сюда главы или фрагменты текста (без лимита слов)</string>
@@ -6357,7 +6357,7 @@
     <string name="distill_book_error_empty">В книге нет читаемого текста.</string>
     <string name="distill_book_error_encrypted">Эта книга защищена шифрованием и не может быть прочитана.</string>
     <string name="distill_book_error_generic">Не удалось прочитать файл. Попробуйте ещё раз.</string>
-    <string name="distill_book_error_too_large">Файл слишком большой для чтения.</string>
+    <string name="distill_book_error_too_large">Файл слишком большой. Попробуйте разделить его на тома и загрузить снова.</string>
     <string name="distill_book_error_unsupported">Неподдерживаемый формат. Поддерживаются EPUB, TXT, Markdown, HTML, DOCX.</string>
     <string name="distill_book_import_another">Выбрать другую</string>
     <string name="distill_book_importing">Импорт %1$s…</string>
@@ -6417,7 +6417,7 @@
     <string name="distill_batch_manual_tokens_label">Примерно токенов в партии</string>
     <string name="distill_batch_mode_auto">Авто</string>
     <string name="distill_batch_mode_manual">Вручную</string>
-    <string name="distill_batch_mode_single">Без деления</string>
+    <string name="distill_batch_mode_single">Целиком</string>
     <string name="distill_batch_partial_summary">Использовано только %1$d / %2$d партий, результат неполный</string>
     <string name="distill_batch_pause_note">Остановится после завершения текущей партии</string>
     <string name="distill_batch_paused_progress">Пауза, прочитано %1$d / %2$d партий</string>

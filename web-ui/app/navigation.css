@@ -4,11 +4,14 @@
 }
 
 .rk-tool-bar :is(button, a) {
-  color: inherit;
   border-radius: 0.35rem;
 }
 
-.rk-tool-bar :is(button, a):hover {
+.rk-tool-bar :is(button, a):not([data-variant="default"]) {
+  color: inherit;
+}
+
+.rk-tool-bar :is(button, a):not([data-variant="default"]):hover {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
 

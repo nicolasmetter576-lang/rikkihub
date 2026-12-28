@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="distill_furnace_title">Печь</string>
-    <string name="distill_furnace_add_action">В печь</string>
-    <string name="distill_furnace_add_whole_action">Весь стиль в печь</string>
-    <string name="distill_furnace_add_current_block">Текущий блок в печь</string>
-    <string name="distill_furnace_added_toast">Добавлено в печь: %1$d</string>
-    <string name="distill_furnace_added_one_toast">Добавлено в печь</string>
+    <string name="distill_furnace_title">Свободный сплав</string>
+    <string name="distill_furnace_add_action">В свободный сплав</string>
+    <string name="distill_furnace_add_whole_action">Весь стиль в свободный сплав</string>
+    <string name="distill_furnace_add_current_block">Текущий блок в свободный сплав</string>
+    <string name="distill_furnace_added_toast">Добавлено в свободный сплав: %1$d</string>
+    <string name="distill_furnace_added_one_toast">Добавлено в свободный сплав</string>
     <string name="distill_furnace_go_look">Открыть</string>
     <string name="distill_furnace_tab_input">Материалы</string>
     <string name="distill_furnace_tab_runs">Результаты</string>
     <string name="distill_furnace_tab_runs_count">Результаты (%1$d)</string>
     <string name="distill_furnace_empty_hint">Добавьте понравившиеся стили, чтобы сплавить их в новый.</string>
-    <string name="distill_furnace_switch_history">Прошлые печи</string>
-    <string name="distill_furnace_history_empty">Других печей пока нет</string>
+    <string name="distill_furnace_switch_history">Прошлые сплавы</string>
+    <string name="distill_furnace_history_empty">Других сплавов пока нет</string>
     <string name="distill_furnace_discard">Очистить печь</string>
     <string name="distill_furnace_discarded_toast">Печь очищена</string>
     <string name="distill_furnace_restored_toast">Печь восстановлена</string>
@@ -81,7 +81,7 @@
     <string name="distill_furnace_manual_split_hint">Укажите блок для каждого абзаца или объедините соседние.</string>
     <string name="distill_furnace_merge_prev">Слить с верхним</string>
     <string name="distill_furnace_split_here">Разделить</string>
-    <string name="distill_furnace_confirm_add">Добавить в печь</string>
+    <string name="distill_furnace_confirm_add">Добавить в сплав</string>
     <string name="distill_furnace_output_lock_badge">Закреплённый результат</string>
     <string name="distill_furnace_remove_output_lock">Снять закрепление</string>
 
@@ -114,7 +114,7 @@
     <string name="distill_furnace_run_status_partial">Частично</string>
     <string name="distill_furnace_run_status_failed">Ошибка</string>
     <string name="distill_furnace_run_status_stopped">Остановлено</string>
-    <string name="distill_furnace_run_status_unconfirmed">Нужна проверка</string>
+    <string name="distill_furnace_run_status_unconfirmed">Могло быть отправлено</string>
     <string name="distill_furnace_run_status_conflict">Конфликт</string>
     <string name="distill_furnace_run_filed_badge">В библиотеке</string>
     <string name="distill_furnace_run_style_deleted_note">Сохранённый стиль удалён. Показан исходный результат этой плавки.</string>
@@ -144,7 +144,7 @@
     <string name="distill_furnace_raw_output_label">Неразмеченный или неполный ответ</string>
     <string name="distill_furnace_retry_group">Повторить группу</string>
     <string name="distill_furnace_retry_together">Повторить всю группу</string>
-    <string name="distill_furnace_retry_non_stream">Повторить без стрима</string>
+    <string name="distill_furnace_retry_non_stream">Повторить иначе</string>
     <string name="distill_furnace_retry_unconfirmed_title">Отправить повторно?</string>
     <string name="distill_furnace_retry_unconfirmed_desc">Предыдущий запрос ушёл без полного подтверждения и мог уже быть оплачен. Отправить его ещё раз?</string>
     <string name="distill_furnace_retry_together_note">В режиме «Целиком» повторно отправляется вся группа. Уже применённые и исправленные блоки не перезапишутся.</string>
@@ -198,10 +198,49 @@
 
     <string name="distill_furnace_err_busy">В этой печи уже идёт плавка. Дождитесь завершения или остановите её.</string>
     <string name="distill_furnace_err_not_finalized">У исходного стиля ещё нет финальной версии.</string>
-    <string name="distill_furnace_err_excerpt_changed">Исходный текст фрагмента изменился. Выделите и добавьте его заново.</string>
+    <string name="distill_furnace_err_excerpt_changed">Исходный текст фрагмента изменился. Выдели и добавь его в свободный сплав заново.</string>
     <string name="distill_furnace_err_revision_conflict">Данные обновлены в другом месте. Состояние обновлено — попробуйте ещё раз.</string>
     <string name="distill_furnace_err_no_output">В этой плавке пока нет текста для сохранения.</string>
     <string name="distill_furnace_err_not_retryable">В этой плавке нет групп для повтора.</string>
     <string name="distill_furnace_err_lock_choice">Выбор закрепления устарел. Выберите заново.</string>
     <string name="distill_furnace_err_generic">Не удалось выполнить действие. Попробуйте ещё раз.</string>
+
+    <string name="distill_furnace_new_empty">Новый пустой сплав</string>
+    <string name="distill_furnace_add_whole_selected">Выбран целиком</string>
+    <string name="distill_furnace_add_picked_items">Добавить выбранное (%1$d)</string>
+    <string name="distill_furnace_pick_at_least_one">Сначала выбери хотя бы один стиль или блок</string>
+    <string name="distill_furnace_remove_from_block">Убрать из блока</string>
+    <string name="distill_furnace_remove_whole_item">Удалить материал целиком</string>
+    <string name="distill_furnace_block_removed_toast">Удалено «%2$s» из «%1$s»</string>
+    <string name="distill_furnace_targets_reset_auto">Сбросить на Авто</string>
+    <string name="distill_furnace_block_format_overrides">Формат отдельных блоков</string>
+    <string name="distill_furnace_block_format_default">Как общий</string>
+    <string name="distill_furnace_block_format_custom">Свой</string>
+    <string name="distill_furnace_preview_send">Предпросмотр</string>
+    <string name="distill_furnace_preview_title">Предпросмотр отправки</string>
+    <string name="distill_furnace_preview_summary">Модель: %1$s · Около %2$d запр.</string>
+    <string name="distill_furnace_preview_reuse_summary">Вызов модели не нужен: закреплённые и одиночные блоки возьмутся напрямую.</string>
+    <string name="distill_furnace_preview_system">Системный промпт</string>
+    <string name="distill_furnace_preview_user">Текст запроса</string>
+    <string name="distill_furnace_remove_lock_desc">Снять закрепление «%1$s»</string>
+    <string name="distill_furnace_history_load_failed">Не удалось загрузить историю. Попробуй снова.</string>
+    <string name="distill_furnace_err_not_found">Запись сплава или рецепт не найдены.</string>
+    <string name="distill_furnace_err_style_not_found">Связанный стиль больше не существует.</string>
+    <string name="distill_furnace_err_file_too_large">Файл больше 2 МБ. Сократи или разбей его перед загрузкой.</string>
+    <string name="distill_furnace_err_file_empty">В выбранном файле нет читаемого текста.</string>
+    <string name="distill_furnace_err_file_binary">Выбранный файл не является обычным текстом.</string>
+    <string name="distill_furnace_err_file_read">Не удалось прочитать файл. Выбери другой или вставь текст вручную.</string>
+    <string name="distill_furnace_err_what_to_do">Что делать</string>
+    <string name="distill_furnace_err_hide_detail">Скрыть</string>
+    <string name="distill_furnace_err_advice_network">Соединение прервалось. Проверь сеть и повтори, либо выбери другую модель или способ.</string>
+    <string name="distill_furnace_err_advice_auth">Ключ или вход недействительны. Проверь настройки провайдера.</string>
+    <string name="distill_furnace_err_advice_rate_limit">Достигнут лимит запросов или расходов. Подожди немного или смени модель.</string>
+    <string name="distill_furnace_err_advice_incomplete">Ответ оборвался или пришёл не полностью. Проверь полученный текст перед повтором.</string>
+    <string name="distill_furnace_err_advice_unconfirmed">Связь оборвалась после отправки — провайдер мог уже списать оплату. Проверь текст перед повтором.</string>
+    <string name="distill_furnace_err_advice_generic">Эта группа не завершилась. Повтори попытку или выбери другую модель.</string>
+    <string name="distill_furnace_err_http_hint">Сервис вернул код %1$d.</string>
+    <string name="distill_furnace_adjust_open_source_hint">В свободном сплаве нет исходной книги — открыта вкладка «Материалы».</string>
+    <string name="distill_furnace_reextract_missing_hint">Открыта ИИ-правка для недостающих блоков.</string>
+    <string name="distill_furnace_recipe_block_weights">По блокам: %1$s</string>
+    <string name="distill_furnace_recipe_part_weight">Доля %1$d</string>
 </resources>

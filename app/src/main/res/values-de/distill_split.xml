@@ -86,7 +86,7 @@
     <string name="distill_recipe_file_err_newer">Diese Rezeptdatei stammt aus einer neueren Version. Aktualisiere die App vor dem Import.</string>
     <string name="distill_recipe_file_err_invalid">Ungültige oder beschädigte Datei. Wähle eine gültige Rezeptdatei (.rikkirecipe.json).</string>
     <string name="distill_recipe_file_err_is_style">Das ist eine Stildatei. Importiere sie stattdessen unter Stilbibliothek → Mehr → Importieren.</string>
-    <string name="distill_recipe_file_err_is_template">Das ist eine Vorlagendatei. Importiere sie stattdessen unter Einstellungen → Schreiben → Destillieren.</string>
+    <string name="distill_recipe_file_err_is_template">Das ist eine Vorlagendatei. Importiere sie stattdessen unter Einstellungen → Schreiben → Schmelzofen.</string>
     <string name="distill_recipe_file_err_not_found">Rezept nicht gefunden oder gelöscht.</string>
     <string name="distill_recipe_file_err_save_failed">Datei konnte nicht gespeichert werden. Deine Änderungen bleiben erhalten; versuche es erneut.</string>
     <string name="distill_recipe_file_err_import_failed">Rezept konnte nicht importiert werden. Versuche es erneut.</string>

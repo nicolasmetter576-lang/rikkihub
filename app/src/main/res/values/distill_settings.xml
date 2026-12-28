@@ -1,0 +1,36 @@
+<resources>
+    <string name="distill_settings_home_group_defaults">Defaults</string>
+    <string name="distill_settings_home_group_library">Templates &amp; styles</string>
+    <string name="distill_settings_model_unconfigured">No model selected</string>
+    <string name="distill_settings_model_unavailable_short">Model unavailable, tap to change</string>
+    <string name="distill_settings_templates_summary">%1$s · %2$d total</string>
+    <string name="distill_settings_templates_new">New</string>
+    <string name="distill_settings_templates_unsaved_badge">Unsaved</string>
+    <string name="distill_settings_library_count">%1$d styles</string>
+    <string name="distill_settings_habit_saved_off">%1$d saved · off</string>
+    <string name="distill_settings_habit_need_model">Choose an available writing model above first.</string>
+    <string name="distill_settings_format_live_preview">Live formatting preview</string>
+    <string name="distill_settings_format_sample_block_1_title">Prose</string>
+    <string name="distill_settings_format_sample_block_1_bullet">- Keep sentences short and link actions with commas.\n- Show hesitation through small gestures instead of naming feelings.</string>
+    <string name="distill_settings_format_sample_block_1_prose">Keep sentences short and link continuous actions with commas.\nShow hesitation through small gestures instead of naming feelings directly.</string>
+    <string name="distill_settings_format_sample_block_2_title">Description</string>
+    <string name="distill_settings_format_sample_block_2_bullet">- Start with light and sound before introducing characters.\n- Let one small object recur through each scene.</string>
+    <string name="distill_settings_format_sample_block_2_prose">Start with light and sound before moving to character actions.\nLet one small everyday object recur through each scene.</string>
+    <string name="distill_settings_format_insert_title">+ Block name</string>
+    <string name="distill_settings_format_insert_index">+ Number</string>
+    <string name="distill_settings_format_block_excluded_preview">Hidden from writing assistant output</string>
+    <string name="distill_settings_format_full_preview">Full preview</string>
+    <string name="distill_settings_block_detail_level">Block detail</string>
+    <string name="distill_settings_block_detail_keep_note">Your custom edits for each level are kept when switching.</string>
+    <string name="distill_settings_duplicate_to_edit">Duplicate to edit</string>
+    <string name="distill_settings_save_missing_name">Enter a template name first.</string>
+    <string name="distill_settings_save_missing_blocks">Keep at least one block.</string>
+    <string name="distill_settings_save_no_changes">No changes to save yet.</string>
+    <string name="distill_settings_export_save_first">Save your changes before exporting.</string>
+    <string name="distill_settings_add_block_missing_name">Enter a block name first.</string>
+    <string name="distill_settings_template_block_detail_override">Block detail: %1$s</string>
+    <string name="distill_settings_template_saved_variants">%1$d detail versions</string>
+    <string name="distill_settings_back_to_edit">Back to edit</string>
+    <string name="distill_settings_confirm_delete">Delete</string>
+    <string name="distill_settings_discard_unsaved">Discard edits</string>
+</resources>

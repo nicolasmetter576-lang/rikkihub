@@ -5853,7 +5853,7 @@
     <string name="forge_shell_title">錬成炉</string>
     <string name="distill_title">文体抽出</string>
     <string name="distill_library_title">文体ライブラリ</string>
-    <string name="distill_settings_title">文体抽出の設定</string>
+    <string name="distill_settings_title">錬成炉の設定</string>
     <string name="distill_tab_source">原文</string>
     <string name="distill_tab_style">文体</string>
     <string name="distill_tab_merge">統合</string>
@@ -5884,7 +5884,7 @@
     <string name="distill_status_draft">下書き</string>
     <string name="distill_status_modified">変更あり</string>
     <string name="distill_status_running">抽出中…</string>
-    <string name="distill_status_needs_check">要確認</string>
+    <string name="distill_status_needs_check">送信済みの可能性</string>
     <string name="distill_active_jobs">進行中のジョブ（%1$d）</string>
     <string name="distill_move_up">上へ移動</string>
     <string name="distill_move_down">下へ移動</string>
@@ -5997,15 +5997,15 @@
     <string name="distill_format_block_separator">ブロック区切り</string>
     <string name="distill_format_clear_override">全体設定に戻す</string>
     <string name="distill_format_custom_heading_label">カスタム見出しテンプレート</string>
-    <string name="distill_format_custom_heading_hint">{{title}} と {{index}} が使えます</string>
+    <string name="distill_format_custom_heading_hint">{{title}} はブロック名に、{{index}} は番号に置き換わります。</string>
     <string name="distill_format_custom_separator_label">カスタム区切り文字</string>
     <string name="distill_format_distinction_note">第7ブロック「書式」は小説本文の組版を分析します。「出力書式」は文体ガイド自体の整形を制御します。</string>
     <string name="distill_format_follow_global">全体に従う</string>
     <string name="distill_format_heading_none">非表示</string>
-    <string name="distill_format_heading_h2">見出し2 (##)</string>
-    <string name="distill_format_heading_h3">見出し3 (###)</string>
+    <string name="distill_format_heading_h2">## 見出し</string>
+    <string name="distill_format_heading_h3">### 見出し</string>
     <string name="distill_format_heading_bold">太字</string>
-    <string name="distill_format_heading_bracket">墨付き括弧 (【】)</string>
+    <string name="distill_format_heading_bracket">【見出し】</string>
     <string name="distill_format_heading_plain">プレーン</string>
     <string name="distill_format_heading_custom">カスタム</string>
     <string name="distill_format_heading_spacing">見出しと本文の間隔</string>
@@ -6028,9 +6028,9 @@
     <string name="distill_format_spacing_blank">空行</string>
     <string name="distill_format_spacing_colon">コロン (：)</string>
     <string name="distill_format_writing_follow">テンプレートに従う</string>
-    <string name="distill_format_writing_cohesive">連続した指針</string>
-    <string name="distill_format_writing_itemized">箇条書きルール</string>
-    <string name="distill_format_writing_style">表現形式</string>
+    <string name="distill_format_writing_cohesive">文章で説明</string>
+    <string name="distill_format_writing_itemized">箇条書き</string>
+    <string name="distill_format_writing_style">書き方</string>
     <string name="distill_job_error_siwc">ChatGPT (SIWC) はスマホチャット専用です。下書きは保持されたまま、ここで別のモデルを選べます。</string>
     <string name="distill_job_error_model_unavailable">選択中のモデルが利用できません。別のモデルを選んで再試行してください。</string>
     <string name="distill_job_error_stream_incompatible">このゲートウェイはストリーミングに非対応です。下書きは保持されています。非ストリーミングで再試行できます。</string>
@@ -6050,7 +6050,7 @@
     <string name="distill_job_retained_output">保持された出力</string>
     <string name="distill_job_needs_verification_desc">前回のプロセス終了または復元により完了を確認できませんでした。自動再送は行っていません。内容を確認して必要なら手動で再試行してください。</string>
     <string name="distill_job_partial_kept_hint">これまでに取得した本文は未完了候補として保存されました。コピーや範囲・モデルの変更後に手動で再試行できます。</string>
-    <string name="distill_job_pause_single_batch_note">一時停止を予約しました。単一バッチの生成は途中で一時停止できないため、取得済み応答は候補として保持されます。</string>
+    <string name="distill_job_pause_single_batch_note">1回だけの送信は途中で一時停止できません。受信済みの内容は残ります。</string>
     <string name="distill_job_receipt_verified_full">原文の到達を確認（%1$s / %2$s バイト）</string>
     <string name="distill_job_receipt_verified_full_plain">原文の到達を確認済み</string>
     <string name="distill_job_receipt_partial">原文の一部のみ到達（%1$s / %2$s バイト）</string>
@@ -6058,7 +6058,7 @@
     <string name="distill_job_receipt_zero">原文の到達が確認されません（0 / %1$s バイト）</string>
     <string name="distill_job_receipt_zero_plain">原文が到達しませんでした</string>
     <string name="distill_job_receipt_unverified_hint">機密モードではアーカイブを保存しないため到達バイト数を照合できませんが、閲覧・編集・採用・統合はそのまま利用できます。</string>
-    <string name="distill_job_retry_non_stream">非ストリーミングで再試行</string>
+    <string name="distill_job_retry_non_stream">別の方法で再試行</string>
     <string name="distill_job_status_queued">待機中</string>
     <string name="distill_job_status_pausing">一時停止中…</string>
     <string name="distill_job_status_paused">一時停止</string>
@@ -6127,7 +6127,7 @@
     <string name="distill_merge_resolution_keep">手編集を残す</string>
     <string name="distill_merge_resolution_replace">置き換え</string>
     <string name="distill_merge_resolution_both">両方残す</string>
-    <string name="distill_merge_stale_generation">このプレビュー以降に設定またはデータベースが復元されました。最新の状態で再プレビューしてから実行してください。</string>
+    <string name="distill_merge_stale_generation">データが復元されたため、このプレビューは期限切れになりました。内容は保持されています。再プレビューしてから適用してください。</string>
     <string name="distill_merge_subsequent_modified_note">この統合のあとで再度変更された項目があります</string>
     <string name="distill_merge_target_existing">既存アシスタント</string>
     <string name="distill_merge_target_new">新規アシスタント</string>
@@ -6164,7 +6164,7 @@
     <string name="distill_candidate_adopted_badge">採用済み</string>
     <string name="distill_candidate_assign_block">ブロックへ割当て</string>
     <string name="distill_candidate_backup_note">採用前に現在の下書きを履歴として保存します。未選択のブロックは変更されません。</string>
-    <string name="distill_candidate_bare_badge">見出しなし本文</string>
+    <string name="distill_candidate_bare_badge">見出しなし（単一ブロック）</string>
     <string name="distill_candidate_conflict_title">手動編集との競合</string>
     <string name="distill_candidate_conflict_desc">候補の生成後に一部のブロックが手動編集されています。現在の下書きを残すか、候補で置き換えるか選んでください。</string>
     <string name="distill_candidate_conflict_keep_candidate">候補で上書き</string>
@@ -6220,7 +6220,7 @@
     <string name="distill_version_duplicate">この版から別保存</string>
     <string name="distill_version_empty">保存されたバージョンはまだありません。</string>
     <string name="distill_version_finalize_blocks">選択ブロックを確定</string>
-    <string name="distill_version_finalize_note">確定はライブラリ内の出力書式を固定するだけで、アシスタントへ自動的に書き込まれることはありません。</string>
+    <string name="distill_version_finalize_note">確定するとこの版が保存されます。確定版に追従するアシスタント項目は、確認と承認の後に更新されます。</string>
     <string name="distill_version_kind_manual">手動保存</string>
     <string name="distill_version_kind_finalized">確定稿</string>
     <string name="distill_version_kind_before_adopt">採用前</string>
@@ -6272,7 +6272,7 @@
     <string name="distill_prompt_conflict_restore_entry">新しい項目として保存</string>
     <string name="distill_prompt_conflict_review">確認</string>
     <string name="distill_settings_section_default_format">デフォルトの出力形式</string>
-    <string name="distill_settings_section_model">デフォルトの抽出モデル</string>
+    <string name="distill_settings_section_model">デフォルトモデル</string>
     <string name="distill_settings_section_templates">テンプレート</string>
     <string name="distill_habit_title">モデル執筆傾向リファレンス</string>
     <string name="distill_habit_desc">固定のお題を文体指定なしで複数回書き、語句・文型統計と共通傾向をまとめます。抽出時のみ参照として付与され、執筆モデルやエクスポートファイルには含まれません。</string>
@@ -6357,7 +6357,7 @@
     <string name="distill_book_error_empty">この書籍には読み込める本文がありません</string>
     <string name="distill_book_error_encrypted">この書籍は暗号化されているため読み込めません</string>
     <string name="distill_book_error_generic">ファイルを読み込めませんでした。もう一度お試しください</string>
-    <string name="distill_book_error_too_large">ファイルが大きすぎるため読み込めません</string>
+    <string name="distill_book_error_too_large">ファイルが大きすぎて一度に読み込めません。分割してから取り込んでください。</string>
     <string name="distill_book_error_unsupported">対応していない形式です。EPUB、TXT、Markdown、HTML、DOCX に対応しています</string>
     <string name="distill_book_import_another">別の本に変更</string>
     <string name="distill_book_importing">%1$s を取り込み中…</string>

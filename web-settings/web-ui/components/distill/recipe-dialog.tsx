@@ -16,8 +16,8 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
-import { CreateNameDialog, SettingsDialogContent } from "@overlay/components/settings/settings-ui";
+import { Input } from "~/components/ui/input";
+import { cn } from "~/lib/utils";
 import { createDistillOperationId } from "@overlay/lib/distill";
 import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import {
@@ -29,6 +29,11 @@ import {
   type FurnaceLoaded,
   type RecipeSummary,
 } from "@overlay/lib/distill-furnace";
+import {
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import { RecipeFileDialog } from "./recipe-file-dialog";
 
 const NO_RECIPES: readonly RecipeSummary[] = [];
@@ -62,11 +67,17 @@ export function RecipeDialog({
 
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [nameModal, setNameModal] = React.useState<NameModalState>(null);
+  const [nameInput, setNameInput] = React.useState("");
   const [nameSubmitting, setNameSubmitting] = React.useState(false);
   const [fileDialog, setFileDialog] = React.useState<{ open: boolean; recipeId: string | null }>({
     open: false,
     recipeId: null,
   });
+
+  const openInlineNameModal = (next: Exclude<NameModalState, null>, initialName: string) => {
+    setNameInput(initialName);
+    setNameModal(next);
+  };
 
   // Preserve operationId across retries of the same save/duplicate submission.
   const pendingOpRef = React.useRef<{ key: string; operationId: string } | null>(null);
@@ -93,7 +104,6 @@ export function RecipeDialog({
     [furnace?.recipeId, recipes],
   );
   const canSaveCurrent = Boolean(furnace && furnace.recipe.items.length > 0);
-  const hasInnerDialog = nameModal !== null || fileDialog.open;
 
   const refreshRecipes = React.useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: DISTILL_FURNACE_QUERY_KEYS.recipes() });
@@ -250,16 +260,70 @@ export function RecipeDialog({
 
   return (
     <>
-      <Dialog
-        open={open}
+      <DistillSideSheet
+        open={open && !fileDialog.open}
         onOpenChange={(next) => {
-          if (!next && !hasInnerDialog) onOpenChange(false);
+          if (!next && !fileDialog.open && !nameSubmitting) onOpenChange(false);
         }}
+        size="md"
+        dismissDisabled={nameSubmitting}
+        title={t("recipes.title")}
+        footer={
+          <Button
+            type="button"
+            variant="outline"
+            className={TOUCH_BTN_CLASS}
+            onClick={() => onOpenChange(false)}
+          >
+            {td("common.close")}
+          </Button>
+        }
       >
-        <SettingsDialogContent className="sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>{t("recipes.title")}</DialogTitle>
-          </DialogHeader>
+        <div className="space-y-3">
+          {/* Inline naming strip for save / rename / duplicate (zero nested dialogs) */}
+          {nameDialogMeta && nameModal && (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleNameSubmit(nameInput);
+              }}
+              className="space-y-2 rounded-lg border border-primary/35 bg-primary/5 p-3"
+            >
+              <p className="text-xs font-semibold text-foreground">{nameDialogMeta.title}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  value={nameInput}
+                  disabled={nameSubmitting}
+                  onChange={(event) => setNameInput(event.target.value)}
+                  placeholder={t("recipes.namePlaceholder")}
+                  className="h-9 min-w-[160px] flex-1 bg-background text-sm"
+                  autoFocus
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className={TOUCH_BTN_CLASS}
+                  disabled={nameSubmitting}
+                  onClick={() => {
+                    clearOpId();
+                    setNameModal(null);
+                  }}
+                >
+                  {td("common.cancel")}
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                  disabled={nameSubmitting || !nameInput.trim()}
+                >
+                  {nameSubmitting && <Loader2 className="size-4 motion-safe:animate-spin" />}
+                  <span>{nameSubmitting ? td("common.saving") : td("common.save")}</span>
+                </Button>
+              </div>
+            </form>
+          )}
 
           {/* Top action strip: save / update / save as / import */}
           <div className="flex flex-wrap items-center gap-2">
@@ -267,6 +331,7 @@ export function RecipeDialog({
               <Button
                 type="button"
                 size="sm"
+                className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
                 disabled={busyId !== null}
                 onClick={() => void handleUpdateLinked()}
               >
@@ -285,8 +350,15 @@ export function RecipeDialog({
                 type="button"
                 variant={linkedRecipe ? "outline" : "default"}
                 size="sm"
+                className={cn(!linkedRecipe && PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
                 disabled={busyId !== null}
-                onClick={() => setNameModal({ kind: "saveNew" })}
+                onClick={() =>
+                  openInlineNameModal(
+                    { kind: "saveNew" },
+                    furnace?.name.trim() ||
+                      t("recipes.defaultName", { index: recipes.length + 1 }),
+                  )
+                }
               >
                 <Save className="size-4" />
                 <span>{linkedRecipe ? t("recipes.saveAsNew") : t("recipes.saveCurrent")}</span>
@@ -296,6 +368,7 @@ export function RecipeDialog({
               type="button"
               variant="outline"
               size="sm"
+              className={TOUCH_BTN_CLASS}
               disabled={busyId !== null}
               onClick={() => setFileDialog({ open: true, recipeId: null })}
             >
@@ -323,19 +396,19 @@ export function RecipeDialog({
             </div>
           )}
 
-          {/* Recipe list */}
+          {/* Recipe list (never disguise load error as empty state) */}
           {recipesQuery.isLoading && recipes.length === 0 ? (
             <p className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground" role="status">
               <Loader2 className="size-4 motion-safe:animate-spin" />
               <span>{td("common.loading")}</span>
             </p>
-          ) : recipes.length === 0 ? (
+          ) : recipesQuery.isError && recipes.length === 0 ? null : recipes.length === 0 ? (
             <div className="space-y-1.5 py-8 text-center">
               <p className="text-sm font-medium">{t("recipes.emptyTitle")}</p>
               <p className="text-xs text-muted-foreground">{t("recipes.emptyDesc")}</p>
             </div>
           ) : (
-            <div className="max-h-[52dvh] space-y-2 overflow-y-auto pr-0.5">
+            <div className="space-y-2">
               {recipes.map((recipe) => {
                 const isLoadingThis = busyId === `load:${recipe.id}`;
                 const titlesLine = recipe.itemTitles.filter(Boolean).slice(0, 4).join("、");
@@ -371,7 +444,9 @@ export function RecipeDialog({
 
                       <Button
                         type="button"
+                        variant="secondary"
                         size="xs"
+                        className={TOUCH_BTN_CLASS}
                         disabled={busyId !== null}
                         onClick={() => void handleLoadRecipe(recipe)}
                       >
@@ -389,8 +464,9 @@ export function RecipeDialog({
                         type="button"
                         variant="ghost"
                         size="xs"
+                        className={TOUCH_BTN_CLASS}
                         disabled={busyId !== null}
-                        onClick={() => setNameModal({ kind: "rename", recipe })}
+                        onClick={() => openInlineNameModal({ kind: "rename", recipe }, recipe.name)}
                       >
                         <Pencil className="size-3" />
                         <span>{t("recipes.rename")}</span>
@@ -399,8 +475,14 @@ export function RecipeDialog({
                         type="button"
                         variant="ghost"
                         size="xs"
+                        className={TOUCH_BTN_CLASS}
                         disabled={busyId !== null}
-                        onClick={() => setNameModal({ kind: "duplicate", recipe })}
+                        onClick={() =>
+                          openInlineNameModal(
+                            { kind: "duplicate", recipe },
+                            t("recipes.copySuffix", { name: recipe.name }),
+                          )
+                        }
                       >
                         <Copy className="size-3" />
                         <span>{t("recipes.duplicate")}</span>
@@ -409,6 +491,7 @@ export function RecipeDialog({
                         type="button"
                         variant="ghost"
                         size="xs"
+                        className={TOUCH_BTN_CLASS}
                         disabled={busyId !== null}
                         onClick={() => setFileDialog({ open: true, recipeId: recipe.id })}
                       >
@@ -420,7 +503,7 @@ export function RecipeDialog({
                         variant="ghost"
                         size="xs"
                         disabled={busyId !== null}
-                        className="ml-auto text-muted-foreground hover:text-destructive"
+                        className={cn("ml-auto text-muted-foreground hover:text-destructive", TOUCH_BTN_CLASS)}
                         onClick={() => void handleDeleteRecipe(recipe)}
                       >
                         <Trash2 className="size-3" />
@@ -432,34 +515,8 @@ export function RecipeDialog({
               })}
             </div>
           )}
-
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              {td("common.close")}
-            </Button>
-          </DialogFooter>
-        </SettingsDialogContent>
-      </Dialog>
-
-      {/* Rendered after main Dialog so Escape closes innermost dialog first */}
-      {nameDialogMeta && (
-        <CreateNameDialog
-          open={nameModal !== null}
-          onOpenChange={(next) => {
-            if (!next && !nameSubmitting) {
-              clearOpId();
-              setNameModal(null);
-            }
-          }}
-          title={nameDialogMeta.title}
-          placeholder={t("recipes.namePlaceholder")}
-          initialName={nameDialogMeta.initialName}
-          submitLabel={td("common.save")}
-          submittingLabel={td("common.saving")}
-          loading={nameSubmitting}
-          onSubmit={handleNameSubmit}
-        />
-      )}
+        </div>
+      </DistillSideSheet>
 
       {fileDialog.open && (
         <RecipeFileDialog

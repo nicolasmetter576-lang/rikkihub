@@ -1096,7 +1096,7 @@ internal object ForgeReview {
             }
             appendLine()
             appendLine("只返回一个 JSON 对象：")
-            appendLine("""{"edits":[{"part":1,"text":"修订后的类块正文","reason":"简要变更说明","decisionRefs":["issue-1"]}],"unassigned":[{"title":"建议标题","text":"待归类笔法正文","reason":"说明","decisionRefs":["issue-4"]}]}""")
+            appendLine("""{"suggestedName":"十二字内的新文风名","edits":[{"part":1,"text":"修订后的类块正文","reason":"简要变更说明","decisionRefs":["issue-1"]}],"unassigned":[{"title":"建议标题","text":"待归类笔法正文","reason":"说明","decisionRefs":["issue-4"]}]}""")
         }.trim()
 
         val user = buildString {
@@ -1990,7 +1990,7 @@ internal object ForgeReview {
         )
     }
 
-    private fun resolveTemperAuthorizedSlices(
+    internal fun resolveTemperAuthorizedSlices(
         style: ForgeStyle,
         primarySource: ForgeSource?,
         isOriginalStyle: Boolean,
@@ -2307,6 +2307,8 @@ internal object ForgeReview {
                 }
             }
 
+            // 目标缺一块也不能把跨块意见缩成局部改写，保留发现供人查看。
+            if (targetNums.any { it !in 1..targetBlockIds.size }) resolvedTargetIds.clear()
             val evArray = ForgeReviewSupport.jsonArray(obj, "evidence")
             val verifiedEvidence = ArrayList<ForgeEvidence>()
             if (evArray != null) {
@@ -2408,9 +2410,10 @@ internal object ForgeReview {
             errorCode = "diagnose_missing",
             preferredStepId = preferredStepId,
         )
+        val usableIds = assessOutput(diagnoseStep).usableItemIds.toSet()
         val findingsById = diagnoseStep.output?.items
             .orEmpty()
-            .filter { it.kind == "finding" }
+            .filter { it.id in usableIds }
             .associateBy { it.id }
 
         val approvedFindings = approvedIds.map { id ->
@@ -2433,9 +2436,9 @@ internal object ForgeReview {
         }
         val untestedTaskIds = knownTaskIds.filter { it !in retestTaskIds }
 
-        val baseStyle = diagnoseStep.original
-            ?: ctx.draft.resultId?.let { id -> ctx.history.firstOrNull { it.id == id }?.output?.style }
-            ?: ctx.styles.firstOrNull()
+        val baseStyle = diagnoseStep.parentId?.let { id -> ctx.history.firstOrNull { it.id == id }?.output?.style }
+            ?: (if (diagnoseStep.parentId == null) ctx.styles.firstOrNull() else null)
+            ?: diagnoseStep.original
             ?: throw ForgeFailure(DistillErrorCodes.EMPTY_SOURCE, 400)
 
         val primarySource = ctx.draft.sources.firstOrNull()
@@ -2455,17 +2458,29 @@ internal object ForgeReview {
         val unmappedFindings = ArrayList<ForgeItem>()
 
         for (finding in approvedFindings) {
-            val validTargets = finding.targets.filter { it in authorizedBlockIds }
+            if (finding.targets.any { it !in authorizedBlockIds }) {
+                throw ForgeFailure(DistillErrorCodes.RANGES_NEED_REVIEW, 409)
+            }
+            val validTargets = finding.targets
             if (validTargets.isEmpty()) {
                 unmappedFindings.add(finding)
                 continue
             }
-            for (targetId in validTargets) {
-                if (lockProfile.isWholeLocked(targetId)) {
-                    lockedFindingsByBlock.getOrPut(targetId) { mutableListOf() }.add(finding)
-                } else {
-                    approvedByBlock.getOrPut(targetId) { mutableListOf() }.add(finding)
+            // 选段可能被片段锁整个盖住，这时该块同样改不了，跨块建议不能只发剩下那半。
+            val locked = validTargets.filter { id ->
+                val spanLocks = lockProfile.spanLocksByBlock[id].orEmpty()
+                lockProfile.isWholeLocked(id) || authorizedSlices.filter { it.blockId == id }.all { slice ->
+                    spanLocks.any { it.start <= slice.start && it.end >= slice.end }
                 }
+            }
+            if (locked.isNotEmpty()) {
+                for (targetId in locked) {
+                    lockedFindingsByBlock.getOrPut(targetId) { mutableListOf() }.add(finding)
+                }
+                continue
+            }
+            for (targetId in validTargets) {
+                approvedByBlock.getOrPut(targetId) { mutableListOf() }.add(finding)
             }
         }
 
@@ -2568,7 +2583,7 @@ internal object ForgeReview {
             appendLine()
             appendLine("修订规则：")
             appendLine("1. 每条编辑必须准确填写 part 编号及对应的已批准建议编号 decisionRefs。")
-            appendLine("2. 不得修改只读类块或整块锁定类块。")
+            appendLine("2. 不得修改只读类块或整块锁定类块。一条建议涉及多个类块时，每个类块都要给出对应编辑，缺一处则整条建议不会采用。")
             if (locksMap.isNotEmpty()) {
                 appendLine("3. 形如 ${locksMap.keys.first()} 的锁定标记必须原样保留在原类块中，不得删改或重复。")
             }
@@ -2579,7 +2594,7 @@ internal object ForgeReview {
             }
             appendLine()
             appendLine("只返回一个 JSON 对象：")
-            appendLine("""{"edits":[{"part":1,"text":"修订后的类块正文","reason":"修订说明","decisionRefs":["finding-1"]}]}""")
+            appendLine("""{"suggestedName":"十二字内的新文风名","edits":[{"part":1,"text":"修订后的类块正文","reason":"修订说明","decisionRefs":["finding-1"]}]}""")
         }.trim()
 
         val user = buildString {
@@ -2790,12 +2805,46 @@ internal object ForgeReview {
         val resultBlocks = baseStyle.blocks.toMutableList()
         val indexByBlockId = resultBlocks.withIndex().associate { it.value.id to it.index }
 
+        val proposed = acceptedByBlock.mapValues { (blockId, edits) ->
+            applyPartEditsToBlock(blockById.getValue(blockId).content, edits.map { it.part to it.text })
+        }
+        // 一条建议涉及多块时，缺一块就保留整项。共享一处改写的建议也不能拆开套用。
+        val blocked = proposed.filterValues { it == null }.keys.toMutableSet()
+        blocked.forEach { warnings.add("overlapping_part_edits:$it") }
+        val crossBlock = allowedRefsByBlock.entries.flatMap { (blockId, refs) -> refs.map { it to blockId } }
+            .groupBy({ it.first }, { it.second }).filterValues { it.size > 1 }
+        do {
+            val previousSize = blocked.size
+            for ((ref, targets) in crossBlock) {
+                // 模型完全没碰的建议不存在只改一半的问题，不牵连同一块上的其他修改。
+                val edited = targets.filter { id -> acceptedByBlock[id].orEmpty().any { ref in it.refs } }
+                if (edited.isNotEmpty() && (edited.size < targets.size || targets.any { it in blocked })) {
+                    blocked.addAll(targets)
+                }
+            }
+        } while (previousSize != blocked.size)
+
         for ((blockId, edits) in acceptedByBlock) {
             val blockIdx = indexByBlockId[blockId] ?: continue
             val beforeBlock = resultBlocks[blockIdx]
-            val newContent = applyPartEditsToBlock(beforeBlock.content, edits.map { it.part to it.text })
-            if (newContent == null) {
-                warnings.add("overlapping_part_edits:$blockId")
+            val newContent = proposed[blockId]
+            if (blockId in blocked || newContent == null) {
+                warnings.add("incomplete_cross_block_edit:$blockId")
+                changeItems.add(
+                    ForgeItem(
+                        id = "change-${changeItems.size + 1}",
+                        kind = "change",
+                        title = beforeBlock.title,
+                        reason = edits.mapNotNull { it.reason.takeIf(String::isNotBlank) }.joinToString("；"),
+                        targets = listOf(blockId),
+                        details = mapOf(
+                            "status" to "rejected",
+                            "violation" to "incomplete_cross_block_edit",
+                            "decisionRefs" to edits.flatMap { it.refs }.distinct().joinToString(","),
+                            "proposedText" to edits.joinToString("\n\n") { it.text },
+                        ),
+                    ),
+                )
                 continue
             }
             val patches = ForgeReviewSupport.computeBlockPatches(blockId, beforeBlock.content, newContent)
@@ -3072,10 +3121,10 @@ internal object ForgeReview {
             ctx.history.firstOrNull { it.id == requestedId && it.kind == expectedKind }
         } else {
             ctx.history
-                .filter { it.kind == expectedKind && it.status == "done" && it.output != null }
+                .filter { it.kind == expectedKind && assessOutput(it).canUseAnalysis }
                 .maxWithOrNull(compareBy<ForgeStep>({ it.seq }, { it.attempt }))
         }
-        if (step == null || step.status != "done" || step.output == null) {
+        if (step == null || !assessOutput(step).canUseAnalysis) {
             throw ForgeFailure(errorCode, 409)
         }
         return step
@@ -3137,6 +3186,9 @@ internal object ForgeReview {
         for ((part, _) in ordered) {
             if (part.start < 0 || part.end < part.start || part.end > baseContent.length) return null
             if (part.start < prevEnd) return null
+            if (DistillEditing.snapSurrogateOffset(baseContent, part.start) != part.start ||
+                DistillEditing.snapSurrogateOffset(baseContent, part.end) != part.end
+            ) return null
             if (baseContent.substring(part.start, part.end) != part.quote) return null
             prevEnd = part.end
         }

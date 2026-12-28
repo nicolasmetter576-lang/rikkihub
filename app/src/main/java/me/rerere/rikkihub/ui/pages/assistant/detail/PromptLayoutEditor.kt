@@ -1,6 +1,8 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,9 +21,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,6 +38,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -55,11 +63,15 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.DragDropVertical
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.distill.DistillRepository
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
+import me.rerere.rikkihub.data.model.DistillEntrySource
 import me.rerere.rikkihub.data.model.EntryPlacement
 import me.rerere.rikkihub.data.model.contextUnlimited
 import me.rerere.rikkihub.data.model.depth
+import me.rerere.rikkihub.data.model.distillEntrySource
 import me.rerere.rikkihub.data.model.isDistillEntry
 import me.rerere.rikkihub.data.model.isDistillLiteralEntry
 import me.rerere.rikkihub.data.model.isPlainPromptEntry
@@ -84,11 +96,12 @@ import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
 import me.rerere.rikkihub.ui.components.ui.directorySelection
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.tavern.core.PromptRole
 import me.rerere.tavern.prompt.AssemblyOptions
 import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.tavern.prompt.PromptMarkers
+import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableColumn
 
 /** 布局里给用户看的条目：酒馆模式开时是全部，关时只有主提示词和用户自己加的（[isPlainPromptEntry]）。 */
@@ -174,7 +187,7 @@ internal fun PromptLayoutEditor(
                             entry = entry,
                             selected = selectedId == id,
                             isDistillEntry = assistant.isDistillEntry(id),
-                            isDistillLiteral = assistant.isDistillLiteralEntry(id),
+                            followFinalized = assistant.distillEntrySource(id)?.followFinalized == true,
                             hasConflict = id in conflictEntryIds,
                             modifier = Modifier.scale(if (isDragging) .97f else 1f),
                             dragHandle = Modifier.width(32.dp).height(50.dp).draggableHandle(
@@ -224,7 +237,7 @@ private fun PromptEntryRow(
     entry: PromptEntry,
     selected: Boolean,
     isDistillEntry: Boolean,
-    isDistillLiteral: Boolean,
+    followFinalized: Boolean,
     hasConflict: Boolean = false,
     modifier: Modifier,
     dragHandle: Modifier,
@@ -280,12 +293,11 @@ private fun PromptEntryRow(
                     val placement = if (entry.placement == EntryPlacement.IN_CHAT) {
                         " · " + stringResource(R.string.prompt_layout_chat_depth, entry.depth)
                     } else ""
-                    val distillTag = if (isDistillEntry) {
-                        " · " + stringResource(
-                            if (isDistillLiteral) R.string.distill_prompt_badge_literal
-                            else R.string.distill_prompt_badge_macro,
-                        )
-                    } else ""
+                    val distillTag = when {
+                        followFinalized -> " · " + stringResource(R.string.distill_prompt_badge_follow)
+                        isDistillEntry -> " · " + stringResource(R.string.distill_prompt_badge_style)
+                        else -> ""
+                    }
                     val snippet = content.take(30).replace('\n', ' ').replace('\r', ' ').trim()
                     if (snippet.isEmpty()) "$role$placement$distillTag" else "$role$placement$distillTag · $snippet"
                 }
@@ -310,18 +322,20 @@ internal fun PromptEntryDialogs(
     onRemoveEntry: ((String) -> Unit)? = null,
     onSetEntryLiteral: ((String, Boolean) -> Unit)? = null,
 ) {
-    var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
+    val navController = LocalNavController.current
     val index = entries.indexOfFirst { it.identifier == advancedId }
     entries.getOrNull(index)?.let { entry ->
         val id = entry.identifier
         val isDistill = assistant.isDistillEntry(id)
         val distillLiteral = assistant.isDistillLiteralEntry(id)
+        val distillSource = assistant.distillEntrySource(id)
         key(id) {
             EntryAdvancedSheet(
                 entry = entry,
                 tavernMode = assistant.tavernMode,
                 isDistillEntry = isDistill,
                 distillLiteralText = distillLiteral,
+                distillSource = distillSource,
                 isFirst = index == 0,
                 isLast = index == entries.lastIndex,
                 onMove = { delta ->
@@ -335,40 +349,29 @@ internal fun PromptEntryDialogs(
                         else onUpdate { it.withDistillEntryLiteral(id, literal) }
                     }
                 } else null,
-                onDelete = {
+                onOpenSourceStyle = distillSource?.styleId?.takeIf { it.isNotBlank() }?.let { styleId ->
+                    {
+                        onDismiss()
+                        navController.navigate(Screen.Distill(styleId = styleId, tab = "style"))
+                    }
+                },
+                onUnlinkFollow = if (distillSource?.followFinalized == true) {
+                    {
+                        onUpdate { latest ->
+                            val cur = latest.distillEntrySources[id] ?: return@onUpdate latest
+                            latest.copy(
+                                distillEntrySources = latest.distillEntrySources + (id to cur.copy(followFinalized = false)),
+                            )
+                        }
+                    }
+                } else null,
+                onConfirmDelete = {
+                    if (onRemoveEntry != null) onRemoveEntry(id)
+                    else onUpdate { it.withPromptEntryRemoved(id) }
                     onDismiss()
-                    pendingDelete = id
                 },
                 onDismiss = onDismiss,
             )
-        }
-    }
-
-    val deleting = entries.firstOrNull { it.identifier == pendingDelete }
-    val deletingIsDistill = deleting != null && assistant.isDistillEntry(deleting.identifier)
-    RikkaConfirmDialog(
-        show = deleting != null,
-        title = stringResource(R.string.prompt_layout_delete_title),
-        confirmText = stringResource(R.string.delete),
-        dismissText = stringResource(R.string.cancel),
-        onConfirm = {
-            deleting?.let { entry ->
-                if (onRemoveEntry != null) onRemoveEntry(entry.identifier)
-                else onUpdate { it.withPromptEntryRemoved(entry.identifier) }
-            }
-            pendingDelete = null
-        },
-        onDismiss = { pendingDelete = null },
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(stringResource(R.string.prompt_layout_delete_message, deleting?.let { entryTitle(it) }.orEmpty()))
-            if (deletingIsDistill) {
-                Text(
-                    text = stringResource(R.string.distill_prompt_delete_note),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
         }
     }
 }
@@ -405,21 +408,27 @@ internal fun PromptEntrySwitches(
  * 条目的高级设置（长按打开）：名称、角色、位置、发送时机，主提示词与历史之后的指令在酒馆模式下还有「保留原文」；
  * 底部是上移、下移和删除。标记只有上移下移。正文由整篇和单条编辑器共用。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EntryAdvancedSheet(
     entry: PromptEntry,
     tavernMode: Boolean,
     isDistillEntry: Boolean,
     distillLiteralText: Boolean,
+    distillSource: DistillEntrySource?,
     isFirst: Boolean,
     isLast: Boolean,
     onMove: (Int) -> Unit,
     onChange: ((PromptEntry) -> PromptEntry) -> Unit,
     onDistillLiteralChange: ((Boolean) -> Unit)?,
-    onDelete: () -> Unit,
+    onOpenSourceStyle: (() -> Unit)?,
+    onUnlinkFollow: (() -> Unit)?,
+    onConfirmDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val isMarker = entry.marker == true
+    var confirmingDelete by remember(entry.identifier) { mutableStateOf(false) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberBottomSheetState(
@@ -427,47 +436,141 @@ private fun EntryAdvancedSheet(
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         ),
     ) {
+        BackHandler(enabled = confirmingDelete) {
+            confirmingDelete = false
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = entryTitle(entry),
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (isMarker) {
-                Hint(R.string.prompt_layout_marker_desc)
-            } else {
-                PromptEntryFields(
-                    entry = entry,
-                    scope = PromptEntryScope.LAYOUT,
-                    onChange = onChange,
-                    showContent = false,
-                    showForbidOverrides = tavernMode,
-                    isDistillEntry = isDistillEntry,
-                    distillLiteralText = distillLiteralText,
-                    onDistillLiteralChange = onDistillLiteralChange,
+            if (confirmingDelete) {
+                Text(
+                    text = stringResource(R.string.prompt_layout_delete_title),
+                    style = MaterialTheme.typography.titleMedium,
                 )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { onMove(-1) }, enabled = !isFirst) {
-                    Icon(HugeIcons.ArrowUp01, null)
-                    Text(stringResource(R.string.prompt_layout_move_up), modifier = Modifier.padding(start = 4.dp))
+                Text(
+                    text = stringResource(R.string.prompt_layout_delete_message, entryTitle(entry)),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (isDistillEntry) {
+                    Text(
+                        text = stringResource(R.string.distill_prompt_delete_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                TextButton(onClick = { onMove(1) }, enabled = !isLast) {
-                    Icon(HugeIcons.ArrowDown01, null)
-                    Text(stringResource(R.string.prompt_layout_move_down), modifier = Modifier.padding(start = 4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { confirmingDelete = false },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                    Button(
+                        onClick = onConfirmDelete,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(stringResource(R.string.delete))
+                    }
                 }
-                Box(modifier = Modifier.weight(1f))
-                if (!isMarker) {
-                    TextButton(onClick = onDelete) {
-                        Icon(HugeIcons.Delete01, null)
-                        Text(stringResource(R.string.prompt_layout_delete), modifier = Modifier.padding(start = 4.dp))
+            } else {
+                Text(
+                    text = entryTitle(entry),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isMarker) {
+                    Hint(R.string.prompt_layout_marker_desc)
+                } else {
+                    if (distillSource?.hasProvenance == true) {
+                        val repository: DistillRepository = koinInject()
+                        val sourceStyleId = distillSource.styleId
+                        val sourceStyleName by produceState<String?>(null, sourceStyleId) {
+                            value = sourceStyleId?.let { id ->
+                                runCatching { repository.getStyleDetail(id, includeSourceText = false)?.name }.getOrNull()
+                            }
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(0.65.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.distill_prompt_linked_source_label,
+                                        sourceStyleName?.takeIf { it.isNotBlank() }
+                                            ?: stringResource(R.string.distill_untitled),
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (onOpenSourceStyle != null) {
+                                        OutlinedButton(onClick = onOpenSourceStyle) {
+                                            Icon(HugeIcons.BookOpen01, null, Modifier.size(15.dp))
+                                            Text(
+                                                text = stringResource(R.string.distill_prompt_open_source_style),
+                                                modifier = Modifier.padding(start = 5.dp),
+                                            )
+                                        }
+                                    }
+                                    if (onUnlinkFollow != null) {
+                                        TextButton(onClick = onUnlinkFollow) {
+                                            Text(stringResource(R.string.distill_prompt_unlink_follow))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    PromptEntryFields(
+                        entry = entry,
+                        scope = PromptEntryScope.LAYOUT,
+                        onChange = onChange,
+                        showContent = false,
+                        showForbidOverrides = tavernMode,
+                        isDistillEntry = isDistillEntry,
+                        distillLiteralText = distillLiteralText,
+                        onDistillLiteralChange = onDistillLiteralChange,
+                    )
+                }
+                HorizontalDivider(
+                    thickness = 0.65.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { onMove(-1) }, enabled = !isFirst) {
+                        Icon(HugeIcons.ArrowUp01, null)
+                        Text(stringResource(R.string.prompt_layout_move_up), modifier = Modifier.padding(start = 4.dp))
+                    }
+                    TextButton(onClick = { onMove(1) }, enabled = !isLast) {
+                        Icon(HugeIcons.ArrowDown01, null)
+                        Text(stringResource(R.string.prompt_layout_move_down), modifier = Modifier.padding(start = 4.dp))
+                    }
+                    Box(modifier = Modifier.weight(1f))
+                    if (!isMarker) {
+                        TextButton(onClick = { confirmingDelete = true }) {
+                            Icon(HugeIcons.Delete01, null)
+                            Text(stringResource(R.string.prompt_layout_delete), modifier = Modifier.padding(start = 4.dp))
+                        }
                     }
                 }
             }

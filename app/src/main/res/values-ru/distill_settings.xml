@@ -1,0 +1,36 @@
+<resources>
+    <string name="distill_settings_home_group_defaults">По умолчанию</string>
+    <string name="distill_settings_home_group_library">Шаблоны и стили</string>
+    <string name="distill_settings_model_unconfigured">Модель не выбрана</string>
+    <string name="distill_settings_model_unavailable_short">Модель недоступна, нажмите для выбора</string>
+    <string name="distill_settings_templates_summary">%1$s · всего %2$d</string>
+    <string name="distill_settings_templates_new">Создать</string>
+    <string name="distill_settings_templates_unsaved_badge">Не сохранено</string>
+    <string name="distill_settings_library_count">%1$d</string>
+    <string name="distill_settings_habit_saved_off">Сохранено: %1$d · выкл.</string>
+    <string name="distill_settings_habit_need_model">Сначала выберите выше доступную модель для письма.</string>
+    <string name="distill_settings_format_live_preview">Предпросмотр оформления</string>
+    <string name="distill_settings_format_sample_block_1_title">Слог</string>
+    <string name="distill_settings_format_sample_block_1_bullet">- Короткие фразы, действия связаны через запятую.\n- Сомнения передаются жестами, а не объяснениями.</string>
+    <string name="distill_settings_format_sample_block_1_prose">Пиши короткими фразами, связывая действия через запятую.\nПередавай сомнение небольшими жестами, не называя чувств прямо.</string>
+    <string name="distill_settings_format_sample_block_2_title">Описание</string>
+    <string name="distill_settings_format_sample_block_2_bullet">- Сначала свет и звуки, затем персонаж.\n- В каждой сцене повторяется одна небольшая деталь.</string>
+    <string name="distill_settings_format_sample_block_2_prose">Сначала покажи свет и звуки, затем переходи к действиям героя.\nПусть в каждой сцене повторяется одна привычная вещь.</string>
+    <string name="distill_settings_format_insert_title">+ Название</string>
+    <string name="distill_settings_format_insert_index">+ Номер</string>
+    <string name="distill_settings_format_block_excluded_preview">Скрыто из вывода для ассистента</string>
+    <string name="distill_settings_format_full_preview">Полный предпросмотр</string>
+    <string name="distill_settings_block_detail_level">Подробность блока</string>
+    <string name="distill_settings_block_detail_keep_note">Правки для каждого уровня сохраняются при переключении.</string>
+    <string name="distill_settings_duplicate_to_edit">Создать копию для правки</string>
+    <string name="distill_settings_save_missing_name">Сначала введите название шаблона.</string>
+    <string name="distill_settings_save_missing_blocks">Оставьте хотя бы один блок.</string>
+    <string name="distill_settings_save_no_changes">Изменений пока нет.</string>
+    <string name="distill_settings_export_save_first">Сначала сохраните изменения перед экспортом.</string>
+    <string name="distill_settings_add_block_missing_name">Сначала введите название блока.</string>
+    <string name="distill_settings_template_block_detail_override">Уровень блока: %1$s</string>
+    <string name="distill_settings_template_saved_variants">Вариантов подробности: %1$d</string>
+    <string name="distill_settings_back_to_edit">Назад к правке</string>
+    <string name="distill_settings_confirm_delete">Удалить</string>
+    <string name="distill_settings_discard_unsaved">Сбросить правки</string>
+</resources>

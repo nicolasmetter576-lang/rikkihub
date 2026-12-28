@@ -13,7 +13,7 @@
     <string name="distill_trial_source_candidate">후보</string>
     <string name="distill_trial_source_version">버전</string>
     <string name="distill_trial_source_candidate_named">후보 #%1$d</string>
-    <string name="distill_trial_identity_label">역할 및 프리셋</string>
+    <string name="distill_trial_identity_label">작성 역할</string>
     <string name="distill_trial_identity_temp">임시 역할</string>
     <string name="distill_trial_identity_assistant">어시스턴트 지정</string>
     <string name="distill_trial_identity_hint">시필용 기본 역할 프롬프트</string>
@@ -36,10 +36,10 @@
     <string name="distill_trial_preview_role_system">시스템</string>
     <string name="distill_trial_preview_role_user">사용자</string>
     <string name="distill_trial_preview_role_assistant">어시스턴트</string>
-    <string name="distill_trial_bank_global">공용</string>
-    <string name="distill_trial_bank_style">전용</string>
+    <string name="distill_trial_bank_global">공용 문제 은행</string>
+    <string name="distill_trial_bank_style">이 문체 전용</string>
     <string name="distill_trial_mode_all">전체</string>
-    <string name="distill_trial_mode_free">자유 창작</string>
+    <string name="distill_trial_mode_free">자유 쓰기</string>
     <string name="distill_trial_mode_rewrite">개작</string>
     <string name="distill_trial_mode_continue">이어쓰기</string>
     <string name="distill_trial_task_builtin_badge">기본</string>
@@ -47,8 +47,8 @@
     <string name="distill_trial_task_edit">원본 편집</string>
     <string name="distill_trial_task_edit_once">이번만 수정</string>
     <string name="distill_trial_task_duplicate">복제</string>
-    <string name="distill_trial_task_move_to_style">전용으로 이동</string>
-    <string name="distill_trial_task_move_to_global">공용으로 이동</string>
+    <string name="distill_trial_task_move_to_style">이 문체 전용으로 이동</string>
+    <string name="distill_trial_task_move_to_global">공용 문제 은행으로 이동</string>
     <string name="distill_trial_task_reset">기본 원문 복원</string>
     <string name="distill_trial_task_delete">삭제</string>
     <string name="distill_trial_task_hide">숨기기</string>
@@ -66,8 +66,8 @@
     <string name="distill_trial_task_material_continue">앞부분 원문 (필수)</string>
     <string name="distill_trial_task_material_free">참고 소재 (선택)</string>
     <string name="distill_trial_task_material_hint">이 시필 그룹에 원문 그대로 보존됩니다</string>
-    <string name="distill_trial_task_focus_label">관찰 포인트 (작성자 전용)</string>
-    <string name="distill_trial_task_focus_hint">작성 모델에 전송되지 않습니다</string>
+    <string name="distill_trial_task_focus_label">관찰 포인트 (본인만 보기)</string>
+    <string name="distill_trial_task_focus_hint">AI에게 전송되지 않습니다 (예: 심리 설명 대신 동작으로 표현했는지)</string>
     <string name="distill_trial_task_scope_label">보관 위치</string>
     <string name="distill_trial_task_search_hint">과제 검색</string>
     <string name="distill_trial_task_empty">아직 과제가 없습니다.</string>
@@ -91,7 +91,7 @@
     <string name="distill_trial_status_review">수정 검토</string>
     <string name="distill_trial_status_failed">실패</string>
     <string name="distill_trial_status_stopped">중지됨</string>
-    <string name="distill_trial_status_unconfirmed">확인 필요</string>
+    <string name="distill_trial_status_unconfirmed">전송되었을 수 있음</string>
     <string name="distill_trial_piece_queued">대기 중</string>
     <string name="distill_trial_piece_running">작성 중…</string>
     <string name="distill_trial_piece_completed">완료</string>
@@ -149,7 +149,7 @@
     <string name="distill_trial_tune_instruction_label">추가 조정 요구사항</string>
     <string name="distill_trial_tune_instruction_hint">선택: 문체 조정 방향을 입력</string>
     <string name="distill_trial_tune_model_label">조정 모델</string>
-    <string name="distill_trial_tune_confirm_unconfirmed">결과가 확인되지 않은 요청 다시 보내기</string>
+    <string name="distill_trial_tune_confirm_unconfirmed">전송되었을 수 있는 요청 재전송 확인</string>
     <string name="distill_trial_tune_submit_direct">조정 후 다시 쓰기 (%1$d)</string>
     <string name="distill_trial_tune_submit_review">수정 미리보기 먼저 생성</string>
     <string name="distill_trial_tune_submit_plain">그대로 다시 쓰기 (%1$d)</string>
@@ -170,7 +170,7 @@
     <string name="distill_trial_err_not_found">해당 시필 기록을 찾을 수 없습니다.</string>
     <string name="distill_trial_err_revision_conflict">다른 곳에서 변경되었습니다. 새로고침 후 다시 시도하세요.</string>
     <string name="distill_trial_err_invalid_question">과제 내용과 필수 원문을 확인하세요.</string>
-    <string name="distill_trial_err_builtin_global">기본 과제는 공용 보관함에 유지됩니다.</string>
+    <string name="distill_trial_err_builtin_global">기본 과제는 공용 문제 은행에 유지됩니다.</string>
     <string name="distill_trial_err_empty_sample">시독 본문은 비워 둘 수 없습니다.</string>
     <string name="distill_trial_err_busy">이 시필 그룹이 현재 실행 중입니다.</string>
     <string name="distill_trial_err_note_mismatch">주석 범위가 본문과 일치하지 않습니다.</string>
@@ -184,6 +184,23 @@
     <string name="distill_trial_err_piece_mismatch">선택한 평가 작품이 이 라운드에 속하지 않습니다.</string>
     <string name="distill_trial_err_round_missing">선택한 라운드를 찾을 수 없습니다.</string>
     <string name="distill_trial_err_empty_feedback">주석, 총평 또는 조정 지시를 하나 이상 입력하세요.</string>
-    <string name="distill_trial_err_unconfirmed">선택한 과제에 미확인 결과가 포함되어 있습니다. 확인 후 재전송하세요.</string>
+    <string name="distill_trial_err_unconfirmed">전송되었을 수 있는 과제가 포함되어 있습니다. 확인 후 재전송하세요.</string>
     <string name="distill_trial_err_generic">작업에 실패했습니다. 다시 시도하세요.</string>
+
+    <string name="distill_trial_gen_used_badge">선택됨</string>
+    <string name="distill_trial_gen_stop">출제 중지</string>
+    <string name="distill_trial_prompt_bar_prefix">과제: %1$s</string>
+    <string name="distill_trial_prompt_bar_label">과제 및 원문</string>
+    <string name="distill_trial_annotate_hint">본문을 길게 눌러 선택하면 문장별 주석이나 유지 표시를 남길 수 있습니다</string>
+    <string name="distill_trial_version_number">%1$d판</string>
+    <string name="distill_trial_identity_default_summary">기본 작성 파트너</string>
+    <string name="distill_trial_identity_custom_summary">사용자 지정 역할</string>
+    <string name="distill_trial_model_default_summary">기본 모델 따름</string>
+    <string name="distill_trial_need_questions">먼저 과제를 하나 이상 선택해 주세요</string>
+    <string name="distill_trial_need_style_ready">문체를 불러오는 중입니다</string>
+    <string name="distill_trial_new_group_restored">이전 그룹 설정을 불러왔습니다</string>
+    <string name="distill_trial_library_load_failed">시필 기록을 불러오지 못했습니다. 다시 시도해 주세요.</string>
+    <string name="distill_trial_reextract_unavailable">이 화면에는 원본 책이 없습니다. 편집 화면으로 돌아가 누락된 블록을 채워 주세요.</string>
+    <string name="distill_trial_err_style_not_found">연결된 문체가 더 이상 존재하지 않습니다.</string>
+    <string name="distill_trial_err_sample_order">시독 순서가 변경되었습니다. 새로고침 후 다시 시도하세요.</string>
 </resources>

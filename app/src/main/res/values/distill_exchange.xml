@@ -4,7 +4,7 @@
     <string name="distill_exchange_samples_count">Reading samples (%1$d)</string>
     <string name="distill_exchange_samples_append_note">Samples will be appended. Identical title and text are skipped, and existing samples and default stay unchanged.</string>
     <string name="distill_exchange_sample_empty_error">Included sample text cannot be empty.</string>
-    <string name="distill_exchange_err_template_in_style">This is a template file. Import it from Distill template settings instead.</string>
+    <string name="distill_exchange_err_template_in_style">This is a template file. Import it under Settings → Writing → Style Forge → Templates.</string>
     <string name="distill_exchange_template_import">Import template</string>
     <string name="distill_exchange_template_export">Export template</string>
     <string name="distill_exchange_template_privacy">Contains only the template name, tier, prompts, blocks, and output format. No styles, materials, or model settings are included. Edits here affect only the exported copy.</string>

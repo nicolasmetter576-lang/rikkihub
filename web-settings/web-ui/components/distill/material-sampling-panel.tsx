@@ -17,14 +17,6 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -33,14 +25,20 @@ import {
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
-import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 import { DEFAULT_DISTILL_SAMPLING, distillApi } from "@overlay/lib/distill";
 import { createId } from "@overlay/lib/id";
+import { useBeforeUnloadGuard } from "@overlay/lib/distill-state";
 import type {
   DistillMaterial,
   DistillSamplingMode,
   DistillTextRange,
 } from "@overlay/lib/distill-types";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import {
   findSectionIndexForOffset,
   formatCharCount,
@@ -107,61 +105,71 @@ export function PasteMaterialDialog({
     }
   };
 
+  const formId = React.useId();
+  useBeforeUnloadGuard(open && !isEmpty);
+
   return (
-    <Dialog open={open} onOpenChange={(next) => !submitting && onOpenChange(next)}>
-      <DialogContent className="sm:max-w-xl">
-        <form onSubmit={(e) => void handleConfirm(e)} className="space-y-3">
-          <DialogHeader>
-            <DialogTitle>{t("book.pasteMaterialTitle")}</DialogTitle>
-            <DialogDescription>{t("book.pasteMaterialDesc")}</DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-2">
-            <label className="block space-y-1 text-xs">
-              <span className="font-medium text-foreground">{t("book.pasteMaterialNameLabel")}</span>
-              <Input
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder={t("book.pasteMaterialNamePlaceholder")}
-                disabled={submitting}
-              />
-            </label>
-
-            <label className="block space-y-1 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-foreground">{t("book.pasteMaterialTextLabel")}</span>
-                <span className="tabular-nums text-muted-foreground">
-                  {t("common.chars", { count: text.length })}
-                </span>
-              </div>
-              <Textarea
-                rows={10}
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                placeholder={t("book.pasteMaterialTextPlaceholder")}
-                disabled={submitting}
-                className="font-normal leading-relaxed"
-              />
-            </label>
-          </div>
-
-          <DialogFooter className="gap-2">
-            <Button
-              type="button"
-              variant="outline"
+    <DistillSideSheet
+      open={open}
+      onOpenChange={(next) => !submitting && onOpenChange(next)}
+      size="md"
+      dismissDisabled={submitting}
+      title={t("book.pasteMaterialTitle")}
+      description={t("book.pasteMaterialDesc")}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={submitting}
+            className={TOUCH_BTN_CLASS}
+            onClick={() => onOpenChange(false)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <BlockedActionButton
+            type="submit"
+            form={formId}
+            busy={busy || submitting}
+            blockedReason={isEmpty ? t("book.pasteMaterialTextPlaceholder") : null}
+          >
+            {submitting && <Loader2 className="size-4 motion-safe:animate-spin" />}
+            <span>{t("book.pasteMaterialConfirm")}</span>
+          </BlockedActionButton>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={(e) => void handleConfirm(e)} className="space-y-3">
+        <div className="space-y-2">
+          <label className="block space-y-1 text-xs">
+            <span className="font-medium text-foreground">{t("book.pasteMaterialNameLabel")}</span>
+            <Input
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder={t("book.pasteMaterialNamePlaceholder")}
               disabled={submitting}
-              onClick={() => onOpenChange(false)}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button type="submit" disabled={disabled}>
-              {submitting && <Loader2 className="size-4 motion-safe:animate-spin" />}
-              <span>{t("book.pasteMaterialConfirm")}</span>
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+            />
+          </label>
+
+          <label className="block space-y-1 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">{t("book.pasteMaterialTextLabel")}</span>
+              <span className="tabular-nums text-muted-foreground">
+                {t("common.chars", { count: text.length })}
+              </span>
+            </div>
+            <Textarea
+              rows={10}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={t("book.pasteMaterialTextPlaceholder")}
+              disabled={submitting}
+              className="font-normal leading-relaxed"
+            />
+          </label>
+        </div>
+      </form>
+    </DistillSideSheet>
   );
 }
 
@@ -217,12 +225,21 @@ export function MaterialSamplingPanel({
   }, [activeMaterials]);
 
   const isSamplingMode = taskSamplingActive;
-  const samplingSubMode: "uniform" | "random" | "manual" =
-    representativeSampling.mode === "random"
+  const [pendingSampleOpen, setPendingSampleOpen] = React.useState(false);
+  const [pendingSubMode, setPendingSubMode] = React.useState<"uniform" | "random" | "manual">(
+    "uniform",
+  );
+  const samplingSubMode: "uniform" | "random" | "manual" = isSamplingMode
+    ? representativeSampling.mode === "random"
       ? "random"
       : representativeSampling.mode === "manual"
         ? "manual"
-        : "uniform";
+        : "uniform"
+    : pendingSubMode;
+
+  React.useEffect(() => {
+    if (isSamplingMode) setPendingSampleOpen(false);
+  }, [isSamplingMode]);
 
   const [countInput, setCountInput] = React.useState(String(representativeSampling.count));
   const [lengthInput, setLengthInput] = React.useState(String(representativeSampling.length));
@@ -329,8 +346,17 @@ export function MaterialSamplingPanel({
     return Math.min(50_000, Math.max(100, parsed));
   };
 
-  const handleScopeToggle = (next: "full" | "sampled") => {
+  // Flat 3-way scope (全文 / 抽几段 / 让 AI 挑).
+  // Clicking「抽几段」while in full mode opens sampling params locally WITHOUT mutating range
+  // until the user explicitly confirms; cancelling restores「全文」with zero side effects.
+  const handleScopeToggle = (next: "full" | "sampled" | "ai") => {
+    if (next === "ai") {
+      setPendingSampleOpen(false);
+      onOpenAiSelection();
+      return;
+    }
     if (next === "full") {
+      setPendingSampleOpen(false);
       if (!isSamplingMode) return;
       void onApplySampling({
         mode: "full",
@@ -340,16 +366,32 @@ export function MaterialSamplingPanel({
       });
       return;
     }
-    if (isSamplingMode) return;
+    if (!isSamplingMode) {
+      setPendingSubMode("uniform");
+      setPendingSampleOpen(true);
+    }
+  };
+
+  const handleConfirmPendingSampling = () => {
+    const mode = pendingSubMode;
+    const seed =
+      mode === "random"
+        ? normalizeSamplingSeed(representativeSampling.seed || createRandomSamplingSeed())
+        : representativeSampling.seed;
+    setPendingSampleOpen(false);
     void onApplySampling({
-      mode: "uniform",
+      mode,
       count: parseCount(),
       length: parseLength(),
-      seed: representativeSampling.seed,
+      seed,
     });
   };
 
   const handleSubModeChange = (next: "uniform" | "random" | "manual") => {
+    if (!isSamplingMode) {
+      setPendingSubMode(next);
+      return;
+    }
     const seed =
       next === "random"
         ? normalizeSamplingSeed(representativeSampling.seed || createRandomSamplingSeed())
@@ -505,20 +547,92 @@ export function MaterialSamplingPanel({
 
   return (
     <div className="space-y-2.5 rounded-lg border bg-muted/20 px-3 py-2.5">
-      {/* Top row: Reading scope toggle (Full vs Sample) */}
+      {/* Top row: flat 3-way scope (全文 / 抽几段 / 让 AI 挑) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium text-muted-foreground">
           {t("sampling.scopeLabel")}
         </span>
-        <SettingsSegmented<"full" | "sampled">
-          value={isSamplingMode ? "sampled" : "full"}
+        <DistillSegmented<"full" | "sampled" | "ai">
+          value={isSamplingMode || pendingSampleOpen ? "sampled" : "full"}
           onChange={handleScopeToggle}
+          disabled={busyEdit}
           options={[
             { value: "full", label: t("sampling.modeFull") },
             { value: "sampled", label: t("sampling.modeSampled") },
+            { value: "ai", label: t("sampling.modeAi") },
           ]}
         />
       </div>
+
+      {/* Deferred sampling setup before committing (cancel restores 全文 without mutating range) */}
+      {!isSamplingMode && pendingSampleOpen && (
+        <div className="space-y-2.5 border-t border-border/60 pt-2">
+          <DistillSegmented<"uniform" | "random" | "manual">
+            value={pendingSubMode}
+            onChange={handleSubModeChange}
+            options={[
+              { value: "uniform", label: t("sampling.modeUniform") },
+              { value: "random", label: t("sampling.modeRandom") },
+              { value: "manual", label: t("sampling.modeManual") },
+            ]}
+          />
+
+          {(pendingSubMode === "uniform" || pendingSubMode === "random") && (
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="space-y-1 text-xs text-muted-foreground">
+                <span>{t("sampling.countLabel")}</span>
+                <Input
+                  type="text"
+                  inputMode="numeric"
+                  value={countInput}
+                  disabled={busyEdit}
+                  onChange={(e) => setCountInput(e.target.value)}
+                  className="h-9 w-24 text-xs text-foreground sm:h-8"
+                />
+              </label>
+
+              <label className="space-y-1 text-xs text-muted-foreground">
+                <span>{t("sampling.lengthLabel")}</span>
+                <Input
+                  type="text"
+                  inputMode="numeric"
+                  value={lengthInput}
+                  disabled={busyEdit}
+                  onChange={(e) => setLengthInput(e.target.value)}
+                  className="h-9 w-28 text-xs text-foreground sm:h-8"
+                />
+              </label>
+            </div>
+          )}
+
+          {pendingSubMode === "manual" && (
+            <p className="text-xs text-muted-foreground">{t("sampling.manualHint")}</p>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className={TOUCH_BTN_CLASS}
+              disabled={busyEdit}
+              onClick={() => setPendingSampleOpen(false)}
+            >
+              {t("sampling.cancelSample")}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              className={cn(TOUCH_BTN_CLASS, "border-primary/40 bg-primary/15 text-primary")}
+              disabled={busyEdit}
+              onClick={handleConfirmPendingSampling}
+            >
+              {t("sampling.confirmSample")}
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Warning when prior manual ranges/exclusions need explicit user review after a rewrite */}
       {reviewMaterials.length > 0 && (
@@ -586,7 +700,7 @@ export function MaterialSamplingPanel({
       {isSamplingMode && (
         <div className="space-y-2.5 border-t border-border/60 pt-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <SettingsSegmented<"uniform" | "random" | "manual">
+            <DistillSegmented<"uniform" | "random" | "manual">
               value={samplingSubMode}
               onChange={handleSubModeChange}
               options={[
@@ -600,6 +714,7 @@ export function MaterialSamplingPanel({
               type="button"
               variant="outline"
               size="xs"
+              className={TOUCH_BTN_CLASS}
               disabled={busyEdit}
               onClick={onOpenAiSelection}
             >

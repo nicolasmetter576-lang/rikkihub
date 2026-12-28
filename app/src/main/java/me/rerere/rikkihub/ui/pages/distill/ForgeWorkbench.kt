@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.ui.pages.distill
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,11 +8,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
@@ -29,7 +27,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -40,17 +37,14 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert02
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
-import me.rerere.hugeicons.stroke.Eye
-import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
 import me.rerere.rikkihub.data.distill.ForgeCommand
 import me.rerere.rikkihub.data.distill.ForgeDraft
 import me.rerere.rikkihub.data.distill.ForgeItem
+import me.rerere.rikkihub.data.distill.ForgePresentation
 import me.rerere.rikkihub.data.distill.ForgeSource
 import me.rerere.rikkihub.data.distill.ForgeStep
-import me.rerere.rikkihub.ui.components.ui.Button
-import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 
@@ -66,11 +60,12 @@ internal fun ForgeWorkbench(
     onExtract: () -> Unit,
     onFreeBlend: () -> Unit,
     onTrial: (String) -> Unit,
+    ui: ForgeWorkUi,
 ) {
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             when (method) {
                 "heart" -> ForgeHeartWork(
@@ -80,6 +75,7 @@ internal fun ForgeWorkbench(
                     busy = busy,
                     onCommand = onCommand,
                     onTrial = onTrial,
+                    ui = ui,
                 )
 
                 "extract" -> ForgeExtractWork(
@@ -91,6 +87,7 @@ internal fun ForgeWorkbench(
                     onCommand = onCommand,
                     onExtract = onExtract,
                     onTrial = onTrial,
+                    ui = ui,
                 )
 
                 "blend" -> ForgeBlendWork(
@@ -102,6 +99,7 @@ internal fun ForgeWorkbench(
                     onCommand = onCommand,
                     onFreeBlend = onFreeBlend,
                     onTrial = onTrial,
+                    ui = ui,
                 )
 
                 "condense" -> ForgeCondenseWork(
@@ -112,6 +110,7 @@ internal fun ForgeWorkbench(
                     busy = busy,
                     onCommand = onCommand,
                     onTrial = onTrial,
+                    ui = ui,
                 )
 
                 "generalize" -> ForgeGeneralizeWork(
@@ -122,6 +121,7 @@ internal fun ForgeWorkbench(
                     busy = busy,
                     onCommand = onCommand,
                     onTrial = onTrial,
+                    ui = ui,
                 )
 
                 "branch" -> ForgeBranchWork(
@@ -132,6 +132,7 @@ internal fun ForgeWorkbench(
                     busy = busy,
                     onCommand = onCommand,
                     onTrial = onTrial,
+                    ui = ui,
                 )
 
                 "feedback" -> ForgeFeedbackWork(
@@ -142,6 +143,7 @@ internal fun ForgeWorkbench(
                     busy = busy,
                     onCommand = onCommand,
                     onTrial = onTrial,
+                    ui = ui,
                 )
 
                 "compare" -> ForgeCompareWork(
@@ -151,6 +153,7 @@ internal fun ForgeWorkbench(
                     steps = steps,
                     busy = busy,
                     onCommand = onCommand,
+                    ui = ui,
                 )
 
                 "temper" -> ForgeTemperWork(
@@ -161,6 +164,7 @@ internal fun ForgeWorkbench(
                     busy = busy,
                     onCommand = onCommand,
                     onTrial = onTrial,
+                    ui = ui,
                 )
             }
         }
@@ -192,7 +196,11 @@ internal fun forgeCmd(
 )
 
 internal fun List<ForgeStep>.resultStyleSteps(): List<ForgeStep> =
-    filter { it.output?.style != null }
+    filter { step ->
+        step.status in setOf("done", "partial") &&
+            step.output?.style != null &&
+            step.effectiveAssessment().canSave
+    }
 
 internal fun List<ForgeStep>.resolveActiveResult(draft: ForgeDraft): ForgeStep? {
     val results = resultStyleSteps()
@@ -205,7 +213,12 @@ internal fun List<ForgeStep>.resolveActiveAnalysis(
     draft: ForgeDraft,
     kinds: Set<String>,
 ): ForgeStep? {
-    val matching = filter { it.kind in kinds && it.output != null }
+    val matching = filter { step ->
+        step.kind in kinds &&
+            step.status in setOf("done", "partial") &&
+            step.output != null &&
+            step.effectiveAssessment().canUseAnalysis
+    }
     if (matching.isEmpty()) return null
     val selected = draft.analysisId?.let { id -> matching.lastOrNull { it.id == id } }
     return selected ?: matching.lastOrNull()
@@ -228,30 +241,21 @@ internal fun forgeSourceDisplayName(
     }
 }
 
+/**
+ * Frameless section grouping: relies on heading hierarchy and vertical spacing
+ * rather than nested bordered cards.
+ */
 @Composable
 internal fun ForgeSectionCard(
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(
-            width = if (highlighted) 0.9.dp else 0.5.dp,
-            color = if (highlighted) colors.primary.copy(alpha = 0.45f) else colors.outlineVariant.copy(alpha = 0.65f),
-        ),
+    Column(
         modifier = modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            content = content,
-        )
-    }
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        content = content,
+    )
 }
 
 @Composable
@@ -264,129 +268,46 @@ internal fun ForgeCollapsibleSection(
 ) {
     var expanded by remember(title) { mutableStateOf(defaultExpanded) }
     val colors = MaterialTheme.colorScheme
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.6f)),
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.extraSmall)
-                    .clickable { expanded = !expanded }
-                    .padding(vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                if (!summary.isNullOrBlank()) {
-                    Text(
-                        text = summary,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = stringResource(
-                        if (expanded) R.string.forge_work_collapse else R.string.forge_work_expand,
-                    ),
-                    modifier = Modifier.size(15.dp),
-                    tint = colors.onSurfaceVariant,
-                )
-            }
-            if (expanded) {
-                HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f))
-                content()
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun ForgeActionBar(
-    primaryLabel: String,
-    primaryEnabled: Boolean,
-    busy: Boolean,
-    onPrimary: () -> Unit,
-    onPreview: (() -> Unit)? = null,
-    previewEnabled: Boolean = primaryEnabled,
-    estimateText: String? = null,
-    secondaryLabel: String? = null,
-    secondaryEnabled: Boolean = true,
-    onSecondary: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val colors = MaterialTheme.colorScheme
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (!estimateText.isNullOrBlank()) {
-            Text(
-                text = estimateText,
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant,
-            )
-        }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.7f))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 42.dp)
+                .clickable { expanded = !expanded }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (onPreview != null) {
-                OutlinedButton(
-                    onClick = onPreview,
-                    enabled = previewEnabled && !busy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.forge_work_preview),
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-            if (secondaryLabel != null && onSecondary != null) {
-                OutlinedButton(
-                    onClick = onSecondary,
-                    enabled = secondaryEnabled && !busy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = secondaryLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-            Button(
-                onClick = onPrimary,
-                enabled = primaryEnabled && !busy,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            ) {
-                Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(5.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (!summary.isNullOrBlank()) {
                 Text(
-                    text = if (busy) stringResource(R.string.forge_work_running) else primaryLabel,
-                    style = MaterialTheme.typography.labelLarge,
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
+            Icon(
+                imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                contentDescription = stringResource(
+                    if (expanded) R.string.forge_work_collapse else R.string.forge_work_expand,
+                ),
+                modifier = Modifier.size(16.dp),
+                tint = colors.onSurfaceVariant,
+            )
+        }
+        if (expanded) {
+            content()
         }
     }
 }
@@ -425,49 +346,49 @@ internal fun ForgeStatusBadge(
     val colors = MaterialTheme.colorScheme
     val (label, container, content) = when (status) {
         "done" -> Triple(
-            stringResource(R.string.forge_work_status_done),
+            stringResource(R.string.forge_shell_status_done),
             colors.primaryContainer.copy(alpha = 0.7f),
             colors.onPrimaryContainer,
         )
 
         "partial" -> Triple(
-            stringResource(R.string.forge_work_status_partial),
+            stringResource(R.string.forge_shell_status_partial),
             colors.tertiaryContainer.copy(alpha = 0.75f),
             colors.onTertiaryContainer,
         )
 
         "failed" -> Triple(
-            stringResource(R.string.forge_work_status_failed),
+            stringResource(R.string.forge_shell_status_failed),
             colors.errorContainer,
             colors.onErrorContainer,
         )
 
         "stopped" -> Triple(
-            stringResource(R.string.forge_work_status_stopped),
+            stringResource(R.string.forge_shell_status_stopped),
             colors.surfaceContainerHighest,
             colors.onSurfaceVariant,
         )
 
         "unconfirmed" -> Triple(
-            stringResource(R.string.forge_work_status_unconfirmed),
+            stringResource(R.string.forge_shell_status_unconfirmed),
             colors.errorContainer.copy(alpha = 0.8f),
             colors.onErrorContainer,
         )
 
         "running" -> Triple(
-            stringResource(R.string.forge_work_status_running),
+            stringResource(R.string.forge_shell_status_running),
             colors.secondaryContainer,
             colors.onSecondaryContainer,
         )
 
         "queued" -> Triple(
-            stringResource(R.string.forge_work_status_queued),
+            stringResource(R.string.forge_shell_status_queued),
             colors.surfaceContainerHighest,
             colors.onSurfaceVariant,
         )
 
         else -> Triple(
-            status,
+            stringResource(R.string.forge_shell_status_done),
             colors.surfaceContainerHighest,
             colors.onSurfaceVariant,
         )
@@ -490,12 +411,12 @@ internal fun ForgeNoticeBanner(
     val bg: Color = if (isWarning) colors.errorContainer.copy(alpha = 0.55f) else colors.secondaryContainer.copy(alpha = 0.5f)
     val fg: Color = if (isWarning) colors.onErrorContainer else colors.onSecondaryContainer
     Surface(
-        shape = MaterialTheme.shapes.extraSmall,
+        shape = MaterialTheme.shapes.small,
         color = bg,
         modifier = modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.Top,
         ) {
@@ -521,19 +442,31 @@ internal fun ForgeStepMetaNotices(
     step: ForgeStep,
     modifier: Modifier = Modifier,
 ) {
+    // Never treat live in-flight partial captures as terminal warnings.
+    if (step.isActiveStatus()) return
     val output = step.output ?: return
-    val hasPartial = output.partial || step.status == "partial"
+    val assessment = step.effectiveAssessment()
+    val hasIncomplete = assessment.incomplete
+    val unchangedCount = assessment.unchangedItemIds.size
     val hasTruncated = step.total > 0 && step.end > 0 && step.end < step.total
-    if (!hasPartial && !hasTruncated && output.warnings.isEmpty()) return
+    val localizedWarnings = remember(output.warnings) {
+        output.warnings.map { ForgePresentation.warningRes(it) }.distinct()
+    }
+    if (!hasIncomplete && unchangedCount == 0 && !hasTruncated && localizedWarnings.isEmpty()) return
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        if (hasPartial) {
+        if (hasIncomplete) {
             ForgeNoticeBanner(
                 text = stringResource(R.string.forge_work_partial_notice),
                 isWarning = true,
+            )
+        } else if (unchangedCount > 0) {
+            ForgeNoticeBanner(
+                text = stringResource(R.string.forge_shell_notice_unchanged_items, unchangedCount),
+                isWarning = false,
             )
         }
         if (hasTruncated) {
@@ -542,7 +475,7 @@ internal fun ForgeStepMetaNotices(
                 isWarning = false,
             )
         }
-        if (output.warnings.isNotEmpty()) {
+        if (localizedWarnings.isNotEmpty()) {
             var showWarnings by remember(step.id) { mutableStateOf(false) }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(
@@ -550,16 +483,16 @@ internal fun ForgeStepMetaNotices(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                 ) {
                     Text(
-                        text = stringResource(R.string.forge_work_warnings_title, output.warnings.size),
+                        text = stringResource(R.string.forge_work_warnings_title, localizedWarnings.size),
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }
                 if (showWarnings) {
                     SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            output.warnings.forEach { warning ->
+                            localizedWarnings.forEach { resId ->
                                 Text(
-                                    text = "• $warning",
+                                    text = "• ${stringResource(resId)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -572,73 +505,93 @@ internal fun ForgeStepMetaNotices(
     }
 }
 
-@Composable
-internal fun forgeDetailKeyLabel(key: String): String = when (key.lowercase()) {
-    "common" -> stringResource(R.string.forge_work_detail_common)
-    "differences", "difference" -> stringResource(R.string.forge_work_detail_differences)
-    "conflicts", "conflict" -> stringResource(R.string.forge_work_detail_conflicts)
-    "unique" -> stringResource(R.string.forge_work_detail_unique)
-    "impact" -> stringResource(R.string.forge_work_detail_impact)
-    "cause", "category_cause" -> stringResource(R.string.forge_work_detail_cause)
-    "coverage", "occurrence", "occurrences" -> stringResource(R.string.forge_work_detail_coverage)
-    "requirement", "rule" -> stringResource(R.string.forge_work_detail_requirement)
-    "lost", "losttrait", "tradeoff", "lost_distinctiveness" -> stringResource(R.string.forge_work_detail_lost)
-    "decision", "decisions", "decision_refs", "decisionrefs", "provisionalchoice" -> stringResource(R.string.forge_work_detail_decision)
-    "lock_conflict", "locked_conflict", "lockviolation", "lockviolations", "violatedlocks", "locked" -> stringResource(R.string.forge_work_detail_lock_conflict)
-    "dedup_target", "kept_in", "keptin", "keptcheck" -> stringResource(R.string.forge_work_detail_dedup_target)
-    "category", "kind", "status" -> stringResource(R.string.forge_work_detail_category)
-    else -> key.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
-}
-
-private val INTERNAL_DETAIL_KEYS = setOf(
-    "method",
-    "preservemarkdown",
-    "countmetric",
-    "isdelete",
-    "beforevisiblecount",
-    "aftervisiblecount",
-    "visibledelta",
-    "granularity",
-    "mergedoverlap",
-    "samplekind",
-    "ref",
-    "originalseverity",
-    "reasonmissing",
-    "part",
-    "unassignedtarget",
-    "sourcestyleid",
-    "sourceversionid",
-    "sourcerevision",
+private val ENUM_DETAIL_KEYS = setOf(
+    "cause",
+    "status",
+    "violation",
+    "escalated",
+    "locked",
+    "hasLockedTarget",
 )
+
+@Composable
+internal fun forgeDetailKeyLabel(key: String): String {
+    val res = ForgePresentation.keyRes(key) ?: return ""
+    return stringResource(res)
+}
 
 @Composable
 internal fun ForgeItemDetailsBlock(
     item: ForgeItem,
     excludeKeys: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
+    method: String = "",
+    stepKind: String = "",
 ) {
-    val entries = remember(item.details, excludeKeys) {
-        item.details.entries.filter { (k, v) ->
-            val lower = k.lowercase()
-            v.isNotBlank() && lower !in excludeKeys && lower !in INTERNAL_DETAIL_KEYS
+    val allowedKeys = remember(method, stepKind, item.kind) {
+        if (method.isNotBlank() && stepKind.isNotBlank()) {
+            ForgePresentation.allowedKeys(method, stepKind, item.kind)
+        } else {
+            null
         }
     }
-    if (entries.isEmpty()) return
+
+    val matchedTasksCount = item.details["matchedTasks"]?.toIntOrNull()?.takeIf { it >= 0 }
+    val completedTasksCount = item.details["completedTasks"]?.toIntOrNull()?.takeIf { it >= 0 }
+    val showMergedTasks = (allowedKeys == null || "matchedTasks" in allowedKeys || "completedTasks" in allowedKeys) &&
+        "matchedTasks" !in excludeKeys &&
+        "completedTasks" !in excludeKeys &&
+        matchedTasksCount != null
+
+    val entries = remember(item.details, excludeKeys, allowedKeys) {
+        item.details.entries.mapNotNull { (key, rawValue) ->
+            if (rawValue.isBlank()) return@mapNotNull null
+            if (key in excludeKeys || key.lowercase() in excludeKeys) return@mapNotNull null
+            if (key == "matchedTasks" || key == "completedTasks") return@mapNotNull null
+            if (allowedKeys != null && key !in allowedKeys) return@mapNotNull null
+            val labelRes = ForgePresentation.keyRes(key) ?: return@mapNotNull null
+            if (key == "hasLockedTarget") {
+                if (rawValue != "true") return@mapNotNull null
+                val valRes = ForgePresentation.valueRes(key, "true") ?: return@mapNotNull null
+                return@mapNotNull Triple(labelRes, valRes, null as String?)
+            }
+            if (key in ENUM_DETAIL_KEYS) {
+                val valRes = ForgePresentation.valueRes(key, rawValue) ?: return@mapNotNull null
+                Triple(labelRes, valRes, null as String?)
+            } else {
+                Triple(labelRes, null as Int?, rawValue)
+            }
+        }
+    }
+
+    if (entries.isEmpty() && !showMergedTasks) return
     SelectionContainer {
         Column(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            entries.forEach { (key, value) ->
+            if (showMergedTasks && matchedTasksCount != null) {
+                val taskText = if (completedTasksCount != null && completedTasksCount > 0) {
+                    stringResource(R.string.forge_shell_detail_tasks_ratio, matchedTasksCount, completedTasksCount)
+                } else {
+                    stringResource(R.string.forge_shell_detail_tasks_count, matchedTasksCount)
+                }
+                Text(
+                    text = taskText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            entries.forEach { (labelRes, valueRes, rawText) ->
                 Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
-                        text = forgeDetailKeyLabel(key),
+                        text = stringResource(labelRes),
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Text(
-                        text = value,
+                        text = valueRes?.let { stringResource(it) } ?: rawText.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                     )

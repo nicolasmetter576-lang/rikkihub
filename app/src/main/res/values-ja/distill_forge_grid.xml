@@ -1,6 +1,12 @@
 <resources>
     <string name="distill_forge_grid_nav_label">九つの錬法</string>
     <string name="distill_forge_grid_cell_a11y">%1$s、%2$s</string>
+    <string name="distill_forge_grid_cell_a11y_status">%1$s、%2$s、%3$s</string>
+    <string name="distill_forge_grid_row_a11y">%1$s、%2$s、%3$s</string>
+    <string name="distill_forge_grid_row_a11y_status">%1$s、%2$s、%3$s、%4$s</string>
+    <string name="distill_forge_grid_switch_method">錬法を変更</string>
+    <string name="distill_forge_grid_status_running">実行中</string>
+    <string name="distill_forge_grid_status_attention">要確認</string>
 
     <string name="distill_forge_grid_method_extract">抽出</string>
     <string name="distill_forge_grid_method_blend">融合</string>
@@ -12,13 +18,23 @@
     <string name="distill_forge_grid_method_compare">対比</string>
     <string name="distill_forge_grid_method_temper">鍛錬</string>
 
-    <string name="distill_forge_grid_desc_extract">本文から文体の技法を抽出</string>
-    <string name="distill_forge_grid_desc_blend">新しい技法や文体を融合</string>
-    <string name="distill_forge_grid_desc_condense">冗長さを削り書式を整える</string>
-    <string name="distill_forge_grid_desc_generalize">舞台を離れて筆致を残す</string>
-    <string name="distill_forge_grid_desc_heart">感覚から文体を生み出す</string>
-    <string name="distill_forge_grid_desc_branch">母体を保ち新しい分岐を作る</string>
-    <string name="distill_forge_grid_desc_feedback">注釈をもとに文体を調整</string>
-    <string name="distill_forge_grid_desc_compare">複数の文体を並べて比較</string>
-    <string name="distill_forge_grid_desc_temper">複数のお題で検証して磨く</string>
+    <string name="distill_forge_grid_short_extract">本文を抽出</string>
+    <string name="distill_forge_grid_short_blend">技法を融合</string>
+    <string name="distill_forge_grid_short_condense">冗長を削る</string>
+    <string name="distill_forge_grid_short_generalize">舞台を外す</string>
+    <string name="distill_forge_grid_short_heart">感覚で書く</string>
+    <string name="distill_forge_grid_short_branch">分岐を生む</string>
+    <string name="distill_forge_grid_short_feedback">注釈で直す</string>
+    <string name="distill_forge_grid_short_compare">並べて比較</string>
+    <string name="distill_forge_grid_short_temper">お題で試す</string>
+
+    <string name="distill_forge_grid_desc_extract">小説の本文から文体を抽出する</string>
+    <string name="distill_forge_grid_desc_blend">別の書き方を文体へ溶け込ませる</string>
+    <string name="distill_forge_grid_desc_condense">重複を削って意味を残す</string>
+    <string name="distill_forge_grid_desc_generalize">時代や題材を外し、筆致だけ残す</string>
+    <string name="distill_forge_grid_desc_heart">ひとつの感覚から文体を生み出す</string>
+    <string name="distill_forge_grid_desc_branch">元の文体を保ち、新方向へ派生させる</string>
+    <string name="distill_forge_grid_desc_feedback">本文に注釈をつけて文体を直す</string>
+    <string name="distill_forge_grid_desc_compare">複数の文体の違いを並べて比べる</string>
+    <string name="distill_forge_grid_desc_temper">複数のお題で書いて弱点を見つける</string>
 </resources>

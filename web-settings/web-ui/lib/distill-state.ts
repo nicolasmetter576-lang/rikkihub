@@ -1,7 +1,11 @@
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getPanelDraft, panelSession, setPanelDraft } from "~/hooks/use-panel-draft";
-import { WEB_SESSION_CHANGED_EVENT } from "~/services/api";
+import {
+  WEB_LOGOUT_EVENT,
+  WEB_SESSION_CHANGED_EVENT,
+  onWebAuthRequired,
+} from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import {
   acceptMonotonicJobSnapshot,
@@ -36,6 +40,137 @@ export const DISTILL_QUERY_KEYS = {
 };
 
 const DRAFT_STYLE_KEY_PREFIX = "distill:draft-style:";
+const LOCAL_DRAFT_PREFIX = "rikkihub:distill-local-draft:";
+const LOGIN_MARKER_KEY = "rikkihub:panel-draft-login";
+
+interface DistillLocalDraftEnvelope<T> {
+  login: string;
+  updatedAt: number;
+  value: T;
+}
+
+const inMemoryFallbackDrafts = new Map<string, unknown>();
+
+function currentLoginMarker(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(LOGIN_MARKER_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function clearAllDistillLocalDrafts(): void {
+  inMemoryFallbackDrafts.clear();
+  if (typeof window === "undefined") return;
+  for (const name of ["localStorage", "sessionStorage"] as const) {
+    try {
+      const store = window[name];
+      for (let idx = store.length - 1; idx >= 0; idx -= 1) {
+        const k = store.key(idx);
+        if (k?.startsWith(LOCAL_DRAFT_PREFIX)) {
+          store.removeItem(k);
+        }
+      }
+    } catch {
+      /* Storage unavailable. */
+    }
+  }
+}
+
+if (typeof window !== "undefined") {
+  let observedMarker = currentLoginMarker();
+  onWebAuthRequired(() => clearAllDistillLocalDrafts());
+  window.addEventListener(WEB_LOGOUT_EVENT, () => clearAllDistillLocalDrafts());
+  window.addEventListener(WEB_SESSION_CHANGED_EVENT, () => clearAllDistillLocalDrafts());
+  window.addEventListener("storage", (event) => {
+    if (event.key === LOGIN_MARKER_KEY) {
+      const next = currentLoginMarker();
+      if (next !== observedMarker) {
+        observedMarker = next;
+        clearAllDistillLocalDrafts();
+      }
+    }
+  });
+}
+
+export function readDistillLocalDraft<T>(key: string): T | undefined {
+  if (!key) return undefined;
+  if (inMemoryFallbackDrafts.has(key)) return inMemoryFallbackDrafts.get(key) as T;
+  if (typeof window === "undefined") return undefined;
+  try {
+    const raw = window.sessionStorage.getItem(LOCAL_DRAFT_PREFIX + key);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Partial<DistillLocalDraftEnvelope<T>>;
+    return parsed.login === currentLoginMarker() ? parsed.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// These panels may contain a complete manuscript or recipe. Only scoped Forge records
+// have a cross-window recovery protocol, so other work stays in the signed-in tab.
+export function writeDistillLocalDraft<T>(key: string, value: T | undefined): void {
+  if (!key) return;
+  if (value === undefined) inMemoryFallbackDrafts.delete(key);
+  else inMemoryFallbackDrafts.set(key, value);
+  if (typeof window === "undefined") return;
+  try {
+    const storageKey = LOCAL_DRAFT_PREFIX + key;
+    if (value === undefined) window.sessionStorage.removeItem(storageKey);
+    else window.sessionStorage.setItem(storageKey, JSON.stringify({
+      login: currentLoginMarker(),
+      updatedAt: Date.now(),
+      value,
+    } satisfies DistillLocalDraftEnvelope<T>));
+  } catch {
+    // Keep the last successful copy and the latest in-memory value.
+  }
+}
+
+export function clearDistillLocalDraft(key: string): void {
+  writeDistillLocalDraft(key, undefined);
+}
+
+/**
+ * Registers a `beforeunload` warning whenever `active` is true so unsaved edits
+ * are not silently discarded when closing or reloading a browser tab.
+ */
+export function useBeforeUnloadGuard(active: boolean): void {
+  React.useEffect(() => {
+    if (!active || typeof window === "undefined") return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [active]);
+}
+
+export function useDistillMediaQuery(query: string): boolean {
+  const [matches, setMatches] = React.useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia(query).matches;
+  });
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update);
+      return () => media.removeEventListener("change", update);
+    }
+    media.addListener(update);
+    return () => media.removeListener(update);
+  }, [query]);
+
+  return matches;
+}
 
 export function getCreatedStyleIdForDraft(draftId: string | null | undefined): string | null {
   if (!draftId) return null;

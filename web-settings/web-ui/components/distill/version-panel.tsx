@@ -19,15 +19,10 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { Dialog, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
-import {
-  CreateNameDialog,
-  SettingsDialogContent,
-} from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
@@ -44,6 +39,12 @@ import {
   type DistillRevisionConflictContext,
   type DistillRevisionConflictDetails,
 } from "./editor-buffer";
+import {
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+  TOUCH_ICON_CLASS,
+} from "./library-surface";
 
 interface DiffLine {
   kind: "same" | "removed" | "added";
@@ -263,6 +264,14 @@ export function DistillVersionPanel({
   const [comparingVersionId, setComparingVersionId] = React.useState<string | null>(null);
   const [showFrozenText, setShowFrozenText] = React.useState(false);
   const [duplicateTarget, setDuplicateTarget] = React.useState<DistillVersionSummary | null>(null);
+  const [duplicateName, setDuplicateName] = React.useState("");
+
+  const startDuplicate = (version: DistillVersionSummary) => {
+    setDuplicateName(
+      `${style.name || t("library.untitled")} - ${version.name.trim() || `v${version.versionNumber}`}`,
+    );
+    setDuplicateTarget(version);
+  };
 
   const versionsQuery = useQuery({
     queryKey: DISTILL_QUERY_KEYS.versions(style.id),
@@ -297,6 +306,7 @@ export function DistillVersionPanel({
     if (!open) {
       setComparingVersionId(null);
       setShowFrozenText(false);
+      setDuplicateTarget(null);
     }
   }, [open]);
 
@@ -470,47 +480,88 @@ export function DistillVersionPanel({
   };
 
   return (
-    <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
-        <SettingsDialogContent className="sm:max-w-4xl">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              {comparingSummary ? (
-                <>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    className="size-7"
-                    onClick={() => {
-                      setComparingVersionId(null);
-                      setShowFrozenText(false);
-                    }}
-                    aria-label={t("common.back")}
-                  >
-                    <ArrowLeft className="size-4" />
-                  </Button>
-                  <span className="truncate">
-                    {comparingSummary.name.trim() ||
-                      resolveVersionKindLabel(comparingSummary.kind, t)}
-                  </span>
-                  {(comparingSummary.isFinalized ||
-                    comparingSummary.id === style.finalizedVersionId) && (
-                    <Badge variant="default" className="text-[11px]">
-                      {t("version.finalizedBadge")}
-                    </Badge>
-                  )}
-                </>
-              ) : (
-                <>
-                  <History className="size-4" />
-                  <span>{t("version.title")}</span>
-                </>
-              )}
-            </DialogTitle>
-          </DialogHeader>
+    <DistillSideSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="xl"
+      dismissDisabled={Boolean(mutatingId) || creating}
+      title={
+        comparingSummary ? (
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className={TOUCH_ICON_CLASS}
+              onClick={() => {
+                setComparingVersionId(null);
+                setShowFrozenText(false);
+              }}
+              aria-label={t("common.back")}
+            >
+              <ArrowLeft className="size-4" />
+            </Button>
+            <span className="truncate">
+              {comparingSummary.name.trim() || resolveVersionKindLabel(comparingSummary.kind, t)}
+            </span>
+            {(comparingSummary.isFinalized ||
+              comparingSummary.id === style.finalizedVersionId) && (
+              <Badge variant="secondary" className="text-[11px] text-primary">
+                {t("version.finalizedBadge")}
+              </Badge>
+            )}
+          </>
+        ) : (
+          <>
+            <History className="size-4" />
+            <span>{t("version.title")}</span>
+          </>
+        )
+      }
+      description={t("version.finalizeNote")}
+    >
+      {duplicateTarget && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleDuplicateFromVersion(duplicateName);
+          }}
+          className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-primary/35 bg-primary/5 p-3"
+        >
+          <span className="text-xs font-medium text-foreground">
+            {t("version.duplicateAsStyle")}
+          </span>
+          <Input
+            value={duplicateName}
+            disabled={Boolean(mutatingId)}
+            onChange={(event) => setDuplicateName(event.target.value)}
+            placeholder={t("meta.namePlaceholder")}
+            className="h-9 min-w-[180px] flex-1 bg-background text-sm"
+            autoFocus
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={Boolean(mutatingId)}
+            className={TOUCH_BTN_CLASS}
+            onClick={() => setDuplicateTarget(null)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={Boolean(mutatingId)}
+            className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+          >
+            {mutatingId && <Loader2 className="size-4 motion-safe:animate-spin" />}
+            <span>{mutatingId ? t("common.saving") : t("common.save")}</span>
+          </Button>
+        </form>
+      )}
 
-          {!comparingSummary ? (
+      {!comparingSummary ? (
             <div className="space-y-4">
               {/* Save named version form */}
               <form
@@ -521,9 +572,14 @@ export function DistillVersionPanel({
                   value={newVersionName}
                   onChange={(event) => setNewVersionName(event.target.value)}
                   placeholder={t("version.saveNamedPlaceholder")}
-                  className="h-9 min-w-[180px] flex-1 bg-background"
+                  className="h-10 min-w-[180px] flex-1 bg-background sm:h-9"
                 />
-                <Button type="submit" size="sm" disabled={creating}>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={creating}
+                  className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                >
                   {creating ? (
                     <Loader2 className="size-4 motion-safe:animate-spin" />
                   ) : (
@@ -646,8 +702,9 @@ export function DistillVersionPanel({
                             type="button"
                             variant="ghost"
                             size="xs"
+                            className={TOUCH_BTN_CLASS}
                             disabled={Boolean(mutatingId)}
-                            onClick={() => setDuplicateTarget(version)}
+                            onClick={() => startDuplicate(version)}
                           >
                             <CopyPlus className="size-3.5" />
                             <span>{t("version.duplicateAsStyle")}</span>
@@ -709,8 +766,9 @@ export function DistillVersionPanel({
                     type="button"
                     variant="outline"
                     size="xs"
+                    className={TOUCH_BTN_CLASS}
                     disabled={Boolean(mutatingId)}
-                    onClick={() => setDuplicateTarget(comparingSummary)}
+                    onClick={() => startDuplicate(comparingSummary)}
                   >
                     <CopyPlus className="size-3.5" />
                     <span>{t("version.duplicateAsStyle")}</span>
@@ -893,26 +951,6 @@ export function DistillVersionPanel({
               )}
             </div>
           )}
-        </SettingsDialogContent>
-      </Dialog>
-
-      <CreateNameDialog
-        open={duplicateTarget !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setDuplicateTarget(null);
-        }}
-        title={t("version.duplicateAsStyle")}
-        placeholder={t("meta.namePlaceholder")}
-        initialName={
-          duplicateTarget
-            ? `${style.name || t("library.untitled")} - ${duplicateTarget.name.trim() || `v${duplicateTarget.versionNumber}`}`
-            : ""
-        }
-        submitLabel={t("common.save")}
-        submittingLabel={t("common.saving")}
-        loading={Boolean(mutatingId)}
-        onSubmit={handleDuplicateFromVersion}
-      />
-    </>
+    </DistillSideSheet>
   );
 }

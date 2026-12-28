@@ -1,19 +1,24 @@
 package me.rerere.rikkihub.ui.pages.distill
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -23,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -37,7 +43,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -56,10 +64,12 @@ import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Alert02
+import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckmarkCircle02
 import me.rerere.hugeicons.stroke.Copy01
+import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.Link01
@@ -68,6 +78,7 @@ import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.QuillWrite01
 import me.rerere.hugeicons.stroke.Redo
 import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.Share01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.TransactionHistory
@@ -81,6 +92,7 @@ import me.rerere.rikkihub.data.distill.DistillAdjustmentWork
 import me.rerere.rikkihub.data.distill.DistillAdoptCandidateRequest
 import me.rerere.rikkihub.data.distill.DistillAdoptResult
 import me.rerere.rikkihub.data.distill.DistillBlock
+import me.rerere.rikkihub.data.distill.DistillBlockSelection
 import me.rerere.rikkihub.data.distill.DistillCandidate
 import me.rerere.rikkihub.data.distill.DistillCandidateConflictException
 import me.rerere.rikkihub.data.distill.DistillCandidateScopeMode
@@ -88,11 +100,13 @@ import me.rerere.rikkihub.data.distill.DistillCandidateStatus
 import me.rerere.rikkihub.data.distill.DistillCandidateTextSpanEdit
 import me.rerere.rikkihub.data.distill.DistillCreateStyleRequest
 import me.rerere.rikkihub.data.distill.DistillDraftRecovery
+import me.rerere.rikkihub.data.distill.DistillEditing
 import me.rerere.rikkihub.data.distill.DistillFinalizeResult
 import me.rerere.rikkihub.data.distill.DistillFormatRenderer
 import me.rerere.rikkihub.data.distill.DistillFurnaceInput
 import me.rerere.rikkihub.data.distill.DistillFurnaceItemKind
 import me.rerere.rikkihub.data.distill.ForgeSource
+import me.rerere.rikkihub.data.distill.ForgeSpan
 import me.rerere.rikkihub.data.distill.DistillOutputFormat
 import me.rerere.rikkihub.data.distill.DistillRestoreResult
 import me.rerere.rikkihub.data.distill.DistillRevisionConflictException
@@ -105,16 +119,18 @@ import me.rerere.rikkihub.data.distill.DistillVersionSummary
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import kotlin.uuid.Uuid
 
 internal const val DISTILL_MOBILE_EDITOR_CLIENT_KEY = "mobile_editor"
 private const val EDITOR_AUTOSAVE_DEBOUNCE_MS = 650L
 
 /**
- * Full mobile style editor surface (G3):
+ * Full mobile style editor surface:
  * - Continuous whole-document buffer (`WholeDocumentEditorView`) with decorative headers, 7-empty-block
  *   distinct tap targets/offsets, cross-boundary editing, IME composing, and clean clipboard extraction.
  * - Per-block view (`BlocksEditorView`) with disabled blocks, drag-reorder + Up/Down, rename,
@@ -174,6 +190,8 @@ internal fun DistillEditorSection(
     onDraftCreated: (styleId: String) -> Unit,
     onAddToFurnace: ((List<DistillFurnaceInput>) -> Unit)? = null,
     onOpenInForge: ((ForgeIncomingMaterial) -> Unit)? = null,
+    onExportStyle: (() -> Unit)? = null,
+    onDeleteStyle: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -314,6 +332,7 @@ internal fun DistillEditorSection(
         }
     }
     var showConflictSheet by remember(draftId) { mutableStateOf(false) }
+    var showStatusDetailSheet by remember(draftId) { mutableStateOf(false) }
     var showAddBlockDialog by remember(draftId) { mutableStateOf(false) }
     var showSaveNamedDialog by remember(draftId) { mutableStateOf(false) }
     var actionBusy by remember(draftId) { mutableStateOf(false) }
@@ -323,6 +342,8 @@ internal fun DistillEditorSection(
     val conflictTitleMsg = stringResource(R.string.distill_conflict_title)
     val undoLabel = stringResource(R.string.distill_undo)
     val untitledLabel = stringResource(R.string.distill_untitled)
+    val noContentHintMsg = stringResource(R.string.distill_editor_no_content_hint)
+    val selectionRelocateFailedMsg = stringResource(R.string.distill_editor_selection_relocate_failed)
     val finalizedToast = stringResource(R.string.distill_version_finalized_toast)
     val unfinalizedToast = stringResource(R.string.distill_version_unfinalized_toast)
     val restoredToast = stringResource(R.string.distill_version_restored_toast)
@@ -424,7 +445,7 @@ internal fun DistillEditorSection(
                         }
                         throw e
                     } catch (e: Exception) {
-                        targetController.onSaveFailed(e.message ?: saveFailedMsg)
+                        targetController.onSaveFailed(saveFailedMsg)
                     }
                 }
                 persistRecoverySnapshot(
@@ -494,7 +515,7 @@ internal fun DistillEditorSection(
                     }
                     throw e
                 } catch (e: Exception) {
-                    targetController.onSaveFailed(e.message ?: saveFailedMsg)
+                    targetController.onSaveFailed(saveFailedMsg)
                     persistRecoverySnapshot(
                         targetController = targetController,
                         snapshotSeq = targetController.editSeq,
@@ -588,7 +609,7 @@ internal fun DistillEditorSection(
                     }
                     throw e
                 } catch (e: Exception) {
-                    targetController.onSaveFailed(e.message ?: saveFailedMsg)
+                    targetController.onSaveFailed(saveFailedMsg)
                     persistRecoverySnapshot(
                         targetController = targetController,
                         snapshotSeq = targetController.editSeq,
@@ -739,7 +760,7 @@ internal fun DistillEditorSection(
                 e.currentStyle?.let(controller::syncFromObservedServer)
                 onNotify(conflictTitleMsg, true, null, null)
             } catch (e: Exception) {
-                onNotify(e.message ?: saveFailedMsg, true, null, null)
+                onNotify(saveFailedMsg, true, null, null)
             } finally {
                 actionBusy = false
             }
@@ -748,11 +769,16 @@ internal fun DistillEditorSection(
 
     fun saveWorkingBlocksAsCopy(
         blocksToCopy: List<DistillBlock>,
-        nameSuffix: String,
+        nameSuffix: String? = null,
         resolveConflictAfterCopy: Boolean,
     ) {
         if (actionBusy) return
         val baseName = effectiveStyleDetail?.name?.takeIf { it.isNotBlank() } ?: untitledLabel
+        val copyName = if (nameSuffix == null) {
+            context.getString(R.string.distill_template_duplicate_name, baseName)
+        } else {
+            "$baseName $nameSuffix".trim()
+        }
         val freshBlocks = blocksToCopy.mapIndexed { idx, b ->
             b.copy(id = Uuid.random().toString(), orderIndex = idx, revision = 1L)
         }
@@ -763,7 +789,7 @@ internal fun DistillEditorSection(
                     DistillCreateStyleRequest(
                         operationId = Uuid.random().toString(),
                         styleId = Uuid.random().toString(),
-                        name = "$baseName $nameSuffix".trim(),
+                        name = copyName,
                         summary = effectiveStyleDetail?.summary.orEmpty(),
                         sourceMeta = effectiveStyleDetail?.sourceMeta.orEmpty(),
                         tags = effectiveStyleDetail?.tags.orEmpty(),
@@ -796,19 +822,14 @@ internal fun DistillEditorSection(
                 e.currentStyle?.let(controller::syncFromObservedServer)
                 onNotify(conflictTitleMsg, true, null, null)
             } catch (e: Exception) {
-                onNotify(e.message ?: saveFailedMsg, true, null, null)
+                onNotify(saveFailedMsg, true, null, null)
             } finally {
                 actionBusy = false
             }
         }
     }
 
-    fun performCopy() {
-        val selected = controller.extractSelectedPlainText()
-        if (selected.isNotEmpty()) {
-            onCopyPlainText(selected)
-            return
-        }
+    fun performCopyWhole() {
         val preview = DistillFormatRenderer.renderAssistantPreview(
             blocks = controller.workingBlocks.map { it.toFormatInput() },
             outputFormat = effectiveOutputFormat,
@@ -821,6 +842,8 @@ internal fun DistillEditorSection(
         }
         if (textToCopy.isNotEmpty()) {
             onCopyPlainText(textToCopy)
+        } else {
+            onNotify(noContentHintMsg, false, null, null)
         }
     }
 
@@ -829,50 +852,21 @@ internal fun DistillEditorSection(
             .fillMaxSize()
             .testTag("distill_editor_section"),
     ) {
-        // Compact editor top toolbar: Whole/Blocks toggle + Undo/Redo + Candidates badge + Versions
+        // Fixed-height editor top toolbar: Whole/Blocks toggle + fixed save-status slot (no typing jump) + Undo/Redo + IME hide
         EditorTopToolbar(
             viewMode = controller.viewMode,
+            saveStatus = controller.saveStatus,
+            recoveredDraftNotice = controller.recoveredDraftNotice,
             canUndo = controller.canUndo,
             canRedo = controller.canRedo,
             pendingCandidateCount = pendingCandidateCount,
-            canOpenVersions = controller.styleId != null || hasAnyContent,
             onSelectViewMode = controller::updateViewMode,
+            onSaveNow = { uiScope.launch { flushSerialSave() } },
+            onOpenStatusDetail = { showStatusDetailSheet = true },
+            onOpenConflict = { showConflictSheet = true },
             onUndo = { controller.undo() },
             onRedo = { controller.redo() },
             onOpenCandidates = { showCandidatesSheet = true },
-            onOpenVersions = {
-                if (controller.styleId != null) {
-                    showVersionsSheet = true
-                } else if (hasAnyContent) {
-                    runWithPersistedStyle { showVersionsSheet = true }
-                }
-            },
-            onOpenTrial = onOpenTrial?.let { openTrial ->
-                {
-                    runWithPersistedStyle { persisted ->
-                        openTrial(persisted.id, null, null, DistillTrialSection.TRIALS)
-                    }
-                }
-            },
-        )
-
-        // Progressive-disclosure status banner: zero height when idle/saved!
-        EditorStatusBanner(
-            saveStatus = controller.saveStatus,
-            recoveredDraftNotice = controller.recoveredDraftNotice,
-            busy = actionBusy,
-            onSaveNow = {
-                uiScope.launch { flushSerialSave() }
-            },
-            onSaveAsCopy = {
-                saveWorkingBlocksAsCopy(
-                    blocksToCopy = controller.workingBlocks,
-                    nameSuffix = "(copy)",
-                    resolveConflictAfterCopy = false,
-                )
-            },
-            onOpenConflict = { showConflictSheet = true },
-            onDismissRecovered = { controller.recoveredDraftNotice = false },
         )
 
         if (latestAdjustWork != null) {
@@ -957,41 +951,80 @@ internal fun DistillEditorSection(
             controller.workingBlocks.firstOrNull { it.id == fId && it.content.isNotBlank() }
         }
 
-        // Contextual zero-idle-footprint selection bar for sending selected prose to the furnace or nine-method forge.
-        if (hasSelection && (onAddToFurnace != null || onOpenInForge != null)) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.sm, vertical = 4.dp)
-                    .testTag("distill_editor_selection_furnace_bar"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = selectedText.replace('\n', ' '),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (onOpenInForge != null) {
-                    TextButton(
-                        onClick = {
-                            val selSnapshot = controller.blockSelection ?: return@TextButton
-                            runWithPersistedStyle { persisted ->
-                                val (blockIds, spans) = buildForgeSpansFromBlockSelection(
-                                    blocks = persisted.blocks,
-                                    selection = selSnapshot,
-                                )
-                                if (spans.isNotEmpty()) {
+        // Contextual selection bar above bottom bar: never mutates bottom-bar labels or clears selection.
+        if (hasSelection) {
+            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = AppSpacing.sm, vertical = 4.dp)
+                        .testTag("distill_editor_selection_furnace_bar"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { onCopyPlainText(selectedText) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("distill_editor_selection_copy_btn"),
+                    ) {
+                        Icon(HugeIcons.Copy01, null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_editor_copy_selection),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
+                    if (onPreviewAdjustment != null && onStartAdjustment != null) {
+                        OutlinedButton(
+                            onClick = {
+                                val selSnapshot = controller.blockSelection ?: return@OutlinedButton
+                                runWithPersistedStyle { persisted ->
+                                    adjustSheetRequest = DistillAdjustSheetRequest(
+                                        style = persisted,
+                                        scopeMode = DistillCandidateScopeMode.SELECTION,
+                                        selection = selSnapshot,
+                                    )
+                                }
+                            },
+                            enabled = !actionBusy,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("distill_editor_selection_adjust_btn"),
+                        ) {
+                            Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.distill_adjust_selection_action),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    if (onOpenInForge != null) {
+                        FilledTonalButton(
+                            onClick = {
+                                val selSnapshot = controller.blockSelection ?: return@FilledTonalButton
+                                val preBlocks = controller.workingBlocks
+                                runWithPersistedStyle { persisted ->
+                                    val relocated = relocateForgeSpansForPersistedStyle(
+                                        preBlocks = preBlocks,
+                                        selection = selSnapshot,
+                                        persistedBlocks = persisted.blocks,
+                                    )
+                                    if (relocated == null) {
+                                        onNotify(selectionRelocateFailedMsg, true, null, null)
+                                        return@runWithPersistedStyle
+                                    }
+                                    val (blockIds, spans) = relocated
                                     onOpenInForge(
                                         ForgeIncomingMaterial(
                                             source = ForgeSource(
                                                 styleId = persisted.id,
                                                 revision = persisted.revision,
-                                                versionId = persisted.finalizedVersionId,
+                                                versionId = null,
+                                                candidateId = null,
                                                 blockIds = blockIds.ifEmpty { null },
                                                 kind = "style",
                                                 name = persisted.name,
@@ -1001,62 +1034,64 @@ internal fun DistillEditorSection(
                                         ),
                                     )
                                 }
-                            }
-                        },
-                        enabled = !actionBusy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        modifier = Modifier.testTag("distill_editor_selection_forge_btn"),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.forge_shell_send_to_forge),
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                        )
+                            },
+                            enabled = !actionBusy,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("distill_editor_selection_forge_btn"),
+                        ) {
+                            Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.distill_library_send_to_forge),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                        }
                     }
-                }
-                if (onAddToFurnace != null) {
-                    FilledTonalButton(
-                        onClick = {
-                            val selSnapshot = controller.blockSelection ?: return@FilledTonalButton
-                            runWithPersistedStyle { persisted ->
-                                val inputs = buildFurnaceInputsFromBlockSelection(
-                                    styleId = persisted.id,
-                                    blocks = persisted.blocks,
-                                    selection = selSnapshot,
-                                )
-                                if (inputs.isNotEmpty()) {
-                                    onAddToFurnace(inputs)
+                    if (onAddToFurnace != null) {
+                        TextButton(
+                            onClick = {
+                                val selSnapshot = controller.blockSelection ?: return@TextButton
+                                runWithPersistedStyle { persisted ->
+                                    val inputs = buildFurnaceInputsFromBlockSelection(
+                                        styleId = persisted.id,
+                                        blocks = persisted.blocks,
+                                        selection = selSnapshot,
+                                    )
+                                    if (inputs.isNotEmpty()) {
+                                        onAddToFurnace(inputs)
+                                    }
                                 }
-                            }
-                        },
-                        enabled = !actionBusy,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.testTag("distill_editor_selection_furnace_btn"),
-                    ) {
-                        Icon(HugeIcons.Fire, null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = stringResource(R.string.distill_furnace_add_action),
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                        )
+                            },
+                            enabled = !actionBusy,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("distill_editor_selection_furnace_btn"),
+                        ) {
+                            Icon(HugeIcons.Fire, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.distill_furnace_add_action),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-        // Compact thumb-reachable bottom bar (status bar always visible; keyboard pushes this cleanly)
+        // Compact 360dp-safe thumb-reachable bottom bar (fixed labels/widths; whole-style scope only)
         EditorBottomBar(
             hasFinalized = hasFinalized,
             hasUnfinalizedChanges = effectiveStyleDetail?.hasUnfinalizedChanges == true || controller.hasUnsavedChanges,
             hasStyleOrContent = controller.styleId != null || hasAnyContent,
-            hasSelection = hasSelection,
             hideFinalizeAndSource = isUnfiled,
             hasFocusedBlockContent = focusedBlockWithContent != null,
             pendingCandidateCount = pendingCandidateCount,
             busy = actionBusy,
+            onNoContentHint = { onNotify(noContentHintMsg, false, null, null) },
             onFinalizeClick = {
                 runWithPersistedStyle { persisted ->
                     when (val res = onFinalizeStyle(persisted, null)) {
@@ -1105,7 +1140,7 @@ internal fun DistillEditorSection(
                     }
                 }
             },
-            onCopyClick = ::performCopy,
+            onCopyWholeClick = ::performCopyWhole,
             onMergeClick = {
                 runWithPersistedStyle { persisted ->
                     onOpenMerge(
@@ -1143,15 +1178,13 @@ internal fun DistillEditorSection(
                     }
                 }
             },
-            onAiAdjust = if (onPreviewAdjustment != null && onStartAdjustment != null) {
+            onAiAdjustWhole = if (onPreviewAdjustment != null && onStartAdjustment != null) {
                 {
-                    val selSnapshot = controller.blockSelection
-                    val hasSel = controller.extractSelectedPlainText().isNotEmpty() && selSnapshot != null && !selSnapshot.isCollapsed
                     runWithPersistedStyle { persisted ->
                         adjustSheetRequest = DistillAdjustSheetRequest(
                             style = persisted,
-                            scopeMode = if (hasSel) DistillCandidateScopeMode.SELECTION else DistillCandidateScopeMode.FULL,
-                            selection = if (hasSel) selSnapshot else null,
+                            scopeMode = DistillCandidateScopeMode.FULL,
+                            selection = null,
                         )
                     }
                 }
@@ -1200,12 +1233,13 @@ internal fun DistillEditorSection(
                                 source = ForgeSource(
                                     styleId = persisted.id,
                                     revision = persisted.revision,
-                                    versionId = persisted.finalizedVersionId,
+                                    versionId = null,
+                                    candidateId = null,
                                     blockIds = null,
                                     kind = "style",
                                     name = persisted.name,
                                 ),
-                                label = persisted.name,
+                                label = persisted.name.ifBlank { untitledLabel },
                             ),
                         )
                     }
@@ -1218,17 +1252,22 @@ internal fun DistillEditorSection(
                         runWithPersistedStyle { persisted ->
                             val block = persisted.blocks.firstOrNull { it.id == targetBlockId && it.content.isNotBlank() }
                             if (block != null) {
+                                val fallbackBlockTitle = distillBuiltInBlockLabelRes(block.key)?.let {
+                                    context.getString(it)
+                                } ?: context.getString(R.string.distill_candidate_unnamed_block)
+                                val blockLabel = block.title.ifBlank { fallbackBlockTitle }
                                 send(
                                     ForgeIncomingMaterial(
                                         source = ForgeSource(
                                             styleId = persisted.id,
                                             revision = persisted.revision,
-                                            versionId = persisted.finalizedVersionId,
+                                            versionId = null,
+                                            candidateId = null,
                                             blockIds = listOf(block.id),
                                             kind = "style",
                                             name = persisted.name,
                                         ),
-                                        label = "${persisted.name} · ${block.title}",
+                                        label = "${persisted.name.ifBlank { untitledLabel }} · $blockLabel",
                                     ),
                                 )
                             }
@@ -1257,6 +1296,8 @@ internal fun DistillEditorSection(
                     }
                 }
             },
+            onExportStyle = onExportStyle,
+            onDeleteStyle = onDeleteStyle,
         )
     }
 
@@ -1487,7 +1528,7 @@ internal fun DistillEditorSection(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        onNotify(e.message ?: saveFailedMsg, true, null, null)
+                        onNotify(saveFailedMsg, true, null, null)
                     } finally {
                         actionBusy = false
                     }
@@ -1611,26 +1652,14 @@ internal fun DistillEditorSection(
                         actionBusy = true
                         uiScope.launch {
                             try {
-                                val isSpanMode = st.spanEdits.isNotEmpty() && !st.expandedToWholeBlock && !expand
-                                updater(
-                                    targetStyleId,
-                                    cand.id,
-                                    itemId,
-                                    if (st.createNewBlock) null else st.targetBlockId,
-                                    true,
-                                    if (isSpanMode) null else st.content,
-                                    null,
-                                    cand.revision,
-                                    if (isSpanMode) st.spanEdits else null,
-                                    expand,
-                                )
+                                updater.saveItem(targetStyleId, cand.id, cand.revision, itemId, st, expand)
                                 onNotify(candidateEditSavedMsg, false, null, null)
                             } catch (_: DistillCandidateConflictException) {
                                 onNotify(candidateRevConflictMsg, true, null, null)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                onNotify(e.message ?: saveFailedMsg, true, null, null)
+                                onNotify(saveFailedMsg, true, null, null)
                             } finally {
                                 actionBusy = false
                             }
@@ -1638,6 +1667,15 @@ internal fun DistillEditorSection(
                     }
                 }
             },
+            onSaveCandidateItemEditSilent = onUpdateCandidateItem?.let { updater ->
+                { candId, expectedRev, itemId, st, expand ->
+                    val targetStyleId = controller.styleId
+                    if (targetStyleId == null) null
+                    else updater.saveItem(targetStyleId, candId, expectedRev, itemId, st, expand)
+                }
+            },
+            flushScope = flushScope,
+            onNotify = { msg -> onNotify(msg, false, null, null) },
             onContinueAdjustCandidate = if (onPreviewAdjustment != null && onStartAdjustment != null) {
                 { cand ->
                     showCandidatesSheet = false
@@ -1673,7 +1711,7 @@ internal fun DistillEditorSection(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        onNotify(e.message ?: saveFailedMsg, true, null, null)
+                        onNotify(saveFailedMsg, true, null, null)
                     } finally {
                         actionBusy = false
                     }
@@ -1730,12 +1768,38 @@ internal fun DistillEditorSection(
                 showConflictSheet = false
                 saveWorkingBlocksAsCopy(
                     blocksToCopy = controller.workingBlocks,
-                    nameSuffix = "(copy)",
+                    nameSuffix = null,
                     resolveConflictAfterCopy = true,
                 )
             },
             onCopyText = onCopyPlainText,
             onDismiss = { showConflictSheet = false },
+        )
+    }
+
+    if (showStatusDetailSheet && (controller.saveStatus == EditorSaveStatus.FAILED || controller.recoveredDraftNotice)) {
+        EditorSaveStatusSheet(
+            saveStatus = controller.saveStatus,
+            errorMessage = controller.lastErrorMessage,
+            recoveredDraftNotice = controller.recoveredDraftNotice,
+            busy = actionBusy,
+            onSaveNow = {
+                showStatusDetailSheet = false
+                uiScope.launch { flushSerialSave() }
+            },
+            onSaveAsCopy = {
+                showStatusDetailSheet = false
+                saveWorkingBlocksAsCopy(
+                    blocksToCopy = controller.workingBlocks,
+                    nameSuffix = null,
+                    resolveConflictAfterCopy = false,
+                )
+            },
+            onDismissRecovered = {
+                controller.recoveredDraftNotice = false
+                showStatusDetailSheet = false
+            },
+            onDismiss = { showStatusDetailSheet = false },
         )
     }
 
@@ -1790,26 +1854,129 @@ internal fun DistillEditorSection(
     }
 }
 
+/**
+ * Relocates pre-save editor selection spans onto the confirmed persisted style blocks:
+ * every touched block must still exist by exact [DistillBlock.id], and every selected quote must
+ * match either at its exact UTF-16 offset or uniquely inside that same block. Any ambiguity or
+ * missing text fails closed (`null`) so the caller prompts the user to re-select.
+ */
+private fun relocateForgeSpansForPersistedStyle(
+    preBlocks: List<DistillBlock>,
+    selection: DistillBlockSelection,
+    persistedBlocks: List<DistillBlock>,
+): Pair<List<String>, List<ForgeSpan>>? {
+    if (selection.isCollapsed || preBlocks.isEmpty() || persistedBlocks.isEmpty()) return null
+    val anchorIdx = preBlocks.indexOfFirst { it.id == selection.anchor.blockId }
+    val focusIdx = preBlocks.indexOfFirst { it.id == selection.focus.blockId }
+    if (anchorIdx < 0 || focusIdx < 0) return null
+
+    val (startIdx, startOff, endIdx, endOff) = when {
+        anchorIdx < focusIdx -> listOf(anchorIdx, selection.anchor.offset, focusIdx, selection.focus.offset)
+        anchorIdx > focusIdx -> listOf(focusIdx, selection.focus.offset, anchorIdx, selection.anchor.offset)
+        selection.anchor.offset <= selection.focus.offset ->
+            listOf(anchorIdx, selection.anchor.offset, focusIdx, selection.focus.offset)
+        else -> listOf(focusIdx, selection.focus.offset, anchorIdx, selection.anchor.offset)
+    }
+
+    val preSpans = ArrayList<ForgeSpan>()
+    for (i in startIdx..endIdx) {
+        val block = preBlocks[i]
+        val text = block.content
+        if (text.isEmpty()) continue
+        val rawStart = DistillEditing.snapSurrogateOffset(
+            text,
+            (if (i == startIdx) startOff else 0).coerceIn(0, text.length),
+            biasForward = false,
+        )
+        val rawEnd = DistillEditing.snapSurrogateOffset(
+            text,
+            (if (i == endIdx) endOff else text.length).coerceIn(rawStart, text.length),
+            biasForward = true,
+        )
+        if (rawStart >= rawEnd) continue
+        val rawSlice = text.substring(rawStart, rawEnd)
+        val trimmed = rawSlice.trim()
+        if (trimmed.isEmpty()) continue
+        val lead = rawSlice.indexOf(trimmed)
+        val s = rawStart + lead
+        val e = s + trimmed.length
+        if (s in 0 until e && e <= text.length && text.substring(s, e) == trimmed) {
+            preSpans.add(
+                ForgeSpan(
+                    blockId = block.id,
+                    start = s,
+                    end = e,
+                    quote = trimmed,
+                    kind = "keep",
+                ),
+            )
+        }
+    }
+    if (preSpans.isEmpty()) return null
+
+    val persistedById = persistedBlocks.associateBy { it.id }
+    val relocatedBlockIds = ArrayList<String>(preSpans.size)
+    val relocatedSpans = ArrayList<ForgeSpan>(preSpans.size)
+    for (span in preSpans) {
+        val targetBlock = persistedById[span.blockId] ?: return null
+        val text = targetBlock.content
+        val quote = span.quote
+        val relocated = when {
+            span.start in 0 until span.end &&
+                span.end <= text.length &&
+                text.substring(span.start, span.end) == quote &&
+                DistillEditing.snapSurrogateOffset(text, span.start, false) == span.start &&
+                DistillEditing.snapSurrogateOffset(text, span.end, true) == span.end -> {
+                span
+            }
+            else -> {
+                val first = text.indexOf(quote)
+                if (first < 0 || text.lastIndexOf(quote) != first) {
+                    return null
+                }
+                val end = first + quote.length
+                if (DistillEditing.snapSurrogateOffset(text, first, false) != first ||
+                    DistillEditing.snapSurrogateOffset(text, end, true) != end
+                ) {
+                    return null
+                }
+                span.copy(start = first, end = end)
+            }
+        }
+        if (relocated.blockId !in relocatedBlockIds) {
+            relocatedBlockIds.add(relocated.blockId)
+        }
+        relocatedSpans.add(relocated)
+    }
+    return relocatedBlockIds to relocatedSpans
+}
+
 @Composable
 private fun EditorTopToolbar(
     viewMode: EditorViewMode,
+    saveStatus: EditorSaveStatus,
+    recoveredDraftNotice: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
     pendingCandidateCount: Int,
-    canOpenVersions: Boolean,
     onSelectViewMode: (EditorViewMode) -> Unit,
+    onSaveNow: () -> Unit,
+    onOpenStatusDetail: () -> Unit,
+    onOpenConflict: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onOpenCandidates: () -> Unit,
-    onOpenVersions: () -> Unit,
-    onOpenTrial: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
+    val imeVisible = WindowInsets.isImeVisible
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = AppSpacing.sm, vertical = 4.dp),
+                .height(40.dp)
+                .padding(horizontal = AppSpacing.sm),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -1840,14 +2007,114 @@ private fun EditorTopToolbar(
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                             )
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.weight(1f))
+            // Fixed-height save status slot
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                when {
+                    saveStatus == EditorSaveStatus.CONFLICT -> {
+                        Surface(
+                            onClick = onOpenConflict,
+                            shape = MaterialTheme.shapes.small,
+                            color = colors.errorContainer,
+                            contentColor = colors.onErrorContainer,
+                            modifier = Modifier.testTag("distill_editor_conflict_banner"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(HugeIcons.Alert02, null, modifier = Modifier.size(12.dp))
+                                Text(
+                                    text = stringResource(R.string.distill_editor_conflict_short),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    saveStatus == EditorSaveStatus.FAILED -> {
+                        Surface(
+                            onClick = onOpenStatusDetail,
+                            shape = MaterialTheme.shapes.small,
+                            color = colors.errorContainer,
+                            contentColor = colors.onErrorContainer,
+                            modifier = Modifier.testTag("distill_editor_save_failed_banner"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(HugeIcons.Alert02, null, modifier = Modifier.size(12.dp))
+                                Text(
+                                    text = stringResource(R.string.distill_editor_failed_short),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    recoveredDraftNotice -> {
+                        Surface(
+                            onClick = onOpenStatusDetail,
+                            shape = MaterialTheme.shapes.small,
+                            color = colors.secondaryContainer,
+                            contentColor = colors.onSecondaryContainer,
+                            modifier = Modifier.testTag("distill_editor_recovered_banner"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_editor_recovered_short),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    saveStatus == EditorSaveStatus.SAVING -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(11.dp), strokeWidth = 1.5.dp)
+                            Text(
+                                text = stringResource(R.string.distill_editor_saving_short),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    saveStatus == EditorSaveStatus.DIRTY -> {
+                        Text(
+                            text = stringResource(R.string.distill_editor_dirty_short),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clickable(onClick = onSaveNow)
+                                .padding(vertical = 4.dp)
+                                .testTag("distill_editor_save_now"),
+                        )
+                    }
+                }
+            }
 
             if (pendingCandidateCount > 0) {
                 Surface(
@@ -1858,11 +2125,11 @@ private fun EditorTopToolbar(
                     modifier = Modifier.testTag("distill_editor_candidates_badge"),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(13.dp))
+                        Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(12.dp))
                         Text(
                             text = "${stringResource(R.string.distill_candidates)} $pendingCandidateCount",
                             style = MaterialTheme.typography.labelSmall,
@@ -1895,26 +2162,14 @@ private fun EditorTopToolbar(
                     modifier = Modifier.size(17.dp),
                 )
             }
-            IconButton(
-                onClick = onOpenVersions,
-                enabled = canOpenVersions,
-                modifier = Modifier.size(32.dp).testTag("distill_editor_versions"),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.TransactionHistory,
-                    contentDescription = stringResource(R.string.distill_versions),
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-            if (onOpenTrial != null) {
+            if (imeVisible) {
                 IconButton(
-                    onClick = onOpenTrial,
-                    enabled = canOpenVersions,
-                    modifier = Modifier.size(32.dp).testTag("distill_editor_trial"),
+                    onClick = { keyboardController?.hide() },
+                    modifier = Modifier.size(32.dp).testTag("distill_editor_hide_keyboard"),
                 ) {
                     Icon(
-                        imageVector = HugeIcons.QuillWrite01,
-                        contentDescription = stringResource(R.string.distill_trial_title),
+                        imageVector = HugeIcons.ArrowDown01,
+                        contentDescription = stringResource(R.string.distill_editor_hide_keyboard),
                         modifier = Modifier.size(17.dp),
                     )
                 }
@@ -1924,158 +2179,103 @@ private fun EditorTopToolbar(
 }
 
 @Composable
-private fun EditorStatusBanner(
+private fun EditorSaveStatusSheet(
     saveStatus: EditorSaveStatus,
+    errorMessage: String?,
     recoveredDraftNotice: Boolean,
     busy: Boolean,
     onSaveNow: () -> Unit,
     onSaveAsCopy: () -> Unit,
-    onOpenConflict: () -> Unit,
     onDismissRecovered: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    when {
-        saveStatus == EditorSaveStatus.CONFLICT -> {
-            Surface(
-                color = colors.errorContainer,
-                contentColor = colors.onErrorContainer,
-                modifier = Modifier.fillMaxWidth().testTag("distill_editor_conflict_banner"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenConflict)
-                        .padding(horizontal = AppSpacing.sm, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(HugeIcons.Alert02, null, modifier = Modifier.size(15.dp))
-                    Text(
-                        text = stringResource(R.string.distill_conflict_title),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = onOpenConflict,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp),
-                    ) {
-                        Text(stringResource(R.string.distill_version_compare), style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-        }
-        saveStatus == EditorSaveStatus.FAILED -> {
-            Surface(
-                color = colors.errorContainer,
-                contentColor = colors.onErrorContainer,
-                modifier = Modifier.fillMaxWidth().testTag("distill_editor_save_failed_banner"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = AppSpacing.sm, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(HugeIcons.Alert02, null, modifier = Modifier.size(15.dp))
-                    Text(
-                        text = stringResource(R.string.distill_save_failed),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = onSaveNow,
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp).testTag("distill_editor_retry_save"),
-                    ) {
-                        Text(stringResource(R.string.distill_retry), style = MaterialTheme.typography.labelMedium)
-                    }
-                    TextButton(
-                        onClick = onSaveAsCopy,
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp).testTag("distill_editor_failed_save_copy"),
-                    ) {
-                        Text(stringResource(R.string.distill_conflict_save_copy), style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-        }
-        recoveredDraftNotice -> {
-            Surface(
-                color = colors.secondaryContainer,
-                contentColor = colors.onSecondaryContainer,
-                modifier = Modifier.fillMaxWidth().testTag("distill_editor_recovered_banner"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = AppSpacing.sm, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.distill_editor_recovered_draft),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = onSaveNow,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(26.dp),
-                    ) {
-                        Text(stringResource(R.string.distill_save), style = MaterialTheme.typography.labelMedium)
-                    }
-                    IconButton(onClick = onDismissRecovered, modifier = Modifier.size(24.dp)) {
-                        Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(14.dp))
-                    }
-                }
-            }
-        }
-        saveStatus == EditorSaveStatus.SAVING -> {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AppSpacing.sm)
+                .padding(bottom = AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.sm, vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.6.dp)
-                Text(
-                    text = stringResource(R.string.distill_saving),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
+                Icon(
+                    imageVector = HugeIcons.Alert02,
+                    contentDescription = null,
+                    tint = if (saveStatus == EditorSaveStatus.FAILED) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.size(18.dp),
                 )
-            }
-        }
-        saveStatus == EditorSaveStatus.DIRTY -> {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.sm, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
                 Text(
-                    text = stringResource(R.string.distill_editor_dirty),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
+                    text = stringResource(R.string.distill_editor_status_detail_title),
+                    style = MaterialTheme.typography.compactSheetTitle,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(
-                    onClick = onSaveNow,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(22.dp).testTag("distill_editor_save_now"),
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(18.dp))
+                }
+            }
+
+            if (saveStatus == EditorSaveStatus.FAILED) {
+                Text(
+                    text = errorMessage?.takeIf { it.isNotBlank() } ?: stringResource(R.string.distill_save_failed),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(stringResource(R.string.distill_save), style = MaterialTheme.typography.labelSmall)
+                    OutlinedButton(
+                        onClick = onSaveAsCopy,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f).testTag("distill_editor_failed_save_copy"),
+                    ) {
+                        Text(stringResource(R.string.distill_conflict_save_copy), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = onSaveNow,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f).testTag("distill_editor_retry_save"),
+                    ) {
+                        Text(stringResource(R.string.distill_retry), maxLines = 1)
+                    }
+                }
+            } else if (recoveredDraftNotice) {
+                Text(
+                    text = stringResource(R.string.distill_editor_recovered_draft),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismissRecovered,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(stringResource(R.string.distill_close), maxLines = 1)
+                    }
+                    Button(
+                        onClick = onSaveNow,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(stringResource(R.string.distill_save), maxLines = 1)
+                    }
                 }
             }
         }
@@ -2087,21 +2287,21 @@ private fun EditorBottomBar(
     hasFinalized: Boolean,
     hasUnfinalizedChanges: Boolean,
     hasStyleOrContent: Boolean,
-    hasSelection: Boolean,
     hideFinalizeAndSource: Boolean = false,
     hasFocusedBlockContent: Boolean = false,
     pendingCandidateCount: Int,
     busy: Boolean,
+    onNoContentHint: () -> Unit,
     onFinalizeClick: () -> Unit,
     onUnfinalizeClick: () -> Unit,
-    onCopyClick: () -> Unit,
+    onCopyWholeClick: () -> Unit,
     onMergeClick: () -> Unit,
     onSaveNamedVersion: () -> Unit,
     onOpenVersions: () -> Unit,
     onOpenCandidates: () -> Unit,
     onOpenTrial: (() -> Unit)? = null,
     onOpenSamples: (() -> Unit)? = null,
-    onAiAdjust: (() -> Unit)? = null,
+    onAiAdjustWhole: (() -> Unit)? = null,
     onAddBlock: () -> Unit,
     onAddWholeToFurnace: (() -> Unit)? = null,
     onAddCurrentBlockToFurnace: (() -> Unit)? = null,
@@ -2109,8 +2309,11 @@ private fun EditorBottomBar(
     onOpenCurrentBlockInForge: (() -> Unit)? = null,
     onReExtractAll: () -> Unit,
     onOpenInfo: () -> Unit,
+    onExportStyle: (() -> Unit)? = null,
+    onDeleteStyle: (() -> Unit)? = null,
 ) {
     var moreExpanded by remember { mutableStateOf(false) }
+    val dimmedAlpha = if (hasStyleOrContent) 1f else 0.45f
 
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Row(
@@ -2119,72 +2322,68 @@ private fun EditorBottomBar(
                 .navigationBarsPadding()
                 .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            // Finalize / status action (hidden for unfiled furnace styles)
+            // Finalize / finalized pill (fixed compact width for 360dp)
             if (!hideFinalizeAndSource) {
                 if (hasFinalized && !hasUnfinalizedChanges) {
                     OutlinedButton(
-                        onClick = onOpenVersions,
-                        enabled = !busy && hasStyleOrContent,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("distill_editor_finalized_pill"),
+                        onClick = { if (hasStyleOrContent) onOpenVersions() else onNoContentHint() },
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.alpha(dimmedAlpha).testTag("distill_editor_finalized_pill"),
                     ) {
-                        Icon(HugeIcons.CheckmarkCircle02, null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Icon(HugeIcons.CheckmarkCircle02, null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
                         Text(
                             text = stringResource(R.string.distill_status_finalized),
                             style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 } else {
                     FilledTonalButton(
-                        onClick = onFinalizeClick,
-                        enabled = !busy && hasStyleOrContent,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("distill_editor_finalize_btn"),
+                        onClick = { if (hasStyleOrContent) onFinalizeClick() else onNoContentHint() },
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.alpha(dimmedAlpha).testTag("distill_editor_finalize_btn"),
                     ) {
-                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
                         Text(
-                            text = stringResource(R.string.distill_finalize),
+                            text = stringResource(R.string.distill_editor_finalize_short),
                             style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
             }
 
-            // Copy selection or full rendered text
+            // Whole-style copy (never hijacked by selection; selection has its own bar)
             IconButton(
-                onClick = onCopyClick,
-                enabled = hasStyleOrContent,
-                modifier = Modifier.size(36.dp).testTag("distill_editor_copy"),
+                onClick = { if (hasStyleOrContent) onCopyWholeClick() else onNoContentHint() },
+                modifier = Modifier.size(36.dp).alpha(dimmedAlpha).testTag("distill_editor_copy"),
             ) {
                 Icon(
                     imageVector = HugeIcons.Copy01,
-                    contentDescription = stringResource(
-                        if (hasSelection) R.string.distill_editor_copy_selection else R.string.distill_action_copy_text,
-                    ),
+                    contentDescription = stringResource(R.string.distill_action_copy_text),
                     modifier = Modifier.size(18.dp),
                 )
             }
 
-            if (onAiAdjust != null) {
+            if (onAiAdjustWhole != null) {
                 OutlinedButton(
-                    onClick = onAiAdjust,
-                    enabled = !busy && hasStyleOrContent,
-                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("distill_editor_ai_adjust"),
+                    onClick = { if (hasStyleOrContent) onAiAdjustWhole() else onNoContentHint() },
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    modifier = Modifier.alpha(dimmedAlpha).testTag("distill_editor_ai_adjust"),
                 ) {
                     Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(3.dp))
                     Text(
-                        text = stringResource(
-                            if (hasSelection) R.string.distill_adjust_selection_action
-                            else R.string.distill_adjust_title,
-                        ),
+                        text = stringResource(R.string.distill_adjust_title),
                         style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -2194,17 +2393,17 @@ private fun EditorBottomBar(
 
             Spacer(Modifier.weight(1f))
 
-            // Independent merge into assistant
+            // Primary action: use for assistant (sole solid primary button on screen)
             Button(
-                onClick = onMergeClick,
-                enabled = !busy && hasStyleOrContent,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                modifier = Modifier.testTag("distill_editor_merge_btn"),
+                onClick = { if (hasStyleOrContent) onMergeClick() else onNoContentHint() },
+                enabled = !busy,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.alpha(dimmedAlpha).testTag("distill_editor_merge_btn"),
             ) {
-                Icon(HugeIcons.Link01, null, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(5.dp))
+                Icon(HugeIcons.Link01, null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
-                    text = stringResource(R.string.distill_action_merge),
+                    text = stringResource(R.string.distill_library_use_for_assistant),
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -2228,21 +2427,21 @@ private fun EditorBottomBar(
                     onDismissRequest = { moreExpanded = false },
                 ) {
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.distill_version_save_named)) },
-                        leadingIcon = { Icon(HugeIcons.FloppyDisk, null, modifier = Modifier.size(16.dp)) },
-                        enabled = hasStyleOrContent,
-                        onClick = {
-                            moreExpanded = false
-                            onSaveNamedVersion()
-                        },
-                    )
-                    DropdownMenuItem(
                         text = { Text(stringResource(R.string.distill_versions)) },
                         leadingIcon = { Icon(HugeIcons.TransactionHistory, null, modifier = Modifier.size(16.dp)) },
                         enabled = hasStyleOrContent,
                         onClick = {
                             moreExpanded = false
                             onOpenVersions()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.distill_version_save_named)) },
+                        leadingIcon = { Icon(HugeIcons.FloppyDisk, null, modifier = Modifier.size(16.dp)) },
+                        enabled = hasStyleOrContent,
+                        onClick = {
+                            moreExpanded = false
+                            onSaveNamedVersion()
                         },
                     )
                     DropdownMenuItem(
@@ -2288,6 +2487,27 @@ private fun EditorBottomBar(
                             },
                         )
                     }
+                    if (onOpenWholeInForge != null && hasStyleOrContent) {
+                        HorizontalDivider()
+                        if (onOpenCurrentBlockInForge != null && hasFocusedBlockContent) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_editor_send_block_to_forge)) },
+                                leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    moreExpanded = false
+                                    onOpenCurrentBlockInForge()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_library_send_to_forge)) },
+                            leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                moreExpanded = false
+                                onOpenWholeInForge()
+                            },
+                        )
+                    }
                     if (onAddWholeToFurnace != null && hasStyleOrContent) {
                         HorizontalDivider()
                         if (onAddCurrentBlockToFurnace != null && hasFocusedBlockContent) {
@@ -2306,27 +2526,6 @@ private fun EditorBottomBar(
                             onClick = {
                                 moreExpanded = false
                                 onAddWholeToFurnace()
-                            },
-                        )
-                    }
-                    if (onOpenWholeInForge != null && hasStyleOrContent) {
-                        HorizontalDivider()
-                        if (onOpenCurrentBlockInForge != null && hasFocusedBlockContent) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.forge_shell_send_block_to_forge)) },
-                                leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
-                                onClick = {
-                                    moreExpanded = false
-                                    onOpenCurrentBlockInForge()
-                                },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.forge_shell_send_to_forge)) },
-                            leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
-                            onClick = {
-                                moreExpanded = false
-                                onOpenWholeInForge()
                             },
                         )
                     }
@@ -2356,6 +2555,33 @@ private fun EditorBottomBar(
                             onClick = {
                                 moreExpanded = false
                                 onOpenInfo()
+                            },
+                        )
+                    }
+                    if (onExportStyle != null && hasStyleOrContent) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_file_export)) },
+                            leadingIcon = { Icon(HugeIcons.Share01, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                moreExpanded = false
+                                onExportStyle()
+                            },
+                        )
+                    }
+                    if (onDeleteStyle != null && hasStyleOrContent) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = {
+                                Icon(
+                                    HugeIcons.Delete01,
+                                    null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            onClick = {
+                                moreExpanded = false
+                                onDeleteStyle()
                             },
                         )
                     }

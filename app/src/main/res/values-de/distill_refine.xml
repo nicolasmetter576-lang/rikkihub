@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_refine_tab_export">Als Markdown</string>
-    <string name="distill_refine_tab_ai">KI-Bereinigung</string>
+    <string name="distill_refine_tab_ai">Format bereinigen</string>
     <string name="distill_refine_refined_badge">Bereinigt</string>
     <string name="distill_refine_text_unavailable">Textdatei nicht verfügbar. Stelle ein Backup mit Anhängen wieder her oder importiere das Buch erneut.</string>
 
@@ -51,7 +51,7 @@
     <string name="distill_refine_estimate_nothing_suspects">Der lokale Scan fand keine offensichtlichen Formatierungsfehler.</string>
     <string name="distill_refine_estimate_switch_full">Zum Gesamtdurchlauf wechseln</string>
     <string name="distill_refine_estimate_nothing_scope">Kein prüfbarer Text in diesem Bereich. Prüfe Kapitelauswahl oder Ausschlüsse.</string>
-    <string name="distill_refine_start">KI-Bereinigung starten</string>
+    <string name="distill_refine_start">Bereinigung starten</string>
     <string name="distill_refine_start_full">Gesamtbereinigung starten</string>
     <string name="distill_refine_new_pass">Neue Bereinigung</string>
     <string name="distill_refine_back_to_work">Zum aktuellen Lauf</string>
@@ -72,12 +72,12 @@
     <string name="distill_refine_status_stopped">Gestoppt</string>
     <string name="distill_refine_status_completed">Bereinigung abgeschlossen</string>
     <string name="distill_refine_status_failed">Bereinigung fehlgeschlagen</string>
-    <string name="distill_refine_status_needs_verification">Prüfung erforderlich</string>
+    <string name="distill_refine_status_needs_verification">Eventuell gesendet</string>
     <string name="distill_refine_progress_batches">%1$d / %2$d Batches · %3$s / %4$s</string>
     <string name="distill_refine_pause_note">Wird nach Abschluss des aktuellen Batches sicher pausiert.</string>
     <string name="distill_refine_needs_verification_desc">Die App wurde während einer laufenden Anfrage neu gestartet oder wiederhergestellt. Nichts wird automatisch erneut gesendet.</string>
     <string name="distill_refine_resume">Fortsetzen</string>
-    <string name="distill_refine_retry_non_stream">Ohne Streaming wiederholen</string>
+    <string name="distill_refine_retry_non_stream">Anders wiederholen</string>
     <string name="distill_refine_resume_with_model">Modell wechseln &amp; fortsetzen</string>
     <string name="distill_refine_batches_toggle">Batches (%1$d / %2$d)</string>
     <string name="distill_refine_batch_stats">%1$d Segmente · %2$s · %3$d Vorschläge</string>

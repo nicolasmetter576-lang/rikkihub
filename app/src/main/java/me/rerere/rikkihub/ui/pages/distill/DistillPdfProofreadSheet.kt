@@ -24,12 +24,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -77,6 +80,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -111,6 +115,7 @@ import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.hugeicons.stroke.InformationCircle
 import me.rerere.hugeicons.stroke.MinusSign
+import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Pause
 import me.rerere.hugeicons.stroke.Play
 import me.rerere.hugeicons.stroke.PlusSign
@@ -142,9 +147,9 @@ import me.rerere.rikkihub.data.distill.DistillPdfService
 import me.rerere.rikkihub.data.distill.DistillPdfStartOcrParams
 import me.rerere.rikkihub.data.distill.DistillPdfStartResult
 import me.rerere.rikkihub.data.distill.DistillPdfState
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
@@ -722,21 +727,55 @@ internal fun DistillPdfProofreadSheet(
         }
     }
 
+    val hasInSheetPrompt = conflictState != null ||
+        showModelDownloadConfirm ||
+        pendingNavigation != null ||
+        pendingReocrCorrectedPage != null ||
+        pendingSkipPage != null
+
     ModalBottomSheet(
         onDismissRequest = {
-            if (selectedPage != null) {
-                requestNavigation(PendingProofreadNavigation.BackToOverview)
-                scope.launch { runCatching { sheetState.expand() } }
-            } else {
-                requestNavigation(PendingProofreadNavigation.DismissSheet)
+            when {
+                conflictState != null -> {
+                    conflictState = null
+                    scope.launch { runCatching { sheetState.expand() } }
+                }
+                showModelDownloadConfirm -> {
+                    showModelDownloadConfirm = false
+                    scope.launch { runCatching { sheetState.expand() } }
+                }
+                pendingNavigation != null -> {
+                    pendingNavigation = null
+                    scope.launch { runCatching { sheetState.expand() } }
+                }
+                pendingReocrCorrectedPage != null -> {
+                    pendingReocrCorrectedPage = null
+                    scope.launch { runCatching { sheetState.expand() } }
+                }
+                pendingSkipPage != null -> {
+                    pendingSkipPage = null
+                    scope.launch { runCatching { sheetState.expand() } }
+                }
+                selectedPage != null -> {
+                    requestNavigation(PendingProofreadNavigation.BackToOverview)
+                    scope.launch { runCatching { sheetState.expand() } }
+                }
+                else -> requestNavigation(PendingProofreadNavigation.DismissSheet)
             }
         },
         modifier = modifier,
         sheetState = sheetState,
-        sheetGesturesEnabled = selectedPage == null,
+        sheetGesturesEnabled = selectedPage == null && !hasInSheetPrompt,
     ) {
-        BackHandler(enabled = selectedPage != null) {
-            requestNavigation(PendingProofreadNavigation.BackToOverview)
+        BackHandler(enabled = selectedPage != null || hasInSheetPrompt) {
+            when {
+                conflictState != null -> conflictState = null
+                showModelDownloadConfirm -> showModelDownloadConfirm = false
+                pendingNavigation != null -> pendingNavigation = null
+                pendingReocrCorrectedPage != null -> pendingReocrCorrectedPage = null
+                pendingSkipPage != null -> pendingSkipPage = null
+                selectedPage != null -> requestNavigation(PendingProofreadNavigation.BackToOverview)
+            }
         }
 
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -748,8 +787,130 @@ internal fun DistillPdfProofreadSheet(
                     .imePadding()
                     .testTag("distill_pdf_proofread_sheet"),
             ) {
+                val activeConflict = conflictState
+                val activeNavTarget = pendingNavigation
                 val activePage = selectedPage
-                if (activePage != null) {
+                val activeReocrPage = pendingReocrCorrectedPage
+                val activeSkipPage = pendingSkipPage
+
+                if (activeConflict != null) {
+                    PdfProofreadConflictPanel(
+                        conflict = activeConflict,
+                        saving = savingProofread,
+                        onCopyLatest = {
+                            val latest = activeConflict.currentPage?.text.orEmpty()
+                            if (latest.isNotEmpty()) {
+                                onCopyText(latest)
+                                onShowMessage(context.getString(R.string.distill_pdf_copied_toast), false)
+                            }
+                        },
+                        onUseLatest = {
+                            val latestText = activeConflict.currentPage?.text.orEmpty()
+                            loadedText = latestText
+                            draftText = latestText
+                            loadedBaseRevision = activeConflict.currentMaterial.revision
+                            loadedBasePageRevision = activeConflict.currentPage?.revision
+                            pendingSaveOpId = Uuid.random().toString()
+                            if (activeConflict.currentPage != null) {
+                                pageDetail = pageDetail?.copy(
+                                    materialRevision = activeConflict.currentMaterial.revision,
+                                    page = activeConflict.currentPage,
+                                )
+                            }
+                            conflictState = null
+                            onMaterialUpdated(activeConflict.currentMaterial)
+                        },
+                        onKeepMineAndSave = {
+                            triggerSaveProofread(
+                                pageNumber = activeConflict.pageNumber,
+                                textToSave = activeConflict.draftText,
+                                targetStatus = activeConflict.targetStatus,
+                                baseRevision = activeConflict.currentMaterial.revision,
+                                basePageRevision = activeConflict.currentPage?.revision,
+                                operationId = Uuid.random().toString(),
+                            )
+                        },
+                        onDismiss = { conflictState = null },
+                    )
+                } else if (showModelDownloadConfirm) {
+                    val downloadBytes = pdfState?.model?.expectedDownloadBytes
+                        ?: pdfService.getModelStatus().expectedDownloadBytes
+                    val sizeLabel = formatPdfMegabytes(downloadBytes)
+                    PdfInSheetConfirmPanel(
+                        title = stringResource(R.string.distill_pdf_model_confirm_title),
+                        body = stringResource(R.string.distill_pdf_model_confirm_body, sizeLabel),
+                        confirmLabel = stringResource(R.string.distill_pdf_model_confirm_action, sizeLabel),
+                        confirmTag = "distill_pdf_confirm_model_download",
+                        confirmEnabled = true,
+                        onConfirm = {
+                            showModelDownloadConfirm = false
+                            pdfService.startModelDownload()
+                        },
+                        onDismiss = { showModelDownloadConfirm = false },
+                    )
+                } else if (activeNavTarget != null && activePage != null) {
+                    PdfUnsavedNavigationPanel(
+                        pageNumber = activePage,
+                        saving = savingProofread,
+                        onSaveAndLeave = {
+                            pendingNavigation = null
+                            triggerSaveProofread(
+                                pageNumber = activePage,
+                                textToSave = draftText,
+                                targetStatus = DistillMaterialPageStatus.CORRECTED,
+                                baseRevision = loadedBaseRevision,
+                                basePageRevision = loadedBasePageRevision,
+                                operationId = pendingSaveOpId,
+                                onSavedSuccess = { executeNavigation(activeNavTarget) },
+                            )
+                        },
+                        onDiscardAndLeave = {
+                            pendingNavigation = null
+                            draftText = loadedText
+                            executeNavigation(activeNavTarget)
+                        },
+                        onStay = { pendingNavigation = null },
+                    )
+                } else if (activeReocrPage != null) {
+                    PdfInSheetConfirmPanel(
+                        title = stringResource(R.string.distill_pdf_reocr_corrected_title),
+                        body = stringResource(R.string.distill_pdf_reocr_corrected_body, activeReocrPage),
+                        confirmLabel = stringResource(R.string.distill_pdf_reocr_corrected_confirm),
+                        confirmTag = "distill_pdf_confirm_reocr_corrected",
+                        confirmEnabled = true,
+                        onConfirm = {
+                            pendingReocrCorrectedPage = null
+                            triggerStartRecognition(
+                                DistillPdfStartOcrParams(
+                                    pageNumbers = listOf(activeReocrPage),
+                                    includeRecognized = true,
+                                    includeCorrected = true,
+                                ),
+                            )
+                        },
+                        onDismiss = { pendingReocrCorrectedPage = null },
+                    )
+                } else if (activeSkipPage != null) {
+                    PdfInSheetConfirmPanel(
+                        title = stringResource(R.string.distill_pdf_skip_confirm_title, activeSkipPage),
+                        body = stringResource(R.string.distill_pdf_skip_confirm_body),
+                        confirmLabel = stringResource(R.string.distill_pdf_skip_confirm_action),
+                        confirmTag = "distill_pdf_confirm_skip_page",
+                        confirmEnabled = !savingProofread,
+                        onConfirm = {
+                            pendingSkipPage = null
+                            triggerSaveProofread(
+                                pageNumber = activeSkipPage,
+                                textToSave = "",
+                                targetStatus = DistillMaterialPageStatus.SKIPPED,
+                                baseRevision = loadedBaseRevision,
+                                basePageRevision = loadedBasePageRevision,
+                                operationId = Uuid.random().toString(),
+                            )
+                        },
+                        onDismiss = { pendingSkipPage = null },
+                    )
+                } else if (activePage != null) {
                     val trackedPages = pdfState?.pages.orEmpty()
                     val currentPos = trackedPages.indexOfFirst { it.pageNumber == activePage }
                     val prevPageNumber = trackedPages.getOrNull(currentPos - 1)?.pageNumber
@@ -883,214 +1044,6 @@ internal fun DistillPdfProofreadSheet(
             focusedLineText = focusedLowConfLine?.let { lineAt(draftText, it) },
             onRetryImage = { imageReloadNonce++ },
             onDismiss = { showFullscreenImage = false },
-        )
-    }
-
-    // Active offline OCR model download confirmation dialog (shows exact size, never auto-starts OCR)
-    if (showModelDownloadConfirm) {
-        val downloadBytes = pdfState?.model?.expectedDownloadBytes
-            ?: pdfService.getModelStatus().expectedDownloadBytes
-        val sizeLabel = formatPdfMegabytes(downloadBytes)
-        AlertDialog(
-            onDismissRequest = { showModelDownloadConfirm = false },
-            title = { Text(stringResource(R.string.distill_pdf_model_confirm_title)) },
-            text = {
-                Text(
-                    text = stringResource(R.string.distill_pdf_model_confirm_body, sizeLabel),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showModelDownloadConfirm = false
-                        pdfService.startModelDownload()
-                    },
-                    modifier = Modifier.testTag("distill_pdf_confirm_model_download"),
-                ) {
-                    Text(stringResource(R.string.distill_pdf_model_confirm_action, sizeLabel))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showModelDownloadConfirm = false }) {
-                    Text(stringResource(R.string.distill_pdf_cancel))
-                }
-            },
-        )
-    }
-
-    // Unsaved changes guard dialog
-    val navTarget = pendingNavigation
-    val activePageForNav = selectedPage
-    if (navTarget != null && activePageForNav != null) {
-        AlertDialog(
-            onDismissRequest = { pendingNavigation = null },
-            title = { Text(stringResource(R.string.distill_pdf_unsaved_title)) },
-            text = {
-                Text(
-                    text = stringResource(R.string.distill_pdf_unsaved_body, activePageForNav),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = !savingProofread,
-                    onClick = {
-                        pendingNavigation = null
-                        triggerSaveProofread(
-                            pageNumber = activePageForNav,
-                            textToSave = draftText,
-                            targetStatus = DistillMaterialPageStatus.CORRECTED,
-                            baseRevision = loadedBaseRevision,
-                            basePageRevision = loadedBasePageRevision,
-                            operationId = pendingSaveOpId,
-                            onSavedSuccess = { executeNavigation(navTarget) },
-                        )
-                    },
-                ) {
-                    Text(stringResource(R.string.distill_pdf_unsaved_save))
-                }
-            },
-            dismissButton = {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(
-                        enabled = !savingProofread,
-                        onClick = {
-                            pendingNavigation = null
-                            draftText = loadedText
-                            executeNavigation(navTarget)
-                        },
-                    ) {
-                        Text(
-                            text = stringResource(R.string.distill_pdf_unsaved_discard),
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                    TextButton(
-                        enabled = !savingProofread,
-                        onClick = { pendingNavigation = null },
-                    ) {
-                        Text(stringResource(R.string.distill_pdf_unsaved_stay))
-                    }
-                }
-            },
-        )
-    }
-
-    // Confirm overwriting a manually proofread page via re-OCR
-    val reocrPage = pendingReocrCorrectedPage
-    if (reocrPage != null) {
-        AlertDialog(
-            onDismissRequest = { pendingReocrCorrectedPage = null },
-            title = { Text(stringResource(R.string.distill_pdf_reocr_corrected_title)) },
-            text = {
-                Text(
-                    text = stringResource(R.string.distill_pdf_reocr_corrected_body, reocrPage),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingReocrCorrectedPage = null
-                        triggerStartRecognition(
-                            DistillPdfStartOcrParams(
-                                pageNumbers = listOf(reocrPage),
-                                includeRecognized = true,
-                                includeCorrected = true,
-                            ),
-                        )
-                    },
-                ) {
-                    Text(stringResource(R.string.distill_pdf_reocr_corrected_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingReocrCorrectedPage = null }) {
-                    Text(stringResource(R.string.distill_pdf_cancel))
-                }
-            },
-        )
-    }
-
-    // Confirm marking a non-empty page as skipped
-    val skipPage = pendingSkipPage
-    if (skipPage != null) {
-        AlertDialog(
-            onDismissRequest = { pendingSkipPage = null },
-            title = { Text(stringResource(R.string.distill_pdf_skip_confirm_title, skipPage)) },
-            text = {
-                Text(
-                    text = stringResource(R.string.distill_pdf_skip_confirm_body),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = !savingProofread,
-                    onClick = {
-                        pendingSkipPage = null
-                        triggerSaveProofread(
-                            pageNumber = skipPage,
-                            textToSave = "",
-                            targetStatus = DistillMaterialPageStatus.SKIPPED,
-                            baseRevision = loadedBaseRevision,
-                            basePageRevision = loadedBasePageRevision,
-                            operationId = Uuid.random().toString(),
-                        )
-                    },
-                ) {
-                    Text(stringResource(R.string.distill_pdf_skip_confirm_action))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingSkipPage = null }) {
-                    Text(stringResource(R.string.distill_pdf_cancel))
-                }
-            },
-        )
-    }
-
-    // Revision / page conflict resolution dialog (preserves user draft)
-    val conflict = conflictState
-    if (conflict != null) {
-        PdfProofreadConflictDialog(
-            conflict = conflict,
-            saving = savingProofread,
-            onCopyLatest = {
-                val latest = conflict.currentPage?.text.orEmpty()
-                if (latest.isNotEmpty()) {
-                    onCopyText(latest)
-                    onShowMessage(context.getString(R.string.distill_pdf_copied_toast), false)
-                }
-            },
-            onUseLatest = {
-                val latestText = conflict.currentPage?.text.orEmpty()
-                loadedText = latestText
-                draftText = latestText
-                loadedBaseRevision = conflict.currentMaterial.revision
-                loadedBasePageRevision = conflict.currentPage?.revision
-                pendingSaveOpId = Uuid.random().toString()
-                if (conflict.currentPage != null) {
-                    pageDetail = pageDetail?.copy(
-                        materialRevision = conflict.currentMaterial.revision,
-                        page = conflict.currentPage,
-                    )
-                }
-                conflictState = null
-                onMaterialUpdated(conflict.currentMaterial)
-            },
-            onKeepMineAndSave = {
-                triggerSaveProofread(
-                    pageNumber = conflict.pageNumber,
-                    textToSave = conflict.draftText,
-                    targetStatus = conflict.targetStatus,
-                    baseRevision = conflict.currentMaterial.revision,
-                    basePageRevision = conflict.currentPage?.revision,
-                    operationId = Uuid.random().toString(),
-                )
-            },
-            onDismiss = { conflictState = null },
         )
     }
 }
@@ -1382,7 +1335,6 @@ private fun PdfMissingOriginalBanner(
             .testTag("distill_pdf_missing_original_banner"),
         shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
     ) {
         Column(
             modifier = Modifier
@@ -1450,7 +1402,6 @@ private fun PdfRangesNeedReviewBanner(
             .testTag("distill_pdf_ranges_review_banner"),
         shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
     ) {
         Row(
             modifier = Modifier
@@ -1616,8 +1567,7 @@ private fun PdfOcrModelCard(
                     "checksum_mismatch" -> stringResource(R.string.distill_pdf_model_error_checksum)
                     "storage" -> stringResource(R.string.distill_pdf_model_error_storage)
                     "cancelled" -> stringResource(R.string.distill_pdf_model_error_cancelled, expectedSizeText)
-                    else -> model.errorDetail?.takeIf { it.isNotBlank() }
-                        ?: stringResource(R.string.distill_pdf_model_error_network)
+                    else -> stringResource(R.string.distill_pdf_model_error_network)
                 }
             }
 
@@ -1794,9 +1744,10 @@ private fun PdfSummaryAndRunCard(
                 )
             }
 
-            if (run.status == DistillPdfRunStatus.FAILED && !run.errorMessage.isNullOrBlank()) {
+            if (run.status == DistillPdfRunStatus.FAILED && run.errorCode != null) {
+                val context = LocalContext.current
                 Text(
-                    text = run.errorMessage,
+                    text = distillPdfErrorMessage(context, run.errorCode, null),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -1968,9 +1919,9 @@ private fun PdfPageSummaryRow(
                 }
             }
 
-            if (!page.errorMessage.isNullOrBlank()) {
+            if (page.status == DistillMaterialPageStatus.FAILED) {
                 Text(
-                    text = page.errorMessage,
+                    text = stringResource(R.string.distill_pdf_err_generic),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     maxLines = 2,
@@ -2031,6 +1982,9 @@ private fun ColumnScope.PdfPageProofreadView(
     onRequestOcrPage: (isCorrected: Boolean) -> Unit,
     onAttachOriginal: () -> Unit,
 ) {
+    val imeVisible = WindowInsets.isImeVisible
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var imeOverflowExpanded by remember(pageNumber) { mutableStateOf(false) }
     val originalAvailable = detail?.originalAvailable ?: pdfState?.originalAvailable ?: false
     val runActive = (detail?.run?.status ?: pdfState?.run?.status)?.isActive == true
     val page = detail?.page
@@ -2073,7 +2027,7 @@ private fun ColumnScope.PdfPageProofreadView(
         IconButton(
             onClick = { prevPageNumber?.let(onNavigatePage) },
             enabled = prevPageNumber != null,
-            modifier = Modifier.size(34.dp),
+            modifier = Modifier.size(36.dp),
         ) {
             Icon(
                 imageVector = HugeIcons.ArrowLeft01,
@@ -2084,7 +2038,7 @@ private fun ColumnScope.PdfPageProofreadView(
         IconButton(
             onClick = { nextPageNumber?.let(onNavigatePage) },
             enabled = nextPageNumber != null,
-            modifier = Modifier.size(34.dp),
+            modifier = Modifier.size(36.dp),
         ) {
             Icon(
                 imageVector = HugeIcons.ArrowRight01,
@@ -2095,7 +2049,7 @@ private fun ColumnScope.PdfPageProofreadView(
         IconButton(
             onClick = onCopyText,
             enabled = draftText.isNotEmpty(),
-            modifier = Modifier.size(34.dp),
+            modifier = Modifier.size(36.dp),
         ) {
             Icon(
                 imageVector = HugeIcons.Copy01,
@@ -2105,7 +2059,7 @@ private fun ColumnScope.PdfPageProofreadView(
         }
         IconButton(
             onClick = onCloseSheet,
-            modifier = Modifier.size(34.dp),
+            modifier = Modifier.size(36.dp),
         ) {
             Icon(
                 imageVector = HugeIcons.Cancel01,
@@ -2165,74 +2119,111 @@ private fun ColumnScope.PdfPageProofreadView(
         return
     }
 
-    // Status + compare layout mode bar
+    // Status + compare layout mode bar (collapses to compact single row while soft keyboard is open)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = AppSpacing.sm, vertical = if (imeVisible) 3.dp else 6.dp),
+        verticalArrangement = Arrangement.spacedBy(if (imeVisible) 4.dp else 6.dp),
     ) {
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val colors = pageStatusPillColors(page.status)
-            PdfPill(
-                text = stringResource(pageStatusLabelRes(page.status)),
-                containerColor = colors.first,
-                contentColor = colors.second,
-            )
-            if (page.status == DistillMaterialPageStatus.CORRECTED) {
-                PdfPill(
-                    text = stringResource(R.string.distill_pdf_manual_protected_badge),
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-            if (detail.needsTextSync) {
-                PdfPill(
-                    text = stringResource(R.string.distill_pdf_unsynced_badge),
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                )
-            }
-            if (originalAvailable) {
-                CliChoiceChip(
-                    label = stringResource(R.string.distill_pdf_view_split),
-                    selected = compareLayout == PdfCompareLayout.SPLIT,
-                    onClick = { onCompareLayoutChange(PdfCompareLayout.SPLIT) },
-                )
-                CliChoiceChip(
-                    label = stringResource(R.string.distill_pdf_view_image),
-                    selected = compareLayout == PdfCompareLayout.IMAGE_ONLY,
-                    onClick = { onCompareLayoutChange(PdfCompareLayout.IMAGE_ONLY) },
-                )
-                CliChoiceChip(
-                    label = stringResource(R.string.distill_pdf_view_text),
-                    selected = compareLayout == PdfCompareLayout.TEXT_ONLY,
-                    onClick = { onCompareLayoutChange(PdfCompareLayout.TEXT_ONLY) },
-                )
-            }
-        }
-
-        if (hasExternalUpdateWhileEditing) {
-            Surface(
-                shape = MaterialTheme.shapes.extraSmall,
-                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
-                modifier = Modifier.fillMaxWidth(),
+        if (imeVisible) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.distill_pdf_external_update_notice),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                val colors = pageStatusPillColors(page.status)
+                PdfPill(
+                    text = stringResource(pageStatusLabelRes(page.status)),
+                    containerColor = colors.first,
+                    contentColor = colors.second,
                 )
+                if (originalAvailable) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_pdf_view_split),
+                        selected = compareLayout == PdfCompareLayout.SPLIT,
+                        onClick = { onCompareLayoutChange(PdfCompareLayout.SPLIT) },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_pdf_view_image),
+                        selected = compareLayout == PdfCompareLayout.IMAGE_ONLY,
+                        onClick = {
+                            keyboardController?.hide()
+                            onCompareLayoutChange(PdfCompareLayout.IMAGE_ONLY)
+                        },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_pdf_view_text),
+                        selected = compareLayout == PdfCompareLayout.TEXT_ONLY,
+                        onClick = { onCompareLayoutChange(PdfCompareLayout.TEXT_ONLY) },
+                    )
+                }
             }
-        }
+        } else {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val colors = pageStatusPillColors(page.status)
+                PdfPill(
+                    text = stringResource(pageStatusLabelRes(page.status)),
+                    containerColor = colors.first,
+                    contentColor = colors.second,
+                )
+                if (page.status == DistillMaterialPageStatus.CORRECTED) {
+                    PdfPill(
+                        text = stringResource(R.string.distill_pdf_manual_protected_badge),
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+                if (detail.needsTextSync) {
+                    PdfPill(
+                        text = stringResource(R.string.distill_pdf_unsynced_badge),
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+                if (originalAvailable) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_pdf_view_split),
+                        selected = compareLayout == PdfCompareLayout.SPLIT,
+                        onClick = { onCompareLayoutChange(PdfCompareLayout.SPLIT) },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_pdf_view_image),
+                        selected = compareLayout == PdfCompareLayout.IMAGE_ONLY,
+                        onClick = { onCompareLayoutChange(PdfCompareLayout.IMAGE_ONLY) },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_pdf_view_text),
+                        selected = compareLayout == PdfCompareLayout.TEXT_ONLY,
+                        onClick = { onCompareLayoutChange(PdfCompareLayout.TEXT_ONLY) },
+                    )
+                }
+            }
 
-        if (pdfState?.rangesNeedReview == true || materialRangesNeedReview) {
-            PdfRangesNeedReviewBanner()
+            if (hasExternalUpdateWhileEditing) {
+                Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_pdf_external_update_notice),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+            }
+
+            if (pdfState?.rangesNeedReview == true || materialRangesNeedReview) {
+                PdfRangesNeedReviewBanner()
+            }
         }
     }
 
@@ -2248,9 +2239,9 @@ private fun ColumnScope.PdfPageProofreadView(
 
         Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (imeVisible) 6.dp else 8.dp),
         ) {
-            if (!originalAvailable) {
+            if (!originalAvailable && !imeVisible) {
                 PdfMissingOriginalBanner(
                     attaching = attachingOriginal,
                     onAttachOriginal = onAttachOriginal,
@@ -2263,7 +2254,9 @@ private fun ColumnScope.PdfPageProofreadView(
                         .weight(1f)
                         .fillMaxWidth()
                 } else {
-                    val splitHeight = if (availHeight >= 300.dp) {
+                    val splitHeight = if (imeVisible) {
+                        (availHeight * 0.28f).coerceIn(72.dp, 96.dp)
+                    } else if (availHeight >= 300.dp) {
                         (availHeight * 0.40f).coerceIn(136.dp, 260.dp)
                     } else {
                         116.dp
@@ -2293,57 +2286,65 @@ private fun ColumnScope.PdfPageProofreadView(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (imeVisible) 4.dp else 6.dp),
                 ) {
-                    // Low-confidence line jump strip
+                    // Low-confidence line jump strip (1 compact chip while typing so editor keeps >= 4 lines)
                     if (lowConfLines.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = stringResource(R.string.distill_pdf_low_conf_header, lowConfLines.size),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.tertiary,
+                        if (imeVisible) {
+                            CliChoiceChip(
+                                label = stringResource(R.string.distill_mat_pdf_low_conf_compact, lowConfLines.size),
+                                selected = focusedLowConfLine != null,
+                                onClick = { keyboardController?.hide() },
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                lowConfLines.forEach { lineIdx ->
-                                    val conf = confidenceByLine[lineIdx]
-                                    val chipLabel = if (conf != null) {
-                                        stringResource(
-                                            R.string.distill_pdf_low_conf_line_chip_pct,
-                                            lineIdx + 1,
-                                            (conf * 100f).roundToInt().coerceIn(0, 100),
-                                        )
-                                    } else {
-                                        stringResource(R.string.distill_pdf_low_conf_line_chip, lineIdx + 1)
-                                    }
-                                    CliChoiceChip(
-                                        label = chipLabel,
-                                        selected = focusedLowConfLine == lineIdx,
-                                        onClick = { onFocusLowConfLine(lineIdx) },
-                                    )
-                                }
-                            }
-                            if (focusedLowConfLine != null) {
-                                val snippet = remember(draftText, focusedLowConfLine) {
-                                    lineAt(draftText, focusedLowConfLine)
-                                }
-                                Surface(
-                                    shape = MaterialTheme.shapes.extraSmall,
-                                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
-                                    modifier = Modifier.fillMaxWidth(),
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = stringResource(R.string.distill_pdf_low_conf_header, lowConfLines.size),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Text(
-                                        text = "${stringResource(R.string.distill_pdf_low_conf_focused_label, focusedLowConfLine + 1)} ${snippet.orEmpty()}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    )
+                                    lowConfLines.forEach { lineIdx ->
+                                        val conf = confidenceByLine[lineIdx]
+                                        val chipLabel = if (conf != null) {
+                                            stringResource(
+                                                R.string.distill_pdf_low_conf_line_chip_pct,
+                                                lineIdx + 1,
+                                                (conf * 100f).roundToInt().coerceIn(0, 100),
+                                            )
+                                        } else {
+                                            stringResource(R.string.distill_pdf_low_conf_line_chip, lineIdx + 1)
+                                        }
+                                        CliChoiceChip(
+                                            label = chipLabel,
+                                            selected = focusedLowConfLine == lineIdx,
+                                            onClick = { onFocusLowConfLine(lineIdx) },
+                                        )
+                                    }
+                                }
+                                if (focusedLowConfLine != null) {
+                                    val snippet = remember(draftText, focusedLowConfLine) {
+                                        lineAt(draftText, focusedLowConfLine)
+                                    }
+                                    Surface(
+                                        shape = MaterialTheme.shapes.extraSmall,
+                                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = "${stringResource(R.string.distill_pdf_low_conf_focused_label, focusedLowConfLine + 1)} ${snippet.orEmpty()}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2383,73 +2384,165 @@ private fun ColumnScope.PdfPageProofreadView(
     }
 
     HorizontalDivider(
-        modifier = Modifier.padding(top = 6.dp),
+        modifier = Modifier.padding(top = if (imeVisible) 4.dp else 6.dp),
         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
     )
 
-    // Bottom action bar (compact & wraps gracefully on narrow widths)
-    FlowRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Button(
-            onClick = onSaveProofread,
-            enabled = !saving && (hasUnsavedChanges || page.status != DistillMaterialPageStatus.CORRECTED),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
-            modifier = Modifier.testTag("distill_pdf_save_proofread_btn"),
+    // Bottom action bar: single compact row while IME is open so Save stays reachable without wasting vertical space
+    if (imeVisible) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (saving) {
-                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-            } else {
-                Icon(HugeIcons.Tick01, null, modifier = Modifier.size(15.dp))
-            }
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = stringResource(
-                    if (saving) R.string.distill_pdf_saving else R.string.distill_pdf_save_proofread,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        if (page.status != DistillMaterialPageStatus.SKIPPED) {
-            OutlinedButton(
-                onClick = onRequestSkipPage,
-                enabled = !saving && !controlBusy,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
-                modifier = Modifier.testTag("distill_pdf_skip_page_btn"),
+            Button(
+                onClick = {
+                    keyboardController?.hide()
+                    onSaveProofread()
+                },
+                enabled = !saving && (hasUnsavedChanges || page.status != DistillMaterialPageStatus.CORRECTED),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("distill_pdf_save_proofread_btn"),
             ) {
+                if (saving) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(HugeIcons.Tick01, null, modifier = Modifier.size(15.dp))
+                }
+                Spacer(Modifier.width(6.dp))
                 Text(
-                    text = stringResource(R.string.distill_pdf_mark_skipped),
+                    text = stringResource(
+                        if (saving) R.string.distill_pdf_saving else R.string.distill_pdf_save_proofread,
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            TextButton(
+                onClick = { keyboardController?.hide() },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_mat_hide_keyboard),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+            Box {
+                IconButton(
+                    onClick = { imeOverflowExpanded = true },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.MoreVertical,
+                        contentDescription = stringResource(R.string.more_options),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = imeOverflowExpanded,
+                    onDismissRequest = { imeOverflowExpanded = false },
+                ) {
+                    if (page.status != DistillMaterialPageStatus.SKIPPED) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.distill_pdf_mark_skipped)) },
+                            enabled = !saving && !controlBusy,
+                            onClick = {
+                                imeOverflowExpanded = false
+                                keyboardController?.hide()
+                                onRequestSkipPage()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                stringResource(
+                                    if (page.status == DistillMaterialPageStatus.PENDING || page.status == DistillMaterialPageStatus.FAILED) {
+                                        R.string.distill_pdf_ocr_this_page
+                                    } else {
+                                        R.string.distill_pdf_reocr_this_page
+                                    },
+                                ),
+                            )
+                        },
+                        enabled = !saving && !controlBusy && !runActive && originalAvailable,
+                        onClick = {
+                            imeOverflowExpanded = false
+                            keyboardController?.hide()
+                            onRequestOcrPage(page.status == DistillMaterialPageStatus.CORRECTED)
+                        },
+                    )
+                }
+            }
         }
-
-        OutlinedButton(
-            onClick = { onRequestOcrPage(page.status == DistillMaterialPageStatus.CORRECTED) },
-            enabled = !saving && !controlBusy && !runActive && originalAvailable,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
-            modifier = Modifier.testTag("distill_pdf_ocr_page_btn"),
+    } else {
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(5.dp))
-            Text(
-                text = stringResource(
-                    if (page.status == DistillMaterialPageStatus.PENDING || page.status == DistillMaterialPageStatus.FAILED) {
-                        R.string.distill_pdf_ocr_this_page
-                    } else {
-                        R.string.distill_pdf_reocr_this_page
-                    },
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Button(
+                onClick = onSaveProofread,
+                enabled = !saving && (hasUnsavedChanges || page.status != DistillMaterialPageStatus.CORRECTED),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                modifier = Modifier.testTag("distill_pdf_save_proofread_btn"),
+            ) {
+                if (saving) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(HugeIcons.Tick01, null, modifier = Modifier.size(15.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(
+                        if (saving) R.string.distill_pdf_saving else R.string.distill_pdf_save_proofread,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (page.status != DistillMaterialPageStatus.SKIPPED) {
+                OutlinedButton(
+                    onClick = onRequestSkipPage,
+                    enabled = !saving && !controlBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+                    modifier = Modifier.testTag("distill_pdf_skip_page_btn"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_pdf_mark_skipped),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = { onRequestOcrPage(page.status == DistillMaterialPageStatus.CORRECTED) },
+                enabled = !saving && !controlBusy && !runActive && originalAvailable,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+                modifier = Modifier.testTag("distill_pdf_ocr_page_btn"),
+            ) {
+                Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = stringResource(
+                        if (page.status == DistillMaterialPageStatus.PENDING || page.status == DistillMaterialPageStatus.FAILED) {
+                            R.string.distill_pdf_ocr_this_page
+                        } else {
+                            R.string.distill_pdf_reocr_this_page
+                        },
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -2620,13 +2713,13 @@ private fun PdfZoomablePageImagePane(
                         if (lowConfidenceBoxes.isNotEmpty()) {
                             IconButton(
                                 onClick = onToggleBoxes,
-                                modifier = Modifier.size(28.dp),
+                                modifier = Modifier.size(34.dp),
                             ) {
                                 Icon(
                                     imageVector = if (showBoxes) HugeIcons.View else HugeIcons.ViewOff,
                                     contentDescription = stringResource(R.string.distill_pdf_image_boxes_toggle),
                                     tint = if (showBoxes) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(15.dp),
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
                         }
@@ -2637,12 +2730,12 @@ private fun PdfZoomablePageImagePane(
                                 pan = clampPan(pan, next)
                             },
                             enabled = scale > 1.05f,
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.MinusSign,
                                 contentDescription = stringResource(R.string.distill_pdf_image_zoom_out),
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(15.dp),
                             )
                         }
                         IconButton(
@@ -2652,12 +2745,12 @@ private fun PdfZoomablePageImagePane(
                                 pan = clampPan(pan, next)
                             },
                             enabled = scale < 4.45f,
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.PlusSign,
                                 contentDescription = stringResource(R.string.distill_pdf_image_zoom_in),
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(15.dp),
                             )
                         }
                         if (scale > 1.05f) {
@@ -2673,18 +2766,18 @@ private fun PdfZoomablePageImagePane(
                                         scale = 1f
                                         pan = Offset.Zero
                                     }
-                                    .padding(horizontal = 5.dp, vertical = 3.dp),
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
                             )
                         }
                         if (onOpenFullscreen != null) {
                             IconButton(
                                 onClick = onOpenFullscreen,
-                                modifier = Modifier.size(28.dp),
+                                modifier = Modifier.size(34.dp),
                             ) {
                                 Icon(
                                     imageVector = HugeIcons.Fullscreen,
                                     contentDescription = stringResource(R.string.distill_pdf_image_fullscreen),
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(15.dp),
                                 )
                             }
                         }
@@ -2781,7 +2874,159 @@ private fun PdfFullscreenImageDialog(
 }
 
 @Composable
-private fun PdfProofreadConflictDialog(
+private fun ColumnScope.PdfInSheetConfirmPanel(
+    title: String,
+    body: String,
+    confirmLabel: String,
+    confirmTag: String,
+    confirmEnabled: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AppSpacing.xs, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(36.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.ArrowLeft01,
+                contentDescription = stringResource(R.string.distill_pdf_back),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.compactSheetTitle,
+            modifier = Modifier.weight(1f),
+        )
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    Column(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(AppSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = body,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = onDismiss) {
+            Text(stringResource(R.string.distill_pdf_cancel))
+        }
+        Button(
+            onClick = onConfirm,
+            enabled = confirmEnabled,
+            modifier = Modifier
+                .padding(start = 8.dp)
+                .testTag(confirmTag),
+        ) {
+            Text(confirmLabel)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ColumnScope.PdfUnsavedNavigationPanel(
+    pageNumber: Int,
+    saving: Boolean,
+    onSaveAndLeave: () -> Unit,
+    onDiscardAndLeave: () -> Unit,
+    onStay: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AppSpacing.xs, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        IconButton(
+            onClick = onStay,
+            enabled = !saving,
+            modifier = Modifier.size(36.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.ArrowLeft01,
+                contentDescription = stringResource(R.string.distill_pdf_back),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Text(
+            text = stringResource(R.string.distill_pdf_unsaved_title),
+            style = MaterialTheme.typography.compactSheetTitle,
+            modifier = Modifier.weight(1f),
+        )
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    Column(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(AppSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.distill_pdf_unsaved_body, pageNumber),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    FlowRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        TextButton(
+            enabled = !saving,
+            onClick = onStay,
+        ) {
+            Text(stringResource(R.string.distill_pdf_unsaved_stay))
+        }
+        TextButton(
+            enabled = !saving,
+            onClick = onDiscardAndLeave,
+        ) {
+            Text(
+                text = stringResource(R.string.distill_pdf_unsaved_discard),
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Button(
+            enabled = !saving,
+            onClick = onSaveAndLeave,
+        ) {
+            Text(stringResource(R.string.distill_pdf_unsaved_save))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ColumnScope.PdfProofreadConflictPanel(
     conflict: PdfProofreadConflictState,
     saving: Boolean,
     onCopyLatest: () -> Unit,
@@ -2796,102 +3041,123 @@ private fun PdfProofreadConflictDialog(
         stringResource(R.string.distill_pdf_conflict_material_desc)
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_pdf_conflict_title)) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 360.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = descText,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AppSpacing.xs, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        IconButton(
+            onClick = onDismiss,
+            enabled = !saving,
+            modifier = Modifier.size(36.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.ArrowLeft01,
+                contentDescription = stringResource(R.string.distill_pdf_back),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Text(
+            text = stringResource(R.string.distill_pdf_conflict_title),
+            style = MaterialTheme.typography.compactSheetTitle,
+            modifier = Modifier.weight(1f),
+        )
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.distill_pdf_conflict_latest_label),
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (latestText.isNotEmpty()) {
-                        TextButton(onClick = onCopyLatest, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            Text(
-                                text = stringResource(R.string.distill_pdf_conflict_copy_latest),
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
-                    }
-                }
-                Surface(
-                    shape = MaterialTheme.shapes.extraSmall,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .amoledOutline(MaterialTheme.shapes.extraSmall),
-                ) {
-                    Text(
-                        text = latestText.ifBlank { stringResource(R.string.distill_pdf_empty_preview) },
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 6,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
+    Column(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(AppSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = descText,
+            style = MaterialTheme.typography.bodySmall,
+        )
 
-                Text(
-                    text = stringResource(R.string.distill_pdf_conflict_mine_label),
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                Surface(
-                    shape = MaterialTheme.shapes.extraSmall,
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.distill_pdf_conflict_latest_label),
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f),
+            )
+            if (latestText.isNotEmpty()) {
+                TextButton(onClick = onCopyLatest, contentPadding = PaddingValues(horizontal = 6.dp)) {
                     Text(
-                        text = conflict.draftText.ifBlank { stringResource(R.string.distill_pdf_empty_preview) },
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 6,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(8.dp),
+                        text = stringResource(R.string.distill_pdf_conflict_copy_latest),
+                        style = MaterialTheme.typography.labelSmall,
                     )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                enabled = !saving,
-                onClick = onKeepMineAndSave,
-                modifier = Modifier.testTag("distill_pdf_conflict_keep_mine"),
-            ) {
-                Text(stringResource(R.string.distill_pdf_conflict_keep_mine))
-            }
-        },
-        dismissButton = {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(
-                    enabled = !saving,
-                    onClick = onUseLatest,
-                    modifier = Modifier.testTag("distill_pdf_conflict_use_latest"),
-                ) {
-                    Text(stringResource(R.string.distill_pdf_conflict_use_latest))
-                }
-                TextButton(
-                    enabled = !saving,
-                    onClick = onDismiss,
-                ) {
-                    Text(stringResource(R.string.distill_pdf_cancel))
-                }
-            }
-        },
-    )
+        }
+        Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .amoledOutline(MaterialTheme.shapes.extraSmall),
+        ) {
+            Text(
+                text = latestText.ifBlank { stringResource(R.string.distill_pdf_empty_preview) },
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+
+        Text(
+            text = stringResource(R.string.distill_pdf_conflict_mine_label),
+            style = MaterialTheme.typography.labelMedium,
+        )
+        Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = conflict.draftText.ifBlank { stringResource(R.string.distill_pdf_empty_preview) },
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    FlowRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        TextButton(
+            enabled = !saving,
+            onClick = onDismiss,
+        ) {
+            Text(stringResource(R.string.distill_pdf_cancel))
+        }
+        OutlinedButton(
+            enabled = !saving,
+            onClick = onUseLatest,
+            modifier = Modifier.testTag("distill_pdf_conflict_use_latest"),
+        ) {
+            Text(stringResource(R.string.distill_pdf_conflict_use_latest))
+        }
+        Button(
+            enabled = !saving,
+            onClick = onKeepMineAndSave,
+            modifier = Modifier.testTag("distill_pdf_conflict_keep_mine"),
+        ) {
+            Text(stringResource(R.string.distill_pdf_conflict_keep_mine))
+        }
+    }
 }
 
 @Composable
@@ -3014,7 +3280,6 @@ private fun distillPdfErrorMessage(
     }
     return when {
         res != null -> context.getString(res)
-        !fallback.isNullOrBlank() -> fallback
         else -> context.getString(R.string.distill_pdf_err_generic)
     }
 }

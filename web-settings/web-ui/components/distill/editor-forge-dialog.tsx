@@ -2,7 +2,6 @@ import * as React from "react";
 import {
   AlertTriangle,
   Check,
-  LayoutGrid,
   Loader2,
   RefreshCw,
 } from "lucide-react";
@@ -12,23 +11,16 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { cn } from "~/lib/utils";
-import {
-  SettingsDialogContent,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId } from "@overlay/lib/distill";
 import { snapUtf16Boundary } from "@overlay/lib/distill-furnace";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import {
+  bindForgeClientScope,
   createEmptyForgeDraft,
+  getBoundForgeInstanceId,
+  getForgeWriteEpoch,
+  isForgeCapabilityUnsupportedError,
   extractForgeErrorCode,
   forgeApi,
   formatForgeError,
@@ -40,10 +32,18 @@ import {
   type ForgeMethod,
   type ForgeSource,
   type ForgeSpan,
+  type ForgeSummary,
 } from "@overlay/lib/distill-session";
 import type { DistillBlock } from "@overlay/lib/distill-types";
 import { forgeMethodName } from "@overlay/routes/DistillForgeGrid";
 import type { DistillBlockSelection } from "./editor-buffer";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  FurnaceGlyph,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 export type EditorForgeScope = "style" | "blocks" | "selection";
 
@@ -83,11 +83,17 @@ const EXTRACT_FORGE_METHOD: MethodOption = {
   enHint: "Find quotes",
 };
 
-interface PendingCreateOperation {
+const MULTI_SOURCE_METHODS = new Set<ForgeMethod>(["blend", "compare"]);
+
+type TargetDeliveryMode = "new" | "append" | "replace_primary" | "replace";
+
+interface PendingForgeDeliveryOperation {
   operationId: string;
   fingerprint: string;
   restoreGeneration: string;
   method: ForgeMethod;
+  targetSessionId: string | null;
+  baseRevision?: number;
   draft: ForgeDraft;
 }
 
@@ -239,20 +245,29 @@ export function DistillEditorForgeDialog({
   const [scope, setScope] = React.useState<EditorForgeScope>("style");
   const [selectedBlockIds, setSelectedBlockIds] = React.useState<string[]>([]);
   const [method, setMethod] = React.useState<ForgeMethod>("blend");
+  const [targetMode, setTargetMode] = React.useState<TargetDeliveryMode>("new");
+  const [targetSessionId, setTargetSessionId] = React.useState<string>("");
+  const [methodSessions, setMethodSessions] = React.useState<ForgeSummary[]>([]);
+  const [sessionsLoading, setSessionsLoading] = React.useState(false);
+  const [sessionsError, setSessionsError] = React.useState<string | null>(null);
+  const [sessionsReloadTick, setSessionsReloadTick] = React.useState(0);
   const [submitting, setSubmitting] = React.useState(false);
   const [refreshingGen, setRefreshingGen] = React.useState(false);
   const [errorText, setErrorText] = React.useState<string | null>(null);
   const [restoreGenStale, setRestoreGenStale] = React.useState(false);
   const [unsupportedForge, setUnsupportedForge] = React.useState(false);
-  const [lostOp, setLostOp] = React.useState<PendingCreateOperation | null>(null);
+  const [lostOp, setLostOp] = React.useState<PendingForgeDeliveryOperation | null>(null);
 
   const mountedRef = React.useRef(true);
   const openRef = React.useRef(open);
   openRef.current = open;
   const submittingRef = React.useRef(false);
   const boundRestoreGenRef = React.useRef<string | null>(null);
+  const loginEpoch = React.useRef(getForgeWriteEpoch());
   const restoreGenPromiseRef = React.useRef<Promise<string | null> | null>(null);
-  const pendingOpRef = React.useRef<PendingCreateOperation | null>(null);
+  const pendingOpRef = React.useRef<PendingForgeDeliveryOperation | null>(null);
+
+  const isMultiSourceMethod = MULTI_SOURCE_METHODS.has(method);
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -261,7 +276,7 @@ export function DistillEditorForgeDialog({
     };
   }, []);
 
-  // Initialize local selection state & read current restoreGeneration once per open.
+  // Initialize local selection state when opening the panel.
   // Never creates any record or sends any model request on open/toggle/switch.
   React.useEffect(() => {
     if (!open) return;
@@ -276,39 +291,87 @@ export function DistillEditorForgeDialog({
     setScope(nextScope);
     setSelectedBlockIds(initialBlockIds.filter((id) => validBlockIds.has(id)));
     setMethod("blend");
+    setTargetMode("new");
+    setTargetSessionId("");
     setErrorText(null);
     setRestoreGenStale(false);
     setUnsupportedForge(false);
     setLostOp(null);
     pendingOpRef.current = null;
     boundRestoreGenRef.current = null;
+    // Intentionally initialize only when opening the sheet.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
+  // Fetch existing live sessions & current restoreGeneration whenever open or method changes.
+  // Surfaces load errors explicitly instead of hiding existing sessions as an empty list.
+  React.useEffect(() => {
+    if (!open) return;
     const controller = new AbortController();
-    const fetchGen = forgeApi
-      .library({ method: "blend", deleted: false }, { signal: controller.signal })
+    setSessionsLoading(true);
+    setSessionsError(null);
+
+    const fetchPromise = forgeApi.clientContext({ signal: controller.signal })
+      .catch((err) => {
+        if (isForgeCapabilityUnsupportedError(err, true) && !getBoundForgeInstanceId()) return null;
+        throw err;
+      })
+      .then(async (context) => {
+        if (controller.signal.aborted || loginEpoch.current !== getForgeWriteEpoch()) return null;
+        if (getBoundForgeInstanceId() && context?.storageScopeId !== getBoundForgeInstanceId()) {
+          setSessionsLoading(false);
+          setSessionsError(tForge("errors.forge_instance_changed"));
+          return null;
+        }
+        if (context) bindForgeClientScope(context.storageScopeId, context.restoreGeneration);
+        const list = await forgeApi.library({ method, deleted: false }, { signal: controller.signal });
+        if (controller.signal.aborted) return null;
+        if (context && list.restoreGeneration !== context.restoreGeneration) {
+          setSessionsLoading(false);
+          setRestoreGenStale(true);
+          return null;
+        }
+        return list;
+      })
       .then((lib) => {
-        if (controller.signal.aborted || !mountedRef.current || !openRef.current) return null;
+        if (!lib || controller.signal.aborted || !mountedRef.current || !openRef.current) return null;
         boundRestoreGenRef.current = lib.restoreGeneration;
+        setMethodSessions(lib.sessions);
+        setTargetSessionId((prev) => {
+          if (prev && lib.sessions.some((s) => s.id === prev)) return prev;
+          return lib.sessions[0]?.id ?? "";
+        });
+        setTargetMode((prev) => {
+          if (lib.sessions.length === 0) return "new";
+          if (MULTI_SOURCE_METHODS.has(method) && prev === "replace") return "append";
+          if (!MULTI_SOURCE_METHODS.has(method) && (prev === "append" || prev === "replace_primary")) {
+            return "replace";
+          }
+          return prev;
+        });
+        setSessionsLoading(false);
         return lib.restoreGeneration;
       })
       .catch((err) => {
         if (controller.signal.aborted || !mountedRef.current || !openRef.current) return null;
+        setSessionsLoading(false);
+        setMethodSessions([]);
         if (isForgeUnsupportedError(err)) {
           setUnsupportedForge(true);
+          return null;
         }
+        setSessionsError(formatForgeError(err, tForge));
         return null;
       });
-    restoreGenPromiseRef.current = fetchGen;
+    restoreGenPromiseRef.current = fetchPromise;
 
     return () => {
       controller.abort();
-      if (restoreGenPromiseRef.current === fetchGen) {
+      if (restoreGenPromiseRef.current === fetchPromise) {
         restoreGenPromiseRef.current = null;
       }
     };
-    // Intentionally initialize only when opening the dialog.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [method, open, sessionsReloadTick, tForge]);
 
   const enabledNonEmptyBlocks = React.useMemo(
     () => blocks.filter((b) => b.enabled && b.content.trim().length > 0),
@@ -368,15 +431,23 @@ export function DistillEditorForgeDialog({
     return lib.restoreGeneration;
   }, []);
 
-  const executeCreateWithOp = React.useCallback(
-    async (op: PendingCreateOperation) => {
+  const executeDeliveryWithOp = React.useCallback(
+    async (op: PendingForgeDeliveryOperation) => {
+      if (getForgeWriteEpoch() !== loginEpoch.current || !mountedRef.current || !openRef.current) return;
       try {
-        const receipt = await forgeApi.create({
-          operationId: op.operationId,
-          restoreGeneration: op.restoreGeneration,
-          method: op.method,
-          draft: op.draft,
-        });
+        const receipt = op.targetSessionId
+          ? await forgeApi.mutate(op.targetSessionId, "draft", {
+              operationId: op.operationId,
+              restoreGeneration: op.restoreGeneration,
+              baseRevision: op.baseRevision,
+              draft: op.draft,
+            })
+          : await forgeApi.create({
+              operationId: op.operationId,
+              restoreGeneration: op.restoreGeneration,
+              method: op.method,
+              draft: op.draft,
+            });
         if (!mountedRef.current || !openRef.current) return;
         pendingOpRef.current = null;
         setLostOp(null);
@@ -384,7 +455,7 @@ export function DistillEditorForgeDialog({
         if (receipt.replayed) {
           toast.info(tForge("run.replayedNotice"));
         }
-        onSessionCreated(op.method, receipt.sessionId);
+        onSessionCreated(op.method, receipt.sessionId || op.targetSessionId || "");
       } catch (err) {
         if (!mountedRef.current || !openRef.current) return;
         if (isForgeUnsupportedError(err)) {
@@ -427,8 +498,8 @@ export function DistillEditorForgeDialog({
           setErrorText(
             tx(
               isZh,
-              "连接中断，未能确认是否已建档。请先「查回结果」或使用同号重试，不会重复创建记录。",
-              "Connection dropped before confirmation. Check status or retry safely with the same operation ID without duplicating.",
+              "可能已发出，但连接中断了。请先查回结果。",
+              "The request may have been sent before the connection dropped. Check the status before starting a new request.",
             ),
           );
           return;
@@ -444,7 +515,11 @@ export function DistillEditorForgeDialog({
   );
 
   const handleSubmit = React.useCallback(async () => {
-    if (submittingRef.current || unsupportedForge || restoreGenStale) return;
+    if (submittingRef.current || unsupportedForge || restoreGenStale || getForgeWriteEpoch() !== loginEpoch.current) return;
+    if (sessionsLoading || sessionsError || lostOp) {
+      setErrorText(lostOp ? tForge("run.opLostDesc") : sessionsError ?? tForge("history.loadingContent"));
+      return;
+    }
     if (hasActiveConflict) {
       onOpenChange(false);
       onOpenConflict();
@@ -454,9 +529,15 @@ export function DistillEditorForgeDialog({
       setErrorText(
         tx(
           isZh,
-          "当前所选范围没有可送入的已启用内容，请先调整选择。",
+          "当前所选范围没有可送去炼的已启用内容，请先调整选择。",
           "No enabled non-empty content in the chosen scope.",
         ),
+      );
+      return;
+    }
+    if (targetMode !== "new" && !targetSessionId) {
+      setErrorText(
+        tx(isZh, "请先选择要送入的已有炼制记录。", "Choose an existing Forge session first."),
       );
       return;
     }
@@ -484,6 +565,72 @@ export function DistillEditorForgeDialog({
         setSelectedBlockIds((prev) => prev.map((id) => idMap.get(id) ?? id));
       }
 
+      if (targetMode !== "new") {
+        let existing;
+        try {
+          existing = await forgeApi.get(targetSessionId);
+        } catch (err) {
+          if (!mountedRef.current || !openRef.current) return;
+          if (isForgeUnsupportedError(err)) {
+            setUnsupportedForge(true);
+            return;
+          }
+          setErrorText(formatForgeError(err, tForge));
+          return;
+        }
+        if (!mountedRef.current || !openRef.current) return;
+        if (existing.restoreGeneration !== boundRestoreGenRef.current) {
+          setRestoreGenStale(true);
+          return;
+        }
+        if (existing.summary.activeRunId) {
+          setErrorText(
+            tx(
+              isZh,
+              "这条记录正在运行中，请等它停下来或改选新建记录。",
+              "That session is currently running. Wait for it to finish or create a new session.",
+            ),
+          );
+          return;
+        }
+
+        const prevSources = existing.draft.sources ?? [];
+        const nextSources: ForgeSource[] =
+          targetMode === "append"
+            ? [...prevSources, prepared.material.source]
+            : targetMode === "replace_primary"
+              ? [prepared.material.source, ...prevSources.slice(1)]
+              : [prepared.material.source];
+
+        const nextDraft: ForgeDraft = {
+          ...existing.draft,
+          title: existing.draft.title || prepared.material.title,
+          sources: nextSources,
+        };
+        const fingerprint = JSON.stringify({
+          method,
+          targetSessionId: existing.summary.id,
+          baseRevision: existing.summary.revision,
+          restoreGeneration: existing.restoreGeneration,
+          draft: nextDraft,
+        });
+        const op: PendingForgeDeliveryOperation =
+          pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
+            ? pendingOpRef.current
+            : {
+                operationId: createDistillOperationId(),
+                fingerprint,
+                restoreGeneration: existing.restoreGeneration,
+                method,
+                targetSessionId: existing.summary.id,
+                baseRevision: existing.summary.revision,
+                draft: nextDraft,
+              };
+        pendingOpRef.current = op;
+        await executeDeliveryWithOp(op);
+        return;
+      }
+
       let activeRestoreGen: string | null;
       try {
         activeRestoreGen = await ensureRestoreGeneration(method);
@@ -501,8 +648,8 @@ export function DistillEditorForgeDialog({
         setErrorText(
           tx(
             isZh,
-            "无法读取炼丹炉当前代次，请检查连接后重试。",
-            "Unable to read current Forge generation. Check your connection and retry.",
+            "无法连接手机端炼丹炉，请检查连接后重试。",
+            "Unable to connect to Style Forge on the phone. Check your connection and retry.",
           ),
         );
         return;
@@ -521,10 +668,11 @@ export function DistillEditorForgeDialog({
 
       const fingerprint = JSON.stringify({
         method,
+        targetSessionId: null,
         restoreGeneration: activeRestoreGen,
         draft,
       });
-      const op: PendingCreateOperation =
+      const op: PendingForgeDeliveryOperation =
         pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
           ? pendingOpRef.current
           : {
@@ -532,11 +680,12 @@ export function DistillEditorForgeDialog({
               fingerprint,
               restoreGeneration: activeRestoreGen,
               method,
+              targetSessionId: null,
               draft,
             };
       pendingOpRef.current = op;
 
-      await executeCreateWithOp(op);
+      await executeDeliveryWithOp(op);
     } finally {
       submittingRef.current = false;
       if (mountedRef.current) {
@@ -545,8 +694,11 @@ export function DistillEditorForgeDialog({
     }
   }, [
     capturedSelectionSpans,
+    lostOp,
+    sessionsError,
+    sessionsLoading,
     ensureRestoreGeneration,
-    executeCreateWithOp,
+    executeDeliveryWithOp,
     hasActiveConflict,
     hasValidLocalMaterial,
     isZh,
@@ -558,6 +710,8 @@ export function DistillEditorForgeDialog({
     scope,
     selectedBlockIds,
     tForge,
+    targetMode,
+    targetSessionId,
     unsupportedForge,
   ]);
 
@@ -578,8 +732,8 @@ export function DistillEditorForgeDialog({
         setErrorText(
           tx(
             isZh,
-            "手机端尚未收到该次建档记录，可直接点「同号安全重试」。",
-            "No matching session found on the phone yet. You can safely retry with the same operation ID.",
+            "还没查到回执，请稍后再查。",
+            "No receipt found yet. Check again shortly.",
           ),
         );
       }
@@ -596,19 +750,6 @@ export function DistillEditorForgeDialog({
       if (mountedRef.current) setSubmitting(false);
     }
   }, [isZh, lostOp, onSessionCreated, tForge]);
-
-  const handleRetryLostOperation = React.useCallback(async () => {
-    if (!lostOp || submittingRef.current) return;
-    submittingRef.current = true;
-    setSubmitting(true);
-    setErrorText(null);
-    try {
-      await executeCreateWithOp(lostOp);
-    } finally {
-      submittingRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
-    }
-  }, [executeCreateWithOp, lostOp]);
 
   const handleRefreshGeneration = React.useCallback(async () => {
     if (refreshingGen || submittingRef.current) return;
@@ -644,28 +785,129 @@ export function DistillEditorForgeDialog({
     [capturedSelectionSpans],
   );
 
+  const deliveryOptions = React.useMemo<Array<{ value: TargetDeliveryMode; label: string }>>(() => {
+    if (methodSessions.length === 0) {
+      return [{ value: "new", label: tx(isZh, "新建记录", "New session") }];
+    }
+    if (isMultiSourceMethod) {
+      return [
+        { value: "new", label: tx(isZh, "新建记录", "New session") },
+        { value: "append", label: tx(isZh, "追加进已有记录", "Append") },
+        { value: "replace_primary", label: tx(isZh, "设为已有记录主稿", "Set primary") },
+      ];
+    }
+    return [
+      { value: "new", label: tx(isZh, "新建记录", "New session") },
+      { value: "replace", label: tx(isZh, "替换已有记录材料", "Replace material") },
+    ];
+  }, [isMultiSourceMethod, isZh, methodSessions.length]);
+
+  const submitBlockedReason = unsupportedForge
+    ? tx(
+        isZh,
+        "当前连接的手机版本暂不支持九法炼丹炉，请先升级手机端或改用自由融合。",
+        "The connected phone version does not support Style Forge sessions yet.",
+      )
+    : restoreGenStale
+      ? tx(isZh, "数据刚恢复过，请先刷新并核对文风。", "Data was just restored. Refresh first.")
+      : hasActiveConflict
+        ? tx(
+            isZh,
+            "当前文风存在未解决的编辑冲突，请先处理冲突。",
+            "Resolve the active editor conflict first.",
+          )
+        : !hasValidLocalMaterial
+          ? tx(
+              isZh,
+              "请先选择至少一个已启用且有内容的类块。",
+              "Select at least one enabled non-empty block first.",
+            )
+          : targetMode !== "new" && !targetSessionId
+            ? tx(isZh, "请先选择要送入的已有记录。", "Choose a target session first.")
+            : null;
+
+  const submitLabel = submitting
+    ? tx(isZh, "正在核对并送去炼…", "Saving & sending…")
+    : targetMode === "new"
+      ? tx(
+          isZh,
+          `新建「${forgeMethodName(method, true)}」记录`,
+          `Create ${forgeMethodName(method, false)} session`,
+        )
+      : targetMode === "append"
+        ? tx(
+            isZh,
+            `追加进「${forgeMethodName(method, true)}」`,
+            `Append to ${forgeMethodName(method, false)}`,
+          )
+        : targetMode === "replace_primary"
+          ? tx(
+              isZh,
+              `设为「${forgeMethodName(method, true)}」主稿`,
+              `Set primary in ${forgeMethodName(method, false)}`,
+            )
+          : tx(
+              isZh,
+              `替换「${forgeMethodName(method, true)}」材料`,
+              `Replace in ${forgeMethodName(method, false)}`,
+            );
+
   return (
-    <Dialog
+    <DistillSideSheet
       open={open}
       onOpenChange={(next) => {
         if (!submitting) onOpenChange(next);
       }}
-    >
-      <SettingsDialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base">
-            <LayoutGrid className="size-4 shrink-0 text-primary" />
-            <span>{tx(isZh, "带稿送入炼丹炉", "Send Material to Forge")}</span>
-          </DialogTitle>
-          <DialogDescription className="text-xs">
-            {tx(
-              isZh,
-              "将以所选内容新开一条炼制记录，不改动已有记录，也不会自动调用模型。",
-              "Creates a new Forge session with the selected material. Existing sessions stay untouched and no model request is sent.",
+      size="md"
+      dismissDisabled={submitting}
+      title={
+        <>
+          <FurnaceGlyph className="size-4 text-primary" />
+          <span>{tx(isZh, "送去炼", "Send to Forge")}</span>
+        </>
+      }
+      description={tx(
+        isZh,
+        "带稿送入所选炼法，可新建记录或送进已有记录，不会自动调用模型。",
+        "Send the selected material into a new or existing Forge session without automatically running a model.",
+      )}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={submitting}
+            className={TOUCH_BTN_CLASS}
+            onClick={() => onOpenChange(false)}
+          >
+            {tx(isZh, "取消", "Cancel")}
+          </Button>
+          <BlockedActionButton
+            type="button"
+            size="sm"
+            busy={submitting}
+            blockedReason={submitBlockedReason}
+            onBlocked={
+              hasActiveConflict
+                ? () => {
+                    onOpenChange(false);
+                    onOpenConflict();
+                  }
+                : undefined
+            }
+            onClick={() => void handleSubmit()}
+          >
+            {submitting ? (
+              <Loader2 className="size-3.5 motion-safe:animate-spin" />
+            ) : (
+              <FurnaceGlyph className="size-3.5" />
             )}
-          </DialogDescription>
-        </DialogHeader>
-
+            <span>{submitLabel}</span>
+          </BlockedActionButton>
+        </>
+      }
+    >
         <div className="space-y-3 text-xs">
           {/* Active editor conflict guard */}
           {hasActiveConflict && (
@@ -678,7 +920,7 @@ export function DistillEditorForgeDialog({
                 <span>
                   {tx(
                     isZh,
-                    "当前文风存在未解决的编辑冲突，请先处理后再送入，以免误读旧稿。",
+                    "当前文风存在未解决的编辑冲突，请先处理后再送去炼，以免误读旧稿。",
                     "Resolve the active editor conflict first so your local edits are not skipped.",
                   )}
                 </span>
@@ -705,8 +947,8 @@ export function DistillEditorForgeDialog({
             >
               {tx(
                 isZh,
-                "当前连接的手机版本暂不支持九法炼丹炉接口；请继续使用工具栏中的「放入炼丹炉」自由融合。",
-                "The connected phone version does not support Style Forge sessions yet. Please continue using Add to Furnace.",
+                "当前连接的手机版本暂不支持九法炼丹炉接口；请继续使用工具栏中的「加入自由融合」。",
+                "The connected phone version does not support Style Forge sessions yet. Please continue using Add to Free Blend.",
               )}
             </div>
           )}
@@ -724,7 +966,7 @@ export function DistillEditorForgeDialog({
               )}
             </div>
 
-            <SettingsSegmented
+            <DistillSegmented
               value={scope}
               onChange={(next) => {
                 setScope(next);
@@ -859,12 +1101,84 @@ export function DistillEditorForgeDialog({
             </div>
           </div>
 
+          {/* Delivery mode: new vs append / replace existing session */}
+          {!unsupportedForge && (
+            <div className="space-y-2 rounded-lg border bg-muted/20 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  {tx(isZh, "放入方式", "Target session")}
+                </span>
+                {sessionsLoading && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Loader2 className="size-3 motion-safe:animate-spin" />
+                    <span>{tx(isZh, "读取已有记录…", "Loading sessions…")}</span>
+                  </span>
+                )}
+              </div>
+
+              {sessionsError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-destructive"
+                >
+                  <span className="min-w-0 flex-1 break-words">{sessionsError}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => setSessionsReloadTick((n) => n + 1)}
+                  >
+                    <RefreshCw className="size-3" />
+                    <span>{tx(isZh, "重试", "Retry")}</span>
+                  </Button>
+                </div>
+              ) : (
+                <>
+                  <DistillSegmented
+                    value={targetMode}
+                    onChange={(next) => {
+                      setTargetMode(next);
+                      setErrorText(null);
+                    }}
+                    options={deliveryOptions}
+                  />
+                  {targetMode !== "new" && methodSessions.length > 0 && (
+                    <select
+                      aria-label={tx(isZh, "选择已有炼制记录", "Choose existing session")}
+                      value={targetSessionId}
+                      disabled={submitting}
+                      onChange={(event) => {
+                        setTargetSessionId(event.target.value);
+                        setErrorText(null);
+                      }}
+                      className="h-10 w-full rounded-md border bg-background px-2.5 text-xs text-foreground sm:h-9"
+                    >
+                      {methodSessions.map((session) => (
+                        <option key={session.id} value={session.id}>
+                          {session.title?.trim() ||
+                            tx(
+                              isZh,
+                              `未命名${forgeMethodName(method, true)}`,
+                              `Untitled ${forgeMethodName(method, false)}`,
+                            )}
+                          {session.activeRunId
+                            ? tx(isZh, "（运行中）", " (running)")
+                            : ""}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           {hasUnsavedChanges && !hasActiveConflict && (
             <p className="text-[11px] text-muted-foreground">
               {tx(
                 isZh,
-                "点击确认后会先保存当前未落盘改动并核对最新版本，再新建炼制记录。",
-                "Confirming will save your pending edits and verify the latest revision before creating the session.",
+                "点击确认后会先保存当前未落盘改动并核对最新版本，再送入所选炼法。",
+                "Confirming will save your pending edits and verify the latest revision first.",
               )}
             </p>
           )}
@@ -890,7 +1204,7 @@ export function DistillEditorForgeDialog({
                     ) : (
                       <RefreshCw className="size-3" />
                     )}
-                    <span>{tx(isZh, "刷新代次并核对文风", "Refresh generation & style")}</span>
+                    <span>{tx(isZh, "刷新并核对文风", "Refresh & check style")}</span>
                   </Button>
                 </div>
               )}
@@ -906,8 +1220,8 @@ export function DistillEditorForgeDialog({
               <p className="break-words">
                 {tx(
                   isZh,
-                  `上次「${forgeMethodName(lostOp.method, true)}」建档回包中断，请先查回或用同一操作号重试，避免重复建档。`,
-                  `Previous ${forgeMethodName(lostOp.method, false)} creation lost its response. Check status or retry with the same operation ID to avoid duplicates.`,
+                  `上次送入「${forgeMethodName(lostOp.method, true)}」可能已发出但回包中断，请先查回结果，避免重复建档。`,
+                  `The previous send to ${forgeMethodName(lostOp.method, false)} may have been received before the connection dropped. Check the status before starting a new request.`,
                 )}
               </p>
               <div className="flex flex-wrap gap-1.5">
@@ -922,15 +1236,6 @@ export function DistillEditorForgeDialog({
                 </Button>
                 <Button
                   type="button"
-                  variant="destructive"
-                  size="xs"
-                  disabled={submitting}
-                  onClick={() => void handleRetryLostOperation()}
-                >
-                  {tx(isZh, "同号安全重试", "Retry safely")}
-                </Button>
-                <Button
-                  type="button"
                   variant="ghost"
                   size="xs"
                   disabled={submitting}
@@ -942,46 +1247,6 @@ export function DistillEditorForgeDialog({
             </div>
           )}
         </div>
-
-        <DialogFooter className="gap-2 pt-1">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={submitting}
-            onClick={() => onOpenChange(false)}
-          >
-            {tx(isZh, "取消", "Cancel")}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={
-              submitting ||
-              unsupportedForge ||
-              restoreGenStale ||
-              hasActiveConflict ||
-              !hasValidLocalMaterial
-            }
-            onClick={() => void handleSubmit()}
-          >
-            {submitting ? (
-              <Loader2 className="size-3.5 motion-safe:animate-spin" />
-            ) : (
-              <LayoutGrid className="size-3.5" />
-            )}
-            <span>
-              {submitting
-                ? tx(isZh, "正在核对并建档…", "Saving & creating…")
-                : tx(
-                    isZh,
-                    `新建「${forgeMethodName(method, true)}」记录`,
-                    `Create ${forgeMethodName(method, false)} session`,
-                  )}
-            </span>
-          </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+    </DistillSideSheet>
   );
 }

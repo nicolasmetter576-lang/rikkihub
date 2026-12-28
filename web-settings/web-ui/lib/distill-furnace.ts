@@ -8,6 +8,12 @@ import api, { ApiError, WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import { createDistillOperationId } from "@overlay/lib/distill";
 import { DEFAULT_OUTPUT_FORMAT } from "@overlay/components/distill/template-format";
+import {
+  clearDistillLocalDraft,
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "./distill-state";
 import type {
   DistillBlockFormatOverride,
   DistillJobUsage,
@@ -404,7 +410,7 @@ export function formatFurnaceErrorCode(
     const localized = t(`errors.${normalized}`, { defaultValue: "" });
     if (localized) return localized;
   }
-  return code ?? null;
+  return t("errors.generic");
 }
 
 export function formatFurnaceError(
@@ -1402,6 +1408,7 @@ export type RecipeTransform = (recipe: FurnaceRecipe) => FurnaceRecipe;
 
 interface PendingEdit {
   seq: number;
+  restoredRevision?: number;
   transform: RecipeTransform;
 }
 
@@ -1415,16 +1422,27 @@ export interface UseFurnaceRecipeSyncResult {
   flushNow: () => Promise<Furnace | null>;
   syncFromServer: (next: Furnace) => void;
   hasPendingEdits: boolean;
+  recoveryConflict: boolean;
+  resolveRecovery: (keepLocal: boolean) => void;
 }
 
 const SAVE_DEBOUNCE_MS = 320;
 const MAX_CONFLICT_REPLAYS = 3;
 
+interface PersistedFurnaceRecipeDraft {
+  baseRevision: number;
+  recipe: FurnaceRecipe;
+}
+
+function furnaceDraftKey(furnaceId: string): string {
+  return `furnace:recipe:${furnaceId}`;
+}
+
 export function useFurnaceRecipeSync(
   serverFurnace: Furnace | null,
   onFurnaceSaved: (updated: Furnace) => void,
 ): UseFurnaceRecipeSyncResult {
-  const [confirmed, setConfirmed] = React.useState<Furnace | null>(serverFurnace);
+  const [confirmed, setConfirmed] = React.useState<Furnace | null>(null);
   const [pendingEdits, setPendingEdits] = React.useState<PendingEdit[]>([]);
   const [saveState, setSaveState] = React.useState<FurnaceSaveState>("idle");
   const [saveError, setSaveError] = React.useState<unknown>(null);
@@ -1461,11 +1479,29 @@ export function useFurnaceRecipeSync(
     if (!prev || prev.id !== serverFurnace.id) {
       clearTimer();
       confirmedRef.current = serverFurnace;
-      pendingRef.current = [];
       setConfirmed(serverFurnace);
-      setPendingEdits([]);
-      setSaveState("idle");
       setSaveError(null);
+      const stored = readDistillLocalDraft<PersistedFurnaceRecipeDraft>(
+        furnaceDraftKey(serverFurnace.id),
+      );
+      if (
+        stored &&
+        JSON.stringify(stored.recipe) !== JSON.stringify(serverFurnace.recipe)
+      ) {
+        const restoredEdit: PendingEdit = {
+          seq: nextSeqRef.current++,
+          restoredRevision: stored.baseRevision,
+          transform: () => stored.recipe,
+        };
+        pendingRef.current = [restoredEdit];
+        setPendingEdits([restoredEdit]);
+        setSaveState("dirty");
+      } else {
+        if (stored) clearDistillLocalDraft(furnaceDraftKey(serverFurnace.id));
+        pendingRef.current = [];
+        setPendingEdits([]);
+        setSaveState("idle");
+      }
       return;
     }
     if (
@@ -1507,6 +1543,11 @@ export function useFurnaceRecipeSync(
         if (!currentConfirmed || currentConfirmed.id !== targetFurnaceId) {
           return null;
         }
+        const restoredRevision = pendingRef.current[0]?.restoredRevision;
+        if (restoredRevision !== undefined && restoredRevision !== currentConfirmed.revision) {
+          setSaveState("dirty");
+          return null;
+        }
         const batch = pendingRef.current.slice();
         const maxSeq = batch[batch.length - 1].seq;
         let nextRecipe = currentConfirmed.recipe;
@@ -1531,6 +1572,7 @@ export function useFurnaceRecipeSync(
           onSavedRef.current(saved);
           replays = 0;
           if (remaining.length === 0) {
+            clearDistillLocalDraft(furnaceDraftKey(targetFurnaceId));
             setSaveState("idle");
             return saved;
           }
@@ -1607,6 +1649,20 @@ export function useFurnaceRecipeSync(
     return pendingEdits.reduce((acc, edit) => edit.transform(acc), base);
   }, [confirmed, pendingEdits]);
 
+  React.useEffect(() => {
+    if (!confirmed) return;
+    if (pendingEdits.length === 0) {
+      clearDistillLocalDraft(furnaceDraftKey(confirmed.id));
+      return;
+    }
+    writeDistillLocalDraft<PersistedFurnaceRecipeDraft>(furnaceDraftKey(confirmed.id), {
+      baseRevision: pendingEdits[0]?.restoredRevision ?? confirmed.revision,
+      recipe: displayRecipe,
+    });
+  }, [confirmed, displayRecipe, pendingEdits]);
+
+  useBeforeUnloadGuard(pendingEdits.length > 0 || saveState === "error");
+
   return {
     recipe: displayRecipe,
     saveState,
@@ -1615,5 +1671,20 @@ export function useFurnaceRecipeSync(
     flushNow,
     syncFromServer,
     hasPendingEdits: pendingEdits.length > 0,
+    recoveryConflict: pendingEdits[0]?.restoredRevision !== undefined &&
+      pendingEdits[0].restoredRevision !== confirmed?.revision,
+    resolveRecovery: (keepLocal) => {
+      const latest = confirmedRef.current;
+      if (!latest) return;
+      const next: PendingEdit[] = keepLocal ? [{
+        seq: nextSeqRef.current++,
+        restoredRevision: latest.revision,
+        transform: () => displayRecipe,
+      }] : [];
+      pendingRef.current = next;
+      setPendingEdits(next);
+      if (keepLocal) void flushNow();
+      else setSaveState("idle");
+    },
   };
 }

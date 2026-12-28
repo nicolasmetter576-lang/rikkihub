@@ -5853,7 +5853,7 @@
     <string name="forge_shell_title">연단로</string>
     <string name="distill_title">문체 추출</string>
     <string name="distill_library_title">문체 라이브러리</string>
-    <string name="distill_settings_title">문체 추출 설정</string>
+    <string name="distill_settings_title">연단로 설정</string>
     <string name="distill_tab_source">원문</string>
     <string name="distill_tab_style">문체</string>
     <string name="distill_tab_merge">적용</string>
@@ -5884,7 +5884,7 @@
     <string name="distill_status_draft">초안</string>
     <string name="distill_status_modified">수정됨</string>
     <string name="distill_status_running">추출 중…</string>
-    <string name="distill_status_needs_check">확인 필요</string>
+    <string name="distill_status_needs_check">전송되었을 수 있음</string>
     <string name="distill_active_jobs">진행 중인 작업 (%1$d)</string>
     <string name="distill_move_up">위로 이동</string>
     <string name="distill_move_down">아래로 이동</string>
@@ -5997,15 +5997,15 @@
     <string name="distill_format_block_separator">블록 구분선</string>
     <string name="distill_format_clear_override">전역 설정으로 복원</string>
     <string name="distill_format_custom_heading_label">사용자 지정 제목 템플릿</string>
-    <string name="distill_format_custom_heading_hint">{{title}} 및 {{index}} 지원</string>
+    <string name="distill_format_custom_heading_hint">{{title}}은 블록 이름으로, {{index}}는 번호로 자동 치환됩니다.</string>
     <string name="distill_format_custom_separator_label">사용자 지정 구분자</string>
     <string name="distill_format_distinction_note">7번째 블록(형식)은 소설 본문의 조판을 다룹니다. 출력 형식은 문체 가이드 자체의 서식을 제어합니다.</string>
     <string name="distill_format_follow_global">전역 따르기</string>
     <string name="distill_format_heading_none">숨김</string>
-    <string name="distill_format_heading_h2">제목 2 (##)</string>
-    <string name="distill_format_heading_h3">제목 3 (###)</string>
+    <string name="distill_format_heading_h2">## 제목</string>
+    <string name="distill_format_heading_h3">### 제목</string>
     <string name="distill_format_heading_bold">굵게</string>
-    <string name="distill_format_heading_bracket">괄호 (【】)</string>
+    <string name="distill_format_heading_bracket">【제목】</string>
     <string name="distill_format_heading_plain">일반 텍스트</string>
     <string name="distill_format_heading_custom">사용자 지정</string>
     <string name="distill_format_heading_spacing">제목과 본문 간격</string>
@@ -6028,9 +6028,9 @@
     <string name="distill_format_spacing_blank">빈 줄</string>
     <string name="distill_format_spacing_colon">콜론 (：)</string>
     <string name="distill_format_writing_follow">템플릿 따르기</string>
-    <string name="distill_format_writing_cohesive">연결형 지침</string>
-    <string name="distill_format_writing_itemized">항목별 규칙</string>
-    <string name="distill_format_writing_style">작성 형식</string>
+    <string name="distill_format_writing_cohesive">문단 설명</string>
+    <string name="distill_format_writing_itemized">항목별 나열</string>
+    <string name="distill_format_writing_style">작성 방식</string>
     <string name="distill_job_error_siwc">ChatGPT (SIWC)는 모바일 채팅 전용입니다. 초안은 유지되며 여기에서 다른 모델을 선택할 수 있습니다.</string>
     <string name="distill_job_error_model_unavailable">선택한 모델을 사용할 수 없습니다. 다른 모델을 선택해 다시 시도하세요.</string>
     <string name="distill_job_error_stream_incompatible">이 게이트웨이는 스트리밍을 지원하지 않습니다. 초안은 유지되며 비스트리밍으로 다시 시도할 수 있습니다.</string>
@@ -6050,7 +6050,7 @@
     <string name="distill_job_retained_output">보관된 출력</string>
     <string name="distill_job_needs_verification_desc">이전 프로세스 종료 또는 복원으로 완료를 확인할 수 없습니다. 자동 재전송하지 않았으니 저장된 내용을 확인한 뒤 필요하면 수동으로 다시 시도하세요.</string>
     <string name="distill_job_partial_kept_hint">지금까지 받은 출력은 미완료 후보로 저장되었습니다. 복사하거나 범위·모델을 바꾼 뒤 수동으로 다시 시도할 수 있습니다.</string>
-    <string name="distill_job_pause_single_batch_note">일시정지를 표시했습니다. 단일 배치 원격 생성은 중간에 멈출 수 없으며, 받은 응답은 후보로 보관됩니다.</string>
+    <string name="distill_job_pause_single_batch_note">단일 요청은 중간에 일시정지할 수 없으며, 받은 내용은 보존됩니다.</string>
     <string name="distill_job_receipt_verified_full">원문 전체 전달 확인 (%1$s / %2$s바이트)</string>
     <string name="distill_job_receipt_verified_full_plain">원문 전체 전달 확인됨</string>
     <string name="distill_job_receipt_partial">원문 일부만 전달됨 (%1$s / %2$s바이트)</string>
@@ -6058,7 +6058,7 @@
     <string name="distill_job_receipt_zero">전달된 원문 없음 (0 / %1$s바이트)</string>
     <string name="distill_job_receipt_zero_plain">전달된 원문 없음</string>
     <string name="distill_job_receipt_unverified_hint">민감 모드에서는 아카이브를 남기지 않아 전달 바이트를 확인할 수 없지만 보기, 편집, 채택, 적용은 정상 동작합니다.</string>
-    <string name="distill_job_retry_non_stream">비스트리밍으로 재시도</string>
+    <string name="distill_job_retry_non_stream">다른 방식으로 재시도</string>
     <string name="distill_job_status_queued">대기 중</string>
     <string name="distill_job_status_pausing">일시정지 중…</string>
     <string name="distill_job_status_paused">일시정지됨</string>
@@ -6127,7 +6127,7 @@
     <string name="distill_merge_resolution_keep">수동 편집 유지</string>
     <string name="distill_merge_resolution_replace">교체</string>
     <string name="distill_merge_resolution_both">둘 다 유지</string>
-    <string name="distill_merge_stale_generation">이 미리보기 이후 설정 또는 데이터베이스가 복원되었습니다. 미리보기를 새로고침한 뒤 다시 적용하세요.</string>
+    <string name="distill_merge_stale_generation">데이터가 방금 복원되어 이 미리보기가 만료되었습니다. 보류된 초안은 유지되며, 다시 미리보기한 뒤 적용하세요.</string>
     <string name="distill_merge_subsequent_modified_note">이 적용 이후 일부 항목이 다시 수정되었습니다</string>
     <string name="distill_merge_target_existing">기존 어시스턴트</string>
     <string name="distill_merge_target_new">새 어시스턴트</string>
@@ -6164,7 +6164,7 @@
     <string name="distill_candidate_adopted_badge">채택됨</string>
     <string name="distill_candidate_assign_block">블록에 지정</string>
     <string name="distill_candidate_backup_note">채택 전 현재 초안이 버전으로 자동 보관되며 선택하지 않은 블록은 그대로 유지됩니다.</string>
-    <string name="distill_candidate_bare_badge">단일 원문</string>
+    <string name="distill_candidate_bare_badge">제목 없음 (단일 블록)</string>
     <string name="distill_candidate_conflict_title">수동 수정 충돌</string>
     <string name="distill_candidate_conflict_desc">후보가 생성된 뒤 일부 블록이 수동으로 수정되었습니다. 현재 초안을 유지할지 후보로 덮어쓸지 선택하세요.</string>
     <string name="distill_candidate_conflict_keep_candidate">후보 사용</string>
@@ -6220,7 +6220,7 @@
     <string name="distill_version_duplicate">이 버전으로 새로 저장</string>
     <string name="distill_version_empty">저장된 버전이 아직 없습니다.</string>
     <string name="distill_version_finalize_blocks">선택한 블록 확정</string>
-    <string name="distill_version_finalize_note">확정은 라이브러리 내 출력 형식을 고정할 뿐 어시스턴트에 자동으로 쓰지 않습니다.</string>
+    <string name="distill_version_finalize_note">확정하면 이 버전이 저장됩니다. 확정본을 따르는 어시스턴트 항목은 확인하고 승인한 뒤에만 업데이트됩니다.</string>
     <string name="distill_version_kind_manual">수동 저장</string>
     <string name="distill_version_kind_finalized">확정본</string>
     <string name="distill_version_kind_before_adopt">채택 전</string>
@@ -6261,7 +6261,7 @@
     <string name="distill_template_tab_format">출력 형식</string>
     <string name="distill_template_unaffected_note">템플릿을 수정하거나 삭제해도 기존 문체, 확정본, 진행 중인 작업은 바뀌지 않습니다.</string>
     <string name="distill_template_undo_available">기준값으로 복원되었습니다. 실행 취소로 이전 템플릿을 되돌릴 수 있습니다.</string>
-    <string name="distill_candidate_adopted_toast">%1$d개 블록을 채택했습니다</string>
+    <string name="distill_candidate_adopted_toast">%1$d개 블록을 적용했습니다</string>
     <string name="distill_candidate_discarded_toast">후보를 버렸습니다</string>
     <string name="distill_editor_copy_selection">선택 영역 복사</string>
     <string name="distill_editor_dirty">저장되지 않은 변경 사항</string>
@@ -6272,7 +6272,7 @@
     <string name="distill_prompt_conflict_restore_entry">새 항목으로 저장</string>
     <string name="distill_prompt_conflict_review">검토</string>
     <string name="distill_settings_section_default_format">기본 출력 형식</string>
-    <string name="distill_settings_section_model">기본 추출 모델</string>
+    <string name="distill_settings_section_model">기본 모델</string>
     <string name="distill_settings_section_templates">템플릿</string>
     <string name="distill_habit_title">모델 습관 참조</string>
     <string name="distill_habit_desc">고정 주제로 문체 지시 없이 여러 편을 작성해 어휘·문장 통계와 공통 습관을 정리합니다. 추출 요청에만 참고용으로 붙이며 작성 모델이나 내보내기 파일에는 포함되지 않습니다.</string>
@@ -6357,7 +6357,7 @@
     <string name="distill_book_error_empty">이 책에서 읽을 수 있는 본문을 찾지 못했습니다</string>
     <string name="distill_book_error_encrypted">이 책은 암호화되어 있어 읽을 수 없습니다</string>
     <string name="distill_book_error_generic">파일을 읽지 못했습니다. 다시 시도해 주세요</string>
-    <string name="distill_book_error_too_large">파일이 너무 커서 읽을 수 없습니다</string>
+    <string name="distill_book_error_too_large">파일이 너무 커서 한 번에 읽을 수 없습니다. 나누어 가져와 보세요.</string>
     <string name="distill_book_error_unsupported">지원하지 않는 형식입니다. EPUB, TXT, Markdown, HTML, DOCX를 지원합니다</string>
     <string name="distill_book_import_another">다른 책 선택</string>
     <string name="distill_book_importing">%1$s 가져오는 중…</string>

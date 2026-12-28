@@ -16,7 +16,7 @@
     <string name="distill_selection_status_stopping">Остановка</string>
     <string name="distill_selection_status_stopped">Остановлено</string>
     <string name="distill_selection_status_awaiting_review">Ожидает проверки</string>
-    <string name="distill_selection_status_needs_verification">Требует проверки</string>
+    <string name="distill_selection_status_needs_verification">Мог быть отправлен</string>
     <string name="distill_selection_status_needs_input">Нужны уточнения</string>
     <string name="distill_selection_status_ready">Готово</string>
     <string name="distill_selection_status_handing_off">Запуск извлечения</string>
@@ -27,7 +27,7 @@
     <string name="distill_selection_phase_reviewing">Ожидание вашей проверки</string>
     <string name="distill_selection_phase_reading">Модель извлечения читает фрагменты</string>
     <string name="distill_selection_phase_followup_search">Дополнительный поиск</string>
-    <string name="distill_selection_phase_finalizing">Фиксация итоговых диапазонов</string>
+    <string name="distill_selection_phase_finalizing">Подтверждение выбранных отрывков</string>
     <string name="distill_selection_phase_done">Завершено</string>
 
     <string name="distill_selection_banner_pending_review">Новых фрагментов на проверке: %1$d</string>
@@ -39,8 +39,8 @@
     <string name="distill_selection_banner_open_input">Изменить запрос</string>
     <string name="distill_selection_banner_open_detail">Подробнее</string>
     <string name="distill_selection_banner_start_extract">Извлечь по результату</string>
-    <string name="distill_selection_banner_expand_trace">Трассировка</string>
-    <string name="distill_selection_banner_collapse_trace">Скрыть</string>
+    <string name="distill_selection_banner_expand_trace">Подробнее</string>
+    <string name="distill_selection_banner_collapse_trace">Скрыть детали</string>
     <string name="distill_selection_history_count">История отбора (%1$d)</string>
 
     <string name="distill_selection_active_exists_title">Есть незавершённая задача ИИ-отбора (%1$s)</string>
@@ -68,7 +68,7 @@
     <string name="distill_selection_review_every_time_desc">Пауза при появлении новых кандидатов или расширении за проверенные границы. Проверенное и исключённое повторно не запрашивается.</string>
 
     <string name="distill_selection_auto_handoff_switch">Автоматически запускать извлечение по завершении</string>
-    <string name="distill_selection_auto_handoff_desc">Фиксирует итоговые диапазоны и сразу запускает извлечение без повторного нажатия.</string>
+    <string name="distill_selection_auto_handoff_desc">Автоматически запускает извлечение после подтверждения отрывков.</string>
 
     <string name="distill_selection_focus_switch">Включить ручные опорные фрагменты (%1$d · %2$s)</string>
     <string name="distill_selection_focus_desc">Ручные опорные фрагменты всегда передаются модели извлечения. Равномерная и случайная выборки не ограничивают ИИ-поиск.</string>
@@ -98,7 +98,7 @@
     <string name="distill_selection_stopping_note">Остановка и отмена оставшихся запросов.</string>
     <string name="distill_selection_resume">Продолжить</string>
     <string name="distill_selection_retry_manual">Повторить вручную</string>
-    <string name="distill_selection_retry_non_stream">Повторить без стриминга</string>
+    <string name="distill_selection_retry_non_stream">Повторить иначе</string>
     <string name="distill_selection_proceed_current">Извлечь из текущего материала</string>
     <string name="distill_selection_change_model">Заменить модель</string>
     <string name="distill_selection_apply_model_resume">Применить модель и продолжить</string>
@@ -109,7 +109,7 @@
     <string name="distill_selection_unconfirmed_title">Неподтверждённый запрос требует решения</string>
     <string name="distill_selection_unconfirmed_desc">Запрос был отправлен до сбоя или разрыва связи и мог уже быть обработан или тарифицирован. Повторная отправка может привести к двойному списанию; также можно пропустить этот шаг и продолжить.</string>
     <string name="distill_selection_unconfirmed_kind_search_batch">Партия поиска</string>
-    <string name="distill_selection_unconfirmed_kind_search_clarify">Уточнение выхода за границы</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">Перепроверка фрагментов вне границ</string>
     <string name="distill_selection_unconfirmed_kind_distill_turn">Раунд чтения модели извлечения</string>
     <string name="distill_selection_unconfirmed_resend">Отправить повторно (возможно двойное списание)</string>
     <string name="distill_selection_unconfirmed_skip">Пропустить шаг и продолжить</string>
@@ -173,13 +173,13 @@
     <string name="distill_selection_manual_add_note_hint">Примечание (необязательно)</string>
     <string name="distill_selection_manual_add_focus">Отметить опорным (всегда передавать)</string>
     <string name="distill_selection_manual_add_confirm">Добавить</string>
-    <string name="distill_selection_manual_add_invalid_range">Конечное смещение должно быть больше начального.</string>
+    <string name="distill_selection_manual_add_invalid_range">Конечная позиция должна быть больше начальной.</string>
 
     <string name="distill_selection_needs_input_title">Подходящий текст пока не найден</string>
     <string name="distill_selection_needs_input_desc">Уточните требования поиска или добавьте фрагменты вручную. Пустой стиль создан не будет.</string>
     <string name="distill_selection_insufficient_blocks">Блоки с нехваткой материала: %1$s</string>
-    <string name="distill_selection_handoff_section">Переход к извлечению</string>
-    <string name="distill_selection_handoff_ready_desc">Итоговые диапазоны зафиксированы (%1$s). Можно сразу запустить извлечение.</string>
+    <string name="distill_selection_handoff_section">Запуск извлечения</string>
+    <string name="distill_selection_handoff_ready_desc">Выбрано %1$s, готово к извлечению.</string>
     <string name="distill_selection_handoff_started_item">Извлечение запущено</string>
     <string name="distill_selection_handoff_open_job">Открыть задачу</string>
     <string name="distill_selection_handoff_retry_failed">Повторить запуск</string>
@@ -224,11 +224,11 @@
     <string name="distill_selection_error_empty_query">Укажите хотя бы одно требование к поиску.</string>
     <string name="distill_selection_error_invalid_mode">Неподдерживаемый режим нескольких материалов.</string>
     <string name="distill_selection_error_seq_conflict">Состояние обновлено с другого устройства или окна. Показана актуальная версия; проверьте перед повтором.</string>
-    <string name="distill_selection_error_invalid_state">Действие недоступно в текущем состоянии.</string>
+    <string name="distill_selection_error_invalid_state">Сейчас это действие недоступно. Обновите и повторите попытку.</string>
     <string name="distill_selection_error_candidate_not_found">Фрагмент-кандидат не найден.</string>
     <string name="distill_selection_error_range_outside_allowed">Диапазон выходит за допустимый текст или попадает в исключение.</string>
-    <string name="distill_selection_error_invalid_selector_response">Модель отбора вернула некорректный формат.</string>
-    <string name="distill_selection_error_invalid_distill_response">Модель извлечения вернула некорректную команду чтения.</string>
+    <string name="distill_selection_error_invalid_selector_response">Модель выбора ответила в неверном формате. Повторите или смените модель.</string>
+    <string name="distill_selection_error_invalid_distill_response">Модель извлечения вернула некорректный запрос чтения. Повторите или смените модель.</string>
     <string name="distill_selection_error_no_usable_text">Подходящих фрагментов текста не найдено.</string>
     <string name="distill_selection_error_unconfirmed_pending">Сначала примите решение по неподтверждённому запросу.</string>
     <string name="distill_selection_error_handoff_failed">Не удалось запустить извлечение. Повторите запуск ниже.</string>

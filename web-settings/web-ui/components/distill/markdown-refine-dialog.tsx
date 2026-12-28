@@ -39,7 +39,6 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "~/components/ui/dialog";
@@ -59,7 +58,11 @@ import { cn } from "~/lib/utils";
 import { WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
-import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import {
+  DistillSegmented,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import {
   createDistillOperationId,
   distillApi,
@@ -1456,7 +1459,7 @@ export function DistillMarkdownRefineDialog({
                   {t("dialog.subtitle")}
                 </DialogDescription>
               </div>
-              <SettingsSegmented<DistillMarkdownRefineMode>
+              <DistillSegmented<DistillMarkdownRefineMode>
                 value={activeTab}
                 onChange={setActiveTab}
                 options={[
@@ -1466,6 +1469,108 @@ export function DistillMarkdownRefineDialog({
               />
             </div>
           </DialogHeader>
+
+          {/* Inline confirmation bars (eliminates nested dialogs) */}
+          {(unconfirmedDialog !== null || restoreConflict !== null) && (
+            <div className="shrink-0 space-y-2 border-b bg-muted/20 px-4 py-2.5 text-xs">
+              {unconfirmedDialog !== null && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                      <AlertTriangle className="size-3.5 shrink-0" />
+                      <span>{t("refine.controls.unconfirmedDialogTitle")}</span>
+                    </p>
+                    <p className="text-amber-900/90 dark:text-amber-200/90">
+                      {t("refine.controls.unconfirmedDialogDesc")}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className={TOUCH_BTN_CLASS}
+                      onClick={() => setUnconfirmedDialog(null)}
+                    >
+                      {t("refine.controls.unconfirmedDialogCancel")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                      disabled={controlBusy !== null}
+                      onClick={() => {
+                        if (!unconfirmedDialog) return;
+                        void executeResumeRefine({
+                          resendUnconfirmed: true,
+                          streamOverride: unconfirmedDialog.streamOverride,
+                          modelOverride: unconfirmedDialog.modelOverride,
+                        });
+                      }}
+                    >
+                      {controlBusy !== null && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
+                      {t("refine.controls.unconfirmedDialogConfirm")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {restoreConflict !== null && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="flex items-center gap-1.5 font-semibold text-destructive">
+                      <ShieldAlert className="size-3.5 shrink-0" />
+                      <span>{t("refine.restore.conflictDialogTitle")}</span>
+                    </p>
+                    <p className="text-muted-foreground">
+                      {t("refine.restore.conflictDialogDesc", {
+                        appliedRev: restoreConflict.appliedRevision ?? "-",
+                        currentRev: restoreConflict.currentRevision ?? "-",
+                      })}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className={TOUCH_BTN_CLASS}
+                      onClick={() => setRestoreConflict(null)}
+                    >
+                      {t("refine.restore.conflictKeepNew")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="xs"
+                      className={TOUCH_BTN_CLASS}
+                      disabled={controlBusy !== null}
+                      onClick={() => {
+                        if (!restoreConflict) return;
+                        void executeRestoreOriginal({
+                          workId: restoreConflict.workId,
+                          baseRevision: restoreConflict.currentRevision,
+                          expectedSeq: restoreConflict.expectedSeq,
+                          forceOverwrite: true,
+                        });
+                      }}
+                    >
+                      {controlBusy === "restore" && (
+                        <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                      )}
+                      {t("refine.restore.conflictForceOverwrite")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Body */}
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
@@ -1494,7 +1599,7 @@ export function DistillMarkdownRefineDialog({
                 <section className="space-y-2.5 rounded-xl border p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-sm font-medium">{t("export.scopeLabel")}</span>
-                    <SettingsSegmented<DistillMarkdownScope>
+                    <DistillSegmented<DistillMarkdownScope>
                       value={exportScope}
                       onChange={(next) => {
                         setExportScope(next);
@@ -1876,7 +1981,7 @@ export function DistillMarkdownRefineDialog({
                     <section className="space-y-2.5 rounded-xl border p-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-sm font-medium">{t("refine.modeLabel")}</span>
-                        <SettingsSegmented<DistillRefineMode>
+                        <DistillSegmented<DistillRefineMode>
                           value={refineMode}
                           onChange={setRefineMode}
                           options={[
@@ -1946,7 +2051,7 @@ export function DistillMarkdownRefineDialog({
                     <section className="space-y-2.5 rounded-xl border p-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-sm font-medium">{t("refine.scopeLabel")}</span>
-                        <SettingsSegmented<DistillRefineScope>
+                        <DistillSegmented<DistillRefineScope>
                           value={refineScope}
                           onChange={setRefineScope}
                           options={[
@@ -3228,99 +3333,6 @@ export function DistillMarkdownRefineDialog({
               </div>
             )}
           </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Inner confirmation dialog: Explicit consent to resend unconfirmed in-flight batch */}
-      <Dialog
-        open={unconfirmedDialog !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setUnconfirmedDialog(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-base">
-              <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
-              <span>{t("refine.controls.unconfirmedDialogTitle")}</span>
-            </DialogTitle>
-            <DialogDescription className="text-xs leading-relaxed">
-              {t("refine.controls.unconfirmedDialogDesc")}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setUnconfirmedDialog(null)}
-            >
-              {t("refine.controls.unconfirmedDialogCancel")}
-            </Button>
-            <Button
-              type="button"
-              disabled={controlBusy !== null}
-              onClick={() => {
-                if (!unconfirmedDialog) return;
-                void executeResumeRefine({
-                  resendUnconfirmed: true,
-                  streamOverride: unconfirmedDialog.streamOverride,
-                  modelOverride: unconfirmedDialog.modelOverride,
-                });
-              }}
-            >
-              {controlBusy !== null && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
-              {t("refine.controls.unconfirmedDialogConfirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Inner confirmation dialog: Protect subsequent manual edits on restore */}
-      <Dialog
-        open={restoreConflict !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setRestoreConflict(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-base">
-              <ShieldAlert className="size-4 text-destructive" />
-              <span>{t("refine.restore.conflictDialogTitle")}</span>
-            </DialogTitle>
-            <DialogDescription className="text-xs leading-relaxed">
-              {t("refine.restore.conflictDialogDesc", {
-                appliedRev: restoreConflict?.appliedRevision ?? "-",
-                currentRev: restoreConflict?.currentRevision ?? "-",
-              })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="gap-2">
-            <Button
-              type="button"
-              variant="default"
-              onClick={() => setRestoreConflict(null)}
-            >
-              {t("refine.restore.conflictKeepNew")}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={controlBusy !== null}
-              onClick={() => {
-                if (!restoreConflict) return;
-                void executeRestoreOriginal({
-                  workId: restoreConflict.workId,
-                  baseRevision: restoreConflict.currentRevision,
-                  expectedSeq: restoreConflict.expectedSeq,
-                  forceOverwrite: true,
-                });
-              }}
-            >
-              {controlBusy === "restore" && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
-              {t("refine.restore.conflictForceOverwrite")}
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

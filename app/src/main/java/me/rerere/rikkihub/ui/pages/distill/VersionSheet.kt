@@ -20,9 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
@@ -66,7 +64,6 @@ import me.rerere.rikkihub.data.distill.DistillStyleDetail
 import me.rerere.rikkihub.data.distill.DistillVersionDetail
 import me.rerere.rikkihub.data.distill.DistillVersionKind
 import me.rerere.rikkihub.data.distill.DistillVersionSummary
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.Checkbox
@@ -76,7 +73,6 @@ import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -86,6 +82,7 @@ private enum class VersionSheetPage {
     LIST,
     DETAIL,
     FINALIZE_BLOCKS,
+    SAVE_NAMED,
 }
 
 /**
@@ -118,7 +115,6 @@ internal fun VersionHistorySheet(
     var selectedVersionId by remember { mutableStateOf<String?>(null) }
     var versionDetail by remember { mutableStateOf<DistillVersionDetail?>(null) }
     var loadingDetail by remember { mutableStateOf(false) }
-    var showNameDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(selectedVersionId) {
         val id = selectedVersionId
@@ -132,15 +128,14 @@ internal fun VersionHistorySheet(
         loadingDetail = false
     }
 
-    BackHandler(enabled = subPage != VersionSheetPage.LIST) {
-        subPage = VersionSheetPage.LIST
-        selectedVersionId = null
-    }
-
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
+        BackHandler(enabled = subPage != VersionSheetPage.LIST) {
+            subPage = VersionSheetPage.LIST
+            selectedVersionId = null
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -165,13 +160,18 @@ internal fun VersionHistorySheet(
                         },
                         modifier = Modifier.size(36.dp).testTag("distill_version_back"),
                     ) {
-                        Icon(HugeIcons.ArrowLeft01, null, modifier = Modifier.size(18.dp))
+                        Icon(
+                            HugeIcons.ArrowLeft01,
+                            stringResource(R.string.back),
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
                 Text(
                     text = when (subPage) {
                         VersionSheetPage.LIST -> stringResource(R.string.distill_versions)
                         VersionSheetPage.FINALIZE_BLOCKS -> stringResource(R.string.distill_version_finalize_blocks)
+                        VersionSheetPage.SAVE_NAMED -> stringResource(R.string.distill_version_save_named)
                         VersionSheetPage.DETAIL -> {
                             val summary = versionDetail?.summary
                                 ?: versions.firstOrNull { it.id == selectedVersionId }
@@ -185,7 +185,7 @@ internal fun VersionHistorySheet(
                 )
                 if (subPage == VersionSheetPage.LIST) {
                     TextButton(
-                        onClick = { showNameDialog = true },
+                        onClick = { subPage = VersionSheetPage.SAVE_NAMED },
                         enabled = !busy,
                         modifier = Modifier.testTag("distill_version_save_named"),
                     ) {
@@ -233,6 +233,18 @@ internal fun VersionHistorySheet(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                VersionSheetPage.SAVE_NAMED -> {
+                    SaveNamedVersionContent(
+                        suggestedName = "v${versions.size + 1}",
+                        busy = busy,
+                        onConfirm = { name ->
+                            subPage = VersionSheetPage.LIST
+                            onSaveNamedVersion(name)
+                        },
+                        onCancel = { subPage = VersionSheetPage.LIST },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 VersionSheetPage.DETAIL -> {
                     VersionDetailCompareContent(
                         detail = versionDetail,
@@ -263,17 +275,6 @@ internal fun VersionHistorySheet(
                 }
             }
         }
-    }
-
-    if (showNameDialog) {
-        SaveNamedVersionDialog(
-            suggestedName = "v${versions.size + 1}",
-            onConfirm = { name ->
-                showNameDialog = false
-                onSaveNamedVersion(name)
-            },
-            onDismiss = { showNameDialog = false },
-        )
     }
 }
 
@@ -326,7 +327,10 @@ private fun VersionListContent(
                         )
                         if (styleDetail.finalizedBlockVersions.isNotEmpty()) {
                             VersionBadge(
-                                text = "${styleDetail.finalizedBlockVersions.size}",
+                                text = stringResource(
+                                    R.string.distill_version_finalized_blocks_count,
+                                    styleDetail.finalizedBlockVersions.size,
+                                ),
                                 highlighted = true,
                             )
                         }
@@ -417,20 +421,16 @@ private fun VersionRowCard(
     isActiveFinal: Boolean,
     onClick: () -> Unit,
 ) {
-    val shape = MaterialTheme.shapes.medium
-    Surface(
-        onClick = onClick,
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .amoledOutline(shape)
+            .clickable(onClick = onClick)
             .testTag("distill_version_row_${version.id}"),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 4.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -479,7 +479,10 @@ private fun VersionRowCard(
                     )
                     if (!version.finalizedBlockIds.isNullOrEmpty()) {
                         Text(
-                            text = "${version.finalizedBlockIds.size}",
+                            text = stringResource(
+                                R.string.distill_version_finalized_blocks_count,
+                                version.finalizedBlockIds.size,
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -492,6 +495,10 @@ private fun VersionRowCard(
                 color = MaterialTheme.colorScheme.primary,
             )
         }
+        HorizontalDivider(
+            thickness = 0.65.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+        )
     }
 }
 
@@ -793,10 +800,10 @@ private fun VersionBlockDiffCard(
 
     Surface(
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = MaterialTheme.colorScheme.surface,
         modifier = Modifier
             .fillMaxWidth()
-            .amoledOutline(shape)
+            .border(0.65.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f), shape)
             .testTag("distill_version_diff_${comparison.blockId}"),
     ) {
         Column(
@@ -927,16 +934,87 @@ internal fun DiffLinesBlock(lines: List<EditorDiffLine>) {
 }
 
 @Composable
+private fun SaveNamedVersionContent(
+    suggestedName: String,
+    busy: Boolean,
+    onConfirm: (String) -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var name by remember(suggestedName) { mutableStateOf(suggestedName) }
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(AppSpacing.sm),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it },
+            placeholder = { Text(stringResource(R.string.distill_version_name_hint)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("distill_version_name_input"),
+        )
+        Spacer(Modifier.weight(1f))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onCancel,
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(stringResource(R.string.distill_cancel))
+            }
+            Button(
+                onClick = { onConfirm(name.trim()) },
+                enabled = !busy,
+                modifier = Modifier.weight(1f).testTag("distill_version_name_confirm"),
+            ) {
+                Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.distill_save))
+            }
+        }
+    }
+}
+
+@Composable
 internal fun SaveNamedVersionDialog(
     suggestedName: String,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var name by remember(suggestedName) { mutableStateOf(suggestedName) }
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_version_save_named)) },
-        text = {
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AppSpacing.sm)
+                .padding(bottom = AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_version_save_named),
+                    style = MaterialTheme.typography.compactSheetTitle,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), modifier = Modifier.size(18.dp))
+                }
+            }
+            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
@@ -944,23 +1022,27 @@ internal fun SaveNamedVersionDialog(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("distill_version_name_input"),
             )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(name.trim()) },
-                modifier = Modifier.testTag("distill_version_name_confirm"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(stringResource(R.string.distill_save))
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = { onConfirm(name.trim()) },
+                    modifier = Modifier.weight(1f).testTag("distill_version_name_confirm"),
+                ) {
+                    Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.distill_save))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable

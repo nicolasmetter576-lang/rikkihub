@@ -10,8 +10,8 @@ import {
   Flame,
   FlaskConical,
   History,
-  LayoutGrid,
   Loader2,
+  MoreHorizontal,
   Redo2,
   RefreshCw,
   Save,
@@ -25,19 +25,32 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
 import { panelSession, setPanelDraft, usePanelDraft } from "~/hooks/use-panel-draft";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
-import { SettingsField, SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import { cn } from "~/lib/utils";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import {
   createDistillOperationId,
   distillApi,
-  extractDistillErrorInfo,
   isDistillJobActive,
 } from "@overlay/lib/distill";
 import { formatStylePlainText } from "@overlay/lib/distill-library";
-import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import {
+  clearDistillLocalDraft,
+  DISTILL_QUERY_KEYS,
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
 import {
   DISTILL_BUILTIN_BLOCK_KEYS,
   type DistillBlock,
@@ -94,6 +107,14 @@ import {
 } from "./editor-buffer";
 import { DistillWholeEditor } from "./editor-codemirror";
 import { DistillConflictDialog } from "./editor-conflict";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  FurnaceGlyph,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+  TOUCH_ICON_CLASS,
+} from "./library-surface";
 import { DistillVersionPanel } from "./version-panel";
 
 type EditorViewMode = "whole" | "blocks";
@@ -245,9 +266,20 @@ export function DistillEditorPanel({
   const normalizedDraftId = draftId && draftId.trim().length > 0 ? draftId.trim() : null;
   const effectiveDraftId = styleId ?? normalizedDraftId;
   const draftKey = effectiveDraftId ? `distill:editor:${effectiveDraftId}` : "distill:editor:new";
-  const [persistedDraft, setPersistedDraft] = usePanelDraft<PersistedEditorDraft>(draftKey, {
+  const [rawPersistedDraft, setRawPersistedDraft] = usePanelDraft<PersistedEditorDraft>(draftKey, {
     persist: true,
   });
+  const persistedDraft = React.useMemo(
+    () => rawPersistedDraft ?? readDistillLocalDraft<PersistedEditorDraft>(draftKey),
+    [draftKey, rawPersistedDraft],
+  );
+  const setPersistedDraft = React.useCallback(
+    (next: PersistedEditorDraft | undefined) => {
+      setRawPersistedDraft(next);
+      writeDistillLocalDraft(draftKeyRef.current, next);
+    },
+    [setRawPersistedDraft],
+  );
 
   const initialBlocksRef = React.useRef<DistillBlock[] | null>(null);
   if (initialBlocksRef.current === null) {
@@ -722,6 +754,7 @@ export function DistillEditorPanel({
                 persist: true,
                 expectedSession: panelSession(),
               });
+              clearDistillLocalDraft(capturedDraftKey);
               return { status: "superseded" };
             }
 
@@ -864,13 +897,7 @@ export function DistillEditorPanel({
               }
             }
 
-            const info = extractDistillErrorInfo(error);
-            const msg = info.errorCode
-              ? t("job.errorWithCode", {
-                  message: t("editor.saveFailed"),
-                  code: info.errorCode,
-                })
-              : extractErrorMessage(error, t("editor.saveFailed"));
+            const msg = extractErrorMessage(error, t("editor.saveFailed"));
             if (sessionEpochRef.current === capturedEpoch) {
               persistDraftState(
                 blocksRef.current,
@@ -951,6 +978,7 @@ export function DistillEditorPanel({
                 persist: true,
                 expectedSession: panelSession(),
               });
+              clearDistillLocalDraft(capturedDraftKey);
               return { status: "superseded" };
             }
 
@@ -1035,13 +1063,7 @@ export function DistillEditorPanel({
           }
           return { status: "failed", message: msg };
         } catch (error) {
-          const info = extractDistillErrorInfo(error);
-          const msg = info.errorCode
-            ? t("job.errorWithCode", {
-                message: t("editor.saveFailed"),
-                code: info.errorCode,
-              })
-            : extractErrorMessage(error, t("editor.saveFailed"));
+          const msg = extractErrorMessage(error, t("editor.saveFailed"));
           if (sessionEpochRef.current === capturedEpoch) {
             persistDraftState(
               blocksRef.current,
@@ -2005,6 +2027,7 @@ export function DistillEditorPanel({
     [blocks],
   );
   const dirty = isDirtyNow(blocks, styleName);
+  useBeforeUnloadGuard(dirty || saveStatus === "error" || saveStatus === "conflict");
   const isFinalizedClean = Boolean(
     style?.finalizedVersionId && !style.hasUnfinalizedChanges && !dirty,
   );
@@ -2087,6 +2110,7 @@ export function DistillEditorPanel({
       if (!onAddToFurnace) return;
       const capturedSel = selectionRef.current;
       const capturedBlocks = blocksRef.current;
+      const preFlushStyleId = serverBaselineRef.current.styleId;
 
       // Always flush unsaved draft first before referencing style/block/offsets on server.
       const outcome = await flushSave();
@@ -2104,11 +2128,15 @@ export function DistillEditorPanel({
 
       const confirmedStyle = outcome.style;
       const confirmedBlocks = outcome.confirmedBlocks;
+      // Only map temporary client-side block IDs by position when a brand-new draft was just created.
       const resolveBlock = (oldId: string) => {
         const direct = confirmedBlocks.find((b) => b.id === oldId);
         if (direct) return direct;
-        const oldIdx = capturedBlocks.findIndex((b) => b.id === oldId);
-        return oldIdx >= 0 ? confirmedBlocks[oldIdx] : undefined;
+        if (!preFlushStyleId && capturedBlocks.length === confirmedBlocks.length) {
+          const oldIdx = capturedBlocks.findIndex((b) => b.id === oldId);
+          return oldIdx >= 0 ? confirmedBlocks[oldIdx] : undefined;
+        }
+        return undefined;
       };
 
       if (mode === "style") {
@@ -2184,12 +2212,14 @@ export function DistillEditorPanel({
   );
   const hasSendableSelection = liveSelectionSpans.spans.length > 0;
 
-  const openForgeDialogFromToolbar = React.useCallback(() => {
+  const openForgeDialogFromToolbar = React.useCallback((forceWholeStyle = false) => {
     const currentBlocks = blocksRef.current;
     const currentSel = selectionRef.current;
-    const extracted = extractSelectionForgeSpans(currentBlocks, currentSel);
+    const extracted = forceWholeStyle
+      ? { blockIds: [], spans: [] }
+      : extractSelectionForgeSpans(currentBlocks, currentSel);
     const initialScope: EditorForgeScope =
-      extracted.spans.length > 0 ? "selection" : "style";
+      !forceWholeStyle && extracted.spans.length > 0 ? "selection" : "style";
     const focusedId = currentSel?.focus.blockId ?? null;
     const focusedBlock = focusedId
       ? currentBlocks.find(
@@ -2204,6 +2234,38 @@ export function DistillEditorPanel({
       capturedBlocks: currentBlocks,
     });
   }, []);
+
+  const handleCopySelection = React.useCallback(async () => {
+    const sel = selectionRef.current;
+    const curBlocks = blocksRef.current;
+    if (!sel) return;
+    const anchorIdx = curBlocks.findIndex((b) => b.id === sel.anchor.blockId);
+    const focusIdx = curBlocks.findIndex((b) => b.id === sel.focus.blockId);
+    if (anchorIdx < 0 || focusIdx < 0) return;
+    const isForward =
+      anchorIdx < focusIdx ||
+      (anchorIdx === focusIdx && sel.anchor.offset <= sel.focus.offset);
+    const startIdx = isForward ? anchorIdx : focusIdx;
+    const endIdx = isForward ? focusIdx : anchorIdx;
+    const startOff = isForward ? sel.anchor.offset : sel.focus.offset;
+    const endOff = isForward ? sel.focus.offset : sel.anchor.offset;
+    const parts: string[] = [];
+    for (let idx = startIdx; idx <= endIdx; idx += 1) {
+      const blk = curBlocks[idx];
+      if (!blk || !blk.content) continue;
+      const s = snapUtf16Boundary(blk.content, idx === startIdx ? startOff : 0, false);
+      const e = snapUtf16Boundary(blk.content, idx === endIdx ? endOff : blk.content.length, true);
+      if (e > s) parts.push(blk.content.slice(s, e));
+    }
+    const text = parts.join("\n\n").trim();
+    if (!text) return;
+    try {
+      await copyTextToClipboard(text);
+      toast.success(t("common.copied"));
+    } catch {
+      toast.error(t("library.copyFailed"));
+    }
+  }, [t]);
 
   const openForgeDialogForBlock = React.useCallback((blockId: string) => {
     const currentBlocks = blocksRef.current;
@@ -2228,6 +2290,7 @@ export function DistillEditorPanel({
       capturedSpans: readonly ForgeSpan[],
     ): Promise<EditorForgePrepareResult> => {
       const capturedEpoch = sessionEpochRef.current;
+      const preFlushStyleId = serverBaselineRef.current.styleId;
       const preFlushBlocks =
         forgeDialogState.capturedBlocks.length > 0
           ? forgeDialogState.capturedBlocks
@@ -2248,7 +2311,7 @@ export function DistillEditorPanel({
           ok: false,
           reason: "empty",
           message: isZh
-            ? "当前文风内容为空，无法送入炼法。"
+            ? "当前文风内容为空，无法送去炼。"
             : "Current style is empty and cannot be sent to Forge.",
         };
       }
@@ -2258,8 +2321,10 @@ export function DistillEditorPanel({
 
       const confirmedStyle = outcome.style;
       const confirmedBlocks = outcome.confirmedBlocks;
+      // Only map temporary client-side block IDs by array index when a brand-new draft
+      // was just created; existing styles must match strictly by stable block.id.
       const blockIdMap = new Map<string, string>();
-      if (preFlushBlocks.length === confirmedBlocks.length) {
+      if (!preFlushStyleId && preFlushBlocks.length === confirmedBlocks.length) {
         for (let i = 0; i < preFlushBlocks.length; i += 1) {
           if (preFlushBlocks[i].id !== confirmedBlocks[i].id) {
             blockIdMap.set(preFlushBlocks[i].id, confirmedBlocks[i].id);
@@ -2482,11 +2547,12 @@ export function DistillEditorPanel({
         </SettingsField>
       )}
 
-      {/* Compact editor toolbar */}
+      {/* Compact single-row editor toolbar */}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card/70 px-2.5 py-2">
-        <SettingsSegmented
+        <DistillSegmented
           value={viewMode}
           onChange={handleViewModeChange}
+          ariaLabel={isZh ? "编辑视图" : "Editor view"}
           options={[
             { value: "whole", label: t("editor.viewWhole") },
             { value: "blocks", label: t("editor.viewBlocks") },
@@ -2498,7 +2564,7 @@ export function DistillEditorPanel({
             type="button"
             variant="ghost"
             size="icon-sm"
-            className="size-8"
+            className={TOUCH_ICON_CLASS}
             disabled={!historyState.canUndo}
             onClick={handleUndo}
             aria-label={t("editor.undo")}
@@ -2510,7 +2576,7 @@ export function DistillEditorPanel({
             type="button"
             variant="ghost"
             size="icon-sm"
-            className="size-8"
+            className={TOUCH_ICON_CLASS}
             disabled={!historyState.canRedo}
             onClick={handleRedo}
             aria-label={t("editor.redo")}
@@ -2520,8 +2586,12 @@ export function DistillEditorPanel({
           </Button>
         </div>
 
-        {/* Save status indicator */}
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
+        {/* Fixed-height save status slot so saving/saved transitions never shift layout */}
+        <div
+          className="flex min-h-8 min-w-[76px] items-center gap-1.5 text-xs text-muted-foreground"
+          role="status"
+          aria-live="polite"
+        >
           {saveStatus === "saving" && (
             <span className="inline-flex items-center gap-1">
               <Loader2 className="size-3.5 motion-safe:animate-spin" />
@@ -2572,9 +2642,9 @@ export function DistillEditorPanel({
           )}
         </div>
 
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+        <div className="ml-auto flex items-center gap-1.5">
           {isFinalizedClean && (
-            <Badge variant="default" className="text-[11px]">
+            <Badge variant="secondary" className="text-[11px] text-primary">
               <CheckCircle2 className="mr-0.5 size-3" />
               {t("editor.finalizedBadge")}
             </Badge>
@@ -2593,172 +2663,77 @@ export function DistillEditorPanel({
               type="button"
               variant="secondary"
               size="xs"
+              className={TOUCH_BTN_CLASS}
               onClick={() => setCandidateOpen(true)}
             >
               <Sparkles className="size-3.5 text-primary" />
               <span>{t("editor.candidates")}</span>
             </Button>
           )}
+        </div>
+      </div>
 
-          {style && (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={() =>
-                void openAdjustFlow(hasNonEmptySelection ? "selection" : "full")
-              }
-            >
-              <Sparkles className="size-3.5 text-primary" />
-              <span>
-                {hasNonEmptySelection
-                  ? isZh
-                    ? "AI 调整选区"
-                    : "AI Adjust Selection"
-                  : isZh
-                    ? "AI 调整"
-                    : "AI Adjust"}
-              </span>
-            </Button>
-          )}
-
-          {onAddToFurnace && (hasNonEmptySelection || hasAnyBlockContent) && (
-            <Button
-              type="button"
-              variant={hasNonEmptySelection ? "default" : "outline"}
-              size="xs"
-              onClick={() =>
-                void handleAddToFurnaceFromEditor(hasNonEmptySelection ? "selection" : "style")
-              }
-            >
-              <Flame className="size-3.5" />
-              <span>
-                {hasNonEmptySelection
-                  ? tf("entry.addSelectionToFurnace")
-                  : tf("entry.addToFurnace")}
-              </span>
-            </Button>
-          )}
-
-          {(hasSendableSelection || hasEnabledBlockContent) && (
-            <Button
-              type="button"
-              variant={hasSendableSelection ? "secondary" : "outline"}
-              size="xs"
-              onClick={openForgeDialogFromToolbar}
-              title={
-                hasSendableSelection
-                  ? isZh
-                    ? "将选中片段送入适用炼法（新建记录）"
-                    : "Send selected passage to a Forge method (new session)"
-                  : isZh
-                    ? "带当前文风或类块进入适用炼法（新建记录）"
-                    : "Send style or blocks to a Forge method (new session)"
-              }
-            >
-              <LayoutGrid className="size-3.5" />
-              <span>
-                {hasSendableSelection
-                  ? isZh
-                    ? "选段送炼法"
-                    : "Selection → Forge"
-                  : isZh
-                    ? "送入炼法"
-                    : "Send to Forge"}
-              </span>
-            </Button>
-          )}
-
-          {style && onOpenTrialTab && (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={() => {
-                void flushSave().then((outcome) => {
-                  if (outcome.status === "failed") {
-                    toast.error(outcome.message);
-                    return;
-                  }
-                  if (outcome.status !== "conflict") {
-                    onOpenTrialTab();
-                  }
-                });
-              }}
-            >
-              <FlaskConical className="size-3.5" />
-              <span>{t("editor.trial")}</span>
-            </Button>
-          )}
-
-          {style && (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={() => setVersionsOpen(true)}
-            >
-              <History className="size-3.5" />
-              <span>{t("editor.versions")}</span>
-            </Button>
-          )}
-
-          {style && !isUnfiled && (
-            <Button
-              type="button"
-              variant={isFinalizedClean ? "outline" : "default"}
-              size="xs"
-              disabled={finalizing}
-              onClick={() => void handleFinalize()}
-            >
-              {finalizing ? (
-                <Loader2 className="size-3.5 motion-safe:animate-spin" />
-              ) : (
-                <CheckCircle2 className="size-3.5" />
-              )}
-              <span>{t("editor.finalize")}</span>
-            </Button>
-          )}
-
-          {style?.finalizedVersionId && !isUnfiled && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              disabled={finalizing}
-              onClick={() => void handleUndoFinalize()}
-              title={t("editor.unfinalize")}
-            >
-              <XCircle className="size-3.5" />
-              <span className="hidden sm:inline">{t("editor.unfinalize")}</span>
-            </Button>
-          )}
-
+      {/* Dedicated selection action bar (appears only when text is selected; never mutates bottom bar) */}
+      {hasNonEmptySelection && (
+        <div
+          data-testid="distill-selection-bar"
+          className="flex items-center gap-1.5 overflow-x-auto rounded-lg border border-primary/25 bg-primary/5 px-2.5 py-1.5"
+        >
+          <span className="shrink-0 text-xs font-medium text-primary">
+            {isZh ? "选段操作" : "Selection"}
+          </span>
           <Button
             type="button"
             variant="ghost"
             size="xs"
-            onClick={() => void handleCopyAll()}
-            title={t("editor.copyAll")}
+            className={cn("shrink-0", TOUCH_BTN_CLASS)}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => void handleCopySelection()}
           >
             <Copy className="size-3.5" />
-            <span className="hidden md:inline">{t("editor.copyAll")}</span>
+            <span>{isZh ? "复制选段" : "Copy selection"}</span>
           </Button>
-
-          {!isUnfiled && (
+          {style && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className={cn("shrink-0", TOUCH_BTN_CLASS)}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void openAdjustFlow("selection")}
+            >
+              <Sparkles className="size-3.5 text-primary" />
+              <span>{isZh ? "AI 调整选段" : "AI Adjust selection"}</span>
+            </Button>
+          )}
+          {hasSendableSelection && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className={cn("shrink-0", TOUCH_BTN_CLASS)}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => openForgeDialogFromToolbar(false)}
+            >
+              <FurnaceGlyph className="size-3.5" />
+              <span>{isZh ? "选段送去炼" : "Send selection to Forge"}</span>
+            </Button>
+          )}
+          {onAddToFurnace && (
             <Button
               type="button"
               variant="ghost"
               size="xs"
-              onClick={() => void handleReExtractBlock()}
-              title={t("editor.reExtractAll")}
+              className={cn("shrink-0", TOUCH_BTN_CLASS)}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => void handleAddToFurnaceFromEditor("selection")}
             >
-              <Sparkles className="size-3.5" />
-              <span className="hidden lg:inline">{t("editor.reExtractAll")}</span>
+              <Flame className="size-3.5" />
+              <span>{tf("entry.addSelectionToFurnace")}</span>
             </Button>
           )}
         </div>
-      </div>
+      )}
 
       {/* Save error banner with retained local draft, retry, refresh, and save-as-copy */}
       {saveStatus === "error" && saveErrorText && (
@@ -2916,31 +2891,174 @@ export function DistillEditorPanel({
         />
       )}
 
-      {/* Manual save footer for brand-new unsaved drafts */}
-      {!style && (
-        <div className="flex flex-wrap items-center gap-2 pt-1">
+      {/* Fixed sticky bottom action bar (labels & order never mutate when text is selected) */}
+      <div
+        data-testid="distill-editor-bottom-bar"
+        className="sticky bottom-0 z-10 flex flex-wrap items-center gap-1.5 border-t bg-background/95 py-2.5 backdrop-blur"
+      >
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className={TOUCH_BTN_CLASS}
+          onClick={() => void handleCopyAll()}
+        >
+          <Copy className="size-4" />
+          <span>{t("editor.copyAll")}</span>
+        </Button>
+
+        {style && (
           <Button
             type="button"
+            variant="outline"
             size="sm"
-            disabled={!hasMeaningfulDraft(styleName, blocks) || saveStatus === "saving"}
-            onClick={() => void flushSave()}
+            className={TOUCH_BTN_CLASS}
+            onClick={() => void openAdjustFlow("full")}
           >
-            {saveStatus === "saving" ? (
-              <Loader2 className="size-4 motion-safe:animate-spin" />
-            ) : (
-              <Save className="size-4" />
-            )}
-            <span>{saveStatus === "saving" ? t("editor.saving") : t("common.save")}</span>
+            <Sparkles className="size-4 text-primary" />
+            <span>{isZh ? "AI 调整" : "AI Adjust"}</span>
           </Button>
-          <span className="text-xs text-muted-foreground">
-            {t("editor.manualCreateHint", {
-              defaultValue: isZh
-                ? "有输入后自动保存，空白返回不留空项。"
-                : "Saves automatically once you enter content; leaving blank creates nothing.",
-            })}
-          </span>
+        )}
+
+        <BlockedActionButton
+          type="button"
+          variant="outline"
+          size="sm"
+          blockedReason={
+            !hasEnabledBlockContent
+              ? isZh
+                ? "请先写入至少一块已启用内容再送去炼"
+                : "Write at least one enabled block before sending to Forge"
+              : null
+          }
+          onClick={() => openForgeDialogFromToolbar(true)}
+        >
+          <FurnaceGlyph className="size-4" />
+          <span>{t("library.sendToForge")}</span>
+        </BlockedActionButton>
+
+        {style && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className={TOUCH_BTN_CLASS}
+                aria-label={t("library.more")}
+              >
+                <MoreHorizontal className="size-4" />
+                <span>{t("library.more")}</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start">
+              <DropdownMenuItem onSelect={() => setVersionsOpen(true)}>
+                <History className="size-4" />
+                <span>{t("editor.versions")}</span>
+              </DropdownMenuItem>
+              {onOpenTrialTab && (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    void flushSave().then((outcome) => {
+                      if (outcome.status === "failed") {
+                        toast.error(outcome.message);
+                        return;
+                      }
+                      if (outcome.status !== "conflict") {
+                        onOpenTrialTab();
+                      }
+                    });
+                  }}
+                >
+                  <FlaskConical className="size-4" />
+                  <span>{t("editor.trial")}</span>
+                </DropdownMenuItem>
+              )}
+              {onAddToFurnace && hasAnyBlockContent && (
+                <DropdownMenuItem
+                  onSelect={() => void handleAddToFurnaceFromEditor("style")}
+                >
+                  <Flame className="size-4" />
+                  <span>{tf("entry.addToFurnace")}</span>
+                </DropdownMenuItem>
+              )}
+              {!isUnfiled && (
+                <DropdownMenuItem onSelect={() => void handleReExtractBlock()}>
+                  <Sparkles className="size-4" />
+                  <span>{t("editor.reExtractAll")}</span>
+                </DropdownMenuItem>
+              )}
+              {style.finalizedVersionId && !isUnfiled && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    disabled={finalizing}
+                    onSelect={() => void handleUndoFinalize()}
+                  >
+                    <XCircle className="size-4" />
+                    <span>{t("editor.unfinalize")}</span>
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+
+        <div className="ml-auto flex items-center gap-2">
+          {!style ? (
+            <>
+              <span className="hidden text-xs text-muted-foreground sm:inline">
+                {t("editor.manualCreateHint", {
+                  defaultValue: isZh
+                    ? "有输入后自动保存，空白返回不留空项。"
+                    : "Saves automatically once you enter content; leaving blank creates nothing.",
+                })}
+              </span>
+              <BlockedActionButton
+                type="button"
+                size="sm"
+                busy={saveStatus === "saving"}
+                blockedReason={
+                  !hasMeaningfulDraft(styleName, blocks)
+                    ? isZh
+                      ? "先填文风名称或任意正文，再保存"
+                      : "Enter a style name or some content before saving"
+                    : null
+                }
+                onClick={() => void flushSave()}
+              >
+                {saveStatus === "saving" ? (
+                  <Loader2 className="size-4 motion-safe:animate-spin" />
+                ) : (
+                  <Save className="size-4" />
+                )}
+                <span>{saveStatus === "saving" ? t("editor.saving") : t("common.save")}</span>
+              </BlockedActionButton>
+            </>
+          ) : (
+            !isUnfiled && (
+              <Button
+                type="button"
+                variant={isFinalizedClean ? "outline" : "default"}
+                size="sm"
+                disabled={finalizing}
+                className={cn(
+                  !isFinalizedClean && PRIMARY_BTN_CLASS,
+                  TOUCH_BTN_CLASS,
+                )}
+                onClick={() => void handleFinalize()}
+              >
+                {finalizing ? (
+                  <Loader2 className="size-4 motion-safe:animate-spin" />
+                ) : (
+                  <CheckCircle2 className="size-4" />
+                )}
+                <span>{t("editor.finalize")}</span>
+              </Button>
+            )
+          )}
         </div>
-      )}
+      </div>
 
       {/* Send Style / Blocks / Selection to Forge Dialog */}
       <DistillEditorForgeDialog

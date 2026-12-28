@@ -154,8 +154,8 @@ private class DrawerSelection(val assistantId: Uuid, val filter: DrawerFilter) {
 private val DistillDrawerGlyph = Glyph(
     id = "drawer/distill",
     label = R.string.forge_shell_title,
-    physical = R.drawable.rk_object_book_text,
-    line = R.drawable.rk_line_book_text,
+    physical = R.drawable.rk_object_furnace,
+    line = R.drawable.rk_line_furnace,
 )
 
 private enum class DrawerDialog { Delete, Regenerate, Folder, NewFolder, Assistant }
@@ -590,16 +590,18 @@ private fun ChatDrawerBody(
                         },
                     )
 
+                    val isPhysicalIcons = LocalIconPack.current.id == "physical"
+
                     DrawerAction(
                         icon = {
-                            if (LocalIconPack.current.id == "physical") {
+                            if (isPhysicalIcons) {
                                 Box(
                                     Modifier.size(24.dp).keySurface(Color(0xFF9A4E60), RoundedCornerShape(5.dp), pressed = false),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title), Modifier.size(17.dp), Color(0xFFFFF1D8))
                                 }
-                            } else Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
+                            } else Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title), Modifier.size(20.dp))
                         },
                         label = {
                             Text(stringResource(R.string.favorite_page_title))
@@ -611,7 +613,7 @@ private fun ChatDrawerBody(
 
                     DrawerAction(
                         icon = {
-                            GlyphIcon(Glyphs.Statistics, size = 25.dp)
+                            GlyphIcon(Glyphs.Statistics, size = if (isPhysicalIcons) 25.dp else 21.dp)
                         },
                         label = {
                             Text(stringResource(R.string.stats_page_title))

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_refine_tab_export">В Markdown</string>
-    <string name="distill_refine_tab_ai">ИИ-очистка</string>
+    <string name="distill_refine_tab_ai">Очистка вёрстки</string>
     <string name="distill_refine_refined_badge">Очищено</string>
     <string name="distill_refine_text_unavailable">Файл текста недоступен. Восстановите резервную копию с вложениями или импортируйте книгу заново.</string>
 
@@ -51,7 +51,7 @@
     <string name="distill_refine_estimate_nothing_suspects">Локальное сканирование не выявило явного шума форматирования.</string>
     <string name="distill_refine_estimate_switch_full">Переключить на полное чтение</string>
     <string name="distill_refine_estimate_nothing_scope">В выбранной области нет текста для проверки. Проверьте выбор глав и исключения.</string>
-    <string name="distill_refine_start">Начать ИИ-очистку</string>
+    <string name="distill_refine_start">Начать очистку</string>
     <string name="distill_refine_start_full">Начать полную очистку</string>
     <string name="distill_refine_new_pass">Новая очистка</string>
     <string name="distill_refine_back_to_work">К текущей задаче</string>
@@ -72,12 +72,12 @@
     <string name="distill_refine_status_stopped">Остановлено</string>
     <string name="distill_refine_status_completed">Очистка завершена</string>
     <string name="distill_refine_status_failed">Ошибка очистки</string>
-    <string name="distill_refine_status_needs_verification">Требуется проверка</string>
+    <string name="distill_refine_status_needs_verification">Возможно, отправлено</string>
     <string name="distill_refine_progress_batches">%1$d / %2$d пак. · %3$s / %4$s</string>
     <string name="distill_refine_pause_note">Будет безопасно приостановлено после завершения текущего пакета.</string>
     <string name="distill_refine_needs_verification_desc">Приложение было перезапущено или восстановлено во время активного запроса. Повторная отправка автоматически не выполняется.</string>
     <string name="distill_refine_resume">Продолжить</string>
-    <string name="distill_refine_retry_non_stream">Повторить без стриминга</string>
+    <string name="distill_refine_retry_non_stream">Повторить другим способом</string>
     <string name="distill_refine_resume_with_model">Сменить модель и продолжить</string>
     <string name="distill_refine_batches_toggle">Пакеты (%1$d / %2$d)</string>
     <string name="distill_refine_batch_stats">%1$d фрагм. · %2$s · %3$d предл.</string>

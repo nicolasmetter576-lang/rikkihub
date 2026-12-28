@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.distill
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,14 +11,17 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,17 +43,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert02
 import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Cancel01
@@ -62,16 +71,15 @@ import me.rerere.rikkihub.data.distill.DistillMaterialService
 import me.rerere.rikkihub.data.distill.DistillSampling
 import me.rerere.rikkihub.data.distill.DistillTemplateBlock
 import me.rerere.rikkihub.data.distill.DistillTextRange
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
-import me.rerere.rikkihub.ui.components.ui.SegmentedButton
-import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
-import me.rerere.rikkihub.ui.components.ui.segmentShape
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.LocalDarkMode
+import me.rerere.rikkihub.ui.theme.LocalDesign
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import java.util.Locale
 import kotlin.math.floor
@@ -356,6 +364,97 @@ internal fun formatSamplePercentage(sampleChars: Int, allowedChars: Int): String
     }
 }
 
+@Composable
+internal fun DistillFlatSegmentedBar(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    itemTestTags: List<String> = emptyList(),
+    enabled: Boolean = true,
+) {
+    val colors = MaterialTheme.colorScheme
+    val dark = LocalDarkMode.current
+    val outerCorner = LocalDesign.current.corner
+    val innerCorner = (outerCorner - 2.dp).coerceAtLeast(4.dp)
+    val selectedBg = if (dark) {
+        lerp(colors.surfaceContainerLow, colors.primaryContainer, 0.65f)
+    } else {
+        lerp(colors.primaryContainer, colors.primary, 0.08f)
+    }
+    val selectedFg = if (dark) {
+        colors.onSurface
+    } else {
+        lerp(colors.primary, colors.onSurface, 0.35f)
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 34.dp)
+            .clip(RoundedCornerShape(outerCorner))
+            .background(colors.surfaceContainerHigh)
+            .padding(2.dp)
+            .selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        labels.forEachIndexed { index, label ->
+            val selected = index == selectedIndex
+            val tag = itemTestTags.getOrNull(index)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 30.dp)
+                    .clip(RoundedCornerShape(innerCorner))
+                    .background(if (selected) selectedBg else Color.Transparent)
+                    .then(if (tag != null) Modifier.testTag(tag) else Modifier)
+                    .selectable(
+                        selected = selected,
+                        enabled = enabled,
+                        role = Role.RadioButton,
+                        onClick = { onSelect(index) },
+                    )
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (selected) selectedFg else colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private fun BookSourceController.stagedSamplingMode(): String = pendingSamplingMode.takeIf {
+    it == DistillSampling.MODE_UNIFORM ||
+        it == DistillSampling.MODE_RANDOM ||
+        it == DistillSampling.MODE_MANUAL
+} ?: DistillSampling.MODE_UNIFORM
+
+private fun BookSourceController.stagedSamplingDiffers(activeMaterials: List<DistillMaterial>): Boolean {
+    val committed = activeMaterials.firstOrNull { it.sampling.mode != DistillSampling.MODE_FULL }?.sampling
+        ?: return true
+    val staged = stagedSamplingMode()
+    return staged != committed.mode ||
+        (staged != DistillSampling.MODE_MANUAL && (
+            pendingSamplingCountInput.toIntOrNull()?.takeIf { it > 0 } != committed.count ||
+                pendingSamplingLengthInput.toIntOrNull()?.takeIf { it > 0 } != committed.length
+            ))
+}
+
+/** True while the sampling panel shows a range that has not been confirmed, so a start would send another one. */
+internal fun BookSourceController.hasUnconfirmedSampling(activeMaterials: List<DistillMaterial>): Boolean =
+    pendingSamplingOpen && activeMaterials.isNotEmpty() && stagedSamplingDiffers(activeMaterials)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DistillReadingScopeSection(
@@ -365,6 +464,7 @@ internal fun DistillReadingScopeSection(
     onOpenAiSelection: () -> Unit,
     onOpenBookForManualPick: (materialId: String) -> Unit,
     modifier: Modifier = Modifier,
+    hasActiveAiSelection: Boolean = false,
 ) {
     if (activeMaterials.isEmpty()) return
     val context = LocalContext.current
@@ -374,18 +474,21 @@ internal fun DistillReadingScopeSection(
         activeMaterials.firstOrNull { it.sampling.mode != DistillSampling.MODE_FULL }?.sampling
             ?: activeMaterials.first().sampling
     }
-    val currentMode = if (isSampling) primarySampling.mode else DistillSampling.MODE_UNIFORM
+    val committedMode = if (isSampling) primarySampling.mode else DistillSampling.MODE_FULL
     val unsampledFullMaterials = remember(activeMaterials, isSampling) {
         if (isSampling) activeMaterials.filter { it.sampling.mode == DistillSampling.MODE_FULL }
         else emptyList()
     }
 
-    var countInput by remember(primarySampling.mode, primarySampling.count) {
-        mutableStateOf(primarySampling.count.coerceAtLeast(1).toString())
+    // Sync staged inputs when committed sampling changes externally and editor is not actively staging new params.
+    LaunchedEffect(primarySampling.mode, primarySampling.count, primarySampling.length, isSampling) {
+        if (isSampling && !controller.pendingSamplingOpen) {
+            controller.pendingSamplingMode = primarySampling.mode
+            controller.pendingSamplingCountInput = primarySampling.count.coerceAtLeast(1).toString()
+            controller.pendingSamplingLengthInput = primarySampling.length.coerceAtLeast(1).toString()
+        }
     }
-    var lengthInput by remember(primarySampling.mode, primarySampling.length) {
-        mutableStateOf(primarySampling.length.coerceAtLeast(1).toString())
-    }
+
     var pickBookCandidates by remember { mutableStateOf<List<DistillMaterial>?>(null) }
 
     val totalAllowedChars = remember(activeMaterials, controller.selectionRevisionToken) {
@@ -416,58 +519,366 @@ internal fun DistillReadingScopeSection(
     }
     val busy = controller.busyMaterialId != null
 
+    val showSamplingPanel = isSampling || controller.pendingSamplingOpen
+    val activeSegmentIndex = when {
+        showSamplingPanel -> 1
+        hasActiveAiSelection && !controller.fullScopeChosen -> 2
+        else -> 0
+    }
+    val stagedMode = controller.stagedSamplingMode()
+
     Column(
         modifier = modifier.fillMaxWidth().testTag("distill_reading_scope_section"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = stringResource(R.string.distill_mat_reading_scope_label),
-            style = MaterialTheme.typography.labelMedium,
+            text = stringResource(R.string.distill_mat_read_how_much_label),
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontSize = 14.5.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+
+        DistillFlatSegmentedBar(
+            labels = listOf(
+                stringResource(R.string.distill_mat_scope_full),
+                stringResource(R.string.distill_mat_scope_sampling_short),
+                stringResource(R.string.distill_mat_scope_ai_short),
+            ),
+            selectedIndex = activeSegmentIndex,
+            enabled = !busy,
+            itemTestTags = listOf(
+                "distill_reading_scope_full",
+                "distill_reading_scope_sampling",
+                "distill_sample_mode_ai",
+            ),
+            onSelect = { idx ->
+                if (busy) return@DistillFlatSegmentedBar
+                when (idx) {
+                    0 -> {
+                        controller.fullScopeChosen = true
+                        controller.pendingSamplingOpen = false
+                        if (isSampling) {
+                            controller.setReadingScopeFull()
+                        }
+                    }
+                    1 -> {
+                        if (!isSampling && !controller.pendingSamplingOpen) {
+                            controller.pendingSamplingMode = DistillSampling.MODE_UNIFORM
+                            controller.pendingSamplingCountInput = primarySampling.count.coerceAtLeast(1).toString()
+                            controller.pendingSamplingLengthInput = primarySampling.length.coerceAtLeast(1).toString()
+                        }
+                        controller.pendingSamplingOpen = true
+                    }
+                    2 -> {
+                        controller.fullScopeChosen = false
+                        controller.pendingSamplingOpen = false
+                        onOpenAiSelection()
+                    }
+                }
+            },
+            modifier = Modifier.testTag("distill_reading_scope_row"),
+        )
+
+        Text(
+            text = stringResource(
+                when (activeSegmentIndex) {
+                    1 -> R.string.distill_mat_scope_sampling_desc
+                    2 -> R.string.distill_mat_scope_ai_desc
+                    else -> R.string.distill_mat_scope_full_desc
+                },
+            ),
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier.fillMaxWidth().testTag("distill_reading_scope_row"),
-        ) {
-            SegmentedButton(
-                selected = !isSampling,
-                onClick = {
-                    if (isSampling && !busy) {
-                        controller.setReadingScopeFull()
-                    }
-                },
-                shape = segmentShape(0, 2),
-                modifier = Modifier.testTag("distill_reading_scope_full"),
-            ) {
-                Text(stringResource(R.string.distill_mat_scope_full))
-            }
-            SegmentedButton(
-                selected = isSampling,
-                onClick = {
-                    if (!isSampling && !busy) {
-                        val parsedCount = countInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_COUNT
-                        val parsedLen = lengthInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_LENGTH
-                        controller.applyAutoSampling(
-                            mode = DistillSampling.MODE_UNIFORM,
-                            count = parsedCount,
-                            length = parsedLen,
-                            forceNewSeed = false,
-                        )
-                    }
-                },
-                shape = segmentShape(1, 2),
-                modifier = Modifier.testTag("distill_reading_scope_sampling"),
-            ) {
-                Text(stringResource(R.string.distill_mat_scope_sampling))
-            }
-        }
-
-        if (!isSampling) {
-            if (totalExcludedCount > 0 || anyNeedsCheck) {
+        if (!showSamplingPanel) {
+            if (totalExcludedCount > 0) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_mat_sample_excluded_chip, totalExcludedCount),
+                        selected = false,
+                        onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.EXCLUDED) },
+                        modifier = Modifier.testTag("distill_excluded_manage_chip"),
+                    )
+                }
+            }
+            if (anyNeedsCheck) {
+                RangeNeedsCheckBanner(onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.EXCLUDED) })
+            }
+        } else {
+            val isStagedUnapplied = controller.stagedSamplingDiffers(activeMaterials)
+
+            // Sampling mode chips: Uniform / Random / Manual (staged; never mutates before confirm)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CliChoiceChip(
+                    label = stringResource(R.string.distill_mat_sample_uniform),
+                    selected = stagedMode == DistillSampling.MODE_UNIFORM,
+                    enabled = !busy,
+                    onClick = {
+                        controller.pendingSamplingMode = DistillSampling.MODE_UNIFORM
+                        controller.pendingSamplingOpen = true
+                    },
+                    modifier = Modifier.testTag("distill_sample_mode_uniform"),
+                )
+                CliChoiceChip(
+                    label = stringResource(R.string.distill_mat_sample_random),
+                    selected = stagedMode == DistillSampling.MODE_RANDOM,
+                    enabled = !busy,
+                    onClick = {
+                        controller.pendingSamplingMode = DistillSampling.MODE_RANDOM
+                        controller.pendingSamplingOpen = true
+                    },
+                    modifier = Modifier.testTag("distill_sample_mode_random"),
+                )
+                CliChoiceChip(
+                    label = stringResource(R.string.distill_mat_sample_manual),
+                    selected = stagedMode == DistillSampling.MODE_MANUAL,
+                    enabled = !busy,
+                    onClick = {
+                        controller.pendingSamplingMode = DistillSampling.MODE_MANUAL
+                        controller.pendingSamplingOpen = true
+                    },
+                    modifier = Modifier.testTag("distill_sample_mode_manual"),
+                )
+            }
+
+            if (stagedMode == DistillSampling.MODE_UNIFORM || stagedMode == DistillSampling.MODE_RANDOM) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = controller.pendingSamplingCountInput,
+                        onValueChange = { raw ->
+                            controller.pendingSamplingCountInput = raw.filter { it.isDigit() }.take(4)
+                            controller.pendingSamplingOpen = true
+                        },
+                        label = { Text(stringResource(R.string.distill_mat_sample_count_label)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f).testTag("distill_sample_count_input"),
+                    )
+                    OutlinedTextField(
+                        value = controller.pendingSamplingLengthInput,
+                        onValueChange = { raw ->
+                            controller.pendingSamplingLengthInput = raw.filter { it.isDigit() }.take(6)
+                            controller.pendingSamplingOpen = true
+                        },
+                        label = { Text(stringResource(R.string.distill_mat_sample_length_label)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f).testTag("distill_sample_length_input"),
+                    )
+                }
+            }
+
+            if (isStagedUnapplied) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            if (stagedMode == DistillSampling.MODE_MANUAL) {
+                                controller.switchSamplingToManual()
+                            } else {
+                                val c = controller.pendingSamplingCountInput.toIntOrNull()?.coerceAtLeast(1)
+                                    ?: DEFAULT_SAMPLING_COUNT
+                                val l = controller.pendingSamplingLengthInput.toIntOrNull()?.coerceAtLeast(1)
+                                    ?: DEFAULT_SAMPLING_LENGTH
+                                controller.pendingSamplingCountInput = c.toString()
+                                controller.pendingSamplingLengthInput = l.toString()
+                                controller.applyAutoSampling(
+                                    mode = stagedMode,
+                                    count = c,
+                                    length = l,
+                                    forceNewSeed = stagedMode == DistillSampling.MODE_RANDOM &&
+                                        (committedMode != DistillSampling.MODE_RANDOM ||
+                                            primarySampling.seed !in 1L..Int.MAX_VALUE.toLong()),
+                                )
+                            }
+                            controller.pendingSamplingOpen = false
+                        },
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("distill_sample_confirm_button"),
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (stagedMode == DistillSampling.MODE_MANUAL) R.string.distill_mat_sample_confirm_manual
+                                else R.string.distill_mat_sample_confirm,
+                            ),
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            controller.pendingSamplingOpen = false
+                            if (isSampling) {
+                                controller.pendingSamplingMode = primarySampling.mode
+                                controller.pendingSamplingCountInput = primarySampling.count.coerceAtLeast(1).toString()
+                                controller.pendingSamplingLengthInput = primarySampling.length.coerceAtLeast(1).toString()
+                            }
+                        },
+                        enabled = !busy,
+                        modifier = Modifier.testTag("distill_sample_cancel_button"),
+                    ) {
+                        Text(stringResource(R.string.distill_mat_sample_cancel))
+                    }
+                }
+            }
+
+            if (isSampling) {
+                if (anyNeedsCheck) {
+                    RangeNeedsCheckBanner(onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.SAMPLES) })
+                }
+
+                if (unsampledFullMaterials.isNotEmpty()) {
+                    UnsampledBooksBanner(
+                        unsampledMaterials = unsampledFullMaterials,
+                        busy = busy,
+                        onAddFromText = {
+                            if (unsampledFullMaterials.size == 1) {
+                                onOpenBookForManualPick(unsampledFullMaterials.first().id)
+                            } else {
+                                pickBookCandidates = unsampledFullMaterials
+                            }
+                        },
+                        onResample = {
+                            val c = controller.pendingSamplingCountInput.toIntOrNull()?.coerceAtLeast(1)
+                                ?: DEFAULT_SAMPLING_COUNT
+                            val l = controller.pendingSamplingLengthInput.toIntOrNull()?.coerceAtLeast(1)
+                                ?: DEFAULT_SAMPLING_LENGTH
+                            val targetMode = if (committedMode == DistillSampling.MODE_RANDOM) {
+                                DistillSampling.MODE_RANDOM
+                            } else {
+                                DistillSampling.MODE_UNIFORM
+                            }
+                            controller.applyAutoSampling(
+                                mode = targetMode,
+                                count = c,
+                                length = l,
+                                forceNewSeed = targetMode == DistillSampling.MODE_RANDOM,
+                            )
+                        },
+                        onSwitchToFull = {
+                            controller.pendingSamplingOpen = false
+                            controller.setReadingScopeFull()
+                        },
+                    )
+                }
+
+                if (totalSampleSegments == 0) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth().testTag("distill_sample_empty_warning"),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Alert02,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.distill_mat_sample_empty_warning),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = stringResource(
+                            R.string.distill_mat_sample_stats,
+                            totalSampleSegments,
+                            formatBookChars(context, totalSampleChars),
+                            formatSamplePercentage(totalSampleChars, totalAllowedChars),
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("distill_sample_stats_line"),
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.SAMPLES) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_sample_preview_button"),
+                    ) {
+                        Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
+                        Text(
+                            text = stringResource(R.string.distill_mat_sample_preview_btn, totalSampleSegments),
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+
+                    if (!isStagedUnapplied &&
+                        (committedMode == DistillSampling.MODE_RANDOM || committedMode == DistillSampling.MODE_UNIFORM)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val c = controller.pendingSamplingCountInput.toIntOrNull()?.coerceAtLeast(1)
+                                    ?: DEFAULT_SAMPLING_COUNT
+                                val l = controller.pendingSamplingLengthInput.toIntOrNull()?.coerceAtLeast(1)
+                                    ?: DEFAULT_SAMPLING_LENGTH
+                                controller.applyAutoSampling(
+                                    mode = committedMode,
+                                    count = c,
+                                    length = l,
+                                    forceNewSeed = committedMode == DistillSampling.MODE_RANDOM,
+                                )
+                            },
+                            enabled = !busy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("distill_sample_resample_button"),
+                        ) {
+                            Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(15.dp))
+                            Text(
+                                text = stringResource(R.string.distill_mat_sample_resample),
+                                modifier = Modifier.padding(start = 4.dp),
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            if (activeMaterials.size == 1) {
+                                onOpenBookForManualPick(activeMaterials.first().id)
+                            } else {
+                                pickBookCandidates = activeMaterials
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_sample_pick_from_text"),
+                    ) {
+                        Icon(HugeIcons.BookOpen01, null, modifier = Modifier.size(15.dp))
+                        Text(
+                            text = stringResource(R.string.distill_mat_sample_pick_from_text),
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+
                     if (totalExcludedCount > 0) {
                         CliChoiceChip(
                             label = stringResource(R.string.distill_mat_sample_excluded_chip, totalExcludedCount),
@@ -478,251 +889,11 @@ internal fun DistillReadingScopeSection(
                     }
                 }
             }
-            if (anyNeedsCheck) {
-                RangeNeedsCheckBanner(onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.EXCLUDED) })
-            }
-        } else {
-            // Sampling mode chips: Uniform / Random / Manual / AI Select
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                CliChoiceChip(
-                    label = stringResource(R.string.distill_mat_sample_uniform),
-                    selected = currentMode == DistillSampling.MODE_UNIFORM,
-                    enabled = !busy,
-                    onClick = {
-                        val c = countInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_COUNT
-                        val l = lengthInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_LENGTH
-                        controller.applyAutoSampling(
-                            mode = DistillSampling.MODE_UNIFORM,
-                            count = c,
-                            length = l,
-                            forceNewSeed = false,
-                        )
-                    },
-                    modifier = Modifier.testTag("distill_sample_mode_uniform"),
-                )
-                CliChoiceChip(
-                    label = stringResource(R.string.distill_mat_sample_random),
-                    selected = currentMode == DistillSampling.MODE_RANDOM,
-                    enabled = !busy,
-                    onClick = {
-                        val c = countInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_COUNT
-                        val l = lengthInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_LENGTH
-                        controller.applyAutoSampling(
-                            mode = DistillSampling.MODE_RANDOM,
-                            count = c,
-                            length = l,
-                            forceNewSeed = currentMode != DistillSampling.MODE_RANDOM ||
-                                primarySampling.seed !in 1L..Int.MAX_VALUE.toLong(),
-                        )
-                    },
-                    modifier = Modifier.testTag("distill_sample_mode_random"),
-                )
-                CliChoiceChip(
-                    label = stringResource(R.string.distill_mat_sample_manual),
-                    selected = currentMode == "manual",
-                    enabled = !busy,
-                    onClick = {
-                        controller.switchSamplingToManual()
-                    },
-                    modifier = Modifier.testTag("distill_sample_mode_manual"),
-                )
-                CliChoiceChip(
-                    label = stringResource(R.string.distill_mat_sample_ai),
-                    selected = false,
-                    enabled = !busy,
-                    onClick = onOpenAiSelection,
-                    modifier = Modifier.testTag("distill_sample_mode_ai"),
-                )
-            }
-
-            if (currentMode == "uniform" || currentMode == "random") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = countInput,
-                        onValueChange = { raw -> countInput = raw.filter { it.isDigit() }.take(4) },
-                        label = { Text(stringResource(R.string.distill_mat_sample_count_label)) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f).testTag("distill_sample_count_input"),
-                    )
-                    OutlinedTextField(
-                        value = lengthInput,
-                        onValueChange = { raw -> lengthInput = raw.filter { it.isDigit() }.take(6) },
-                        label = { Text(stringResource(R.string.distill_mat_sample_length_label)) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f).testTag("distill_sample_length_input"),
-                    )
-                }
-            } else if (currentMode == "manual") {
-                Text(
-                    text = stringResource(R.string.distill_mat_sample_manual_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            if (anyNeedsCheck) {
-                RangeNeedsCheckBanner(onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.SAMPLES) })
-            }
-
-            if (unsampledFullMaterials.isNotEmpty()) {
-                UnsampledBooksBanner(
-                    unsampledMaterials = unsampledFullMaterials,
-                    busy = busy,
-                    onAddFromText = {
-                        if (unsampledFullMaterials.size == 1) {
-                            onOpenBookForManualPick(unsampledFullMaterials.first().id)
-                        } else {
-                            pickBookCandidates = unsampledFullMaterials
-                        }
-                    },
-                    onResample = {
-                        val c = countInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_COUNT
-                        val l = lengthInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_LENGTH
-                        val targetMode = if (currentMode == DistillSampling.MODE_RANDOM) {
-                            DistillSampling.MODE_RANDOM
-                        } else {
-                            DistillSampling.MODE_UNIFORM
-                        }
-                        controller.applyAutoSampling(
-                            mode = targetMode,
-                            count = c,
-                            length = l,
-                            forceNewSeed = targetMode == DistillSampling.MODE_RANDOM,
-                        )
-                    },
-                    onSwitchToFull = { controller.setReadingScopeFull() },
-                )
-            }
-
-            if (totalSampleSegments == 0) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
-                    modifier = Modifier.fillMaxWidth().testTag("distill_sample_empty_warning"),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Alert02,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = stringResource(R.string.distill_mat_sample_empty_warning),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            } else {
-                Text(
-                    text = stringResource(
-                        R.string.distill_mat_sample_stats,
-                        totalSampleSegments,
-                        formatBookChars(context, totalSampleChars),
-                        formatSamplePercentage(totalSampleChars, totalAllowedChars),
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.testTag("distill_sample_stats_line"),
-                )
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.SAMPLES) },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("distill_sample_preview_button"),
-                ) {
-                    Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
-                    Text(
-                        text = stringResource(R.string.distill_mat_sample_preview_btn, totalSampleSegments),
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
-                }
-
-                if (currentMode == "random" || currentMode == "uniform") {
-                    val countChanged = countInput.toIntOrNull()?.takeIf { it > 0 } != primarySampling.count
-                    val lenChanged = lengthInput.toIntOrNull()?.takeIf { it > 0 } != primarySampling.length
-                    val actionLabel = if (currentMode == "random") {
-                        R.string.distill_mat_sample_resample
-                    } else if (countChanged || lenChanged || totalSampleSegments == 0) {
-                        R.string.distill_mat_sample_recompute
-                    } else {
-                        R.string.distill_mat_sample_resample
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val c = countInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_COUNT
-                            val l = lengthInput.toIntOrNull()?.coerceAtLeast(1) ?: DEFAULT_SAMPLING_LENGTH
-                            controller.applyAutoSampling(
-                                mode = currentMode,
-                                count = c,
-                                length = l,
-                                forceNewSeed = currentMode == DistillSampling.MODE_RANDOM,
-                            )
-                        },
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("distill_sample_resample_button"),
-                    ) {
-                        Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(15.dp))
-                        Text(
-                            text = stringResource(actionLabel),
-                            modifier = Modifier.padding(start = 4.dp),
-                        )
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        if (activeMaterials.size == 1) {
-                            onOpenBookForManualPick(activeMaterials.first().id)
-                        } else {
-                            pickBookCandidates = activeMaterials
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("distill_sample_pick_from_text"),
-                ) {
-                    Icon(HugeIcons.BookOpen01, null, modifier = Modifier.size(15.dp))
-                    Text(
-                        text = stringResource(R.string.distill_mat_sample_pick_from_text),
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
-                }
-
-                if (totalExcludedCount > 0) {
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_mat_sample_excluded_chip, totalExcludedCount),
-                        selected = false,
-                        onClick = { onOpenSamplingSheet(DistillSamplingSheetTab.EXCLUDED) },
-                        modifier = Modifier.testTag("distill_excluded_manage_chip"),
-                    )
-                }
-            }
         }
     }
 
     pickBookCandidates?.let { candidates ->
-        PickBookForManualSampleDialog(
+        PickBookForManualSampleSheet(
             materials = candidates,
             onPick = { matId ->
                 pickBookCandidates = null
@@ -803,40 +974,80 @@ private fun UnsampledBooksBanner(
 }
 
 @Composable
-private fun PickBookForManualSampleDialog(
+private fun PickBookForManualSampleSheet(
     materials: List<DistillMaterial>,
     onPick: (materialId: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_mat_sample_pick_book_title)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                materials.forEach { mat ->
-                    Surface(
-                        onClick = { onPick(mat.id) },
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth().testTag("distill_pick_book_${mat.id}"),
-                    ) {
-                        Text(
-                            text = mat.title.ifBlank { mat.fileName },
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                        )
-                    }
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = AppSpacing.md)
+                .padding(bottom = AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_mat_sample_pick_book_title),
+                    style = MaterialTheme.typography.compactSheetTitle,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.Cancel01,
+                        contentDescription = stringResource(R.string.distill_close),
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_close))
+            PickBookForManualSampleContent(
+                materials = materials,
+                onPick = onPick,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PickBookForManualSampleContent(
+    materials: List<DistillMaterial>,
+    onPick: (materialId: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        materials.forEach { mat ->
+            Surface(
+                onClick = { onPick(mat.id) },
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth().testTag("distill_pick_book_${mat.id}"),
+            ) {
+                Text(
+                    text = mat.title.ifBlank { mat.fileName },
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                )
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -944,7 +1155,52 @@ internal fun DistillSamplingSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
+        val activePickCandidates = pickBookCandidates
+        BackHandler(enabled = activePickCandidates != null) {
+            pickBookCandidates = null
+        }
+
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+            if (activePickCandidates != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = AppSpacing.md)
+                        .padding(bottom = AppSpacing.md),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        IconButton(
+                            onClick = { pickBookCandidates = null },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.ArrowLeft01,
+                                contentDescription = stringResource(R.string.back),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.distill_mat_sample_pick_book_title),
+                            style = MaterialTheme.typography.compactSheetTitle,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    PickBookForManualSampleContent(
+                        materials = activePickCandidates,
+                        onPick = { matId ->
+                            pickBookCandidates = null
+                            onDismiss()
+                            onOpenBookForManualPick(matId)
+                        },
+                    )
+                }
+            } else {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -993,28 +1249,18 @@ internal fun DistillSamplingSheet(
                     }
                 }
 
-                SingleChoiceSegmentedButtonRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = AppSpacing.md, vertical = 6.dp),
-                ) {
-                    SegmentedButton(
-                        selected = activeTab == DistillSamplingSheetTab.SAMPLES,
-                        onClick = { activeTab = DistillSamplingSheetTab.SAMPLES },
-                        shape = segmentShape(0, 2),
-                        modifier = Modifier.testTag("distill_sampling_tab_samples"),
-                    ) {
-                        Text(stringResource(R.string.distill_mat_sample_tab_samples, sampleEntries.size))
-                    }
-                    SegmentedButton(
-                        selected = activeTab == DistillSamplingSheetTab.EXCLUDED,
-                        onClick = { activeTab = DistillSamplingSheetTab.EXCLUDED },
-                        shape = segmentShape(1, 2),
-                        modifier = Modifier.testTag("distill_sampling_tab_excluded"),
-                    ) {
-                        Text(stringResource(R.string.distill_mat_sample_tab_excluded, excludedEntries.size))
-                    }
-                }
+                DistillFlatSegmentedBar(
+                    labels = listOf(
+                        stringResource(R.string.distill_mat_sample_tab_samples, sampleEntries.size),
+                        stringResource(R.string.distill_mat_sample_tab_excluded, excludedEntries.size),
+                    ),
+                    selectedIndex = if (activeTab == DistillSamplingSheetTab.SAMPLES) 0 else 1,
+                    itemTestTags = listOf("distill_sampling_tab_samples", "distill_sampling_tab_excluded"),
+                    onSelect = { idx ->
+                        activeTab = if (idx == 0) DistillSamplingSheetTab.SAMPLES else DistillSamplingSheetTab.EXCLUDED
+                    },
+                    modifier = Modifier.padding(horizontal = AppSpacing.md, vertical = 6.dp),
+                )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -1225,19 +1471,8 @@ internal fun DistillSamplingSheet(
                     }
                 }
             }
+            }
         }
-    }
-
-    pickBookCandidates?.let { candidates ->
-        PickBookForManualSampleDialog(
-            materials = candidates,
-            onPick = { matId ->
-                pickBookCandidates = null
-                onDismiss()
-                onOpenBookForManualPick(matId)
-            },
-            onDismiss = { pickBookCandidates = null },
-        )
     }
 }
 
@@ -1284,22 +1519,18 @@ private fun SampleOrExcludedCard(
 
     Surface(
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(
-            width = 0.75.dp,
-            color = if (isExcluded) {
-                MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-            },
-        ),
+        color = if (isExcluded) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Column(
                     modifier = Modifier
@@ -1325,7 +1556,7 @@ private fun SampleOrExcludedCard(
                 }
                 IconButton(
                     onClick = { expanded = !expanded },
-                    modifier = Modifier.size(30.dp),
+                    modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
                         imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
@@ -1350,7 +1581,7 @@ private fun SampleOrExcludedCard(
                     IconButton(
                         onClick = onRemove,
                         enabled = actionEnabled,
-                        modifier = Modifier.size(30.dp),
+                        modifier = Modifier.size(36.dp),
                     ) {
                         Icon(
                             imageVector = HugeIcons.Delete02,

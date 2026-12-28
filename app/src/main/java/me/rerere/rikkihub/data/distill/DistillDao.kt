@@ -742,6 +742,23 @@ interface DistillDao {
     @Query("SELECT * FROM distill_session WHERE deleted_at IS NULL ORDER BY updated_at DESC, rowid DESC")
     fun observeSessions(): Flow<List<DistillSessionEntity>>
 
+    data class MethodStatusRow(val sessionId: String, val method: String, val status: String?)
+
+    @Query(
+        """SELECT s.id AS sessionId, s.method AS method, p.status AS status
+           FROM distill_session s LEFT JOIN distill_session_step p
+             ON p.session_id = s.id AND p.run_id = COALESCE(s.active_run_id, (
+                SELECT r.run_id FROM distill_session_step r
+                WHERE r.session_id = s.id AND r.kind NOT IN ('edit', 'apply', 'materials')
+                ORDER BY r.seq DESC, r.rowid DESC LIMIT 1
+             )) AND NOT EXISTS (
+                SELECT 1 FROM distill_session_step n WHERE n.session_id = p.session_id
+                AND n.run_id = p.run_id AND n.unit_key = p.unit_key AND n.attempt > p.attempt
+             )
+           WHERE s.deleted_at IS NULL"""
+    )
+    suspend fun forgeMethodStatuses(): List<MethodStatusRow>
+
     @Query("SELECT * FROM distill_session_step WHERE id = :id LIMIT 1")
     suspend fun sessionStep(id: String): DistillSessionStepEntity?
 

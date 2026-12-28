@@ -1,6 +1,12 @@
 <resources>
     <string name="distill_forge_grid_nav_label">Nine forge methods</string>
     <string name="distill_forge_grid_cell_a11y">%1$s, %2$s</string>
+    <string name="distill_forge_grid_cell_a11y_status">%1$s, %2$s, %3$s</string>
+    <string name="distill_forge_grid_row_a11y">%1$s, %2$s, %3$s</string>
+    <string name="distill_forge_grid_row_a11y_status">%1$s, %2$s, %3$s, %4$s</string>
+    <string name="distill_forge_grid_switch_method">Switch</string>
+    <string name="distill_forge_grid_status_running">Running</string>
+    <string name="distill_forge_grid_status_attention">Needs attention</string>
 
     <string name="distill_forge_grid_method_extract">Extract</string>
     <string name="distill_forge_grid_method_blend">Blend</string>
@@ -12,13 +18,23 @@
     <string name="distill_forge_grid_method_compare">Compare</string>
     <string name="distill_forge_grid_method_temper">Temper</string>
 
-    <string name="distill_forge_grid_desc_extract">Extract writing craft from prose</string>
-    <string name="distill_forge_grid_desc_blend">Blend new craft into a style</string>
-    <string name="distill_forge_grid_desc_condense">Trim redundancy and format</string>
-    <string name="distill_forge_grid_desc_generalize">Keep the craft across new settings</string>
-    <string name="distill_forge_grid_desc_heart">Create a style from a feeling</string>
-    <string name="distill_forge_grid_desc_branch">Create a style branch while keeping the original</string>
-    <string name="distill_forge_grid_desc_feedback">Revise a style from annotations</string>
-    <string name="distill_forge_grid_desc_compare">Compare multiple styles side by side</string>
-    <string name="distill_forge_grid_desc_temper">Stress-test a style across prompts</string>
+    <string name="distill_forge_grid_short_extract">From prose</string>
+    <string name="distill_forge_grid_short_blend">Mix styles</string>
+    <string name="distill_forge_grid_short_condense">Cut bloat</string>
+    <string name="distill_forge_grid_short_generalize">Drop setting</string>
+    <string name="distill_forge_grid_short_heart">From feeling</string>
+    <string name="distill_forge_grid_short_branch">Spin off</string>
+    <string name="distill_forge_grid_short_feedback">By notes</string>
+    <string name="distill_forge_grid_short_compare">Side by side</string>
+    <string name="distill_forge_grid_short_temper">Prompt test</string>
+
+    <string name="distill_forge_grid_desc_extract">Extract a writing style from prose</string>
+    <string name="distill_forge_grid_desc_blend">Blend other craft into a style</string>
+    <string name="distill_forge_grid_desc_condense">Cut repetition while keeping meaning</string>
+    <string name="distill_forge_grid_desc_generalize">Strip era and genre, keep the craft</string>
+    <string name="distill_forge_grid_desc_heart">Write a style from a single feeling</string>
+    <string name="distill_forge_grid_desc_branch">Keep the original, grow a new direction</string>
+    <string name="distill_forge_grid_desc_feedback">Annotate prose to revise the style</string>
+    <string name="distill_forge_grid_desc_compare">See how multiple styles differ</string>
+    <string name="distill_forge_grid_desc_temper">Test across prompts to spot weak areas</string>
 </resources>

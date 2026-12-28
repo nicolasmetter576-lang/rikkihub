@@ -13,15 +13,8 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
-import { SettingsDialogContent } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId } from "@overlay/lib/distill";
 import type { FurnaceItemKind, FurnaceNoticeKind } from "@overlay/lib/distill-furnace";
 import {
@@ -34,6 +27,11 @@ import {
   type RecipeFileDocument,
   type RecipeFileExport,
 } from "@overlay/lib/distill-split";
+import {
+  BlockedActionButton,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 export interface RecipeFileDialogProps {
   recipeId: string | null;
@@ -239,14 +237,60 @@ export function RecipeFileDialog({
   };
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !saving) onDismiss(); }}>
-      <SettingsDialogContent className="sm:max-w-2xl max-h-[86dvh] flex flex-col">
-        <DialogHeader>
-          <DialogTitle>
-            {t(importing ? "distill_recipe_file_import_title" : "distill_recipe_file_export_title")}
-          </DialogTitle>
-        </DialogHeader>
-
+    <DistillSideSheet
+      open
+      onOpenChange={(open) => {
+        if (!open && !saving) onDismiss();
+      }}
+      size="lg"
+      dismissDisabled={saving}
+      title={t(importing ? "distill_recipe_file_import_title" : "distill_recipe_file_export_title")}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={saving}
+            className={TOUCH_BTN_CLASS}
+            onClick={onDismiss}
+          >
+            {t("distill_split_cancel")}
+          </Button>
+          {importing ? (
+            <BlockedActionButton
+              type="button"
+              busy={saving}
+              blockedReason={
+                loading
+                  ? t("distill_recipe_file_pick")
+                  : !importDoc
+                    ? (error ?? t("distill_recipe_file_pick"))
+                    : null
+              }
+              onBlocked={!importDoc ? () => fileInputRef.current?.click() : undefined}
+              onClick={() => void handleConfirmImport()}
+            >
+              {saving && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
+              {t("distill_recipe_file_import_action")}
+            </BlockedActionButton>
+          ) : (
+            <BlockedActionButton
+              type="button"
+              busy={saving}
+              blockedReason={!exportData ? (error ?? t("distill_recipe_file_err_save_failed")) : null}
+              onClick={() => void handleSaveExport()}
+            >
+              {saving ? (
+                <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+              ) : (
+                <Download className="mr-1.5 size-3.5" />
+              )}
+              {t("distill_recipe_file_save")}
+            </BlockedActionButton>
+          )}
+        </>
+      }
+    >
         <input
           ref={fileInputRef}
           type="file"
@@ -259,13 +303,14 @@ export function RecipeFileDialog({
           }}
         />
 
-        <div className="flex flex-col gap-3 min-h-0 flex-1 overflow-y-auto pr-0.5">
+        <div className="flex flex-col gap-3">
           {importing && (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
-                variant={importDoc ? "outline" : "default"}
+                variant="outline"
                 size="sm"
+                className={TOUCH_BTN_CLASS}
                 disabled={loading || saving}
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -591,36 +636,6 @@ export function RecipeFileDialog({
             </>
           )}
         </div>
-
-        <DialogFooter>
-          <Button type="button" variant="outline" disabled={saving} onClick={onDismiss}>
-            {t("distill_split_cancel")}
-          </Button>
-          {importing ? (
-            <Button
-              type="button"
-              disabled={!importDoc || loading || saving}
-              onClick={() => void handleConfirmImport()}
-            >
-              {saving && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
-              {t("distill_recipe_file_import_action")}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              disabled={!exportData || loading || saving}
-              onClick={() => void handleSaveExport()}
-            >
-              {saving ? (
-                <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-              ) : (
-                <Download className="mr-1.5 size-3.5" />
-              )}
-              {t("distill_recipe_file_save")}
-            </Button>
-          )}
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+    </DistillSideSheet>
   );
 }

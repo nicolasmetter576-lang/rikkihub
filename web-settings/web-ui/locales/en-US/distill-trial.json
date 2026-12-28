@@ -19,7 +19,7 @@
       "review": "Review changes",
       "failed": "Failed",
       "stopped": "Stopped",
-      "unconfirmed": "Needs verification"
+      "unconfirmed": "May have been sent"
     },
     "piece": {
       "queued": "Queued",
@@ -27,7 +27,7 @@
       "completed": "Completed",
       "failed": "Failed",
       "stopped": "Stopped",
-      "unconfirmed": "Unconfirmed"
+      "unconfirmed": "May have been sent"
     }
   },
   "mode": {
@@ -41,7 +41,7 @@
     "title": "New same-prompt trial",
     "subtitle": "Freeze writing conditions and question snapshots so tuning and rewrites never touch your live draft or finalized version.",
     "styleSource": "Style version to test",
-    "sourceCurrent": "Current draft (r{{rev}})",
+    "sourceCurrent": "Current draft",
     "sourceVersion": "Historical / finalized version",
     "sourceCandidate": "Pending candidate",
     "pickVersion": "Choose version",
@@ -373,6 +373,6 @@
     "siwc_phone_chat_only": "ChatGPT (SIWC) is restricted to phone chat and cannot run trials.",
     "style_not_found": "Style not found.",
     "operation_conflict": "Conflicting or duplicate operation detected. Refresh and try again.",
-    "restore_generation_changed": "Local data was restored or replaced. Refresh the page and try again."
+    "restore_generation_changed": "Data was just restored. Refresh the page and try again."
   }
 }

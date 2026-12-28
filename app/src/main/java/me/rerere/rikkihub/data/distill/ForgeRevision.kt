@@ -215,6 +215,11 @@ internal object ForgeRevision {
             }
         }
 
+        val enabledIds = original.blocks.filter { it.enabled }.groupingBy { it.id }.eachCount()
+        if (patchesByBlock.keys.any { enabledIds[it] != 1 }) {
+            throw ForgeFailure("patch_baseline_mismatch", 409)
+        }
+
         val isCondense = items.any {
             it.kind == ITEM_GROUP || it.details[DETAIL_PRESERVE_MARKDOWN] == "true"
         }
@@ -374,7 +379,11 @@ internal object ForgeRevision {
         val marksByBlock = LinkedHashMap<String, MutableList<ResolvedMark>>()
         for (mark in marks) {
             val block = authorizedById[mark.blockId] ?: continue
-            val resolved = resolveSpan(block.content, mark, allowWholeBlock = true) ?: continue
+            val resolved = resolveSpan(block.content, mark, allowWholeBlock = true)
+            if (resolved == null) {
+                if (mark.kind == MARK_LOCK && block.content.isNotEmpty()) throw ForgeFailure("lock_out_of_sync", 409)
+                continue
+            }
             marksByBlock.getOrPut(block.id) { mutableListOf() }.add(resolved)
         }
 
@@ -382,8 +391,9 @@ internal object ForgeRevision {
         val hasExplicitRanges = source != null && source.ranges.isNotEmpty()
         if (hasExplicitRanges) {
             for (range in source.ranges) {
-                val block = authorizedById[range.blockId] ?: continue
-                val resolved = resolveSpan(block.content, range, allowWholeBlock = false) ?: continue
+                val block = authorizedById[range.blockId] ?: throw ForgeFailure(DistillErrorCodes.RANGES_NEED_REVIEW, 409)
+                val resolved = resolveSpan(block.content, range, allowWholeBlock = false)
+                    ?: throw ForgeFailure(DistillErrorCodes.RANGES_NEED_REVIEW, 409)
                 if (resolved.start < resolved.end) {
                     explicitRangesByBlock.getOrPut(block.id) { mutableListOf() }
                         .add(SpanRange(resolved.start, resolved.end))
@@ -705,6 +715,7 @@ internal object ForgeRevision {
             }
             appendLine()
             appendLine("输出格式要求：")
+            appendLine("顶层另加 suggestedName，给成稿起一个十二字以内的短名，不沿用原名。")
             appendLine("只返回一个 JSON 对象，字段如下：")
             appendLine("""{"groups":[{"title":"简短说明","reason":"删并依据","keptIn":"重复合并时注明保留去向，如 part 1","edits":[{"part":1,"before":"原文精确片段","after":"替换后的 Markdown 片段；仅明确删除时设为空字符串并标 delete:true"}]}],"blocks":[{"part":1,"text":"仅当该块做了整块重排、无法拆成互不重叠局部补丁时，填写整块 Markdown 正文（不含外层类块标题）"}]}""")
             appendLine("- part 必须使用下方【可精炼片段】中的 1 起编号；跨块合并的删除与落点请放在同一个 group 的 edits 中，分别列出每个 part 的 before 与 after。")
@@ -739,6 +750,7 @@ internal object ForgeRevision {
             appendLine("5. 锁定原句和没有特定背景依赖的文字保持原样；若没有合适的依赖项，直接返回空列表。")
             appendLine()
             appendLine("输出格式要求：")
+            appendLine("顶层另加 suggestedName，给成稿起一个十二字以内的短名，不沿用原名。")
             appendLine("只返回一个 JSON 对象，字段如下：")
             appendLine("""{"dependencies":[{"part":1,"before":"原文精确片段","dependency":"依赖对象（如：时代与物件：民国船票）","category":"genre|era|form|setting|other","mechanism":"这句写法原本如何起作用","after":"抽离背景后的替换写法","lostTrait":"抽离后会失去的辨识特征"}]}""")
             appendLine("- part 必须使用下方【待分析片段】中的 1 起编号；before 必须是该 part 原文中唯一出现的精确子串。")
@@ -778,6 +790,7 @@ internal object ForgeRevision {
             }
             appendLine()
             appendLine("输出格式要求：")
+            appendLine("顶层另加 suggestedName，给成稿起一个十二字以内的短名，不沿用原名。")
             appendLine("只返回一个 JSON 对象，字段如下：")
             appendLine("""{"edits":[{"part":1,"text":"该片段改写后的纯正文（不含外层标题与方向说明）","reason":"与母本的差异依据","kept":"保留特征在此处的落实说明"}],"conflicts":[{"part":2,"keep":"冲突的保留项或锁","direction":"冲突的方向要求","reason":"互斥原因与受影响范围","proposal":"建议如何修改方向或解除保留项"}],"keptChecks":[{"trait":"保留特征名称","status":"preserved|partial|conflict","note":"对照说明"}]}""")
             appendLine("- part 必须使用下方【母本可改片段】中的 1 起编号。")
@@ -998,7 +1011,11 @@ internal object ForgeRevision {
         for (mark in marks) {
             val block = blockById[mark.blockId] ?: continue
             if (!block.enabled) continue
-            val resolved = resolveSpan(block.content, mark, allowWholeBlock = true) ?: continue
+            val resolved = resolveSpan(block.content, mark, allowWholeBlock = true)
+            if (resolved == null) {
+                if (mark.kind == MARK_LOCK && block.content.isNotEmpty()) throw ForgeFailure("lock_out_of_sync", 409)
+                continue
+            }
             when (resolved.kind) {
                 MARK_LOCK -> {
                     if (resolved.isWholeBlock) {
@@ -2476,10 +2493,13 @@ internal object ForgeRevision {
         val ordered = deduped.sortedWith(compareBy<ForgePatch>({ it.start }, { it.end }))
         var prevEnd = 0
         for (patch in ordered) {
-            if (patch.start < 0 || patch.end < patch.start || patch.end > baseContent.length) {
+            if (patch.start < 0 || patch.end < patch.start || patch.end > baseContent.length ||
+                DistillEditing.snapSurrogateOffset(baseContent, patch.start) != patch.start ||
+                DistillEditing.snapSurrogateOffset(baseContent, patch.end) != patch.end
+            ) {
                 throw ForgeFailure("invalid_patch_range", 400)
             }
-            if (patch.before.isNotEmpty() && baseContent.substring(patch.start, patch.end) != patch.before) {
+            if (baseContent.substring(patch.start, patch.end) != patch.before) {
                 throw ForgeFailure("patch_baseline_mismatch", 409)
             }
             if (patch.start < prevEnd) {

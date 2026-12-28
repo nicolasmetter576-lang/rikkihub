@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.distill
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -146,6 +149,7 @@ internal fun DistillMergeSheetContent(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val baseSources = remember(request) { request.toMergeSourceSpecs() }
@@ -234,6 +238,10 @@ internal fun DistillMergeSheetContent(
 
     val genericPreviewError = stringResource(R.string.distill_merge_preview_error)
     val genericUndoError = stringResource(R.string.distill_merge_undo_failed)
+    val mergeLoadingHint = stringResource(R.string.distill_merge_loading_hint)
+    val mergeNoAssistantHint = stringResource(R.string.distill_merge_no_assistant_hint)
+    val mergeConflictPickHint = stringResource(R.string.distill_merge_conflict_pick_hint)
+    val mergeNoSelectionHint = stringResource(R.string.distill_merge_no_selection)
 
     LaunchedEffect(request, currentIdentity, previewLoadNonce) {
         if (state.applying || state.applyResult != null) return@LaunchedEffect
@@ -344,7 +352,7 @@ internal fun DistillMergeSheetContent(
         ?: (state.targetMode == DistillMergeTargetMode.EXISTING && selectedExistingAssistant?.allowConversationSystemPrompt == true)
 
     ModalBottomSheet(
-        onDismissRequest = { if (!state.applying && !state.undoing) onDismiss() },
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = state.applying || state.undoing, onDismiss = onDismiss),
         modifier = modifier,
         sheetState = sheetState,
         sheetGesturesEnabled = !state.applying && !state.undoing,
@@ -364,7 +372,7 @@ internal fun DistillMergeSheetContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = stringResource(R.string.distill_action_merge),
+                    text = stringResource(R.string.distill_library_use_for_assistant),
                     style = MaterialTheme.typography.compactSheetTitle,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
@@ -377,7 +385,7 @@ internal fun DistillMergeSheetContent(
                     Icon(HugeIcons.Cancel01, stringResource(R.string.distill_close), Modifier.size(18.dp))
                 }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
             LazyColumn(
                 modifier = Modifier
@@ -453,6 +461,10 @@ internal fun DistillMergeSheetContent(
                         MergeSourceVersionSection(
                             versionMode = state.versionMode,
                             hasFinalizedOption = hasFinalizedOption,
+                            followAllFinalized = state.allFollowFinalized(currentIdentity),
+                            onFollowAllChange = { followAll ->
+                                state = state.withFollowAll(currentIdentity, followAll)
+                            },
                             enabled = controlsEnabled,
                             onVersionModeChange = { nextVersion ->
                                 if (nextVersion != state.versionMode) {
@@ -599,6 +611,8 @@ internal fun DistillMergeSheetContent(
                                 index = index,
                                 totalCount = effectiveItems.size,
                                 showStyleName = showStyleNameOnCards,
+                                targetTavernMode = state.targetMode == DistillMergeTargetMode.EXISTING &&
+                                    selectedExistingAssistant?.tavernMode == true,
                                 enabled = controlsEnabled,
                                 onToggleSelected = { checked ->
                                     state = state.toggleItemSelected(currentIdentity, item.itemKey, checked)
@@ -671,10 +685,26 @@ internal fun DistillMergeSheetContent(
                         }
                         Box(modifier = Modifier.weight(1f)) {
                             Button(
-                                onClick = ::submitMerge,
-                                enabled = canSubmit,
+                                onClick = {
+                                    if (canSubmit) {
+                                        submitMerge()
+                                    } else {
+                                        val hint = when {
+                                            state.loadingPreview -> mergeLoadingHint
+                                            state.targetMode == DistillMergeTargetMode.EXISTING && state.selectedAssistantId == null ->
+                                                mergeNoAssistantHint
+                                            state.previewError != null -> state.previewError!!
+                                            hasUnresolvedConflicts -> mergeConflictPickHint
+                                            selectedCount == 0 -> mergeNoSelectionHint
+                                            else -> mergeLoadingHint
+                                        }
+                                        Toast.makeText(context, hint, Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                enabled = !state.applying && !finalizingFirst,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .alpha(if (canSubmit) 1f else 0.45f)
                                     .testTag("distill_merge_confirm_button"),
                             ) {
                                 if (state.applying) {

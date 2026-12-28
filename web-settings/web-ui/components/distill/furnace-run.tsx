@@ -25,19 +25,12 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
+import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
-import { CreateNameDialog, SettingsDialogContent } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
 import {
   acceptMonotonicAdjustmentWork,
@@ -69,6 +62,11 @@ import {
 } from "@overlay/lib/distill-furnace";
 import { DistillAdjustBanner, DistillAdjustDialog } from "./adjust-dialog";
 import { DistillCandidatePanel } from "./candidate-panel";
+import {
+  BlockedActionButton,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 const NO_CANDIDATES: readonly DistillCandidate[] = [];
 
@@ -86,6 +84,7 @@ export interface FurnaceRunPanelProps {
   onRefreshFurnace: () => Promise<void>;
   onOpenTrial: (runId: string, options?: { candidateId?: string | null }) => void;
   onLockOutput: (runId: string, targetId: string) => Promise<boolean>;
+  onUnlockOutput?: (runId: string, targetId: string) => void;
   onRebrewSameMaterials: (runId: string) => Promise<void>;
   onLoadRunMaterials: (runId: string) => Promise<void>;
   onOpenFiledStyle: (styleId: string) => void;
@@ -142,6 +141,7 @@ export function FurnaceRunPanel({
   onRefreshFurnace,
   onOpenTrial,
   onLockOutput,
+  onUnlockOutput,
   onRebrewSameMaterials,
   onLoadRunMaterials,
   onOpenFiledStyle,
@@ -172,7 +172,18 @@ export function FurnaceRunPanel({
   const [discardingRun, setDiscardingRun] = React.useState(false);
 
   const [fileDialogMode, setFileDialogMode] = React.useState<"file" | "merge" | null>(null);
+  const [fileNameInput, setFileNameInput] = React.useState("");
   const [filing, setFiling] = React.useState(false);
+  const tabRefs = React.useRef<Map<string, HTMLButtonElement>>(new Map());
+  const runPanelId = React.useId();
+
+  const openInlineFileForm = (mode: "file" | "merge") => {
+    if (!run) return;
+    setFileNameInput(
+      run.summary.name.trim() || t("run.defaultStyleName", { ordinal: run.summary.ordinal }),
+    );
+    setFileDialogMode(mode);
+  };
 
   // AI adjustment on the run's style
   const [adjustState, setAdjustState] = React.useState<{
@@ -435,8 +446,13 @@ export function FurnaceRunPanel({
     }
   };
 
-  const handleLockBlock = async (output: FurnaceOutput) => {
+  const handleLockBlock = async (output: FurnaceOutput, alreadyLocked: boolean) => {
     if (!run || lockingTargetId) return;
+    if (alreadyLocked && onUnlockOutput) {
+      onUnlockOutput(run.summary.runId, output.targetId);
+      toast.success(t("run.outputUnlocked", { title: output.title }));
+      return;
+    }
     setLockingTargetId(output.targetId);
     try {
       if (!(await onLockOutput(run.summary.runId, output.targetId))) return;
@@ -486,7 +502,7 @@ export function FurnaceRunPanel({
     if (run.summary.filed) {
       onOpenMerge([{ styleId: run.summary.styleId, versionMode: "current", blockIds: null }]);
     } else {
-      setFileDialogMode("merge");
+      openInlineFileForm("merge");
     }
   };
 
@@ -549,28 +565,54 @@ export function FurnaceRunPanel({
       ),
   );
 
+  const activeTabRunId = run?.summary.runId ?? selectedRunId ?? furnace.runs[0]?.runId ?? null;
+
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const count = furnace.runs.length;
+    if (count <= 1) return;
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % count;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + count) % count;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = count - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const target = furnace.runs[nextIndex];
+    if (!target) return;
+    onSelectRun(target.runId);
+    tabRefs.current.get(target.runId)?.focus();
+  };
+
   return (
     <div className="space-y-3" data-testid="furnace-run-panel">
-      {/* Run switcher bar (uses replace: true in URL via onSelectRun) */}
+      {/* Run switcher bar with full keyboard navigation & tabpanel linkage */}
       {furnace.runs.length > 0 && (
         <div
           className="flex items-center gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none]"
           role="tablist"
           aria-label={t("nav.tabRun")}
         >
-          {furnace.runs.map((summary) => {
-            const active = summary.runId === (run?.summary.runId ?? selectedRunId);
+          {furnace.runs.map((summary, idx) => {
+            const active = summary.runId === activeTabRunId;
             return (
               <button
                 key={summary.runId}
+                ref={(el) => {
+                  if (el) tabRefs.current.set(summary.runId, el);
+                  else tabRefs.current.delete(summary.runId);
+                }}
+                id={`${runPanelId}-tab-${summary.runId}`}
                 type="button"
                 role="tab"
+                tabIndex={active ? 0 : -1}
                 aria-selected={active}
+                aria-controls={runPanelId}
+                onKeyDown={(event) => handleTabKeyDown(event, idx)}
                 onClick={() => onSelectRun(summary.runId)}
                 className={cn(
-                  "inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                  "inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-8",
                   active
-                    ? "border-primary bg-primary/10 text-primary"
+                    ? "border-primary bg-primary/15 text-primary"
                     : "bg-card text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
@@ -591,6 +633,120 @@ export function FurnaceRunPanel({
           })}
         </div>
       )}
+
+      {/* Inline unconfirmed-resend confirmation bar (no stacked modal) */}
+      {unconfirmedModal !== null && (
+        <div
+          role="alert"
+          className="space-y-2 rounded-lg border border-amber-500/60 bg-amber-500/10 p-3 text-xs"
+        >
+          <div className="space-y-1">
+            <p className="font-semibold text-amber-900 dark:text-amber-200">
+              {t("run.unconfirmedConfirmTitle")}
+            </p>
+            <p className="text-amber-900/90 dark:text-amber-200/90">
+              {t("run.unconfirmedConfirmDesc")}
+            </p>
+            {isTogether && (
+              <p className="text-muted-foreground">{t("run.unconfirmedConfirmTogether")}</p>
+            )}
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className={TOUCH_BTN_CLASS}
+              disabled={retryingKey !== null}
+              onClick={() => setUnconfirmedModal(null)}
+            >
+              {td("common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              className={TOUCH_BTN_CLASS}
+              disabled={retryingKey !== null}
+              onClick={() => {
+                if (!unconfirmedModal) return;
+                void executeRetry(
+                  unconfirmedModal.groupIds,
+                  true,
+                  unconfirmedModal.streamOverride,
+                );
+              }}
+            >
+              {retryingKey !== null && <Loader2 className="size-4 motion-safe:animate-spin" />}
+              <span>{t("run.unconfirmedConfirmButton")}</span>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline file-to-library / file-then-merge naming strip (no centered modal) */}
+      {run && fileDialogMode !== null && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleFileSubmit(fileNameInput);
+          }}
+          className="space-y-2 rounded-lg border border-primary/35 bg-primary/5 p-3 text-xs"
+        >
+          <p className="font-semibold text-foreground">
+            {fileDialogMode === "merge"
+              ? t("run.mergeNeedFileTitle")
+              : t("run.fileDialogTitle")}
+          </p>
+          <p className="text-muted-foreground">
+            {fileDialogMode === "merge"
+              ? t("run.mergeNeedFileDesc")
+              : t("run.fileDialogDesc", { ordinal: run.summary.ordinal })}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={fileNameInput}
+              disabled={filing}
+              onChange={(event) => setFileNameInput(event.target.value)}
+              placeholder={t("run.fileDialogPlaceholder")}
+              className="h-9 min-w-[180px] flex-1 bg-background text-sm"
+              autoFocus
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className={TOUCH_BTN_CLASS}
+              disabled={filing}
+              onClick={() => setFileDialogMode(null)}
+            >
+              {td("common.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+              disabled={filing}
+            >
+              {filing && <Loader2 className="size-4 motion-safe:animate-spin" />}
+              <span>
+                {filing
+                  ? t("run.fileDialogSaving")
+                  : fileDialogMode === "merge"
+                    ? t("run.mergeNeedFileSubmit")
+                    : t("run.fileDialogSubmit")}
+              </span>
+            </Button>
+          </div>
+        </form>
+      )}
+
+      <div
+        id={runPanelId}
+        role="tabpanel"
+        aria-labelledby={activeTabRunId ? `${runPanelId}-tab-${activeTabRunId}` : undefined}
+        className="space-y-3"
+      >
 
       {Boolean(runError) && (
         <div
@@ -675,7 +831,7 @@ export function FurnaceRunPanel({
 
             {run.summary.errorCode && (
               <p role="alert" className="text-xs text-destructive">
-                {formatFurnaceErrorCode(run.summary.errorCode, t) ?? run.summary.errorCode}
+                {formatFurnaceErrorCode(run.summary.errorCode, t) ?? t("errors.generic")}
               </p>
             )}
 
@@ -915,7 +1071,7 @@ export function FurnaceRunPanel({
 
                   {group.errorCode && (
                     <p className="text-xs text-destructive">
-                      {formatFurnaceErrorCode(group.errorCode, t) ?? group.errorCode}
+                      {formatFurnaceErrorCode(group.errorCode, t) ?? t("errors.generic")}
                       {group.errorHttpStatus ? ` (HTTP ${group.errorHttpStatus})` : ""}
                     </p>
                   )}
@@ -1085,12 +1241,20 @@ export function FurnaceRunPanel({
                                   <span>{t("run.adjustBlock")}</span>
                                 </Button>
                               )}
-                              <Button
+                              <BlockedActionButton
                                 type="button"
                                 variant={alreadyOutputLocked ? "secondary" : "ghost"}
                                 size="xs"
-                                disabled={lockingTargetId !== null || !displayText.trim()}
-                                onClick={() => void handleLockBlock(output)}
+                                busy={lockingTargetId !== null}
+                                blockedReason={
+                                  !displayText.trim() ? t("errors.run_has_no_output") : null
+                                }
+                                title={
+                                  alreadyOutputLocked
+                                    ? t("run.unlockOutputBlock")
+                                    : t("run.lockOutputBlock")
+                                }
+                                onClick={() => void handleLockBlock(output, alreadyOutputLocked)}
                               >
                                 {lockingTargetId === output.targetId ? (
                                   <Loader2 className="size-3 motion-safe:animate-spin" />
@@ -1102,7 +1266,7 @@ export function FurnaceRunPanel({
                                     ? t("run.outputAlreadyLocked")
                                     : t("run.lockOutputBlock")}
                                 </span>
-                              </Button>
+                              </BlockedActionButton>
                             </div>
                           )}
                         </div>
@@ -1275,36 +1439,49 @@ export function FurnaceRunPanel({
           {/* Run-level actions bar */}
           <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-card/70 p-2.5">
             {!run.summary.styleDeleted && (
-              <Button
+              <BlockedActionButton
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!hasAnyContent || isRunActive}
+                blockedReason={
+                  isRunActive
+                    ? t("errors.furnace_busy")
+                    : !hasAnyContent
+                      ? t("errors.run_has_no_output")
+                      : null
+                }
                 onClick={() => onOpenTrial(run.summary.runId)}
               >
                 <FlaskConical className="size-3.5" />
                 <span>{t("run.actions.trial")}</span>
-              </Button>
+              </BlockedActionButton>
             )}
 
             {runStyle && !run.summary.styleDeleted && (
-              <Button
+              <BlockedActionButton
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!hasAnyContent || isRunActive}
+                blockedReason={
+                  isRunActive
+                    ? t("errors.furnace_busy")
+                    : !hasAnyContent
+                      ? t("errors.run_has_no_output")
+                      : null
+                }
                 onClick={() => setAdjustState({ open: true, scopeMode: "full" })}
               >
                 <Sparkles className="size-3.5 text-primary" />
                 <span>{t("run.actions.adjust")}</span>
-              </Button>
+              </BlockedActionButton>
             )}
 
-            <Button
+            <BlockedActionButton
               type="button"
               variant="outline"
               size="sm"
-              disabled={rebrewBusy || isRunActive}
+              busy={rebrewBusy}
+              blockedReason={isRunActive ? t("errors.furnace_busy") : null}
               onClick={() => void onRebrewSameMaterials(run.summary.runId)}
             >
               {rebrewBusy ? (
@@ -1313,18 +1490,18 @@ export function FurnaceRunPanel({
                 <RotateCcw className="size-3.5" />
               )}
               <span>{t("run.actions.rebrewSame")}</span>
-            </Button>
+            </BlockedActionButton>
 
-            <Button
+            <BlockedActionButton
               type="button"
               variant="outline"
               size="sm"
-              disabled={isRunActive}
+              blockedReason={isRunActive ? t("errors.furnace_busy") : null}
               onClick={() => void onLoadRunMaterials(run.summary.runId)}
             >
               <SlidersHorizontal className="size-3.5" />
               <span>{t("run.actions.rebrewChange")}</span>
-            </Button>
+            </BlockedActionButton>
 
             {!run.summary.styleDeleted &&
               (run.summary.filed ? (
@@ -1332,34 +1509,48 @@ export function FurnaceRunPanel({
                   type="button"
                   variant="secondary"
                   size="sm"
+                  className={TOUCH_BTN_CLASS}
                   onClick={() => onOpenFiledStyle(run.summary.styleId)}
                 >
                   <ExternalLink className="size-3.5" />
                   <span>{t("run.actions.openFiled")}</span>
                 </Button>
               ) : (
-                <Button
+                <BlockedActionButton
                   type="button"
+                  variant="secondary"
                   size="sm"
-                  disabled={!hasAnyContent || isRunActive}
-                  onClick={() => setFileDialogMode("file")}
+                  blockedReason={
+                    isRunActive
+                      ? t("errors.furnace_busy")
+                      : !hasAnyContent
+                        ? t("errors.run_has_no_output")
+                        : null
+                  }
+                  onClick={() => openInlineFileForm("file")}
                 >
                   <Archive className="size-3.5" />
                   <span>{t("run.actions.fileToLibrary")}</span>
-                </Button>
+                </BlockedActionButton>
               ))}
 
             {!run.summary.styleDeleted && (
-              <Button
+              <BlockedActionButton
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!hasAnyContent || isRunActive}
+                blockedReason={
+                  isRunActive
+                    ? t("errors.furnace_busy")
+                    : !hasAnyContent
+                      ? t("errors.run_has_no_output")
+                      : null
+                }
                 onClick={handleMergeClick}
               >
                 <GitMerge className="size-3.5" />
                 <span>{t("run.actions.mergeAssistant")}</span>
-              </Button>
+              </BlockedActionButton>
             )}
 
             <Button
@@ -1367,7 +1558,7 @@ export function FurnaceRunPanel({
               variant="ghost"
               size="sm"
               disabled={discardingRun || isRunActive}
-              className="ml-auto text-muted-foreground hover:text-destructive"
+              className={cn("ml-auto text-muted-foreground hover:text-destructive", TOUCH_BTN_CLASS)}
               onClick={() => void handleDiscardRun()}
             >
               <Trash2 className="size-3.5" />
@@ -1376,87 +1567,7 @@ export function FurnaceRunPanel({
           </div>
         </>
       )}
-
-      {/* Unconfirmed resend confirmation dialog */}
-      <Dialog
-        open={unconfirmedModal !== null}
-        onOpenChange={(open) => {
-          if (!open && !retryingKey) setUnconfirmedModal(null);
-        }}
-      >
-        <SettingsDialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("run.unconfirmedConfirmTitle")}</DialogTitle>
-            <DialogDescription>{t("run.unconfirmedConfirmDesc")}</DialogDescription>
-          </DialogHeader>
-          {isTogether && (
-            <p className="rounded-md bg-muted/60 px-2.5 py-2 text-xs text-muted-foreground">
-              {t("run.unconfirmedConfirmTogether")}
-            </p>
-          )}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={retryingKey !== null}
-              onClick={() => setUnconfirmedModal(null)}
-            >
-              {td("common.cancel")}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={retryingKey !== null}
-              onClick={() => {
-                if (!unconfirmedModal) return;
-                void executeRetry(
-                  unconfirmedModal.groupIds,
-                  true,
-                  unconfirmedModal.streamOverride,
-                );
-              }}
-            >
-              {retryingKey !== null && <Loader2 className="size-4 motion-safe:animate-spin" />}
-              <span>{t("run.unconfirmedConfirmButton")}</span>
-            </Button>
-          </DialogFooter>
-        </SettingsDialogContent>
-      </Dialog>
-
-      {/* File to library / File-then-merge dialog */}
-      {run && (
-        <CreateNameDialog
-          open={fileDialogMode !== null}
-          onOpenChange={(open) => {
-            if (!open && !filing) setFileDialogMode(null);
-          }}
-          title={
-            fileDialogMode === "merge"
-              ? t("run.mergeNeedFileTitle")
-              : t("run.fileDialogTitle")
-          }
-          extra={
-            <p className="text-xs text-muted-foreground">
-              {fileDialogMode === "merge"
-                ? t("run.mergeNeedFileDesc")
-                : t("run.fileDialogDesc", { ordinal: run.summary.ordinal })}
-            </p>
-          }
-          placeholder={t("run.fileDialogPlaceholder")}
-          initialName={
-            run.summary.name.trim() ||
-            t("run.defaultStyleName", { ordinal: run.summary.ordinal })
-          }
-          submitLabel={
-            fileDialogMode === "merge"
-              ? t("run.mergeNeedFileSubmit")
-              : t("run.fileDialogSubmit")
-          }
-          submittingLabel={t("run.fileDialogSaving")}
-          loading={filing}
-          onSubmit={handleFileSubmit}
-        />
-      )}
+      </div>
 
       {/* AI Adjustment dialog for run's style */}
       {runStyle && (

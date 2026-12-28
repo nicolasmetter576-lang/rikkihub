@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="distill_furnace_title">炼丹炉</string>
-    <string name="distill_furnace_add_action">放入炼丹炉</string>
-    <string name="distill_furnace_add_whole_action">整份放入炼丹炉</string>
-    <string name="distill_furnace_add_current_block">将当前类块放入炼丹炉</string>
-    <string name="distill_furnace_added_toast">已放入炼丹炉（%1$d 项）</string>
-    <string name="distill_furnace_added_one_toast">已放入炼丹炉</string>
+    <string name="distill_furnace_title">自由融合</string>
+    <string name="distill_furnace_add_action">加入自由融合</string>
+    <string name="distill_furnace_add_whole_action">整份加入自由融合</string>
+    <string name="distill_furnace_add_current_block">当前类块加入自由融合</string>
+    <string name="distill_furnace_added_toast">已加入自由融合（%1$d 项）</string>
+    <string name="distill_furnace_added_one_toast">已加入自由融合</string>
     <string name="distill_furnace_go_look">去看看</string>
     <string name="distill_furnace_tab_input">投料</string>
     <string name="distill_furnace_tab_runs">出炉</string>
     <string name="distill_furnace_tab_runs_count">出炉 (%1$d)</string>
     <string name="distill_furnace_empty_hint">放入几份喜欢的写法，融合成新文风</string>
-    <string name="distill_furnace_switch_history">历史炼丹炉</string>
-    <string name="distill_furnace_history_empty">还没有其他炼丹炉</string>
+    <string name="distill_furnace_switch_history">历史融合</string>
+    <string name="distill_furnace_history_empty">还没有其他融合记录</string>
     <string name="distill_furnace_discard">清空本炉</string>
     <string name="distill_furnace_discarded_toast">已清空本炉</string>
     <string name="distill_furnace_restored_toast">已恢复本炉</string>
@@ -81,7 +81,7 @@
     <string name="distill_furnace_manual_split_hint">为每一段选择所属类块，或合并相邻段落。</string>
     <string name="distill_furnace_merge_prev">并入上段</string>
     <string name="distill_furnace_split_here">拆分</string>
-    <string name="distill_furnace_confirm_add">加入本炉</string>
+    <string name="distill_furnace_confirm_add">加入自由融合</string>
     <string name="distill_furnace_output_lock_badge">已锁定出炉成品</string>
     <string name="distill_furnace_remove_output_lock">解除成品锁定</string>
 
@@ -114,7 +114,7 @@
     <string name="distill_furnace_run_status_partial">部分完成</string>
     <string name="distill_furnace_run_status_failed">失败</string>
     <string name="distill_furnace_run_status_stopped">已停止</string>
-    <string name="distill_furnace_run_status_unconfirmed">待核对</string>
+    <string name="distill_furnace_run_status_unconfirmed">可能已发出</string>
     <string name="distill_furnace_run_status_conflict">待选锁定</string>
     <string name="distill_furnace_run_filed_badge">已入库</string>
     <string name="distill_furnace_run_style_deleted_note">入库后的文风已被删除，以下为当时的出炉原文。</string>
@@ -144,7 +144,7 @@
     <string name="distill_furnace_raw_output_label">未归类或中断前的返回</string>
     <string name="distill_furnace_retry_group">重试本组</string>
     <string name="distill_furnace_retry_together">整组重试</string>
-    <string name="distill_furnace_retry_non_stream">关闭流式重试</string>
+    <string name="distill_furnace_retry_non_stream">换种方式重试</string>
     <string name="distill_furnace_retry_unconfirmed_title">确认重新发送？</string>
     <string name="distill_furnace_retry_unconfirmed_desc">上次请求已发出但未收到完整回执，服务商可能已经计费。确认要重新发送吗？</string>
     <string name="distill_furnace_retry_together_note">整体炼制重试会整组重发；已经采用或手改的类块不会被覆盖。</string>
@@ -198,10 +198,49 @@
 
     <string name="distill_furnace_err_busy">本炉还有正在进行的炼制，请先等待完成或停止。</string>
     <string name="distill_furnace_err_not_finalized">来源文风还没有定稿，无法开启跟随定稿。</string>
-    <string name="distill_furnace_err_excerpt_changed">选段原文已改动，请重新选字放入炼丹炉。</string>
+    <string name="distill_furnace_err_excerpt_changed">选段原文已改动，请重新选字加入自由融合。</string>
     <string name="distill_furnace_err_revision_conflict">内容已在别处更新，已刷新最新状态，请重试。</string>
     <string name="distill_furnace_err_no_output">本炉还没有可存入的文字。</string>
     <string name="distill_furnace_err_not_retryable">当前炉次没有可重试的组。</string>
     <string name="distill_furnace_err_lock_choice">锁定选择已失效，请重新选择。</string>
     <string name="distill_furnace_err_generic">操作失败，请重试。</string>
+
+    <string name="distill_furnace_new_empty">新建空白融合</string>
+    <string name="distill_furnace_add_whole_selected">已选整份</string>
+    <string name="distill_furnace_add_picked_items">放入已选（%1$d 项）</string>
+    <string name="distill_furnace_pick_at_least_one">请先勾选至少一份文风或类块</string>
+    <string name="distill_furnace_remove_from_block">从本块移除</string>
+    <string name="distill_furnace_remove_whole_item">整份移除</string>
+    <string name="distill_furnace_block_removed_toast">已从「%1$s」移除「%2$s」</string>
+    <string name="distill_furnace_targets_reset_auto">恢复自动</string>
+    <string name="distill_furnace_block_format_overrides">单块排版例外</string>
+    <string name="distill_furnace_block_format_default">跟随整体</string>
+    <string name="distill_furnace_block_format_custom">已自定义</string>
+    <string name="distill_furnace_preview_send">发送预览</string>
+    <string name="distill_furnace_preview_title">发送预览</string>
+    <string name="distill_furnace_preview_summary">模型：%1$s · 约 %2$d 次请求</string>
+    <string name="distill_furnace_preview_reuse_summary">无需调用模型，将直接沿用或保留锁定原文。</string>
+    <string name="distill_furnace_preview_system">系统提示</string>
+    <string name="distill_furnace_preview_user">发送内容</string>
+    <string name="distill_furnace_remove_lock_desc">移除锁定片段「%1$s」</string>
+    <string name="distill_furnace_history_load_failed">读取历史记录失败，请重试。</string>
+    <string name="distill_furnace_err_not_found">未找到对应的融合记录或丹方。</string>
+    <string name="distill_furnace_err_style_not_found">关联的文风已不存在。</string>
+    <string name="distill_furnace_err_file_too_large">文件超过 2 MB，请精简或分段导入。</string>
+    <string name="distill_furnace_err_file_empty">所选文本文件没有可读文字。</string>
+    <string name="distill_furnace_err_file_binary">所选文件不是纯文本，无法直接读取。</string>
+    <string name="distill_furnace_err_file_read">读取文本文件失败，请换一份文件或直接粘贴。</string>
+    <string name="distill_furnace_err_what_to_do">怎么办</string>
+    <string name="distill_furnace_err_hide_detail">收起</string>
+    <string name="distill_furnace_err_advice_network">连接中断，先检查网络再重试；反复断开可换一个模型或换种方式重试。</string>
+    <string name="distill_furnace_err_advice_auth">凭据无效或已过期，请到模型提供商设置检查密钥或登录状态。</string>
+    <string name="distill_furnace_err_advice_rate_limit">请求太频繁或达到限额，稍等片刻再重试，或换一个模型。</string>
+    <string name="distill_furnace_err_advice_incomplete">返回不完整或被截断，可先查看已收到的文字，再决定重试本组。</string>
+    <string name="distill_furnace_err_advice_unconfirmed">请求发出后连接中断，服务商那边可能已经计费。先检查已有内容，确认后再重发。</string>
+    <string name="distill_furnace_err_advice_generic">本组未能完成，可重试本组，或换一个模型再试。</string>
+    <string name="distill_furnace_err_http_hint">服务返回状态 %1$d。</string>
+    <string name="distill_furnace_adjust_open_source_hint">自由融合没有原书正文，已切回投料查看本次材料。</string>
+    <string name="distill_furnace_reextract_missing_hint">已为缺失类块打开 AI 调整。</string>
+    <string name="distill_furnace_recipe_block_weights">按类块：%1$s</string>
+    <string name="distill_furnace_recipe_part_weight">份数 %1$d</string>
 </resources>

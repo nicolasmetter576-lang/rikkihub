@@ -5858,7 +5858,7 @@
     <string name="forge_shell_title">Style Forge</string>
     <string name="distill_title">Distill</string>
     <string name="distill_library_title">Style library</string>
-    <string name="distill_settings_title">Distill settings</string>
+    <string name="distill_settings_title">Style Forge settings</string>
     <string name="distill_tab_source">Source</string>
     <string name="distill_tab_style">Style</string>
     <string name="distill_tab_merge">Merge</string>
@@ -5889,7 +5889,7 @@
     <string name="distill_status_draft">Draft</string>
     <string name="distill_status_modified">Modified</string>
     <string name="distill_status_running">Distilling…</string>
-    <string name="distill_status_needs_check">Needs check</string>
+    <string name="distill_status_needs_check">May have sent</string>
     <string name="distill_active_jobs">Active jobs (%1$d)</string>
     <string name="distill_move_up">Move up</string>
     <string name="distill_move_down">Move down</string>
@@ -6002,15 +6002,15 @@
     <string name="distill_format_block_separator">Block separator</string>
     <string name="distill_format_clear_override">Reset to global</string>
     <string name="distill_format_custom_heading_label">Custom heading template</string>
-    <string name="distill_format_custom_heading_hint">Supports {{title}} and {{index}}</string>
+    <string name="distill_format_custom_heading_hint">Write {{title}} for the block name and {{index}} for its number.</string>
     <string name="distill_format_custom_separator_label">Custom block separator</string>
     <string name="distill_format_distinction_note">Block 7 (Format) analyzes how the novel is typeset. Output format controls how the generated style guide itself is formatted.</string>
     <string name="distill_format_follow_global">Follow global</string>
     <string name="distill_format_heading_none">Hidden</string>
-    <string name="distill_format_heading_h2">H2 (##)</string>
-    <string name="distill_format_heading_h3">H3 (###)</string>
+    <string name="distill_format_heading_h2">## Heading</string>
+    <string name="distill_format_heading_h3">### Heading</string>
     <string name="distill_format_heading_bold">Bold</string>
-    <string name="distill_format_heading_bracket">Brackets (【】)</string>
+    <string name="distill_format_heading_bracket">【Heading】</string>
     <string name="distill_format_heading_plain">Plain text</string>
     <string name="distill_format_heading_custom">Custom</string>
     <string name="distill_format_heading_spacing">Heading to body spacing</string>
@@ -6033,8 +6033,8 @@
     <string name="distill_format_spacing_blank">Blank line</string>
     <string name="distill_format_spacing_colon">Inline colon (：)</string>
     <string name="distill_format_writing_follow">Follow template</string>
-    <string name="distill_format_writing_cohesive">Cohesive guide</string>
-    <string name="distill_format_writing_itemized">Itemized rules</string>
+    <string name="distill_format_writing_cohesive">Connected prose</string>
+    <string name="distill_format_writing_itemized">Bullet rules</string>
     <string name="distill_format_writing_style">Writing style</string>
     <string name="distill_job_error_siwc">ChatGPT (SIWC) is limited to phone chat. Keep your draft and pick another model here.</string>
     <string name="distill_job_error_model_unavailable">Selected model is unavailable. Pick another model to retry.</string>
@@ -6055,7 +6055,7 @@
     <string name="distill_job_retained_output">Retained output</string>
     <string name="distill_job_needs_verification_desc">The earlier process ended or storage was restored before completion could be confirmed. Nothing was resent automatically — review saved output and retry manually if needed.</string>
     <string name="distill_job_partial_kept_hint">Output received so far has been saved as an unfinished candidate. You can copy it, adjust selection or model, and retry manually.</string>
-    <string name="distill_job_pause_single_batch_note">Pause requested. Single-batch remote generation cannot be paused mid-stream; any received response will be kept as a candidate.</string>
+    <string name="distill_job_pause_single_batch_note">A single request cannot pause mid-way; anything received will be kept.</string>
     <string name="distill_job_receipt_verified_full">Source delivery verified (%1$s / %2$s bytes)</string>
     <string name="distill_job_receipt_verified_full_plain">Source delivery verified</string>
     <string name="distill_job_receipt_partial">Only part of the source was received (%1$s / %2$s bytes)</string>
@@ -6063,7 +6063,7 @@
     <string name="distill_job_receipt_zero">No source bytes received (0 / %1$s bytes)</string>
     <string name="distill_job_receipt_zero_plain">No source bytes received</string>
     <string name="distill_job_receipt_unverified_hint">Sensitive mode does not retain a session archive, so byte delivery cannot be verified. Viewing, editing, adopting, and merging work normally.</string>
-    <string name="distill_job_retry_non_stream">Retry non-streaming</string>
+    <string name="distill_job_retry_non_stream">Retry another way</string>
     <string name="distill_job_status_queued">Queued</string>
     <string name="distill_job_status_pausing">Pausing…</string>
     <string name="distill_job_status_paused">Paused</string>
@@ -6132,7 +6132,7 @@
     <string name="distill_merge_resolution_keep">Keep edited</string>
     <string name="distill_merge_resolution_replace">Replace</string>
     <string name="distill_merge_resolution_both">Keep both</string>
-    <string name="distill_merge_stale_generation">Settings or database were restored since this preview. Review the retained draft and refresh preview to apply.</string>
+    <string name="distill_merge_stale_generation">Data was just restored, so this preview expired. Your retained draft is kept; refresh the preview before applying.</string>
     <string name="distill_merge_subsequent_modified_note">Some entries were modified again after this merge</string>
     <string name="distill_merge_target_existing">Existing assistant</string>
     <string name="distill_merge_target_new">New assistant</string>
@@ -6169,7 +6169,7 @@
     <string name="distill_candidate_adopted_badge">Adopted</string>
     <string name="distill_candidate_assign_block">Assign to block</string>
     <string name="distill_candidate_backup_note">Current draft is archived as a version before adopting; unselected blocks stay untouched.</string>
-    <string name="distill_candidate_bare_badge">Bare text</string>
+    <string name="distill_candidate_bare_badge">Untitled (single block)</string>
     <string name="distill_candidate_conflict_title">Manual edits detected</string>
     <string name="distill_candidate_conflict_desc">Some blocks were edited after this candidate was generated. Choose whether to keep your current draft or overwrite with this candidate.</string>
     <string name="distill_candidate_conflict_keep_candidate">Use candidate</string>
@@ -6225,7 +6225,7 @@
     <string name="distill_version_duplicate">Save as new style</string>
     <string name="distill_version_empty">No saved versions yet.</string>
     <string name="distill_version_finalize_blocks">Finalize selected blocks</string>
-    <string name="distill_version_finalize_note">Finalizing freezes the delivery format inside the library and never writes to assistants automatically.</string>
+    <string name="distill_version_finalize_note">Finalizing saves this version. Linked assistant entries that follow finalized versions update only after you review and confirm.</string>
     <string name="distill_version_kind_manual">Manual</string>
     <string name="distill_version_kind_finalized">Finalized</string>
     <string name="distill_version_kind_before_adopt">Before adopt</string>
@@ -6277,7 +6277,7 @@
     <string name="distill_prompt_conflict_restore_entry">Save as new entry</string>
     <string name="distill_prompt_conflict_review">Review</string>
     <string name="distill_settings_section_default_format">Default output format</string>
-    <string name="distill_settings_section_model">Default extraction model</string>
+    <string name="distill_settings_section_model">Default model</string>
     <string name="distill_settings_section_templates">Templates</string>
     <string name="distill_habit_title">Model habit reference</string>
     <string name="distill_habit_desc">Generate multiple style-free samples on fixed prompts, collect word and sentence stats, and summarize recurring model habits. Attached only to distillation requests, never to writing models or exported style files.</string>
@@ -6333,9 +6333,9 @@
     <string name="distill_source_selection_required_hint">Pin a non-empty excerpt above or switch back to full text</string>
     <string name="distill_source_supplement_hint">Optional notes for this run, e.g. focus on sentence rhythm or dialogue tone</string>
     <string name="distill_source_supplement_label">Extra instructions</string>
-    <string name="distill_source_target_full">All template blocks</string>
+    <string name="distill_source_target_full">All blocks</string>
     <string name="distill_source_target_label">Target blocks</string>
-    <string name="distill_source_target_partial">Selected blocks only</string>
+    <string name="distill_source_target_partial">Selected</string>
     <string name="distill_source_template_label">Template &amp; format</string>
     <string name="distill_source_text_label">Source text</string>
     <string name="distill_source_text_placeholder">Paste novel chapters or excerpts here (no word limit)</string>
@@ -6362,7 +6362,7 @@
     <string name="distill_book_error_empty">No readable text found in this book.</string>
     <string name="distill_book_error_encrypted">This book is encrypted and cannot be read.</string>
     <string name="distill_book_error_generic">Could not read this file. Please try again.</string>
-    <string name="distill_book_error_too_large">This file is too large to read.</string>
+    <string name="distill_book_error_too_large">File is too large to read at once. Try splitting it into smaller volumes.</string>
     <string name="distill_book_error_unsupported">Unsupported file format. Supports EPUB, TXT, Markdown, HTML, DOCX.</string>
     <string name="distill_book_import_another">Choose another</string>
     <string name="distill_book_importing">Importing %1$s…</string>

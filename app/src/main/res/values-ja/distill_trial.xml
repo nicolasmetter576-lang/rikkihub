@@ -13,7 +13,7 @@
     <string name="distill_trial_source_candidate">候補</string>
     <string name="distill_trial_source_version">バージョン</string>
     <string name="distill_trial_source_candidate_named">候補 #%1$d</string>
-    <string name="distill_trial_identity_label">役割と設定</string>
+    <string name="distill_trial_identity_label">執筆の役割</string>
     <string name="distill_trial_identity_temp">一時的な役割</string>
     <string name="distill_trial_identity_assistant">アシスタント指定</string>
     <string name="distill_trial_identity_hint">試作用の基本プロンプト</string>
@@ -37,9 +37,9 @@
     <string name="distill_trial_preview_role_user">ユーザー</string>
     <string name="distill_trial_preview_role_assistant">アシスタント</string>
     <string name="distill_trial_bank_global">共通題庫</string>
-    <string name="distill_trial_bank_style">専用題庫</string>
+    <string name="distill_trial_bank_style">この文体専用</string>
     <string name="distill_trial_mode_all">すべて</string>
-    <string name="distill_trial_mode_free">自由創作</string>
+    <string name="distill_trial_mode_free">自由執筆</string>
     <string name="distill_trial_mode_rewrite">リライト</string>
     <string name="distill_trial_mode_continue">続きを書く</string>
     <string name="distill_trial_task_builtin_badge">内蔵</string>
@@ -47,7 +47,7 @@
     <string name="distill_trial_task_edit">元の課題を編集</string>
     <string name="distill_trial_task_edit_once">今回のみ編集</string>
     <string name="distill_trial_task_duplicate">複製</string>
-    <string name="distill_trial_task_move_to_style">専用題庫へ移動</string>
+    <string name="distill_trial_task_move_to_style">この文体専用へ移動</string>
     <string name="distill_trial_task_move_to_global">共通題庫へ移動</string>
     <string name="distill_trial_task_reset">内蔵原文に戻す</string>
     <string name="distill_trial_task_delete">削除</string>
@@ -66,8 +66,8 @@
     <string name="distill_trial_task_material_continue">前文（必須）</string>
     <string name="distill_trial_task_material_free">参考素材（任意）</string>
     <string name="distill_trial_task_material_hint">この試作グループ内に原文のまま保持されます</string>
-    <string name="distill_trial_task_focus_label">観察ポイント（作者のみ表示）</string>
-    <string name="distill_trial_task_focus_hint">執筆モデルには送信されません</string>
+    <string name="distill_trial_task_focus_label">観察ポイント（自分のみ表示）</string>
+    <string name="distill_trial_task_focus_hint">AI には送信されません（例：心理説明を動作で表せているか）</string>
     <string name="distill_trial_task_scope_label">保存先</string>
     <string name="distill_trial_task_search_hint">課題を検索</string>
     <string name="distill_trial_task_empty">まだ課題がありません。</string>
@@ -91,7 +91,7 @@
     <string name="distill_trial_status_review">変更を確認</string>
     <string name="distill_trial_status_failed">失敗</string>
     <string name="distill_trial_status_stopped">停止済み</string>
-    <string name="distill_trial_status_unconfirmed">要確認</string>
+    <string name="distill_trial_status_unconfirmed">送信済みの可能性</string>
     <string name="distill_trial_piece_queued">待機中</string>
     <string name="distill_trial_piece_running">執筆中…</string>
     <string name="distill_trial_piece_completed">完了</string>
@@ -149,7 +149,7 @@
     <string name="distill_trial_tune_instruction_label">追加の調整指示</string>
     <string name="distill_trial_tune_instruction_hint">任意：文体調整の方向性を指定</string>
     <string name="distill_trial_tune_model_label">調整モデル</string>
-    <string name="distill_trial_tune_confirm_unconfirmed">結果が未確認のリクエストを再送する</string>
+    <string name="distill_trial_tune_confirm_unconfirmed">送信済みの可能性があるリクエストの再送を確認</string>
     <string name="distill_trial_tune_submit_direct">調整して再執筆（%1$d 題）</string>
     <string name="distill_trial_tune_submit_review">先に変更プレビューを生成</string>
     <string name="distill_trial_tune_submit_plain">そのまま再執筆（%1$d 題）</string>
@@ -184,6 +184,23 @@
     <string name="distill_trial_err_piece_mismatch">選択された評価対象はこのラウンドに属していません。</string>
     <string name="distill_trial_err_round_missing">選択されたラウンドが見つかりません。</string>
     <string name="distill_trial_err_empty_feedback">注釈・総評・調整指示のいずれかを入力してください。</string>
-    <string name="distill_trial_err_unconfirmed">未確認の結果を含む課題があります。確認してから再送してください。</string>
+    <string name="distill_trial_err_unconfirmed">送信済みの可能性がある課題が含まれています。確認してから再送してください。</string>
     <string name="distill_trial_err_generic">操作に失敗しました。もう一度お試しください。</string>
+
+    <string name="distill_trial_gen_used_badge">選択済み</string>
+    <string name="distill_trial_gen_stop">生成を停止</string>
+    <string name="distill_trial_prompt_bar_prefix">課題：%1$s</string>
+    <string name="distill_trial_prompt_bar_label">課題と元原稿</string>
+    <string name="distill_trial_annotate_hint">本文を長押し選択すると、箇所ごとに注釈や維持マークを付けられます</string>
+    <string name="distill_trial_version_number">第 %1$d 版</string>
+    <string name="distill_trial_identity_default_summary">標準の執筆パートナー</string>
+    <string name="distill_trial_identity_custom_summary">カスタム役割</string>
+    <string name="distill_trial_model_default_summary">標準モデルに従う</string>
+    <string name="distill_trial_need_questions">まず課題を 1 つ以上選んでください</string>
+    <string name="distill_trial_need_style_ready">文体を読み込み中です</string>
+    <string name="distill_trial_new_group_restored">前のグループ設定を引き継ぎました</string>
+    <string name="distill_trial_library_load_failed">試作履歴の読み込みに失敗しました。再試行してください。</string>
+    <string name="distill_trial_reextract_unavailable">この画面に元書籍はありません。編集画面に戻って不足ブロックを補ってください。</string>
+    <string name="distill_trial_err_style_not_found">関連付けられた文体が存在しません。</string>
+    <string name="distill_trial_err_sample_order">試読の並び順が変更されました。更新して再試行してください。</string>
 </resources>

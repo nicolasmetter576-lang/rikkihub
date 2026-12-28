@@ -266,6 +266,11 @@ data class DistillUiState(
     val pendingForgeMaterial: ForgeIncomingMaterial? = null,
     val returnToForgeFromLibrary: Boolean = false,
     val returnToForgeFromWorkspace: Boolean = false,
+    val hasForgeReturn: Boolean = false,
+    val extractDraftId: String = "",
+    val extractStyleId: String? = null,
+    val extractJobId: String? = null,
+    val extractStyleDetail: DistillStyleDetail? = null,
 ) {
     val activeStyleSummary: DistillStyleSummary?
         get() = (route as? DistillRouteView.Workspace)?.styleId?.let { id ->

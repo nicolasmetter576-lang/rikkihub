@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import me.rerere.rikkihub.utils.JsonInstant
 
 internal object ForgeReviewSupport {
 
@@ -155,7 +156,7 @@ internal object ForgeReviewSupport {
             }
             val start = DistillEditing.snapSurrogateOffset(content, rawStart, biasForward = false)
             val end = DistillEditing.snapSurrogateOffset(content, rawEnd, biasForward = true)
-            if (start >= end) {
+            if (start != rawStart || end != rawEnd || start >= end) {
                 throw ForgeFailure(DistillErrorCodes.RANGES_NEED_REVIEW, 400)
             }
             val slice = content.substring(start, end)
@@ -300,6 +301,33 @@ internal object ForgeReviewSupport {
         val targetKey: String,
         val text: String,
     )
+
+    fun checkLocks(
+        sources: List<ForgeSource>,
+        styles: List<ForgeStyle>,
+        marks: List<ForgeSpan>,
+    ) {
+        for (mark in marks) {
+            if (mark.kind != "lock") continue
+            val index = styles.indexOfFirst { style -> style.blocks.any { it.id == mark.blockId } }
+            if (index < 0) throw ForgeFailure("lock_out_of_sync", 409)
+            val style = styles[index]
+            val source = sources.getOrNull(index)
+            val block = style.blocks.first { it.id == mark.blockId }
+            if (!block.enabled || source?.blockIds?.contains(block.id) == false) continue
+            val whole = mark.start == 0 && mark.end == 0
+            if (!whole && mark.quote.isEmpty() && source != null && source.revision > 0 &&
+                source.versionId == null && source.candidateId == null && source.revision != style.revision
+            ) throw ForgeFailure("lock_out_of_sync", 409)
+            val located = classifyMarkSpan(block.content, mark) ?: throw ForgeFailure("lock_out_of_sync", 409)
+            if (located is ClassifiedMark.Span && source != null && source.ranges.isNotEmpty()) {
+                val slices = resolveAuthorizedSlices(index + 1, source, style).filter { it.blockId == block.id }
+                if (slices.any { located.start < it.end && located.end > it.start } &&
+                    slices.none { located.start >= it.start && located.end <= it.end }
+                ) throw ForgeFailure(DistillErrorCodes.RANGES_NEED_REVIEW, 409)
+            }
+        }
+    }
 
     fun resolveLocks(
         primaryStyle: ForgeStyle,
@@ -519,6 +547,7 @@ internal object ForgeReviewSupport {
         if (rawStart in 0..content.length && rawEnd in rawStart..content.length) {
             val s = DistillEditing.snapSurrogateOffset(content, rawStart, biasForward = false)
             val e = DistillEditing.snapSurrogateOffset(content, rawEnd, biasForward = true)
+            if (s != rawStart || e != rawEnd) return null
             if (s < e) {
                 if (span.quote.isEmpty() || content.substring(s, e) == span.quote) {
                     return s to e
@@ -527,7 +556,13 @@ internal object ForgeReviewSupport {
         }
         if (span.quote.isNotEmpty()) {
             val found = singleOccurrence(content, span.quote)
-            if (found != null) return found to (found + span.quote.length)
+            if (found != null) {
+                val end = found + span.quote.length
+                if (DistillEditing.snapSurrogateOffset(content, found) != found ||
+                    DistillEditing.snapSurrogateOffset(content, end) != end
+                ) return null
+                return found to end
+            }
         }
         return null
     }
@@ -865,6 +900,29 @@ internal object ForgeReviewSupport {
             prim.contentOrNull?.let { return it }
         }
         return ""
+    }
+
+    fun suggestedName(text: String): String? {
+        if ("suggestedName" !in text) return null
+        val obj = wholeJsonObject(text) ?: return null
+        val name = jsonExactString(obj, "suggestedName")?.trim()?.lineSequence()?.firstOrNull()
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val count = Character.codePointCount(name, 0, name.length).coerceAtMost(12)
+        return name.substring(0, Character.offsetByCodePoints(name, 0, count)).trimEnd()
+    }
+
+    /** 只认完整对象或完整围栏里的对象，前后带其他文字就不算。 */
+    fun wholeJsonObject(text: String): JsonObject? {
+        val trimmed = text.trim()
+        val json = if (trimmed.startsWith("```") && trimmed.endsWith("```")) {
+            trimmed.substringAfter('\n', "").removeSuffix("```").trim()
+        } else trimmed
+        if (!json.startsWith('{') || !json.endsWith('}')) return null
+        return try {
+            JsonInstant.parseToJsonElement(json) as? JsonObject
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 
     fun jsonExactString(obj: JsonObject, key: String): String? {

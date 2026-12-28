@@ -1,6 +1,12 @@
 <resources>
     <string name="distill_forge_grid_nav_label">九种炼法</string>
     <string name="distill_forge_grid_cell_a11y">%1$s，%2$s</string>
+    <string name="distill_forge_grid_cell_a11y_status">%1$s，%2$s，%3$s</string>
+    <string name="distill_forge_grid_row_a11y">%1$s，%2$s，%3$s</string>
+    <string name="distill_forge_grid_row_a11y_status">%1$s，%2$s，%3$s，%4$s</string>
+    <string name="distill_forge_grid_switch_method">换炼法</string>
+    <string name="distill_forge_grid_status_running">运行中</string>
+    <string name="distill_forge_grid_status_attention">需要处理</string>
 
     <string name="distill_forge_grid_method_extract">提炼</string>
     <string name="distill_forge_grid_method_blend">合炼</string>
@@ -12,13 +18,23 @@
     <string name="distill_forge_grid_method_compare">对炼</string>
     <string name="distill_forge_grid_method_temper">淬炼</string>
 
-    <string name="distill_forge_grid_desc_extract">读正文取写法</string>
-    <string name="distill_forge_grid_desc_blend">融入新写法</string>
-    <string name="distill_forge_grid_desc_condense">删繁与排版</string>
-    <string name="distill_forge_grid_desc_generalize">换背景留笔法</string>
-    <string name="distill_forge_grid_desc_heart">从感觉创造文风</string>
-    <string name="distill_forge_grid_desc_branch">创造文风分支</string>
-    <string name="distill_forge_grid_desc_feedback">按批注修改</string>
-    <string name="distill_forge_grid_desc_compare">比较多份文风</string>
-    <string name="distill_forge_grid_desc_temper">多题检验</string>
+    <string name="distill_forge_grid_short_extract">读书取写法</string>
+    <string name="distill_forge_grid_short_blend">融入新写法</string>
+    <string name="distill_forge_grid_short_condense">删繁去重</string>
+    <string name="distill_forge_grid_short_generalize">去掉背景</string>
+    <string name="distill_forge_grid_short_heart">凭感觉写</string>
+    <string name="distill_forge_grid_short_branch">生出分支</string>
+    <string name="distill_forge_grid_short_feedback">按意见改</string>
+    <string name="distill_forge_grid_short_compare">两份对比</string>
+    <string name="distill_forge_grid_short_temper">出题考它</string>
+
+    <string name="distill_forge_grid_desc_extract">从小说里提炼一份文风</string>
+    <string name="distill_forge_grid_desc_blend">把别的写法融进一份文风</string>
+    <string name="distill_forge_grid_desc_condense">删掉重复的话，留住意思</string>
+    <string name="distill_forge_grid_desc_generalize">去掉时代和题材，只留笔法</string>
+    <string name="distill_forge_grid_desc_heart">从一句感觉写出文风</string>
+    <string name="distill_forge_grid_desc_branch">原稿不动，往新方向长一份</string>
+    <string name="distill_forge_grid_desc_feedback">在正文上批注，让文风照着改</string>
+    <string name="distill_forge_grid_desc_compare">比一比几份文风差在哪</string>
+    <string name="distill_forge_grid_desc_temper">多写几题，看文风哪里不灵</string>
 </resources>

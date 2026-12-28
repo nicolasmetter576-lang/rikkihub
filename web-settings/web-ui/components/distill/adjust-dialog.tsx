@@ -6,20 +6,9 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
 import i18n from "~/i18n";
 import { extractErrorMessage } from "~/lib/error";
-import {
-  SettingsDialogContent,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId } from "@overlay/lib/distill";
 import {
   distillAdjustApi,
@@ -30,6 +19,12 @@ import {
   type DistillAdjustmentWork,
 } from "@overlay/lib/distill-adjust";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
+import {
+  clearDistillLocalDraft,
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
 import type {
   DistillCandidate,
   DistillCandidateScopeMode,
@@ -38,6 +33,12 @@ import type {
 } from "@overlay/lib/distill-types";
 import zhCN from "@overlay/locales/zh-CN/distill-adjust.json";
 import enUS from "@overlay/locales/en-US/distill-adjust.json";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 if (!i18n.hasResourceBundle("zh-CN", "distillAdjust")) {
   i18n.addResourceBundle("zh-CN", "distillAdjust", zhCN, true, true);
@@ -78,6 +79,8 @@ export function DistillAdjustDialog({
         initialSelection.anchor.offset !== initialSelection.focus.offset),
   );
 
+  const draftKey = `adjust:${style.id}:${sourceCandidate?.id ?? "style"}`;
+  const instructionRef = React.useRef<HTMLTextAreaElement | null>(null);
   const [scopeMode, setScopeMode] = React.useState<DistillCandidateScopeMode>(initialScopeMode);
   const [sourceMode, setSourceMode] = React.useState<DistillCandidateSourceMode>("auto");
   const [instruction, setInstruction] = React.useState("");
@@ -85,20 +88,26 @@ export function DistillAdjustDialog({
   const [lockedBlockIds, setLockedBlockIds] = React.useState<string[]>([]);
   const [preview, setPreview] = React.useState<DistillAdjustmentPreview | null>(null);
   const [previewLoading, setPreviewLoading] = React.useState(false);
+  const [previewStale, setPreviewStale] = React.useState(false);
+  const [previewError, setPreviewError] = React.useState<string | null>(null);
+  const [previewRetryTick, setPreviewRetryTick] = React.useState(0);
   const [submitting, setSubmitting] = React.useState(false);
 
   React.useEffect(() => {
     if (!open) return;
     setScopeMode(initialScopeMode);
     setSourceMode("auto");
-    setInstruction("");
+    setInstruction(readDistillLocalDraft<string>(draftKey) ?? "");
     setSelectedBlockIds(
       initialTargetBlockIds && initialTargetBlockIds.length > 0
         ? initialTargetBlockIds.slice()
         : style.blocks.filter((b) => b.enabled).map((b) => b.id),
     );
     setLockedBlockIds(sourceCandidate?.adjustmentMeta?.lockedBlockIds?.slice() ?? []);
-  }, [open, initialScopeMode, initialTargetBlockIds, sourceCandidate, style.blocks]);
+    setPreviewError(null);
+  }, [draftKey, open, initialScopeMode, initialTargetBlockIds, sourceCandidate, style.blocks]);
+
+  useBeforeUnloadGuard(open && instruction.trim().length > 0);
 
   const buildRequest = React.useCallback(
     (operationId: string): DistillAdjustmentStartRequest => {
@@ -143,17 +152,26 @@ export function DistillAdjustDialog({
   );
   React.useEffect(() => {
     if (!request) return;
-    setPreview(null);
+    // Keep previous preview visible while debouncing/fetching so typing does not flicker the panel.
+    setPreviewStale(true);
+    setPreviewError(null);
     let cancelled = false;
     const timer = setTimeout(() => {
       setPreviewLoading(true);
       void distillAdjustApi
         .previewAdjustment(style.id, request)
         .then((res) => {
-          if (!cancelled) setPreview(res);
+          if (!cancelled) {
+            setPreview(res);
+            setPreviewStale(false);
+            setPreviewError(null);
+          }
         })
-        .catch(() => {
-          if (!cancelled) setPreview(null);
+        .catch((err) => {
+          if (!cancelled) {
+            setPreviewStale(false);
+            setPreviewError(extractErrorMessage(err, td("common.loadFailed")));
+          }
         })
         .finally(() => {
           if (!cancelled) setPreviewLoading(false);
@@ -163,7 +181,7 @@ export function DistillAdjustDialog({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [request, style.id]);
+  }, [previewRetryTick, request, style.id, td]);
 
   const toggleBlockSelected = (blockId: string) => {
     setSelectedBlockIds((prev) =>
@@ -196,19 +214,22 @@ export function DistillAdjustDialog({
       case "no_reliable_scope":
         return t("sourceNoScope");
       default:
-        return code ?? t("failed");
+        return t("failed");
     }
   };
 
   const handleStart = async () => {
     if (!instruction.trim()) {
-      toast.error(t("emptyInstruction"));
+      toast.info(t("emptyInstruction"));
+      instructionRef.current?.focus();
       return;
     }
     if (!request || submitting) return;
     setSubmitting(true);
     try {
       const res = await distillAdjustApi.startAdjustment(style.id, request);
+      clearDistillLocalDraft(draftKey);
+      setInstruction("");
       onWorkStarted(res.work);
       onOpenChange(false);
       toast.info(t("running"));
@@ -230,46 +251,92 @@ export function DistillAdjustDialog({
         { value: "full", label: t("scopeFull") },
       ];
 
-  const canStart =
-    !submitting &&
-    !previewLoading &&
-    instruction.trim().length > 0 &&
-    !preview?.blockingErrorCode &&
-    (preview?.targets.length ?? 0) > 0;
+  const startBlockedReason =
+    instruction.trim().length === 0
+      ? t("emptyInstruction")
+      : previewLoading || previewStale
+        ? t("updatingPreview")
+        : previewError
+          ? previewError
+          : preview?.blockingErrorCode
+            ? resolveIssueText(preview.blockingErrorCode)
+            : (preview?.targets.length ?? 0) === 0
+              ? t("allLocked")
+              : null;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <SettingsDialogContent className="sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-center gap-2">
-            <Sparkles className="size-4 text-primary" />
-            <span>{t("title")}</span>
-            {sourceCandidate && <Badge variant="secondary">{t("fromCandidateBadge")}</Badge>}
-          </DialogTitle>
-          <DialogDescription>{t("instructionHint")}</DialogDescription>
-        </DialogHeader>
-
+    <DistillSideSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      size="md"
+      dismissDisabled={submitting}
+      title={
+        <>
+          <Sparkles className="size-4 text-primary" />
+          <span>{t("title")}</span>
+          {sourceCandidate && <Badge variant="secondary">{t("fromCandidateBadge")}</Badge>}
+        </>
+      }
+      description={t("instructionHint")}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            className={TOUCH_BTN_CLASS}
+            onClick={() => onOpenChange(false)}
+          >
+            {td("common.cancel")}
+          </Button>
+          <BlockedActionButton
+            type="button"
+            busy={submitting}
+            blockedReason={startBlockedReason}
+            onBlocked={
+              instruction.trim().length === 0
+                ? () => instructionRef.current?.focus()
+                : undefined
+            }
+            onClick={() => void handleStart()}
+          >
+            {submitting && <Loader2 className="size-4 motion-safe:animate-spin" />}
+            <span>{t("start")}</span>
+          </BlockedActionButton>
+        </>
+      }
+    >
         <div className="space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <SettingsSegmented
+            <DistillSegmented
               value={scopeMode}
               onChange={(val) => setScopeMode(val as DistillCandidateScopeMode)}
               options={scopeOptions}
             />
-            {preview?.modelSelection?.modelName && (
-              <span className="text-xs text-muted-foreground">
-                {t("modelLabel", { model: preview.modelSelection.modelName })}
-              </span>
-            )}
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              {(previewLoading || previewStale) && (
+                <span className="inline-flex items-center gap-1">
+                  <Loader2 className="size-3 motion-safe:animate-spin" />
+                  <span>{t("updatingPreview")}</span>
+                </span>
+              )}
+              {preview?.modelSelection?.modelName && (
+                <span>{t("modelLabel", { model: preview.modelSelection.modelName })}</span>
+              )}
+            </div>
           </div>
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium">{t("instructionLabel")}</label>
             <Textarea
+              ref={instructionRef}
               rows={3}
               value={instruction}
               disabled={submitting}
-              onChange={(event) => setInstruction(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value;
+                setInstruction(next);
+                writeDistillLocalDraft(draftKey, next.trim().length > 0 ? next : undefined);
+              }}
               placeholder={t("instructionHint")}
             />
           </div>
@@ -343,7 +410,7 @@ export function DistillAdjustDialog({
 
           <div className="space-y-1.5">
             <div className="text-xs font-medium">{t("sourceModeLabel")}</div>
-            <SettingsSegmented
+            <DistillSegmented
               value={sourceMode}
               onChange={(val) => setSourceMode(val as DistillCandidateSourceMode)}
               options={[
@@ -406,6 +473,24 @@ export function DistillAdjustDialog({
             </div>
           )}
 
+          {previewError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+            >
+              <span>{previewError}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => setPreviewRetryTick((n) => n + 1)}
+              >
+                <RefreshCw className="size-3" />
+                <span>{td("common.retry")}</span>
+              </Button>
+            </div>
+          )}
+
           {preview?.blockingErrorCode && (
             <div
               role="alert"
@@ -428,18 +513,7 @@ export function DistillAdjustDialog({
             </div>
           )}
         </div>
-
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            {td("common.cancel")}
-          </Button>
-          <Button type="button" disabled={!canStart} onClick={() => void handleStart()}>
-            {submitting && <Loader2 className="size-4 motion-safe:animate-spin" />}
-            <span>{t("start")}</span>
-          </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+    </DistillSideSheet>
   );
 }
 
@@ -468,9 +542,11 @@ export function DistillAdjustBanner({
     ? t("running")
     : work.status === "completed"
       ? t("doneOpen")
-      : work.status === "needs_verification"
-        ? t("unverified")
-        : t("failed");
+      : work.status === "stopped"
+        ? t("stopped")
+        : work.status === "needs_verification"
+          ? t("unverified")
+          : t("failed");
 
   return (
     <div

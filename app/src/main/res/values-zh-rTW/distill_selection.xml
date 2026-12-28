@@ -16,18 +16,18 @@
     <string name="distill_selection_status_stopping">正在停止</string>
     <string name="distill_selection_status_stopped">已停止</string>
     <string name="distill_selection_status_awaiting_review">待檢查</string>
-    <string name="distill_selection_status_needs_verification">待核實</string>
+    <string name="distill_selection_status_needs_verification">可能已發出</string>
     <string name="distill_selection_status_needs_input">待補充</string>
     <string name="distill_selection_status_ready">已就緒</string>
-    <string name="distill_selection_status_handing_off">正在接續提煉</string>
-    <string name="distill_selection_status_handed_off">已接續提煉</string>
+    <string name="distill_selection_status_handing_off">正在啟動提煉</string>
+    <string name="distill_selection_status_handed_off">已開始提煉</string>
     <string name="distill_selection_status_failed">失敗</string>
 
     <string name="distill_selection_phase_searching">正在檢索候選段落</string>
     <string name="distill_selection_phase_reviewing">等待你核對候選</string>
     <string name="distill_selection_phase_reading">提煉模型正在取閱原段</string>
     <string name="distill_selection_phase_followup_search">正在按需補找</string>
-    <string name="distill_selection_phase_finalizing">正在固定最終取閱範圍</string>
+    <string name="distill_selection_phase_finalizing">正在確定所選片段</string>
     <string name="distill_selection_phase_done">已完成</string>
 
     <string name="distill_selection_banner_pending_review">新增 %1$d 處，待檢查</string>
@@ -39,8 +39,8 @@
     <string name="distill_selection_banner_open_input">補充條件</string>
     <string name="distill_selection_banner_open_detail">檢視詳情</string>
     <string name="distill_selection_banner_start_extract">用此結果提煉</string>
-    <string name="distill_selection_banner_expand_trace">展開追溯</string>
-    <string name="distill_selection_banner_collapse_trace">收合追溯</string>
+    <string name="distill_selection_banner_expand_trace">查看選材明細</string>
+    <string name="distill_selection_banner_collapse_trace">收起選材明細</string>
     <string name="distill_selection_history_count">選材紀錄（%1$d）</string>
 
     <string name="distill_selection_active_exists_title">目前已有未完成的 AI 選材任務（%1$s）</string>
@@ -68,7 +68,7 @@
     <string name="distill_selection_review_every_time_desc">每次新增候選或擴讀超出已審範圍時暫停核對，已審與已排除不重複徵詢。</string>
 
     <string name="distill_selection_auto_handoff_switch">選材完成後自動啟動提煉</string>
-    <string name="distill_selection_auto_handoff_desc">凍結最終取閱範圍後直接接續提煉，無須再次點擊開始。</string>
+    <string name="distill_selection_auto_handoff_desc">選完片段後自動開始提煉，不用再點開始。</string>
 
     <string name="distill_selection_focus_switch">帶入手動重點範圍（%1$d 段 · %2$s）</string>
     <string name="distill_selection_focus_desc">手動重點範圍將直接進入取閱佇列並始終交付；一般均勻或隨機樣本不會限制尋找邊界。</string>
@@ -98,7 +98,7 @@
     <string name="distill_selection_stopping_note">正在停止並取消後續請求。</string>
     <string name="distill_selection_resume">繼續</string>
     <string name="distill_selection_retry_manual">手動重試</string>
-    <string name="distill_selection_retry_non_stream">改用非串流重試</string>
+    <string name="distill_selection_retry_non_stream">換種方式重試</string>
     <string name="distill_selection_proceed_current">用已有材料提煉</string>
     <string name="distill_selection_change_model">更換模型</string>
     <string name="distill_selection_apply_model_resume">套用模型並繼續</string>
@@ -109,7 +109,7 @@
     <string name="distill_selection_unconfirmed_title">有未確認請求，需由你決定</string>
     <string name="distill_selection_unconfirmed_desc">該請求在中斷或斷線前已發出，伺服器可能已處理或已計費。選擇重發可能產生重複費用，也可以跳過此步繼續剩餘任務。</string>
     <string name="distill_selection_unconfirmed_kind_search_batch">檢索批次</string>
-    <string name="distill_selection_unconfirmed_kind_search_clarify">越界條目補問</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">重新核對超出範圍的段落</string>
     <string name="distill_selection_unconfirmed_kind_distill_turn">提煉取閱回合</string>
     <string name="distill_selection_unconfirmed_resend">確認重發此步（可能重複計費）</string>
     <string name="distill_selection_unconfirmed_skip">跳過此步繼續</string>
@@ -173,13 +173,13 @@
     <string name="distill_selection_manual_add_note_hint">備註（可選，如選入原因）</string>
     <string name="distill_selection_manual_add_focus">設為重點（始終交付給提煉模型）</string>
     <string name="distill_selection_manual_add_confirm">加入補選</string>
-    <string name="distill_selection_manual_add_invalid_range">終點偏移須大於起點偏移。</string>
+    <string name="distill_selection_manual_add_invalid_range">結束位置必須大於起始位置。</string>
 
     <string name="distill_selection_needs_input_title">暫無可用正文</string>
     <string name="distill_selection_needs_input_desc">可修改尋找條件重新檢索、手動補選段落，或使用已有範圍繼續，不會生成空泛成品。</string>
     <string name="distill_selection_insufficient_blocks">有用材料不足的類塊：%1$s</string>
-    <string name="distill_selection_handoff_section">下游提煉接續</string>
-    <string name="distill_selection_handoff_ready_desc">已凍結最終取閱範圍（%1$s），可直接用於提煉。</string>
+    <string name="distill_selection_handoff_section">開始提煉</string>
+    <string name="distill_selection_handoff_ready_desc">已選定 %1$s，可直接開始提煉。</string>
     <string name="distill_selection_handoff_started_item">已啟動提煉</string>
     <string name="distill_selection_handoff_open_job">檢視提煉</string>
     <string name="distill_selection_handoff_retry_failed">重試接續</string>
@@ -224,11 +224,11 @@
     <string name="distill_selection_error_empty_query">請先填寫尋找要求。</string>
     <string name="distill_selection_error_invalid_mode">不支援目前多材料模式。</string>
     <string name="distill_selection_error_seq_conflict">狀態已由另一端更新，已重新整理為最新版本，請核對後再操作。</string>
-    <string name="distill_selection_error_invalid_state">目前狀態暫不支援此操作。</string>
+    <string name="distill_selection_error_invalid_state">現在還不能執行這一步，請重新整理後重試。</string>
     <string name="distill_selection_error_candidate_not_found">找不到對應候選段落。</string>
     <string name="distill_selection_error_range_outside_allowed">所選範圍超出允許正文或落在排除區內。</string>
-    <string name="distill_selection_error_invalid_selector_response">選材模型回傳格式無效。</string>
-    <string name="distill_selection_error_invalid_distill_response">提煉模型回傳的取閱指令無效。</string>
+    <string name="distill_selection_error_invalid_selector_response">選材模型這次沒有按約定格式回覆，可以重試或換個模型。</string>
+    <string name="distill_selection_error_invalid_distill_response">提煉模型這次沒有給出有效的取閱指令，可以重試或換個模型。</string>
     <string name="distill_selection_error_no_usable_text">沒有找到可用的正文段落。</string>
     <string name="distill_selection_error_unconfirmed_pending">請先明確處理未確認請求再繼續。</string>
     <string name="distill_selection_error_handoff_failed">接續啟動下游提煉失敗，可在下方重試接續。</string>

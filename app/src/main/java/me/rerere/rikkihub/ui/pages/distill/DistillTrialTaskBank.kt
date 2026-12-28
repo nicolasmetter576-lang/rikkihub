@@ -1,11 +1,12 @@
 package me.rerere.rikkihub.ui.pages.distill
 
-import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,7 +25,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -41,23 +41,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -73,14 +78,15 @@ import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.PlusSign
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Sparkles
+import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillModelSelection
 import me.rerere.rikkihub.data.distill.DistillTrialGenerate
 import me.rerere.rikkihub.data.distill.DistillTrialTask
 import me.rerere.rikkihub.ui.components.ui.Button
-import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
@@ -89,7 +95,6 @@ import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.theme.composerSurface
 import kotlin.uuid.Uuid
 
@@ -132,6 +137,7 @@ internal fun DistillTrialTaskBankSection(
     onGoToTrialSetup: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = MaterialTheme.colorScheme
     var scope by remember { mutableStateOf(TaskBankScope.GLOBAL) }
     var modeFilter by remember { mutableStateOf<String?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
@@ -176,32 +182,74 @@ internal fun DistillTrialTaskBankSection(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Compact scope + search + actions row
+        // 32dp segmented scope bar + clearly labeled AI Generate button + search + new
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_trial_bank_global),
-                        selected = scope == TaskBankScope.GLOBAL,
-                        onClick = { scope = TaskBankScope.GLOBAL },
-                        modifier = Modifier.testTag("distill_trial_bank_global"),
-                    )
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_trial_bank_style),
-                        selected = scope == TaskBankScope.STYLE,
-                        onClick = { scope = TaskBankScope.STYLE },
-                        modifier = Modifier.testTag("distill_trial_bank_style"),
-                    )
-                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = colors.surfaceContainerLow,
+                        border = BorderStroke(0.65.dp, colors.outlineVariant.copy(alpha = 0.55f)),
+                        modifier = Modifier.weight(1f).height(32.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize().padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            listOf(
+                                TaskBankScope.GLOBAL to R.string.distill_trial_bank_global,
+                                TaskBankScope.STYLE to R.string.distill_trial_bank_style,
+                            ).forEach { (itemScope, labelRes) ->
+                                val selected = scope == itemScope
+                                Surface(
+                                    onClick = { scope = itemScope },
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    color = if (selected) colors.primaryContainer else colors.surfaceContainerLow,
+                                    contentColor = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxSize()
+                                        .testTag(
+                                            if (itemScope == TaskBankScope.GLOBAL) "distill_trial_bank_global"
+                                            else "distill_trial_bank_style",
+                                        ),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = stringResource(labelRes),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FilledTonalButton(
+                        onClick = onOpenAiGenerate,
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp).testTag("distill_trial_task_open_ai_gen"),
+                    ) {
+                        Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_trial_ai_generate),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
                     IconButton(
                         onClick = {
                             if (searchOpen) {
@@ -216,16 +264,6 @@ internal fun DistillTrialTaskBankSection(
                         Icon(
                             if (searchOpen) HugeIcons.Cancel01 else HugeIcons.Search01,
                             stringResource(R.string.distill_trial_task_search_hint),
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenAiGenerate,
-                        modifier = Modifier.size(32.dp).testTag("distill_trial_task_open_ai_gen"),
-                    ) {
-                        Icon(
-                            HugeIcons.Sparkles,
-                            stringResource(R.string.distill_trial_ai_generate),
                             modifier = Modifier.size(17.dp),
                         )
                     }
@@ -278,7 +316,7 @@ internal fun DistillTrialTaskBankSection(
             }
         }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
 
         // Task list
         if (visibleTasks.isEmpty()) {
@@ -293,7 +331,7 @@ internal fun DistillTrialTaskBankSection(
                     Text(
                         text = stringResource(R.string.distill_trial_task_empty),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onOpenAiGenerate) {
@@ -301,7 +339,7 @@ internal fun DistillTrialTaskBankSection(
                             Spacer(Modifier.width(5.dp))
                             Text(stringResource(R.string.distill_trial_ai_generate))
                         }
-                        Button(onClick = { onNewTask(if (scope == TaskBankScope.STYLE) styleId else null) }) {
+                        FilledTonalButton(onClick = { onNewTask(if (scope == TaskBankScope.STYLE) styleId else null) }) {
                             Icon(HugeIcons.Add01, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
                             Text(stringResource(R.string.distill_trial_task_new))
@@ -315,12 +353,14 @@ internal fun DistillTrialTaskBankSection(
                     .weight(1f)
                     .fillMaxWidth()
                     .nestedScroll(scrollCollapse),
-                contentPadding = PaddingValues(AppSpacing.sm),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
             ) {
                 itemsIndexed(visibleTasks, key = { _, t -> t.id }) { idx, task ->
+                    if (idx > 0) {
+                        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.45f))
+                    }
                     val selectedEntry = selectedMap[task.id]
-                    TaskBankCard(
+                    TaskBankRow(
                         task = task,
                         index = idx,
                         isSelected = selectedEntry != null,
@@ -347,11 +387,11 @@ internal fun DistillTrialTaskBankSection(
                 .composerSurface()
                 .navigationBarsPadding(),
         ) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (selectedQuestions.isNotEmpty()) {
@@ -389,8 +429,8 @@ internal fun DistillTrialTaskBankSection(
                                 Surface(
                                     onClick = { onRemoveSelected(entry.task.id) },
                                     shape = MaterialTheme.shapes.small,
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    color = colors.secondaryContainer,
+                                    contentColor = colors.onSecondaryContainer,
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -399,7 +439,7 @@ internal fun DistillTrialTaskBankSection(
                                     ) {
                                         Text(
                                             text = label,
-                                            style = MaterialTheme.typography.labelSmall,
+                                            style = MaterialTheme.typography.labelMedium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -416,7 +456,7 @@ internal fun DistillTrialTaskBankSection(
                 ) {
                     OutlinedButton(
                         onClick = onNewTempTask,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).height(40.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.distill_trial_add_temp_task),
@@ -426,8 +466,11 @@ internal fun DistillTrialTaskBankSection(
                     }
                     Button(
                         onClick = onGoToTrialSetup,
-                        enabled = selectedQuestions.isNotEmpty(),
-                        modifier = Modifier.weight(1f).testTag("distill_trial_selected_bar_use"),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .alpha(if (selectedQuestions.isNotEmpty()) 1f else 0.45f)
+                            .testTag("distill_trial_selected_bar_use"),
                     ) {
                         Text(
                             text = stringResource(R.string.distill_trial_selected_bar_use),
@@ -442,7 +485,7 @@ internal fun DistillTrialTaskBankSection(
 }
 
 @Composable
-private fun TaskBankCard(
+private fun TaskBankRow(
     task: DistillTrialTask,
     index: Int,
     isSelected: Boolean,
@@ -458,174 +501,172 @@ private fun TaskBankCard(
     onDelete: () -> Unit,
     onRestore: () -> Unit,
 ) {
-    val shape = MaterialTheme.shapes.medium
+    val colors = MaterialTheme.colorScheme
     var menuOpen by remember { mutableStateOf(false) }
 
-    Surface(
-        shape = shape,
-        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
-        else MaterialTheme.colorScheme.surfaceContainerLow,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .amoledOutline(shape)
+            .clip(MaterialTheme.shapes.small)
+            .background(
+                if (isSelected) colors.primaryContainer.copy(alpha = 0.24f)
+                else colors.surface.copy(alpha = 0f),
+            )
             .clickable(enabled = !task.deleted, onClick = onToggleSelect)
+            .padding(horizontal = 6.dp, vertical = 10.dp)
             .testTag("distill_trial_task_card_${task.id}"),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (!task.deleted) {
-                        Checkbox(
-                            checked = isSelected,
-                            onCheckedChange = { onToggleSelect() },
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                    Text(
-                        text = task.displayTitle("#", index),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (!task.deleted) {
+                    Checkbox(
+                        checked = isSelected,
+                        onCheckedChange = { onToggleSelect() },
+                        modifier = Modifier.size(22.dp),
                     )
+                }
+                Text(
+                    text = task.displayTitle("#", index),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TrialCompactBadge(
+                    text = stringResource(distillTrialModeLabelRes(task.mode)),
+                    highlighted = false,
+                )
+                if (task.builtIn) {
                     TrialCompactBadge(
-                        text = stringResource(distillTrialModeLabelRes(task.mode)),
+                        text = stringResource(R.string.distill_trial_task_builtin_badge),
                         highlighted = false,
                     )
-                    if (task.builtIn) {
-                        TrialCompactBadge(
-                            text = stringResource(R.string.distill_trial_task_builtin_badge),
-                            highlighted = false,
-                        )
+                }
+                if (isCustomizedForRun) {
+                    TrialCompactBadge(
+                        text = stringResource(R.string.distill_trial_customized_badge),
+                        highlighted = true,
+                    )
+                }
+                if (task.deleted) {
+                    TextButton(
+                        onClick = onRestore,
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) {
+                        Text(stringResource(R.string.distill_trial_task_restore), style = MaterialTheme.typography.labelMedium)
                     }
-                    if (isCustomizedForRun) {
-                        TrialCompactBadge(
-                            text = stringResource(R.string.distill_trial_customized_badge),
-                            highlighted = true,
-                        )
-                    }
-                    if (task.deleted) {
-                        TextButton(
-                            onClick = onRestore,
-                            enabled = !busy,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(28.dp),
+                } else {
+                    Box {
+                        IconButton(
+                            onClick = { menuOpen = true },
+                            modifier = Modifier.size(28.dp).testTag("distill_trial_task_more_${task.id}"),
                         ) {
-                            Text(stringResource(R.string.distill_trial_task_restore), style = MaterialTheme.typography.labelMedium)
+                            Icon(HugeIcons.MoreVertical, stringResource(R.string.more_options), modifier = Modifier.size(16.dp))
                         }
-                    } else {
-                        Box {
-                            IconButton(
-                                onClick = { menuOpen = true },
-                                modifier = Modifier.size(28.dp).testTag("distill_trial_task_more_${task.id}"),
-                            ) {
-                                Icon(HugeIcons.MoreVertical, stringResource(R.string.more_options), modifier = Modifier.size(16.dp))
-                            }
-                            DropdownMenu(
-                                expanded = menuOpen,
-                                onDismissRequest = { menuOpen = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.distill_trial_task_edit_once)) },
-                                    leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp)) },
-                                    onClick = {
-                                        menuOpen = false
-                                        onEditForRun()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.distill_trial_task_edit)) },
-                                    leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp)) },
-                                    onClick = {
-                                        menuOpen = false
-                                        onEditOriginal()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.distill_trial_task_duplicate)) },
-                                    leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(16.dp)) },
-                                    onClick = {
-                                        menuOpen = false
-                                        onDuplicate()
-                                    },
-                                )
-                                if (!task.builtIn) {
-                                    val movingToStyle = task.styleId == null
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                stringResource(
-                                                    if (movingToStyle) R.string.distill_trial_task_move_to_style
-                                                    else R.string.distill_trial_task_move_to_global,
-                                                ),
-                                            )
-                                        },
-                                        onClick = {
-                                            menuOpen = false
-                                            onMove(if (movingToStyle) styleId else null)
-                                        },
-                                    )
-                                }
-                                if (task.builtIn && task.revision > 0) {
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.distill_trial_task_reset)) },
-                                        leadingIcon = { Icon(HugeIcons.ArrowTurnBackward, null, modifier = Modifier.size(16.dp)) },
-                                        onClick = {
-                                            menuOpen = false
-                                            onResetBuiltIn()
-                                        },
-                                    )
-                                }
-                                HorizontalDivider()
+                        DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_trial_task_edit_once)) },
+                                leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    menuOpen = false
+                                    onEditForRun()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_trial_task_edit)) },
+                                leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    menuOpen = false
+                                    onEditOriginal()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.distill_trial_task_duplicate)) },
+                                leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    menuOpen = false
+                                    onDuplicate()
+                                },
+                            )
+                            if (!task.builtIn) {
+                                val movingToStyle = task.styleId == null
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            text = stringResource(
-                                                if (task.builtIn) R.string.distill_trial_task_hide
-                                                else R.string.distill_trial_task_delete,
+                                            stringResource(
+                                                if (movingToStyle) R.string.distill_trial_task_move_to_style
+                                                else R.string.distill_trial_task_move_to_global,
                                             ),
-                                            color = MaterialTheme.colorScheme.error,
                                         )
-                                    },
-                                    leadingIcon = {
-                                        Icon(HugeIcons.Delete01, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                     },
                                     onClick = {
                                         menuOpen = false
-                                        onDelete()
+                                        onMove(if (movingToStyle) styleId else null)
                                     },
                                 )
                             }
+                            if (task.builtIn && task.revision > 0) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.distill_trial_task_reset)) },
+                                    leadingIcon = { Icon(HugeIcons.ArrowTurnBackward, null, modifier = Modifier.size(16.dp)) },
+                                    onClick = {
+                                        menuOpen = false
+                                        onResetBuiltIn()
+                                    },
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(
+                                            if (task.builtIn) R.string.distill_trial_task_hide
+                                            else R.string.distill_trial_task_delete,
+                                        ),
+                                        color = colors.error,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(HugeIcons.Delete01, null, tint = colors.error, modifier = Modifier.size(16.dp))
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    onDelete()
+                                },
+                            )
                         }
                     }
                 }
             }
+        }
 
+        Text(
+            text = task.prompt,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        if (task.focus.isNotBlank()) {
             Text(
-                text = task.prompt,
+                text = "${stringResource(R.string.distill_trial_task_focus_label)}: ${task.focus}",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
+                color = colors.primary,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-
-            if (task.focus.isNotBlank()) {
-                Text(
-                    text = "${stringResource(R.string.distill_trial_task_focus_label)}: ${task.focus}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
     }
 }
@@ -673,7 +714,7 @@ internal fun DistillTrialTaskEditorView(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -694,17 +735,16 @@ internal fun DistillTrialTaskEditorView(
                 modifier = Modifier.weight(1f),
             )
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
 
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(AppSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Mode selector (retains per-mode inputs)
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     DistillTrialTaskMode.entries.forEach { m ->
@@ -718,7 +758,6 @@ internal fun DistillTrialTaskEditorView(
                 }
             }
 
-            // Library scope selector (only for non-temp, non-builtin tasks)
             if (!isTemp && !request.task.builtIn) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
@@ -799,15 +838,16 @@ internal fun DistillTrialTaskEditorView(
             }
         }
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .composerSurface()
                 .navigationBarsPadding()
-                .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedButton(onClick = onBack, enabled = !busy, modifier = Modifier.weight(1f)) {
+            OutlinedButton(onClick = onBack, enabled = !busy, modifier = Modifier.weight(1f).height(40.dp)) {
                 Text(stringResource(R.string.distill_cancel))
             }
             Button(
@@ -823,7 +863,7 @@ internal fun DistillTrialTaskEditorView(
                     onSave(saved)
                 },
                 enabled = !busy && canSave,
-                modifier = Modifier.weight(1f).testTag("distill_trial_task_save_confirm"),
+                modifier = Modifier.weight(1f).height(40.dp).testTag("distill_trial_task_save_confirm"),
             ) {
                 Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(5.dp))
@@ -835,8 +875,8 @@ internal fun DistillTrialTaskEditorView(
 
 /**
  * AI Question Generation subpage.
- * Uses an independent generator model selection and produces editable drafts that can be
- * used immediately or saved to the global or style-exclusive task bank.
+ * Generated drafts live in style-level hoisted state so selecting one never discards the rest,
+ * regenerating appends new drafts instead of wiping existing ones, and in-flight generation can be stopped.
  */
 @Composable
 internal fun DistillTrialGenerateView(
@@ -844,29 +884,39 @@ internal fun DistillTrialGenerateView(
     settings: Settings,
     configDefaultModel: DistillModelSelection?,
     generatorModel: DistillModelSelection?,
+    drafts: List<DistillTrialTask>,
+    selectedQuestionIds: Set<String>,
+    selectedCount: Int,
     busy: Boolean,
     onGeneratorModelChange: (DistillModelSelection?) -> Unit,
     onOpenProviders: () -> Unit,
     onGenerate: suspend (DistillTrialGenerate) -> List<DistillTrialTask>?,
+    onAppendDrafts: (List<DistillTrialTask>) -> Unit,
+    onUpdateDraft: (DistillTrialTask) -> Unit,
+    onRemoveDraft: (String) -> Unit,
     onUseDraftNow: (DistillTrialTask) -> Unit,
     onSaveDraftToLibrary: (DistillTrialTask, targetStyleId: String?) -> Unit,
+    onGoToTrialSetup: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
     var mode by remember { mutableStateOf(DistillTrialTaskMode.FREE) }
     var count by remember { mutableIntStateOf(3) }
-    var instruction by remember { mutableStateOf("") }
+    val instructionDraftKey = "trial_generate:$styleId"
+    var instruction by remember { mutableStateOf(SheetInputDrafts.get(instructionDraftKey)[""].orEmpty()) }
     var pendingOpId by remember { mutableStateOf(newTrialOperationId()) }
     var generating by remember { mutableStateOf(false) }
+    var genJob by remember { mutableStateOf<Job?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
-    val drafts = remember { mutableStateListOf<DistillTrialTask>() }
-    val uiScope = androidx.compose.runtime.rememberCoroutineScope()
+    val uiScope = rememberCoroutineScope()
 
     Column(modifier = modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -880,128 +930,143 @@ internal fun DistillTrialGenerateView(
                 modifier = Modifier.weight(1f),
             )
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
 
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(AppSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item("gen_form") {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.distill_trial_gen_model_label),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        SourceModelPickerContent(
-                            settings = settings,
-                            selection = generatorModel,
-                            configDefault = configDefaultModel,
-                            isSettingsDefaultMode = false,
-                            onSelectionChange = {
-                                pendingOpId = newTrialOperationId()
-                                onGeneratorModelChange(it)
-                            },
-                            onOpenProviders = onOpenProviders,
-                        )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_trial_gen_model_label),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    SourceModelPickerContent(
+                        settings = settings,
+                        selection = generatorModel,
+                        configDefault = configDefaultModel,
+                        isSettingsDefaultMode = false,
+                        onSelectionChange = {
+                            pendingOpId = newTrialOperationId()
+                            onGeneratorModelChange(it)
+                        },
+                        onOpenProviders = onOpenProviders,
+                    )
 
-                        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                DistillTrialTaskMode.entries.forEach { m ->
-                                    CliChoiceChip(
-                                        label = stringResource(distillTrialModeLabelRes(m.wireValue)),
-                                        selected = mode == m,
-                                        onClick = {
-                                            mode = m
-                                            pendingOpId = newTrialOperationId()
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(
-                                text = stringResource(R.string.distill_trial_gen_count_label),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                IconButton(
+                            DistillTrialTaskMode.entries.forEach { m ->
+                                CliChoiceChip(
+                                    label = stringResource(distillTrialModeLabelRes(m.wireValue)),
+                                    selected = mode == m,
                                     onClick = {
-                                        if (count > 1) {
-                                            count--
-                                            pendingOpId = newTrialOperationId()
-                                        }
+                                        mode = m
+                                        pendingOpId = newTrialOperationId()
                                     },
-                                    enabled = count > 1 && !generating,
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(HugeIcons.MinusSign, null, modifier = Modifier.size(16.dp))
-                                }
-                                Text(
-                                    text = count.toString(),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
                                 )
-                                IconButton(
-                                    onClick = {
-                                        if (count < 6) {
-                                            count++
-                                            pendingOpId = newTrialOperationId()
-                                        }
-                                    },
-                                    enabled = count < 6 && !generating,
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(HugeIcons.PlusSign, null, modifier = Modifier.size(16.dp))
-                                }
                             }
                         }
+                    }
 
-                        OutlinedTextField(
-                            value = instruction,
-                            onValueChange = {
-                                instruction = it
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_trial_gen_count_label),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    if (count > 1) {
+                                        count--
+                                        pendingOpId = newTrialOperationId()
+                                    }
+                                },
+                                enabled = count > 1 && !generating,
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(HugeIcons.MinusSign, null, modifier = Modifier.size(16.dp))
+                            }
+                            Text(
+                                text = count.toString(),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            IconButton(
+                                onClick = {
+                                    if (count < 6) {
+                                        count++
+                                        pendingOpId = newTrialOperationId()
+                                    }
+                                },
+                                enabled = count < 6 && !generating,
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(HugeIcons.PlusSign, null, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = instruction,
+                        onValueChange = {
+                            instruction = it
+                            SheetInputDrafts.put(instructionDraftKey, mapOf("" to it))
+                            pendingOpId = newTrialOperationId()
+                        },
+                        label = { Text(stringResource(R.string.distill_trial_gen_instruction_label)) },
+                        placeholder = { Text(stringResource(R.string.distill_trial_gen_instruction_hint)) },
+                        minLines = 2,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth().testTag("distill_trial_gen_instruction"),
+                    )
+
+                    if (errorText != null) {
+                        Text(
+                            text = errorText!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.error,
+                        )
+                    }
+
+                    if (generating) {
+                        OutlinedButton(
+                            // The job's own cleanup re-enables the run button, so a second request cannot overlap this one.
+                            onClick = {
+                                genJob?.cancel()
                                 pendingOpId = newTrialOperationId()
                             },
-                            label = { Text(stringResource(R.string.distill_trial_gen_instruction_label)) },
-                            placeholder = { Text(stringResource(R.string.distill_trial_gen_instruction_hint)) },
-                            minLines = 2,
-                            maxLines = 5,
-                            modifier = Modifier.fillMaxWidth().testTag("distill_trial_gen_instruction"),
-                        )
-
-                        if (errorText != null) {
-                            Text(
-                                text = errorText!!,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
+                            modifier = Modifier.fillMaxWidth().height(40.dp).testTag("distill_trial_gen_stop"),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Icon(HugeIcons.Stop, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(stringResource(R.string.distill_trial_gen_stop))
                         }
-
-                        Button(
-                            onClick = {
-                                if (generating) return@Button
+                    } else {
+                        val runButtonAction: () -> Unit = {
+                            if (!generating && !busy) {
                                 generating = true
                                 errorText = null
                                 val opId = pendingOpId
-                                uiScope.launch {
+                                genJob = uiScope.launch {
                                     try {
                                         val generated = onGenerate(
                                             DistillTrialGenerate(
@@ -1013,26 +1078,45 @@ internal fun DistillTrialGenerateView(
                                                 model = generatorModel,
                                             ),
                                         )
-                                        if (generated != null) {
-                                            drafts.clear()
-                                            drafts.addAll(generated.map { it.copy(id = Uuid.random().toString(), revision = 0, builtIn = false) })
+                                        if (!generated.isNullOrEmpty()) {
+                                            val fresh = generated.map {
+                                                it.copy(id = Uuid.random().toString(), revision = 0, builtIn = false)
+                                            }
+                                            onAppendDrafts(fresh)
                                             pendingOpId = newTrialOperationId()
                                         }
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
                                     } catch (e: Exception) {
-                                        errorText = e.message
+                                        val code = extractTrialErrorCode(e)
+                                        errorText = context.getString(distillTrialErrorLabelRes(code))
+                                        // Once "may already have been sent" is on screen, the next tap is a deliberate resend.
+                                        if (code == DistillErrorCodes.UNCONFIRMED_RESULT || code == "trial_invalid_questions") {
+                                            pendingOpId = newTrialOperationId()
+                                        }
                                     } finally {
                                         generating = false
+                                        genJob = null
                                     }
                                 }
-                            },
-                            enabled = !generating && !busy,
-                            modifier = Modifier.fillMaxWidth().testTag("distill_trial_gen_run"),
-                        ) {
-                            if (generating) {
-                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.distill_trial_gen_running))
-                            } else {
+                            }
+                        }
+                        if (drafts.isEmpty()) {
+                            Button(
+                                onClick = runButtonAction,
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth().height(40.dp).testTag("distill_trial_gen_run"),
+                            ) {
+                                Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.distill_trial_gen_run))
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = runButtonAction,
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth().height(40.dp).testTag("distill_trial_gen_run"),
+                            ) {
                                 Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(stringResource(R.string.distill_trial_gen_run))
@@ -1044,22 +1128,64 @@ internal fun DistillTrialGenerateView(
 
             if (drafts.isNotEmpty()) {
                 item("drafts_header") {
-                    Text(
-                        text = stringResource(R.string.distill_trial_gen_results, drafts.size),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
+                        Text(
+                            text = stringResource(R.string.distill_trial_gen_results, drafts.size),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
                 itemsIndexed(drafts, key = { _, d -> d.id }) { idx, draft ->
-                    GeneratedDraftCard(
+                    if (idx > 0) {
+                        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.45f))
+                    }
+                    GeneratedDraftSection(
                         draft = draft,
+                        isSelected = draft.id in selectedQuestionIds,
                         busy = busy,
-                        onDraftChange = { next -> drafts[idx] = next },
-                        onRemove = { drafts.removeAt(idx) },
-                        onUseNow = { onUseDraftNow(drafts[idx]) },
-                        onSaveGlobal = { onSaveDraftToLibrary(drafts[idx].copy(styleId = null, revision = 0), null) },
-                        onSaveStyle = { onSaveDraftToLibrary(drafts[idx].copy(styleId = styleId, revision = 0), styleId) },
+                        onDraftChange = onUpdateDraft,
+                        onRemove = { onRemoveDraft(draft.id) },
+                        onUseNow = { onUseDraftNow(draft) },
+                        onSaveGlobal = { onSaveDraftToLibrary(draft.copy(styleId = null, revision = 0), null) },
+                        onSaveStyle = { onSaveDraftToLibrary(draft.copy(styleId = styleId, revision = 0), styleId) },
                     )
+                }
+            }
+        }
+
+        // Sticky footer bar once drafts or selections exist (single primary CTA: Go to trial setup)
+        if (drafts.isNotEmpty() || selectedCount > 0) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .composerSurface()
+                    .navigationBarsPadding(),
+            ) {
+                HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_trial_selected_bar_count, selectedCount),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = onGoToTrialSetup,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .alpha(if (selectedCount > 0) 1f else 0.45f)
+                            .testTag("distill_trial_gen_go_setup"),
+                    ) {
+                        Text(stringResource(R.string.distill_trial_selected_bar_use))
+                    }
                 }
             }
         }
@@ -1067,8 +1193,9 @@ internal fun DistillTrialGenerateView(
 }
 
 @Composable
-private fun GeneratedDraftCard(
+private fun GeneratedDraftSection(
     draft: DistillTrialTask,
+    isSelected: Boolean,
     busy: Boolean,
     onDraftChange: (DistillTrialTask) -> Unit,
     onRemove: () -> Unit,
@@ -1076,100 +1203,118 @@ private fun GeneratedDraftCard(
     onSaveGlobal: () -> Unit,
     onSaveStyle: () -> Unit,
 ) {
-    val shape = MaterialTheme.shapes.medium
+    val colors = MaterialTheme.colorScheme
     val needsMaterial = draft.mode != "free"
     val valid = draft.prompt.isNotBlank() && (!needsMaterial || draft.material.isNotBlank())
 
-    Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().amoledOutline(shape),
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                TrialCompactBadge(text = stringResource(distillTrialModeLabelRes(draft.mode)), highlighted = false)
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
-                    Icon(HugeIcons.Delete01, stringResource(R.string.distill_trial_task_delete), modifier = Modifier.size(16.dp))
-                }
-            }
-            OutlinedTextField(
-                value = draft.title,
-                onValueChange = { onDraftChange(draft.copy(title = it)) },
-                label = { Text(stringResource(R.string.distill_trial_task_title_label)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .background(
+                if (isSelected) colors.primaryContainer.copy(alpha = 0.16f)
+                else colors.surface.copy(alpha = 0f),
             )
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            TrialCompactBadge(text = stringResource(distillTrialModeLabelRes(draft.mode)), highlighted = false)
+            if (isSelected) {
+                TrialCompactBadge(
+                    text = stringResource(R.string.distill_trial_gen_used_badge),
+                    highlighted = true,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
+                Icon(HugeIcons.Delete01, stringResource(R.string.distill_trial_task_delete), modifier = Modifier.size(16.dp))
+            }
+        }
+        OutlinedTextField(
+            value = draft.title,
+            onValueChange = { onDraftChange(draft.copy(title = it)) },
+            label = { Text(stringResource(R.string.distill_trial_task_title_label)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = draft.prompt,
+            onValueChange = { onDraftChange(draft.copy(prompt = it)) },
+            label = { Text(stringResource(R.string.distill_trial_task_prompt_label)) },
+            minLines = 2,
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (needsMaterial || draft.material.isNotBlank()) {
             OutlinedTextField(
-                value = draft.prompt,
-                onValueChange = { onDraftChange(draft.copy(prompt = it)) },
-                label = { Text(stringResource(R.string.distill_trial_task_prompt_label)) },
+                value = draft.material,
+                onValueChange = { onDraftChange(draft.copy(material = it)) },
+                label = {
+                    Text(
+                        stringResource(
+                            when (draft.mode) {
+                                "rewrite" -> R.string.distill_trial_task_material_rewrite
+                                "continue" -> R.string.distill_trial_task_material_continue
+                                else -> R.string.distill_trial_task_material_free
+                            },
+                        ),
+                    )
+                },
                 minLines = 2,
                 maxLines = 6,
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (needsMaterial || draft.material.isNotBlank()) {
-                OutlinedTextField(
-                    value = draft.material,
-                    onValueChange = { onDraftChange(draft.copy(material = it)) },
-                    label = {
-                        Text(
-                            stringResource(
-                                when (draft.mode) {
-                                    "rewrite" -> R.string.distill_trial_task_material_rewrite
-                                    "continue" -> R.string.distill_trial_task_material_continue
-                                    else -> R.string.distill_trial_task_material_free
-                                },
-                            ),
-                        )
-                    },
-                    minLines = 2,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            OutlinedTextField(
-                value = draft.focus,
-                onValueChange = { onDraftChange(draft.copy(focus = it)) },
-                label = { Text(stringResource(R.string.distill_trial_task_focus_label)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        }
+        OutlinedTextField(
+            value = draft.focus,
+            onValueChange = { onDraftChange(draft.copy(focus = it)) },
+            label = { Text(stringResource(R.string.distill_trial_task_focus_label)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            OutlinedButton(
+                onClick = onSaveGlobal,
+                enabled = !busy && valid,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1f),
             ) {
-                OutlinedButton(
-                    onClick = onSaveGlobal,
-                    enabled = !busy && valid,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(stringResource(R.string.distill_trial_gen_save_global), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(stringResource(R.string.distill_trial_gen_save_global), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = onSaveStyle,
+                enabled = !busy && valid,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(stringResource(R.string.distill_trial_gen_save_style), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            FilledTonalButton(
+                onClick = onUseNow,
+                enabled = !busy && valid,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                if (isSelected) {
+                    Icon(HugeIcons.Tick01, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
                 }
-                OutlinedButton(
-                    onClick = onSaveStyle,
-                    enabled = !busy && valid,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(stringResource(R.string.distill_trial_gen_save_style), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                FilledTonalButton(
-                    onClick = onUseNow,
-                    enabled = !busy && valid,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(stringResource(R.string.distill_trial_gen_use_now), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                Text(
+                    text = stringResource(
+                        if (isSelected) R.string.distill_trial_gen_used_badge
+                        else R.string.distill_trial_gen_use_now,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -1196,7 +1341,7 @@ internal fun TrialCompactBadge(
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),

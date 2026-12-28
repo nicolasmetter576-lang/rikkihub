@@ -34,6 +34,7 @@ import me.rerere.rikkihub.data.distill.DistillBlockFormatOverride
 import me.rerere.rikkihub.data.distill.DistillBlockPatch
 import me.rerere.rikkihub.data.distill.DistillBlockPatchAction
 import me.rerere.rikkihub.data.distill.DistillCandidate
+import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillFieldChange
 import me.rerere.rikkihub.data.distill.DistillFurnace
 import me.rerere.rikkihub.data.distill.DistillFurnaceAdd
@@ -110,6 +111,8 @@ internal data class DistillFurnaceUiState(
     val activeRunAdjustmentWorks: List<DistillAdjustmentWork> = emptyList(),
     val recipes: List<DistillRecipeSummary> = emptyList(),
     val recentFurnaces: List<DistillRecipeSummary> = emptyList(),
+    val historyLoadError: Boolean = false,
+    val lockedRunOutputs: Map<String, Map<String, String>> = emptyMap(),
     val loadNotices: List<DistillFurnaceNotice> = emptyList(),
     val addedNotice: FurnaceAddedNotice? = null,
     val hasUnsavedEdits: Boolean = false,
@@ -303,13 +306,22 @@ internal class DistillFurnaceVM(
                 it.furnaceId == furnace?.id && lastServerPreviewModelInput == effective.model
             },
         )
+        val validLockIds = effective.outputLocks.mapTo(HashSet()) { it.id }
         _uiState.update { prev ->
+            val prunedLocks = if (prev.lockedRunOutputs.isEmpty()) {
+                prev.lockedRunOutputs
+            } else {
+                prev.lockedRunOutputs.mapValues { (_, entries) ->
+                    entries.filterValues { it in validLockIds }
+                }.filterValues { it.isNotEmpty() }
+            }
             prev.copy(
                 furnace = furnace,
                 effectiveRecipe = effective,
                 preview = preview,
                 selectedRunId = selectedRunId,
                 hasUnsavedEdits = hasPending,
+                lockedRunOutputs = prunedLocks,
             )
         }
     }
@@ -388,8 +400,48 @@ internal class DistillFurnaceVM(
 
     fun refreshRecentFurnaces() {
         viewModelScope.launch {
-            val list = runCatching { furnaceService.listFurnaces() }.getOrDefault(emptyList())
-            _uiState.update { it.copy(recentFurnaces = list) }
+            runCatching { furnaceService.listFurnaces() }
+                .onSuccess { list ->
+                    _uiState.update { it.copy(recentFurnaces = list, historyLoadError = false) }
+                }
+                .onFailure {
+                    _uiState.update { it.copy(historyLoadError = true) }
+                }
+        }
+    }
+
+    fun createNewEmptyFurnace(onCreated: () -> Unit = {}) {
+        if (_uiState.value.busy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                if (!flushPendingEdits()) return@launch
+                val created = furnaceService.createEmptyFurnace()
+                synchronized(pendingLock) { pendingEdits.clear() }
+                lastServerPreview = null
+                serverFurnace = created
+                setTrackedFurnaceId(created.id)
+                selectedRunIdFlow.value = null
+                savedStateHandle[KEY_SELECTED_RUN_ID] = null
+                savedStateHandle[KEY_TAB] = DistillFurnaceTab.INPUT.key
+                _uiState.update {
+                    it.copy(
+                        tab = DistillFurnaceTab.INPUT,
+                        loadNotices = emptyList(),
+                        expandedItemId = null,
+                        lockedRunOutputs = emptyMap(),
+                    )
+                }
+                recomputeStateFromServer(created, null)
+                requestServerPreview(created.id)
+                onCreated()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                emitMessage(furnaceErrorMessage(context, e), isError = true)
+            } finally {
+                _uiState.update { it.copy(busy = false) }
+            }
         }
     }
 
@@ -503,6 +555,45 @@ internal class DistillFurnaceVM(
                 emitMessage(furnaceErrorMessage(context, e), isError = true)
             }
         }
+    }
+
+    fun removeItemFromTarget(itemId: String, targetId: String) {
+        val currentRecipe = _uiState.value.effectiveRecipe
+        val current = currentRecipe.items.firstOrNull { it.id == itemId } ?: return
+        val remainingParts = current.parts.filterNot { it.targetId == targetId }
+        if (remainingParts.isEmpty()) {
+            removeItem(itemId)
+            return
+        }
+        val itemLabel = resolveFurnaceItemTitle(current, context)
+        val targetLabel = currentRecipe.targets.firstOrNull { it.id == targetId }
+            ?.let { resolveFurnaceTargetLabel(it, context) }
+            ?: context.getString(R.string.distill_furnace_unassigned)
+        val removedSnapshot = current
+        enqueueRecipeEdit(coalesceKey = null, debounceMs = 0L) { recipe ->
+            recipe.copy(
+                items = recipe.items.map { item ->
+                    if (item.id != itemId) item
+                    else item.copy(
+                        parts = item.parts.filterNot { it.targetId == targetId },
+                        blockWeights = item.blockWeights - targetId,
+                    )
+                },
+            )
+        }
+        emitMessage(
+            text = context.getString(R.string.distill_furnace_block_removed_toast, targetLabel, itemLabel),
+            actionLabel = context.getString(R.string.distill_undo),
+            onAction = {
+                enqueueRecipeEdit(coalesceKey = null, debounceMs = 0L) { recipe ->
+                    if (recipe.items.any { it.id == removedSnapshot.id }) {
+                        recipe.copy(items = recipe.items.map { if (it.id == removedSnapshot.id) removedSnapshot else it })
+                    } else {
+                        recipe.copy(items = recipe.items + removedSnapshot)
+                    }
+                }
+            },
+        )
     }
 
     fun replaceItemWithParts(itemId: String, title: String, parts: List<DistillFurnaceInputPart>) {
@@ -740,6 +831,12 @@ internal class DistillFurnaceVM(
         }
     }
 
+    fun resetTargetsEnabledAuto() {
+        enqueueRecipeEdit(coalesceKey = "targetsResetAuto", debounceMs = DISCRETE_SAVE_DEBOUNCE_MS) { recipe ->
+            recipe.copy(targets = recipe.targets.map { it.copy(enabled = null) })
+        }
+    }
+
     fun setTargetFormatOverride(targetId: String, override: DistillBlockFormatOverride?) {
         enqueueRecipeEdit(coalesceKey = "targetFormat:$targetId", debounceMs = DISCRETE_SAVE_DEBOUNCE_MS) { recipe ->
             recipe.copy(
@@ -921,7 +1018,7 @@ internal class DistillFurnaceVM(
                         furnaceId = current.id,
                         baseRevision = current.revision,
                         fromRunId = fromRunId,
-                        outputLocks = outputLocks,
+                        outputLocks = outputLocks.distinctBy { it.targetId },
                     ),
                 )
                 selectRun(run.summary.runId)
@@ -1064,10 +1161,9 @@ internal class DistillFurnaceVM(
         }
     }
 
-    fun lockOutputAndRebrew(
+    fun lockRunOutput(
         runId: String,
         targetId: String,
-        extraOutputLocks: List<DistillFurnaceOutputLock>,
     ) {
         if (_uiState.value.busy) return
         viewModelScope.launch {
@@ -1075,22 +1171,71 @@ internal class DistillFurnaceVM(
             try {
                 if (!flushPendingEdits()) return@launch
                 val current = serverFurnace ?: return@launch
+                val prevLockIds = current.recipe.outputLocks.mapTo(HashSet()) { it.id }
                 val updated = furnaceService.lockOutput(current.id, current.revision, runId, targetId)
+                val writtenLock = updated.recipe.outputLocks.lastOrNull { it.runId == runId && it.id !in prevLockIds }
+                    ?: updated.recipe.outputLocks.lastOrNull { it.runId == runId && it.targetId == targetId }
+                    ?: updated.recipe.outputLocks.lastOrNull { it.runId == runId }
                 serverFurnace = updated
+                if (writtenLock != null) {
+                    _uiState.update { prev ->
+                        val nextForRun = prev.lockedRunOutputs[runId].orEmpty() + (targetId to writtenLock.id)
+                        prev.copy(lockedRunOutputs = prev.lockedRunOutputs + (runId to nextForRun))
+                    }
+                }
                 recomputeStateFromServer(updated)
-                val mergedLocks = (extraOutputLocks.filterNot { it.targetId == targetId } +
-                    updated.recipe.outputLocks.filter { it.targetId == targetId }).distinctBy { it.targetId }
-                val nextRun = furnaceService.start(
-                    DistillFurnaceStart(
-                        operationId = Uuid.random().toString(),
-                        furnaceId = updated.id,
-                        baseRevision = updated.revision,
-                        fromRunId = runId,
-                        outputLocks = mergedLocks,
-                    ),
+                requestServerPreview(updated.id)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                emitMessage(furnaceErrorMessage(context, e), isError = true)
+            } finally {
+                _uiState.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    fun unlockRunOutput(
+        runId: String,
+        targetId: String,
+        lockId: String?,
+    ) {
+        if (_uiState.value.busy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                if (!flushPendingEdits()) return@launch
+                val current = serverFurnace ?: return@launch
+                val targetLockId = lockId ?: _uiState.value.lockedRunOutputs[runId]?.get(targetId)
+                val nextLocks = current.recipe.outputLocks.filterNot { lock ->
+                    when {
+                        targetLockId != null -> lock.id == targetLockId
+                        else -> lock.runId == runId && lock.targetId == targetId
+                    }
+                }
+                if (nextLocks.size == current.recipe.outputLocks.size) {
+                    _uiState.update { prev ->
+                        val remaining = prev.lockedRunOutputs[runId].orEmpty() - targetId
+                        val nextMap = if (remaining.isEmpty()) prev.lockedRunOutputs - runId
+                        else prev.lockedRunOutputs + (runId to remaining)
+                        prev.copy(lockedRunOutputs = nextMap)
+                    }
+                    return@launch
+                }
+                val saved = furnaceService.saveFurnace(
+                    current.id,
+                    current.revision,
+                    DistillFurnaceEngine.normalize(current.recipe.copy(outputLocks = nextLocks)),
                 )
-                selectRun(nextRun.summary.runId)
-                selectTab(DistillFurnaceTab.RUNS)
+                serverFurnace = saved
+                _uiState.update { prev ->
+                    val remaining = prev.lockedRunOutputs[runId].orEmpty() - targetId
+                    val nextMap = if (remaining.isEmpty()) prev.lockedRunOutputs - runId
+                    else prev.lockedRunOutputs + (runId to remaining)
+                    prev.copy(lockedRunOutputs = nextMap)
+                }
+                recomputeStateFromServer(saved)
+                requestServerPreview(saved.id)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
@@ -1450,6 +1595,11 @@ internal fun furnaceErrorMessage(context: Context, throwable: Throwable): String
         "run_not_retryable" -> context.getString(R.string.distill_furnace_err_not_retryable)
         "lock_choice_invalid" -> context.getString(R.string.distill_furnace_err_lock_choice)
         "unconfirmed_result" -> context.getString(R.string.distill_furnace_retry_unconfirmed_desc)
+        "furnace_not_found",
+        "recipe_not_found",
+        "run_not_found",
+        -> context.getString(R.string.distill_furnace_err_not_found)
+        DistillErrorCodes.STYLE_NOT_FOUND -> context.getString(R.string.distill_furnace_err_style_not_found)
         null -> context.getString(R.string.distill_furnace_err_generic)
         else -> context.getString(distillJobErrorLabelRes(code))
     }
@@ -1470,4 +1620,68 @@ internal fun resolveFurnaceItemTitle(
     item.origin?.styleName?.takeIf { it.isNotBlank() }
         ?: item.parts.firstOrNull()?.title?.takeIf { it.isNotBlank() }
         ?: context.getString(R.string.distill_untitled)
+}
+
+internal fun resolveLockedOutputIdsForRun(
+    run: DistillFurnaceRun,
+    effectiveRecipe: DistillFurnaceRecipe,
+    trackedByRun: Map<String, Map<String, String>>,
+): Map<String, String> {
+    val runId = run.summary.runId
+    val locksById = effectiveRecipe.outputLocks.associateBy { it.id }
+    val runLocks = effectiveRecipe.outputLocks.filter { it.runId == runId }
+    if (runLocks.isEmpty()) return emptyMap()
+
+    val result = LinkedHashMap<String, String>()
+    val claimedLockIds = HashSet<String>()
+    val runTargetIds = run.recipe.targets.mapTo(HashSet()) { it.id }
+
+    trackedByRun[runId].orEmpty().forEach { (origTargetId, lockId) ->
+        if (origTargetId in runTargetIds && lockId in locksById) {
+            result[origTargetId] = lockId
+            claimedLockIds.add(lockId)
+        }
+    }
+
+    val recipeTargetsById = effectiveRecipe.targets.associateBy { it.id }
+    for (lock in runLocks) {
+        if (lock.id in claimedLockIds) continue
+        val matchedRunTargetId = when {
+            lock.targetId in runTargetIds -> lock.targetId
+            else -> {
+                val recipeTarget = recipeTargetsById[lock.targetId]
+                if (recipeTarget != null) {
+                    DistillFurnaceEngine.findTarget(run.recipe.targets, recipeTarget.key, recipeTarget.title)?.id
+                } else null
+            }
+        }
+        if (matchedRunTargetId != null && matchedRunTargetId !in result) {
+            result[matchedRunTargetId] = lock.id
+            claimedLockIds.add(lock.id)
+        }
+    }
+    return result
+}
+
+internal fun collectRunOutputLocksForRebrew(
+    run: DistillFurnaceRun,
+    activeRunStyle: DistillStyleDetail?,
+    effectiveRecipe: DistillFurnaceRecipe,
+    trackedByRun: Map<String, Map<String, String>>,
+): List<DistillFurnaceOutputLock> {
+    val lockedMap = resolveLockedOutputIdsForRun(run, effectiveRecipe, trackedByRun)
+    if (lockedMap.isEmpty()) return emptyList()
+    val locksById = effectiveRecipe.outputLocks.associateBy { it.id }
+    val styleBlocksById = activeRunStyle?.blocks?.associateBy { it.id }.orEmpty()
+    return lockedMap.entries.mapNotNull { (origTargetId, lockId) ->
+        val output = run.groups.asSequence()
+            .flatMap { it.outputs.asSequence() }
+            .firstOrNull { it.targetId == origTargetId }
+        // Newest first: the edited block, then the text saved when locking, then what the model wrote.
+        val text = output?.let { styleBlocksById[it.blockId]?.content }?.takeIf { it.isNotBlank() }
+            ?: locksById[lockId]?.text?.takeIf { it.isNotBlank() }
+            ?: output?.text.orEmpty()
+        if (text.isBlank()) null
+        else DistillFurnaceOutputLock(targetId = origTargetId, runId = run.summary.runId, text = text)
+    }.distinctBy { it.targetId }
 }

@@ -14,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillEditing
@@ -113,6 +114,7 @@ internal data class SelectedTrialQuestion(
 /** Per-style setup state kept across tab/filter switches and screen rotations without touching editor recovery. */
 internal data class TrialSetupDraft(
     val selectedQuestions: List<SelectedTrialQuestion> = emptyList(),
+    val generatedDrafts: List<DistillTrialTask> = emptyList(),
     val useAssistant: Boolean = false,
     val assistantId: String? = null,
     val identity: String = DistillMergeDefaults.DEFAULT_PARTNER_IDENTITY,
@@ -120,6 +122,39 @@ internal data class TrialSetupDraft(
     val tuningModel: DistillModelSelection? = null,
     val generatorModel: DistillModelSelection? = null,
     val modeDrafts: Map<DistillTrialTaskMode, ModeTaskDraft> = emptyMap(),
+)
+
+/**
+ * Sidecar origin config persisted per trial group so "另开新组" restores writing identity,
+ * assistant choice, and style source snapshot even across app restarts.
+ */
+@Serializable
+internal data class TrialGroupOriginConfig(
+    val version: Int = 1,
+    val groupId: String,
+    val useAssistant: Boolean = false,
+    val assistantId: String? = null,
+    val identity: String = DistillMergeDefaults.DEFAULT_PARTNER_IDENTITY,
+    val candidateId: String? = null,
+    val versionId: String? = null,
+)
+
+private const val MAX_SAVEABLE_DRAFTS_BYTES = 64 * 1024
+
+internal val TrialGeneratedDraftsSaver: Saver<List<DistillTrialTask>, String> = Saver(
+    save = { drafts ->
+        if (drafts.isEmpty()) ""
+        else runCatching {
+            val encoded = JsonInstant.encodeToString(ListSerializer(DistillTrialTask.serializer()), drafts)
+            if (encoded.toByteArray(Charsets.UTF_8).size <= MAX_SAVEABLE_DRAFTS_BYTES) encoded else ""
+        }.getOrDefault("")
+    },
+    restore = { raw ->
+        if (raw.isBlank()) emptyList()
+        else runCatching {
+            JsonInstant.decodeFromString(ListSerializer(DistillTrialTask.serializer()), raw)
+        }.getOrDefault(emptyList())
+    },
 )
 
 internal data class TrialGroupSessionDraft(
@@ -156,16 +191,17 @@ private data class PersistedTrialOverallDraft(
 internal object DistillTrialSessionStore {
     private const val TAG = "DistillTrialDrafts"
     private const val OVERALL_DRAFTS_DIR = "distill-trial-overall-drafts"
+    private const val GROUP_ORIGINS_DIR = "distill-trial-group-configs"
     private val draftDisk = Dispatchers.IO.limitedParallelism(1)
     private val fallbackScope = CoroutineScope(SupervisorJob() + draftDisk)
     private val revFilePattern = Regex("""^r(\d+)\.json$""")
 
     private val setups = ConcurrentHashMap<String, TrialSetupDraft>()
     private val groupDrafts = ConcurrentHashMap<String, TrialGroupSessionDraft>()
+    private val groupOrigins = ConcurrentHashMap<String, TrialGroupOriginConfig>()
     private val pieceOverallDrafts = ConcurrentHashMap<PieceOverallDraftKey, PieceLocalDraft>()
     private val loadedOverallDraftKeys = ConcurrentHashMap.newKeySet<PieceOverallDraftKey>()
     private val pieceScrollOffsets = ConcurrentHashMap<String, Int>()
-    private val pieceFontScale = ConcurrentHashMap<String, Float>()
 
     fun setup(styleId: String): TrialSetupDraft =
         setups.getOrPut(styleId) { TrialSetupDraft() }
@@ -395,14 +431,61 @@ internal object DistillTrialSessionStore {
         return String(out)
     }
 
+    fun saveGroupOrigin(context: Context, config: TrialGroupOriginConfig) {
+        groupOrigins[config.groupId] = config
+        val appContext = context.applicationContext
+        draftScope().launch(draftDisk) {
+            try {
+                val file = groupOriginFile(appContext, config.groupId)
+                val parent = file.parentFile ?: return@launch
+                if (!parent.isDirectory && !parent.mkdirs()) return@launch
+                val bytes = JsonInstant.encodeToString(TrialGroupOriginConfig.serializer(), config).encodeToByteArray()
+                val atomic = AtomicFile(file)
+                val out = atomic.startWrite()
+                try {
+                    out.write(bytes)
+                    atomic.finishWrite(out)
+                } catch (e: Exception) {
+                    atomic.failWrite(out)
+                    throw e
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to persist trial group origin: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    suspend fun loadGroupOrigin(context: Context, groupId: String): TrialGroupOriginConfig? {
+        groupOrigins[groupId]?.let { return it }
+        val appContext = context.applicationContext
+        return withContext(draftDisk) {
+            groupOrigins[groupId]?.let { return@withContext it }
+            val file = groupOriginFile(appContext, groupId)
+            if (!file.isFile && !File("${file.path}.bak").isFile) return@withContext null
+            val parsed = try {
+                val raw = AtomicFile(file).readFully().decodeToString()
+                JsonInstant.decodeFromString(TrialGroupOriginConfig.serializer(), raw)
+                    .takeIf { it.version == 1 && it.groupId == groupId }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Discarding unreadable trial group origin: ${e.javaClass.simpleName}")
+                runCatching { AtomicFile(file).delete() }
+                null
+            }
+            if (parsed != null) groupOrigins[groupId] = parsed
+            parsed
+        }
+    }
+
+    private fun groupOriginFile(appContext: Context, groupId: String): File =
+        File(File(appContext.noBackupFilesDir, GROUP_ORIGINS_DIR), "${sha256Hex(groupId)}.json")
+
     fun scrollOffset(pieceId: String): Int = pieceScrollOffsets[pieceId] ?: 0
     fun saveScrollOffset(pieceId: String, offsetPx: Int) {
         pieceScrollOffsets[pieceId] = offsetPx.coerceAtLeast(0)
-    }
-
-    fun fontScale(pieceId: String): Float = pieceFontScale[pieceId] ?: 1.0f
-    fun saveFontScale(pieceId: String, scale: Float) {
-        pieceFontScale[pieceId] = scale.coerceIn(0.85f, 1.5f)
     }
 }
 
@@ -455,6 +538,8 @@ internal fun distillTrialErrorLabelRes(errorCode: String?): Int = when (errorCod
     "trial_round_missing" -> R.string.distill_trial_err_round_missing
     "trial_invalid_candidate" -> R.string.distill_trial_err_candidate_missing
     "trial_empty_feedback" -> R.string.distill_trial_err_empty_feedback
+    "trial_sample_order_invalid" -> R.string.distill_trial_err_sample_order
+    DistillErrorCodes.STYLE_NOT_FOUND -> R.string.distill_trial_err_style_not_found
     DistillErrorCodes.UNCONFIRMED_RESULT -> R.string.distill_trial_err_unconfirmed
     null, "" -> R.string.distill_trial_err_generic
     else -> distillJobErrorLabelRes(errorCode)

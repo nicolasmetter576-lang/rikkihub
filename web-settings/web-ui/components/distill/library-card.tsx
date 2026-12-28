@@ -49,6 +49,7 @@ import type {
   DistillSelectionItem,
   DistillStyleSummary,
 } from "@overlay/lib/distill-types";
+import { FurnaceGlyph, TOUCH_BTN_CLASS, TOUCH_ICON_CLASS } from "./library-surface";
 
 export interface LibraryCardProps {
   style: DistillStyleSummary;
@@ -60,11 +61,13 @@ export interface LibraryCardProps {
   blockFilter: DistillBlockFilter | null;
   manualSort: boolean;
   selectionMode: boolean;
+  pickingForAssistant?: boolean;
   selectedItems: readonly DistillSelectionItem[];
   coverFailed: boolean;
   onCoverError: (coverId: string) => void;
   onMeasureHeight?: (styleId: string, height: number) => void;
   onOpenStyle: (styleId: string) => void;
+  onDirectUseForAssistant?: (style: DistillStyleSummary) => void;
   onOpenTrial?: (styleId: string) => void;
   onOpenJob: (styleId: string) => void;
   onToggleExpand: (styleId: string) => void;
@@ -76,6 +79,7 @@ export interface LibraryCardProps {
   onExport: (style: DistillStyleSummary) => void;
   onDuplicate: (style: DistillStyleSummary) => void;
   onMerge: (style: DistillStyleSummary) => void;
+  onSendToForge?: (style: DistillStyleSummary) => void;
   onAddToFurnace?: (style: DistillStyleSummary) => void;
   onPickBlocksToFurnace?: (style: DistillStyleSummary) => void;
   onDelete: (style: DistillStyleSummary) => void;
@@ -100,11 +104,13 @@ export const LibraryCard = React.memo(function LibraryCard({
   blockFilter,
   manualSort,
   selectionMode,
+  pickingForAssistant = false,
   selectedItems,
   coverFailed,
   onCoverError,
   onMeasureHeight,
   onOpenStyle,
+  onDirectUseForAssistant,
   onOpenTrial,
   onOpenJob,
   onToggleExpand,
@@ -116,6 +122,7 @@ export const LibraryCard = React.memo(function LibraryCard({
   onExport,
   onDuplicate,
   onMerge,
+  onSendToForge,
   onAddToFurnace,
   onPickBlocksToFurnace,
   onDelete,
@@ -201,6 +208,23 @@ export const LibraryCard = React.memo(function LibraryCard({
     pointerOriginRef.current = { x: event.clientX, y: event.clientY };
   };
 
+  // Click priority: 1) multi-select -> 2) assistant pick mode -> 3) open editor.
+  const handlePrimaryCardAction = () => {
+    if (selectionMode) {
+      if (blockFilter && matchedBlock) {
+        onToggleBlockSelection(style, matchedBlock);
+      } else {
+        onToggleStyleSelection(style);
+      }
+      return;
+    }
+    if (pickingForAssistant && onDirectUseForAssistant) {
+      onDirectUseForAssistant(style);
+      return;
+    }
+    onOpenStyle(style.id);
+  };
+
   const handleSnippetClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (hasActiveTextSelection()) return;
     const origin = pointerOriginRef.current;
@@ -210,13 +234,25 @@ export const LibraryCard = React.memo(function LibraryCard({
       const dy = Math.abs(event.clientY - origin.y);
       if (dx > 6 || dy > 6) return;
     }
+    if (selectionMode) {
+      handlePrimaryCardAction();
+      return;
+    }
+    if (pickingForAssistant && onDirectUseForAssistant) {
+      onDirectUseForAssistant(style);
+      return;
+    }
     onToggleExpand(style.id);
   };
 
   const handleSnippetKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      onToggleExpand(style.id);
+      if (selectionMode || (pickingForAssistant && onDirectUseForAssistant)) {
+        handlePrimaryCardAction();
+      } else {
+        onToggleExpand(style.id);
+      }
     }
   };
 
@@ -225,8 +261,8 @@ export const LibraryCard = React.memo(function LibraryCard({
   const coverNode = coverSrc ? (
     <button
       type="button"
-      onClick={() => onOpenStyle(style.id)}
-      aria-label={`${t("library.edit")} ${displayName}`}
+      onClick={handlePrimaryCardAction}
+      aria-label={`${pickingForAssistant ? t("library.merge") : t("library.edit")} ${displayName}`}
       className={cn(
         "relative block shrink-0 overflow-hidden bg-muted/60 text-left focus-visible:outline-2 focus-visible:outline-ring",
         layout === "masonry"
@@ -256,9 +292,10 @@ export const LibraryCard = React.memo(function LibraryCard({
       className={cn(
         "min-w-0 transition-colors",
         layout === "masonry"
-          ? "mb-2.5 overflow-hidden rounded-xl border bg-card shadow-xs"
-          : "flex items-start gap-3 border-b py-3",
+          ? "mb-2.5 overflow-hidden rounded-lg border border-border/70 bg-background"
+          : "flex items-start gap-3 border-b border-border/70 py-3",
         cardHighlighted && "ring-1 ring-primary/50 bg-primary/[0.04]",
+        pickingForAssistant && !selectionMode && "hover:bg-primary/[0.04]",
       )}
     >
       {coverNode}
@@ -266,7 +303,7 @@ export const LibraryCard = React.memo(function LibraryCard({
       <div className={cn("min-w-0 flex-1", layout === "masonry" && "p-2.5")}>
         <div className="flex items-start gap-1">
           {selectionMode && (
-            <div className="mt-0.5 shrink-0 pr-1">
+            <div className="mt-1 shrink-0 pr-1">
               {blockFilter && matchedBlock ? (
                 <Checkbox
                   checked={filteredBlockSelected}
@@ -288,9 +325,9 @@ export const LibraryCard = React.memo(function LibraryCard({
 
           <button
             type="button"
-            onClick={() => onOpenStyle(style.id)}
+            onClick={handlePrimaryCardAction}
             className={cn(
-              "min-w-0 flex-1 rounded-sm text-left font-semibold leading-snug text-foreground hover:text-primary focus-visible:outline-2 focus-visible:outline-ring",
+              "min-h-10 sm:min-h-7 min-w-0 flex-1 rounded-sm py-1 text-left font-semibold leading-snug text-foreground hover:text-primary focus-visible:outline-2 focus-visible:outline-ring",
               layout === "masonry" ? "text-sm" : "text-[15px]",
             )}
           >
@@ -302,7 +339,7 @@ export const LibraryCard = React.memo(function LibraryCard({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="size-7 text-primary"
+              className={cn(TOUCH_ICON_CLASS, "text-primary")}
               aria-label={`${t("library.read")} ${displayName}`}
               title={t("library.read")}
               onClick={() => onOpenReader(style.id)}
@@ -314,7 +351,10 @@ export const LibraryCard = React.memo(function LibraryCard({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className={cn("size-7", style.favorite ? "text-amber-500" : "text-muted-foreground")}
+              className={cn(
+                TOUCH_ICON_CLASS,
+                style.favorite ? "text-amber-500" : "text-muted-foreground",
+              )}
               aria-label={style.favorite ? t("library.unfavorite") : t("library.favorite")}
               aria-pressed={style.favorite}
               title={style.favorite ? t("library.unfavorite") : t("library.favorite")}
@@ -329,7 +369,7 @@ export const LibraryCard = React.memo(function LibraryCard({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  className="size-7 text-muted-foreground"
+                  className={cn(TOUCH_ICON_CLASS, "text-muted-foreground")}
                   aria-label={`${t("library.moreActions")} ${displayName}`}
                   title={t("library.moreActions")}
                 >
@@ -367,6 +407,12 @@ export const LibraryCard = React.memo(function LibraryCard({
                   <GitMerge className="size-4" />
                   <span>{t("library.merge")}</span>
                 </DropdownMenuItem>
+                {onSendToForge && (
+                  <DropdownMenuItem onSelect={() => onSendToForge(style)}>
+                    <FurnaceGlyph className="size-4" />
+                    <span>{t("library.sendToForge")}</span>
+                  </DropdownMenuItem>
+                )}
                 {onAddToFurnace && (
                   <DropdownMenuItem onSelect={() => onAddToFurnace(style)}>
                     <Flame className="size-4" />
@@ -482,6 +528,40 @@ export const LibraryCard = React.memo(function LibraryCard({
                 {tag}
               </button>
             ))}
+          </div>
+        )}
+
+        {/* Visible direct actions ("给助手用" / "送去炼") right on the card */}
+        {!selectionMode && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className={cn(TOUCH_BTN_CLASS, "px-2 text-xs font-medium text-primary")}
+              onClick={() => {
+                if (pickingForAssistant && onDirectUseForAssistant) {
+                  onDirectUseForAssistant(style);
+                } else {
+                  onMerge(style);
+                }
+              }}
+            >
+              <GitMerge className="size-3.5" />
+              <span>{t("library.merge")}</span>
+            </Button>
+            {onSendToForge && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className={cn(TOUCH_BTN_CLASS, "px-2 text-xs text-muted-foreground hover:text-foreground")}
+                onClick={() => onSendToForge(style)}
+              >
+                <FurnaceGlyph className="size-3.5" />
+                <span>{t("library.sendToForge")}</span>
+              </Button>
+            )}
           </div>
         )}
 

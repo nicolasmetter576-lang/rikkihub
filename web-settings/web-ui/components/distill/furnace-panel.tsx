@@ -37,8 +37,15 @@ import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
-import { SettingsField, SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+  TOUCH_ICON_CLASS,
+} from "./library-surface";
 import { createId } from "@overlay/lib/id";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
 import {
@@ -320,7 +327,8 @@ export function FurnacePanel({
     if (inputs.length === 0 || addingItems) return;
     setAddingItems(true);
     try {
-      const latest = serverFurnace ? ((await sync.flushNow()) ?? serverFurnace) : null;
+      const latest = serverFurnace ? await saveBeforeAction() : null;
+      if (serverFurnace && !latest) return;
       const added = await distillFurnaceApi.addItems({
         operationId: createDistillOperationId(),
         furnaceId: latest?.id ?? null,
@@ -366,7 +374,8 @@ export function FurnacePanel({
 
   const handleRemoveItem = async (item: FurnaceItem) => {
     if (!serverFurnace) return;
-    const latest = (await sync.flushNow()) ?? serverFurnace;
+    const latest = await saveBeforeAction();
+    if (!latest) return;
     const removedSnapshot = item;
     try {
       const updated = await distillFurnaceApi.removeItems(latest.id, [item.id]);
@@ -498,6 +507,19 @@ export function FurnacePanel({
     return true;
   };
 
+  const handleUnlockOutput = (targetRunId: string, targetId: string) => {
+    if (!serverFurnace) return;
+    sync.enqueueEdit(
+      (current) => ({
+        ...current,
+        outputLocks: current.outputLocks.filter(
+          (l) => !(l.targetId === targetId && l.runId === targetRunId),
+        ),
+      }),
+      true,
+    );
+  };
+
   const handleLoadRunMaterials = async (targetRunId: string) => {
     if (!serverFurnace) return;
     const latest = await saveBeforeAction();
@@ -611,13 +633,13 @@ export function FurnacePanel({
   const blockingMessage = React.useMemo(() => {
     if (hasActiveRun) return t("errors.furnace_busy");
     if (effectiveBlockingCode) {
-      return formatFurnaceErrorCode(effectiveBlockingCode, t) ?? effectiveBlockingCode;
+      return formatFurnaceErrorCode(effectiveBlockingCode, t) ?? t("errors.generic");
     }
     if (effectiveRequestCount > 0 && isSiwc) {
       return t("config.siwcUnsupported");
     }
     if (effectiveRequestCount > 0 && effectiveModelError) {
-      return formatFurnaceErrorCode(effectiveModelError, t) ?? effectiveModelError;
+      return formatFurnaceErrorCode(effectiveModelError, t) ?? t("errors.generic");
     }
     return null;
   }, [effectiveBlockingCode, effectiveModelError, effectiveRequestCount, hasActiveRun, isSiwc, t]);
@@ -627,12 +649,18 @@ export function FurnacePanel({
 
   return (
     <div className="rk-management flex h-dvh flex-col overflow-hidden" data-testid="furnace-panel">
-      {/* Top Header */}
+      {/* Top Header: single row at 360px (Back, Title switcher, More) */}
       <header className="rk-tool-bar shrink-0 border-b">
-        <div className="mx-auto flex min-h-12 w-full max-w-[1280px] flex-wrap items-center gap-1.5 px-3 py-1 sm:px-4">
-          <Button type="button" variant="ghost" size="sm" onClick={onBackToLibrary}>
+        <div className="mx-auto flex min-h-12 w-full max-w-[1440px] flex-nowrap items-center gap-1.5 px-3 py-1 sm:px-4">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className={cn("shrink-0", TOUCH_BTN_CLASS)}
+            onClick={onBackToLibrary}
+          >
             <ArrowLeft className="size-4" />
-            <span>{t("nav.backToLibrary")}</span>
+            <span className="hidden sm:inline">{t("nav.backToLibrary")}</span>
           </Button>
 
           {/* Furnace title + recent furnaces switcher */}
@@ -640,11 +668,11 @@ export function FurnacePanel({
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
-                className="mr-auto flex min-w-0 items-center gap-1 rounded-md px-1.5 py-1 text-left text-sm font-semibold hover:bg-accent"
+                className="mr-auto flex min-h-10 min-w-0 items-center gap-1 rounded-md px-1.5 py-1 text-left text-sm font-semibold hover:bg-accent sm:min-h-8"
                 aria-label={t("nav.switchFurnace")}
               >
                 <Flame className="size-4 shrink-0 text-primary" />
-                <span className="max-w-40 truncate sm:max-w-60">
+                <span className="truncate sm:max-w-60">
                   {serverFurnace?.name.trim() || t("nav.title")}
                 </span>
                 <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
@@ -690,6 +718,7 @@ export function FurnacePanel({
             type="button"
             variant="outline"
             size="sm"
+            className="hidden sm:inline-flex"
             onClick={() => setRecipeDialogOpen(true)}
           >
             <BookMarked className="size-4" />
@@ -701,7 +730,7 @@ export function FurnacePanel({
               type="button"
               variant="ghost"
               size="sm"
-              className="hidden sm:inline-flex"
+              className="hidden md:inline-flex"
               onClick={() => setRecipeDialogOpen(true)}
             >
               <Save className="size-4" />
@@ -711,11 +740,21 @@ export function FurnacePanel({
 
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label={t("nav.moreActions")}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className={cn("shrink-0", TOUCH_ICON_CLASS)}
+                aria-label={t("nav.moreActions")}
+              >
                 <MoreHorizontal className="size-4" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => setRecipeDialogOpen(true)}>
+                <BookMarked className="size-4" />
+                <span>{t("nav.recipes")}</span>
+              </DropdownMenuItem>
               {serverFurnace && recipe.items.length > 0 && (
                 <DropdownMenuItem onSelect={() => setRecipeDialogOpen(true)}>
                   <Save className="size-4" />
@@ -752,8 +791,8 @@ export function FurnacePanel({
       {/* Narrow-screen Materials / Output switcher (hidden on lg+ where side-by-side is active, and hidden during Trial) */}
       {tab !== "trial" && serverFurnace && (
         <div className="shrink-0 border-b bg-background px-3 py-1.5 lg:hidden">
-          <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-2">
-            <SettingsSegmented
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2">
+            <DistillSegmented
               value={activeMobileTab}
               onChange={(nextTab) => onUrlChange({ tab: nextTab, replace: true })}
               options={[
@@ -903,7 +942,12 @@ export function FurnacePanel({
               <p className="text-sm text-muted-foreground">{t("empty.desc")}</p>
             </div>
             <div className="flex flex-wrap justify-center gap-2">
-              <Button type="button" size="sm" onClick={() => setAddDialog({ open: true, tab: "library" })}>
+              <Button
+                type="button"
+                size="sm"
+                className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                onClick={() => setAddDialog({ open: true, tab: "library" })}
+              >
                 <Plus className="size-4" />
                 <span>{t("empty.pickFromLibrary")}</span>
               </Button>
@@ -911,6 +955,7 @@ export function FurnacePanel({
                 type="button"
                 variant="outline"
                 size="sm"
+                className={TOUCH_BTN_CLASS}
                 onClick={() => setAddDialog({ open: true, tab: "paste" })}
               >
                 <PenLine className="size-4" />
@@ -920,6 +965,7 @@ export function FurnacePanel({
                 type="button"
                 variant="outline"
                 size="sm"
+                className={TOUCH_BTN_CLASS}
                 onClick={() => setRecipeDialogOpen(true)}
               >
                 <BookMarked className="size-4" />
@@ -931,7 +977,7 @@ export function FurnacePanel({
       ) : (
         /* Active Furnace: side-by-side on wide screen (lg+), tabbed single column on narrow (360px) */
         <main className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-4">
-          <div className="mx-auto max-w-[1280px] space-y-3">
+          <div className="mx-auto max-w-[1440px] space-y-3">
             {/* Recipe load / preview notices banner */}
             {combinedNotices.length > 0 && (
               <div
@@ -970,6 +1016,17 @@ export function FurnacePanel({
               </div>
             )}
 
+            {sync.recoveryConflict && (
+              <div role="alert" className="flex flex-wrap items-center gap-2 bg-muted p-3 text-sm">
+                <span>{t("modes.recoveryConflict")}</span>
+                <Button type="button" variant="outline" onClick={() => sync.resolveRecovery(false)}>
+                  {t("modes.useServer")}
+                </Button>
+                <Button type="button" variant="outline" onClick={() => sync.resolveRecovery(true)}>
+                  {t("modes.useLocal")}
+                </Button>
+              </div>
+            )}
             {/* Save error / conflict sync banner */}
             {sync.saveState === "error" && Boolean(sync.saveError) && (
               <div
@@ -1005,7 +1062,7 @@ export function FurnacePanel({
                     <span className="text-xs font-medium text-muted-foreground">
                       {t("modes.methodLabel")}
                     </span>
-                    <SettingsSegmented
+                    <DistillSegmented
                       value={recipe.method}
                       onChange={(method) =>
                         sync.enqueueEdit((current) => ({ ...current, method }), true)
@@ -1021,7 +1078,7 @@ export function FurnacePanel({
                     <span className="text-xs font-medium text-muted-foreground">
                       {t("modes.weightModeLabel")}
                     </span>
-                    <SettingsSegmented
+                    <DistillSegmented
                       value={recipe.weightMode}
                       onChange={(weightMode) =>
                         sync.enqueueEdit((current) => ({ ...current, weightMode }), true)
@@ -1108,7 +1165,7 @@ export function FurnacePanel({
                               className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5 text-xs"
                             >
                               <span className="font-medium text-foreground">{target.title}</span>
-                              <SettingsSegmented<"auto" | "on" | "off">
+                              <DistillSegmented<"auto" | "on" | "off">
                                 value={modeVal}
                                 onChange={(val) => {
                                   const enabled = val === "auto" ? null : val === "on";
@@ -1227,7 +1284,7 @@ export function FurnacePanel({
                           <span className="font-medium text-muted-foreground">
                             {t("config.streamLabel")}
                           </span>
-                          <SettingsSegmented<StreamChoice>
+                          <DistillSegmented<StreamChoice>
                             value={streamChoice}
                             onChange={(nextStream) => {
                               const override =
@@ -1284,22 +1341,27 @@ export function FurnacePanel({
                   )}
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button
+                    <BlockedActionButton
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={recipe.items.length === 0}
+                      blockedReason={
+                        recipe.items.length === 0 ? t("errors.furnace_empty") : null
+                      }
                       onClick={() => setRecipeDialogOpen(true)}
                       className="shrink-0"
                     >
                       <Save className="size-4" />
                       <span>{t("nav.saveRecipe")}</span>
-                    </Button>
+                    </BlockedActionButton>
 
-                    <Button
+                    <BlockedActionButton
                       type="button"
                       size="sm"
-                      disabled={!canBrewNow}
+                      busy={startingBrew}
+                      blockedReason={
+                        !canBrewNow ? (blockingMessage ?? t("errors.furnace_empty")) : null
+                      }
                       onClick={() => void handleStartBrew()}
                       className="min-w-0 flex-1"
                     >
@@ -1315,7 +1377,7 @@ export function FurnacePanel({
                             ? t("brew.startZeroRequests")
                             : t("brew.startWithRequests", { count: effectiveRequestCount })}
                       </span>
-                    </Button>
+                    </BlockedActionButton>
                   </div>
                 </div>
               </div>
@@ -1350,9 +1412,8 @@ export function FurnacePanel({
                     })
                   }
                   onLockOutput={handleLockOutput}
-                  onRebrewSameMaterials={(fromRunId) =>
-                    handleStartBrew({ fromRunId, outputLocks: recipe.outputLocks })
-                  }
+                  onUnlockOutput={handleUnlockOutput}
+                  onRebrewSameMaterials={(fromRunId) => handleStartBrew({ fromRunId })}
                   onLoadRunMaterials={handleLoadRunMaterials}
                   onOpenFiledStyle={(styleId) => onOpenStyle(styleId, "style")}
                   onOpenMerge={onOpenMerge}

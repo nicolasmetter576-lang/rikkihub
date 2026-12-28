@@ -299,7 +299,7 @@ internal val settingBlocks = listOf(
             SettingEntry(Glyph("settings/tuiqiao_title", R.string.tuiqiao_title, R.drawable.rk_object_pen_line, R.drawable.rk_line_pen_line), Screen.SettingTuiqiao),
             SettingEntry(Glyph("settings/zaizao_title", R.string.zaizao_title, R.drawable.rk_object_rotate_ccw, R.drawable.rk_line_rotate_ccw), Screen.SettingZaizao),
             SettingEntry(Glyph("settings/qubagu_title", R.string.qubagu_title, R.drawable.rk_object_highlighter, R.drawable.rk_line_highlighter), Screen.SettingQubagu),
-            SettingEntry(Glyph("settings/distill_title", R.string.forge_shell_title, R.drawable.rk_object_book_text, R.drawable.rk_line_book_text), Screen.SettingDistill),
+            SettingEntry(Glyph("settings/distill_title", R.string.forge_shell_title, R.drawable.rk_object_furnace, R.drawable.rk_line_furnace), Screen.SettingDistill),
         )
     ),
     SettingBlock(

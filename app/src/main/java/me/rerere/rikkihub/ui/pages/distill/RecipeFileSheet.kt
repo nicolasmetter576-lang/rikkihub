@@ -399,8 +399,11 @@ internal fun RecipeFileSheet(
         exportData = exportData?.let { current -> current.copy(document = transform(current.document)) }
     }
 
+    val shouldShowSheet = !importing || importDoc != null || errorRes != null || busy
+    if (!shouldShowSheet) return
+
     ModalBottomSheet(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = busy, onDismiss = onDismiss),
         sheetState = sheetState,
     ) {
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -639,11 +642,30 @@ internal fun RecipeFileSheet(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                            val weightMeta = if (document.weightMode == DistillFurnaceWeightMode.PER_BLOCK) {
+                                                val unassignedLabel = stringResource(R.string.distill_split_unassigned)
+                                                val pairs = item.parts.map { it.target }.distinct().map { targetId ->
+                                                    val label = targetId?.let { targetTitleById[it] } ?: unassignedLabel
+                                                    val w = item.blockWeights[targetId.orEmpty()] ?: 1
+                                                    "$label $w"
+                                                }.ifEmpty {
+                                                    item.blockWeights.entries.map { (k, v) ->
+                                                        val label = if (k.isEmpty()) unassignedLabel else targetTitleById[k] ?: unassignedLabel
+                                                        "$label $v"
+                                                    }
+                                                }
+                                                stringResource(
+                                                    R.string.distill_furnace_recipe_block_weights,
+                                                    pairs.joinToString(" · "),
+                                                )
+                                            } else {
+                                                stringResource(R.string.distill_recipe_file_item_weight, item.overallWeight)
+                                            }
                                             Text(
                                                 text = listOf(
                                                     stringResource(recipeItemKindLabelRes(item.kind)),
                                                     stringResource(R.string.distill_recipe_file_item_parts_count, item.parts.size),
-                                                    stringResource(R.string.distill_recipe_file_item_weight, item.overallWeight),
+                                                    weightMeta,
                                                 ).joinToString(" · "),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -717,6 +739,12 @@ internal fun RecipeFileSheet(
                                                             style = MaterialTheme.typography.labelMedium,
                                                             fontWeight = FontWeight.Medium,
                                                         )
+                                                        if (document.weightMode == DistillFurnaceWeightMode.PER_BLOCK) {
+                                                            val partWeight = item.blockWeights[part.target.orEmpty()] ?: 1
+                                                            RecipeBadge(
+                                                                text = stringResource(R.string.distill_furnace_recipe_part_weight, partWeight),
+                                                            )
+                                                        }
                                                         if (part.lockWhole) {
                                                             RecipeBadge(
                                                                 text = stringResource(R.string.distill_recipe_file_part_locked),

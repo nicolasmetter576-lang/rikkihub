@@ -13,7 +13,7 @@
     <string name="distill_trial_source_candidate">Кандидат</string>
     <string name="distill_trial_source_version">Версия</string>
     <string name="distill_trial_source_candidate_named">Кандидат #%1$d</string>
-    <string name="distill_trial_identity_label">Роль и пресет</string>
+    <string name="distill_trial_identity_label">Роль письма</string>
     <string name="distill_trial_identity_temp">Временная роль</string>
     <string name="distill_trial_identity_assistant">Выбрать ассистента</string>
     <string name="distill_trial_identity_hint">Основной промпт роли для пробы</string>
@@ -37,7 +37,7 @@
     <string name="distill_trial_preview_role_user">Пользователь</string>
     <string name="distill_trial_preview_role_assistant">Ассистент</string>
     <string name="distill_trial_bank_global">Общий банк</string>
-    <string name="distill_trial_bank_style">Для стиля</string>
+    <string name="distill_trial_bank_style">Для этого стиля</string>
     <string name="distill_trial_mode_all">Все</string>
     <string name="distill_trial_mode_free">Свободно</string>
     <string name="distill_trial_mode_rewrite">Переписать</string>
@@ -47,7 +47,7 @@
     <string name="distill_trial_task_edit">Изменить оригинал</string>
     <string name="distill_trial_task_edit_once">Изменить на этот раз</string>
     <string name="distill_trial_task_duplicate">Дублировать</string>
-    <string name="distill_trial_task_move_to_style">В банк стиля</string>
+    <string name="distill_trial_task_move_to_style">В банк этого стиля</string>
     <string name="distill_trial_task_move_to_global">В общий банк</string>
     <string name="distill_trial_task_reset">Сбросить встроенное</string>
     <string name="distill_trial_task_delete">Удалить</string>
@@ -66,8 +66,8 @@
     <string name="distill_trial_task_material_continue">Предыдущий текст (обязательно)</string>
     <string name="distill_trial_task_material_free">Опорный фрагмент (необязательно)</string>
     <string name="distill_trial_task_material_hint">Сохраняется дословно в этой группе</string>
-    <string name="distill_trial_task_focus_label">На что смотреть (только автору)</string>
-    <string name="distill_trial_task_focus_hint">Не отправляется модели письма</string>
+    <string name="distill_trial_task_focus_label">На что смотреть (только тебе)</string>
+    <string name="distill_trial_task_focus_hint">Не отправляется ИИ (напр.: заменяют ли действия прямые объяснения)</string>
     <string name="distill_trial_task_scope_label">Библиотека</string>
     <string name="distill_trial_task_search_hint">Поиск заданий</string>
     <string name="distill_trial_task_empty">Заданий пока нет.</string>
@@ -91,7 +91,7 @@
     <string name="distill_trial_status_review">Проверить правки</string>
     <string name="distill_trial_status_failed">Ошибка</string>
     <string name="distill_trial_status_stopped">Остановлено</string>
-    <string name="distill_trial_status_unconfirmed">Нужна проверка</string>
+    <string name="distill_trial_status_unconfirmed">Могло быть отправлено</string>
     <string name="distill_trial_piece_queued">В очереди</string>
     <string name="distill_trial_piece_running">Пишет…</string>
     <string name="distill_trial_piece_completed">Готово</string>
@@ -149,7 +149,7 @@
     <string name="distill_trial_tune_instruction_label">Дополнительная инструкция</string>
     <string name="distill_trial_tune_instruction_hint">Необязательно: как скорректировать стиль</string>
     <string name="distill_trial_tune_model_label">Модель настройки</string>
-    <string name="distill_trial_tune_confirm_unconfirmed">Повторить запросы с неподтверждённым результатом</string>
+    <string name="distill_trial_tune_confirm_unconfirmed">Подтвердить повторную отправку возможно ушедших запросов</string>
     <string name="distill_trial_tune_submit_direct">Настроить и переписать (%1$d)</string>
     <string name="distill_trial_tune_submit_review">Создать кандидата для проверки</string>
     <string name="distill_trial_tune_submit_plain">Переписать как есть (%1$d)</string>
@@ -184,6 +184,23 @@
     <string name="distill_trial_err_piece_mismatch">Выбранный текст оценки не относится к этому раунду.</string>
     <string name="distill_trial_err_round_missing">Выбранный раунд не найден.</string>
     <string name="distill_trial_err_empty_feedback">Добавь хотя бы одну заметку, оценку или инструкцию.</string>
-    <string name="distill_trial_err_unconfirmed">Среди выбранных есть неподтверждённые задания. Подтверди перед повторной отправкой.</string>
+    <string name="distill_trial_err_unconfirmed">Среди выбранных есть возможно отправленные запросы. Подтверди перед повторной отправкой.</string>
     <string name="distill_trial_err_generic">Не удалось выполнить операцию. Попробуй снова.</string>
+
+    <string name="distill_trial_gen_used_badge">Выбрано</string>
+    <string name="distill_trial_gen_stop">Остановить</string>
+    <string name="distill_trial_prompt_bar_prefix">Задание: %1$s</string>
+    <string name="distill_trial_prompt_bar_label">Задание и исходник</string>
+    <string name="distill_trial_annotate_hint">Выдели фрагмент текста, чтобы оставить заметку или отметить удачную фразу</string>
+    <string name="distill_trial_version_number">Версия %1$d</string>
+    <string name="distill_trial_identity_default_summary">Стандартная роль</string>
+    <string name="distill_trial_identity_custom_summary">Своя роль</string>
+    <string name="distill_trial_model_default_summary">Модель по умолчанию</string>
+    <string name="distill_trial_need_questions">Сначала выбери хотя бы одно задание</string>
+    <string name="distill_trial_need_style_ready">Загрузка стиля, подожди</string>
+    <string name="distill_trial_new_group_restored">Настройки прошлой группы загружены</string>
+    <string name="distill_trial_library_load_failed">Не удалось загрузить записи проб. Попробуй снова.</string>
+    <string name="distill_trial_reextract_unavailable">Здесь нет исходной книги. Вернись в редактор, чтобы заполнить недостающие блоки.</string>
+    <string name="distill_trial_err_style_not_found">Связанный стиль больше не существует.</string>
+    <string name="distill_trial_err_sample_order">Порядок образцов изменился. Обнови и попробуй снова.</string>
 </resources>

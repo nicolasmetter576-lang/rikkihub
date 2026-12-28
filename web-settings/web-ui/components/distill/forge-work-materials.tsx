@@ -3,29 +3,27 @@ import { useQuery } from "@tanstack/react-query";
 import {
   ArrowDown,
   ArrowUp,
-  BookOpen,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
-  FileText,
   Lock,
   Pencil,
   Plus,
+  RefreshCw,
   Save,
   Scissors,
-  ShieldCheck,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
-import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
+import { useSettingsStore } from "~/stores";
+import type { AssistantProfile } from "@overlay/types/settings";
 import { distillApi } from "@overlay/lib/distill";
 import { ForgeBookPicker } from "./forge-book-picker";
 import { createId } from "@overlay/lib/id";
@@ -37,54 +35,52 @@ import type {
   DistillTemplate,
 } from "@overlay/lib/distill-types";
 import {
+  DEFAULT_FORGE_IDENTITY,
   forgeApi,
   type ForgeDraft,
   type ForgeSource,
   type ForgeSpan,
+  type ForgeWorkBindings,
 } from "@overlay/lib/distill-session";
 import {
   makeForgeSource,
   makeForgeSpan,
+  SectionHeader,
+  SegmentSwitch,
   snapUtf16Offset,
   sourceDisplayName,
-  tx,
+  translateBlockTitle,
+  tWork,
+  useMissingTarget,
 } from "./forge-work-shared";
 
 export type MarkKind = "lock" | "delete" | "keep" | "comment";
 export type NonStyleSourceKind = "prose" | "prompt" | "text";
 
+const NO_ASSISTANTS: readonly AssistantProfile[] = [];
+
 function markKindLabel(kind: string, zh: boolean): string {
   switch (kind) {
     case "lock":
-      return tx(zh, "锁定原句", "Lock verbatim");
+      return tWork(zh, "materials.lockSpan");
     case "delete":
-      return tx(zh, "拟删", "Mark delete");
+      return tWork(zh, "materials.markDelete");
     case "keep":
-      return tx(zh, "务必保留", "Must keep");
+      return tWork(zh, "materials.markKeep");
     case "comment":
-      return tx(zh, "批注", "Comment");
+      return tWork(zh, "materials.markComment");
     default:
       return kind;
-  }
-}
-
-function markKindBadgeClass(kind: string): string {
-  switch (kind) {
-    case "lock":
-      return "border-amber-500/50 bg-amber-500/15 text-amber-900 dark:text-amber-200";
-    case "delete":
-      return "border-rose-500/50 bg-rose-500/15 text-rose-900 dark:text-rose-200";
-    case "keep":
-      return "border-teal-600/50 bg-teal-600/15 text-teal-900 dark:text-teal-200";
-    default:
-      return "border-sky-500/50 bg-sky-500/15 text-sky-900 dark:text-sky-200";
   }
 }
 
 function resolveVersionBlocks(
   detail: DistillStyleDetail | undefined,
   source: ForgeSource,
-  candidates: readonly { id: string; items: readonly { targetBlockId?: string | null; heading: string; content: string }[] }[],
+  candidates: readonly {
+    id: string;
+    items: readonly { targetBlockId?: string | null; heading: string; content: string }[];
+  }[],
 ): DistillBlock[] {
   if (!detail) return [];
   if (source.candidateId) {
@@ -99,12 +95,51 @@ function resolveVersionBlocks(
   return detail.blocks;
 }
 
-// ---- Single Style Source Card (version, candidate, blocks, spans, locks, materials) ----
+interface JobOption {
+  jobId: string;
+  label: string;
+}
 
-function StyleSourceCard({
+// ---- Query error strip ----
+
+function QueryErrorNotice({
+  zh,
+  label,
+  hasCachedData,
+  onRetry,
+}: {
+  zh: boolean;
+  label?: string;
+  hasCachedData?: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
+      <span>
+        {hasCachedData
+          ? tWork(zh, "common.refreshFailed")
+          : label || tWork(zh, "common.loadFailed")}
+      </span>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+      >
+        <RefreshCw className="size-3" />
+        {tWork(zh, "common.retry")}
+      </button>
+    </div>
+  );
+}
+
+// ---- Single Style Source Row ----
+
+function StyleSourceRow({
   source,
   index,
+  isFirstRow,
   isPrimary,
+  isEmptyBlockSelection,
   canMoveUp,
   canMoveDown,
   canRemove,
@@ -112,9 +147,14 @@ function StyleSourceCard({
   marks,
   markKinds,
   showMaterialRef,
+  showJobPicker,
+  sourceNote,
+  defaultExpanded,
+  forceExpandSignal,
   busy,
   zh,
   onUpdateSource,
+  onSetEmptySelection,
   onRemove,
   onMove,
   onMakePrimary,
@@ -123,7 +163,9 @@ function StyleSourceCard({
 }: {
   source: ForgeSource;
   index: number;
+  isFirstRow: boolean;
   isPrimary: boolean;
+  isEmptyBlockSelection: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
   canRemove: boolean;
@@ -131,9 +173,14 @@ function StyleSourceCard({
   marks: readonly ForgeSpan[];
   markKinds: readonly MarkKind[];
   showMaterialRef: boolean;
+  showJobPicker: boolean;
+  sourceNote?: string;
+  defaultExpanded?: boolean;
+  forceExpandSignal: number;
   busy: boolean;
   zh: boolean;
-  onUpdateSource: (next: ForgeSource) => void;
+  onUpdateSource: (next: ForgeSource, primarySwitched?: boolean, prevBlockIds?: string[]) => void;
+  onSetEmptySelection: (empty: boolean) => void;
   onRemove: () => void;
   onMove: (delta: -1 | 1) => void;
   onMakePrimary?: () => void;
@@ -141,8 +188,9 @@ function StyleSourceCard({
   onRemoveMark: (index: number) => void;
 }) {
   const styleId = source.styleId?.trim() ?? "";
-  const [expanded, setExpanded] = React.useState(index === 0);
+  const [expanded, setExpanded] = React.useState(Boolean(defaultExpanded || !styleId));
   const [activeBlockId, setActiveBlockId] = React.useState<string | null>(null);
+  const [locksOpen, setLocksOpen] = React.useState(false);
   const [pendingSelection, setPendingSelection] = React.useState<{
     blockId: string;
     start: number;
@@ -150,6 +198,12 @@ function StyleSourceCard({
     quote: string;
   } | null>(null);
   const [markComment, setMarkComment] = React.useState("");
+
+  React.useEffect(() => {
+    if (forceExpandSignal > 0) {
+      setExpanded(true);
+    }
+  }, [forceExpandSignal]);
 
   const detailQuery = useQuery({
     queryKey: ["distill", "forge-style-detail", styleId],
@@ -162,7 +216,7 @@ function StyleSourceCard({
   const versionsQuery = useQuery({
     queryKey: ["distill", "forge-style-versions", styleId],
     queryFn: ({ signal }) => distillApi.listVersions(styleId, { signal }),
-    enabled: Boolean(styleId) && expanded,
+    enabled: Boolean(styleId) && (expanded || showJobPicker),
     retry: false,
     staleTime: 30_000,
   });
@@ -170,7 +224,7 @@ function StyleSourceCard({
   const candidatesQuery = useQuery({
     queryKey: ["distill", "forge-style-candidates", styleId],
     queryFn: ({ signal }) => distillApi.listCandidates(styleId, { signal }),
-    enabled: Boolean(styleId) && expanded,
+    enabled: Boolean(styleId) && (expanded || showJobPicker),
     retry: false,
     staleTime: 30_000,
   });
@@ -196,6 +250,10 @@ function StyleSourceCard({
   const versions = versionsQuery.data ?? [];
   const candidates = candidatesQuery.data ?? [];
   const materials = materialsQuery.data ?? [];
+  const summaryStyle = React.useMemo(
+    () => styles.find((s) => s.id === styleId),
+    [styleId, styles],
+  );
 
   const blocks: DistillBlock[] = React.useMemo(() => {
     if (source.versionId && versionDetailQuery.data?.snapshot?.blocks) {
@@ -204,14 +262,86 @@ function StyleSourceCard({
     return resolveVersionBlocks(detail, source, candidates);
   }, [candidates, detail, source, versionDetailQuery.data]);
 
-  const selectedBlockIds = source.blockIds ?? null;
-  const allBlocksSelected = selectedBlockIds === null;
-  const ranges = source.ranges ?? [];
-  const enabledBlocks = blocks.filter((b) => b.enabled !== false);
-  const activeBlockCount = allBlocksSelected
-    ? enabledBlocks.length
-    : blocks.filter((b) => selectedBlockIds.includes(b.id)).length;
+  const jobOptions = React.useMemo<JobOption[]>(() => {
+    if (!showJobPicker || !styleId) return [];
+    const seen = new Set<string>();
+    const list: JobOption[] = [];
+    const pushJob = (jobId: string | null | undefined, label: string) => {
+      const clean = jobId?.trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      list.push({ jobId: clean, label });
+    };
 
+    if (detail?.activeJob?.jobId) {
+      pushJob(
+        detail.activeJob.jobId,
+        tWork(zh, "materials.jobItem", {
+          attempt: detail.activeJob.attempt || 1,
+          label: tWork(zh, "common.status." + detail.activeJob.status),
+        }),
+      );
+    }
+    for (const ver of versions) {
+      if (ver.sourceJobId) {
+        pushJob(
+          ver.sourceJobId,
+          `v${ver.versionNumber}${ver.name ? ` · ${ver.name}` : ""}`,
+        );
+      }
+    }
+    candidates.forEach((cand, idx) => {
+      if (cand.jobId) {
+        pushJob(
+          cand.jobId,
+          tWork(zh, "materials.candidateLabel", { n: idx + 1 }),
+        );
+      }
+    });
+    if (source.jobId?.trim() && !seen.has(source.jobId.trim())) {
+      pushJob(source.jobId.trim(), tWork(zh, "materials.jobLabel"));
+    }
+    return list;
+  }, [candidates, detail?.activeJob, showJobPicker, source.jobId, styleId, versions, zh]);
+
+  const enabledBlocks = React.useMemo(
+    () => blocks.filter((b) => b.enabled !== false),
+    [blocks],
+  );
+
+  // null means enabled blocks; emptySourceIndexes overrides display to empty without writing invalid [].
+  const effectiveSelectedIds = React.useMemo<Set<string>>(() => {
+    if (isEmptyBlockSelection) return new Set();
+    if (source.blockIds === null || source.blockIds === undefined) {
+      if (blocks.length > 0) {
+        return new Set(enabledBlocks.map((b) => b.id));
+      }
+      if (summaryStyle?.blocks?.length) {
+        return new Set(
+          summaryStyle.blocks.filter((b) => b.enabled !== false).map((b) => b.id),
+        );
+      }
+      return new Set();
+    }
+    return new Set(source.blockIds);
+  }, [blocks.length, enabledBlocks, isEmptyBlockSelection, source.blockIds, summaryStyle?.blocks]);
+
+  const blockTitleSummary = React.useMemo(() => {
+    if (!styleId) return "";
+    if (isEmptyBlockSelection) return tWork(zh, "materials.noBlocksSelected");
+    const listSource =
+      blocks.length > 0
+        ? blocks
+        : (summaryStyle?.blocks ?? []);
+    const activeBlocks =
+      source.blockIds === null || source.blockIds === undefined
+        ? listSource.filter((b) => b.enabled !== false)
+        : listSource.filter((b) => source.blockIds!.includes(b.id));
+    if (activeBlocks.length === 0) return sourceNote || "";
+    return activeBlocks.map((b) => translateBlockTitle(b, zh)).join(" ");
+  }, [blocks, isEmptyBlockSelection, source.blockIds, sourceNote, styleId, summaryStyle?.blocks, zh]);
+
+  const ranges = source.ranges ?? [];
   const sourceMarks = marks
     .map((mark, idx) => ({ mark, idx }))
     .filter(({ mark }) => blocks.some((b) => b.id === mark.blockId));
@@ -222,10 +352,28 @@ function StyleSourceCard({
       ? `c:${source.candidateId}`
       : "current";
 
+  const rebuildSource = (patch: Partial<ForgeSource>): ForgeSource =>
+    makeForgeSource({
+      kind: "style",
+      styleId: patch.styleId ?? styleId,
+      revision: patch.revision ?? detail?.revision ?? source.revision ?? 0,
+      versionId: patch.versionId !== undefined ? patch.versionId : (source.versionId ?? null),
+      candidateId:
+        patch.candidateId !== undefined ? patch.candidateId : (source.candidateId ?? null),
+      name: patch.name ?? (source.name || detail?.name || summaryStyle?.name || ""),
+      blockIds: patch.blockIds !== undefined ? patch.blockIds : (source.blockIds ?? null),
+      materialId:
+        patch.materialId !== undefined ? patch.materialId : (source.materialId ?? null),
+      jobId: patch.jobId !== undefined ? patch.jobId : (source.jobId ?? null),
+      ranges: patch.ranges !== undefined ? patch.ranges : ranges,
+    });
+
   const handleStylePick = (nextStyleId: string) => {
     const summary = styles.find((s) => s.id === nextStyleId);
+    const prevBlockIds = blocks.map((b) => b.id);
     setActiveBlockId(null);
     setPendingSelection(null);
+    onSetEmptySelection(false);
     onUpdateSource(
       makeForgeSource({
         kind: "style",
@@ -235,688 +383,652 @@ function StyleSourceCard({
         blockIds: null,
         ranges: [],
       }),
+      isPrimary && nextStyleId !== styleId,
+      prevBlockIds,
     );
   };
 
   const handleVersionPick = (raw: string) => {
     setPendingSelection(null);
     if (raw === "current") {
-      onUpdateSource(
-        makeForgeSource({
-          kind: "style",
-          styleId,
-          revision: detail?.revision ?? source.revision ?? 0,
-          name: source.name || detail?.name || "",
-          blockIds: source.blockIds ?? null,
-          materialId: source.materialId ?? null,
-          ranges,
-        }),
-      );
+      onUpdateSource(rebuildSource({ versionId: null, candidateId: null }));
       return;
     }
     if (raw.startsWith("v:")) {
-      const versionId = raw.slice(2);
-      onUpdateSource(
-        makeForgeSource({
-          kind: "style",
-          styleId,
-          revision: detail?.revision ?? source.revision ?? 0,
-          versionId,
-          name: source.name || detail?.name || "",
-          blockIds: source.blockIds ?? null,
-          materialId: source.materialId ?? null,
-          ranges,
-        }),
-      );
+      onUpdateSource(rebuildSource({ versionId: raw.slice(2), candidateId: null }));
       return;
     }
     if (raw.startsWith("c:")) {
-      const candidateId = raw.slice(2);
-      onUpdateSource(
-        makeForgeSource({
-          kind: "style",
-          styleId,
-          revision: detail?.revision ?? source.revision ?? 0,
-          candidateId,
-          name: source.name || detail?.name || "",
-          blockIds: source.blockIds ?? null,
-          materialId: source.materialId ?? null,
-          ranges,
-        }),
-      );
+      onUpdateSource(rebuildSource({ versionId: null, candidateId: raw.slice(2) }));
     }
   };
 
-  const toggleBlockSelection = (blockId: string, checked: boolean) => {
-    const baseSet = new Set(
-      allBlocksSelected ? enabledBlocks.map((b) => b.id) : selectedBlockIds,
-    );
-    if (checked) {
-      baseSet.add(blockId);
+  // toggling a block uses exact enabled set; clearing to 0 keeps local empty selection without writing [] or null!
+  const toggleBlock = (blockId: string) => {
+    if (isEmptyBlockSelection) {
+      onSetEmptySelection(false);
+      onUpdateSource(rebuildSource({ blockIds: [blockId] }));
+      return;
+    }
+    const nextSet = new Set(effectiveSelectedIds);
+    if (nextSet.has(blockId)) {
+      nextSet.delete(blockId);
     } else {
-      baseSet.delete(blockId);
+      nextSet.add(blockId);
     }
-    const nextList = Array.from(baseSet);
-    onUpdateSource(
-      makeForgeSource({
-        kind: "style",
-        styleId,
-        revision: detail?.revision ?? source.revision ?? 0,
-        versionId: source.versionId ?? null,
-        candidateId: source.candidateId ?? null,
-        name: source.name || detail?.name || "",
-        blockIds: nextList,
-        materialId: source.materialId ?? null,
-        ranges,
-      }),
-    );
+    if (nextSet.size === 0) {
+      onSetEmptySelection(true);
+      return;
+    }
+    onSetEmptySelection(false);
+    onUpdateSource(rebuildSource({ blockIds: Array.from(nextSet) }));
   };
 
-  const setAllBlocks = () => {
-    onUpdateSource(
-      makeForgeSource({
-        kind: "style",
-        styleId,
-        revision: detail?.revision ?? source.revision ?? 0,
-        versionId: source.versionId ?? null,
-        candidateId: source.candidateId ?? null,
-        name: source.name || detail?.name || "",
-        blockIds: null,
-        materialId: source.materialId ?? null,
-        ranges,
-      }),
-    );
+  const selectAllEnabledBlocks = () => {
+    onSetEmptySelection(false);
+    onUpdateSource(rebuildSource({ blockIds: null }));
   };
 
-  const addRange = (span: ForgeSpan) => {
-    onUpdateSource(
-      makeForgeSource({
-        kind: "style",
-        styleId,
-        revision: detail?.revision ?? source.revision ?? 0,
-        versionId: source.versionId ?? null,
-        candidateId: source.candidateId ?? null,
-        name: source.name || detail?.name || "",
-        blockIds: source.blockIds ?? null,
-        materialId: source.materialId ?? null,
-        ranges: [...ranges, span],
-      }),
-    );
-  };
-
-  const removeRange = (rangeIdx: number) => {
-    onUpdateSource(
-      makeForgeSource({
-        kind: "style",
-        styleId,
-        revision: detail?.revision ?? source.revision ?? 0,
-        versionId: source.versionId ?? null,
-        candidateId: source.candidateId ?? null,
-        name: source.name || detail?.name || "",
-        blockIds: source.blockIds ?? null,
-        materialId: source.materialId ?? null,
-        ranges: ranges.filter((_, i) => i !== rangeIdx),
-      }),
-    );
-  };
-
-  const displayName = sourceDisplayName(source, styles, index, zh);
+  const displayName = styleId
+    ? sourceDisplayName(source, styles, index, zh)
+    : tWork(zh, "materials.pickStylePlaceholder");
 
   return (
-    <div className="rounded-xl border bg-card px-3.5 py-3 shadow-2xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-          {isPrimary ? (
-            <Badge className="bg-[#13645c] text-white">
-              {tx(zh, "主稿", "Primary")}
-            </Badge>
-          ) : (
-            <Badge variant="outline">
-              {tx(zh, `材料 ${index + 1}`, `Source ${index + 1}`)}
-            </Badge>
-          )}
-          <select
-            aria-label={tx(zh, "选择文风", "Select style")}
-            value={styleId}
-            disabled={busy}
-            onChange={(e) => handleStylePick(e.target.value)}
-            className="min-h-9 min-w-[160px] max-w-full flex-1 rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-ring"
-          >
-            <option value="">{tx(zh, "请选择一份文风…", "Choose a style…")}</option>
-            {styles.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}
-                {item.finalizedVersionId ? (zh ? " · 已定稿" : " · Finalized") : ""}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="flex items-center gap-1">
-          {onMakePrimary && !isPrimary ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={busy}
-              onClick={onMakePrimary}
-              className="h-8 px-2 text-xs text-teal-800 dark:text-teal-300"
-            >
-              {tx(zh, "设为主稿", "Set primary")}
-            </Button>
-          ) : null}
-          {canMoveUp ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              aria-label={tx(zh, "上移", "Move up")}
-              onClick={() => onMove(-1)}
-              className="size-8"
-            >
-              <ArrowUp className="size-3.5" />
-            </Button>
-          ) : null}
-          {canMoveDown ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              aria-label={tx(zh, "下移", "Move down")}
-              onClick={() => onMove(1)}
-              className="size-8"
-            >
-              <ArrowDown className="size-3.5" />
-            </Button>
-          ) : null}
-          {canRemove ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              aria-label={tx(zh, "移除材料", "Remove source")}
-              onClick={onRemove}
-              className="size-8 text-muted-foreground hover:text-destructive"
-            >
-              <Trash2 className="size-3.5" />
-            </Button>
-          ) : null}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => setExpanded((v) => !v)}
-            className="h-8 px-2 text-xs"
-          >
-            {expanded ? (
-              <>
-                <ChevronUp className="size-3.5" />
-                {tx(zh, "收起", "Collapse")}
-              </>
-            ) : (
-              <>
-                <ChevronDown className="size-3.5" />
-                {tx(zh, "选版与锁段", "Version & locks")}
-              </>
+    <div className={cn(!isFirstRow && "border-t border-border/80")}>
+      {/* Compact single-row summary matching app.js src() */}
+      <div className="flex min-h-[42px] items-center gap-2 py-1.5 text-sm">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          <span
+            className={cn(
+              "truncate font-semibold",
+              styleId ? "text-foreground" : "text-muted-foreground font-normal",
             )}
-          </Button>
-        </div>
+          >
+            {displayName}
+          </span>
+          {isPrimary ? (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {tWork(zh, "materials.primaryTag")}
+            </span>
+          ) : null}
+          <span
+            className={cn(
+              "ml-auto truncate text-right text-[13px]",
+              isEmptyBlockSelection ? "text-destructive" : "text-muted-foreground",
+            )}
+          >
+            {sourceNote && !isEmptyBlockSelection && source.blockIds == null
+              ? sourceNote
+              : blockTitleSummary}
+          </span>
+          {expanded ? (
+            <ChevronUp className="size-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+          )}
+        </button>
+
+        {onMakePrimary && !isPrimary && styleId ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onMakePrimary}
+            className="shrink-0 px-1.5 text-xs font-medium text-primary hover:underline disabled:opacity-50"
+          >
+            {tWork(zh, "materials.setPrimary")}
+          </button>
+        ) : null}
+        {canRemove ? (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={tWork(zh, "common.remove")}
+            onClick={onRemove}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-destructive disabled:opacity-50"
+          >
+            <Trash2 className="size-3.5" />
+          </button>
+        ) : null}
       </div>
 
-      {styleId ? (
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          <span>
-            {source.versionId
-              ? tx(zh, "已选历史版本", "Specific version")
-              : source.candidateId
-                ? tx(zh, "已选候选稿", "Specific candidate")
-                : tx(zh, "当前工作稿", "Current draft")}
-          </span>
-          <span>
-            {allBlocksSelected
-              ? tx(
-                  zh,
-                  `全量启用块（${activeBlockCount} 块）`,
-                  `All enabled blocks (${activeBlockCount})`,
-                )
-              : tx(zh, `已选 ${activeBlockCount} 块`, `${activeBlockCount} blocks selected`)}
-          </span>
-          {ranges.length > 0 ? (
-            <span className="text-teal-700 dark:text-teal-300">
-              {tx(zh, `${ranges.length} 处授权选段`, `${ranges.length} excerpt ranges`)}
-            </span>
-          ) : null}
-          {sourceMarks.length > 0 ? (
-            <span className="text-amber-800 dark:text-amber-300">
-              {tx(zh, `${sourceMarks.length} 处圈定/锁段`, `${sourceMarks.length} marks/locks`)}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
-
-      {expanded && styleId ? (
-        <div className="mt-3 space-y-3 border-t pt-3">
-          {/* Version / Candidate / Material selector */}
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <label className="space-y-1 text-xs">
-              <span className="font-medium text-muted-foreground">
-                {tx(zh, "采用版本", "Version / Candidate")}
-              </span>
-              <select
-                value={versionSelectValue}
-                disabled={busy}
-                onChange={(e) => handleVersionPick(e.target.value)}
-                className="min-h-9 w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-              >
-                <option value="current">
-                  {tx(zh, "当前稿（最新编辑）", "Current draft")}
+      {/* Expanded inline details (matching app.js sheets.src) */}
+      {expanded ? (
+        <div className="space-y-3 pb-3 pt-1">
+          {/* Style picker + ordering controls */}
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label={tWork(zh, "materials.pickStylePlaceholder")}
+              value={styleId}
+              disabled={busy}
+              onChange={(e) => handleStylePick(e.target.value)}
+              className="h-9 min-w-[160px] flex-1 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            >
+              <option value="">{tWork(zh, "materials.pickStylePlaceholder")}</option>
+              {styles.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name}
+                  {item.finalizedVersionId ? ` · ${tWork(zh, "materials.finalizedTag")}` : ""}
                 </option>
-                {versions.map((ver) => (
-                  <option key={ver.id} value={`v:${ver.id}`}>
-                    {`v${ver.versionNumber}`}
-                    {ver.name ? ` · ${ver.name}` : ""}
-                    {ver.isFinalized ? (zh ? "（定稿）" : " (Finalized)") : ""}
-                  </option>
-                ))}
-                {candidates.map((cand, idx) => (
-                  <option key={cand.id} value={`c:${cand.id}`}>
-                    {tx(zh, `候选 #${idx + 1}`, `Candidate #${idx + 1}`)} ({cand.status})
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            {showMaterialRef && materials.length > 0 ? (
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">
-                  {tx(zh, "关联原书材料（可选）", "Linked book material (optional)")}
-                </span>
-                <select
-                  value={source.materialId ?? ""}
-                  disabled={busy}
-                  onChange={(e) =>
-                    onUpdateSource(
-                      makeForgeSource({
-                        kind: "style",
-                        styleId,
-                        revision: detail?.revision ?? source.revision ?? 0,
-                        versionId: source.versionId ?? null,
-                        candidateId: source.candidateId ?? null,
-                        name: source.name || detail?.name || "",
-                        blockIds: source.blockIds ?? null,
-                        materialId: e.target.value || null,
-                        ranges,
-                      }),
-                    )
-                  }
-                  className="min-h-9 w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground"
-                >
-                  <option value="">
-                    {tx(zh, "全部已授权材料", "All authorized materials")}
-                  </option>
-                  {materials.map((mat) => (
-                    <option key={mat.id} value={mat.id}>
-                      {mat.title || mat.fileName} ({mat.charLength.toLocaleString()}{" "}
-                      {tx(zh, "字", "chars")})
-                    </option>
-                  ))}
-                </select>
-              </label>
+              ))}
+            </select>
+            {canMoveUp ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={busy}
+                aria-label={tWork(zh, "materials.moveUp")}
+                onClick={() => onMove(-1)}
+                className="size-8"
+              >
+                <ArrowUp className="size-3.5" />
+              </Button>
+            ) : null}
+            {canMoveDown ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={busy}
+                aria-label={tWork(zh, "materials.moveDown")}
+                onClick={() => onMove(1)}
+                className="size-8"
+              >
+                <ArrowDown className="size-3.5" />
+              </Button>
             ) : null}
           </div>
 
-          {/* Blocks list + span locking/selection */}
-          {detailQuery.isLoading ? (
-            <p className="text-xs text-muted-foreground">
-              {tx(zh, "正在读取文风块…", "Loading style blocks…")}
-            </p>
-          ) : blocks.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              {tx(zh, "该文风暂无可用块。", "No blocks found in this style.")}
-            </p>
-          ) : (
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium text-muted-foreground">
-                  {tx(zh, "授权块与选段锁", "Authorized blocks & span locks")}
-                </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant={allBlocksSelected ? "secondary" : "outline"}
-                    size="sm"
-                    disabled={busy}
-                    onClick={setAllBlocks}
-                    className="h-7 px-2 text-xs"
-                  >
-                    {tx(zh, "全量启用块", "All enabled")}
-                  </Button>
-                </div>
-              </div>
+          {styleId ? (
+            <>
+              {/* Query error feedback without hiding cached data */}
+              {detailQuery.isError ? (
+                <QueryErrorNotice
+                  zh={zh}
+                  label={tWork(zh, "materials.stylesLoadedError")}
+                  hasCachedData={Boolean(detail)}
+                  onRetry={() => void detailQuery.refetch()}
+                />
+              ) : null}
 
-              <div className="space-y-1.5">
-                {blocks.map((block) => {
-                  const checked = allBlocksSelected
-                    ? block.enabled !== false
-                    : selectedBlockIds.includes(block.id);
-                  const isInspecting = activeBlockId === block.id;
-                  const blockMarks = marks
-                    .map((mark, idx) => ({ mark, idx }))
-                    .filter(({ mark }) => mark.blockId === block.id);
-                  const blockRanges = ranges
-                    .map((span, idx) => ({ span, idx }))
-                    .filter(({ span }) => span.blockId === block.id);
-                  const wholeLocked = blockMarks.some(
-                    ({ mark }) =>
-                      mark.kind === "lock" &&
-                      mark.start === 0 &&
-                      mark.end >= block.content.length &&
-                      block.content.length > 0,
-                  );
+              {/* Block chips */}
+              {detailQuery.isLoading && blocks.length === 0 ? (
+                <p className="text-xs text-muted-foreground">{tWork(zh, "common.loading")}</p>
+              ) : blocks.length > 0 ? (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">
+                      {tWork(zh, "materials.blocksLabel")}
+                    </span>
+                    {source.blockIds !== null || isEmptyBlockSelection ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={selectAllEnabledBlocks}
+                        className="text-xs font-medium text-primary hover:underline disabled:opacity-50"
+                      >
+                        {tWork(zh, "materials.selectAllEnabled")}
+                      </button>
+                    ) : null}
+                  </div>
 
-                  return (
-                    <div
-                      key={block.id}
-                      className={cn(
-                        "rounded-lg border px-2.5 py-2 text-xs transition-colors",
-                        checked ? "bg-background" : "bg-muted/25 opacity-75",
-                      )}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-                          <Checkbox
-                            checked={checked}
-                            disabled={busy}
-                            onCheckedChange={(v) =>
-                              toggleBlockSelection(block.id, v === true)
-                            }
-                          />
-                          <span className="truncate font-medium text-foreground">
-                            {block.title || block.key || block.id}
-                          </span>
-                          {block.enabled === false ? (
-                            <Badge variant="outline" className="text-[10px]">
-                              {tx(zh, "已停用", "Disabled")}
-                            </Badge>
+                  <div className="flex flex-wrap gap-1.5">
+                    {blocks.map((block) => {
+                      const isDisabledBlock = block.enabled === false;
+                      const selected =
+                        !isEmptyBlockSelection &&
+                        effectiveSelectedIds.has(block.id) &&
+                        (!isDisabledBlock || source.blockIds !== null);
+                      return (
+                        <button
+                          key={block.id}
+                          type="button"
+                          disabled={busy}
+                          aria-pressed={selected}
+                          onClick={() => toggleBlock(block.id)}
+                          className={cn(
+                            "inline-flex h-[30px] items-center gap-1 rounded-lg px-2.5 text-[13px] font-medium transition-colors",
+                            selected
+                              ? "bg-primary/15 text-primary"
+                              : "bg-muted text-muted-foreground hover:text-foreground",
+                            isDisabledBlock && !selected && "opacity-60",
+                          )}
+                        >
+                          <span>{translateBlockTitle(block, zh)}</span>
+                          {isDisabledBlock ? (
+                            <span className="text-[11px] opacity-80">
+                              ({tWork(zh, "common.disabled")})
+                            </span>
                           ) : null}
-                          {wholeLocked ? (
-                            <Badge
-                              variant="outline"
-                              className="border-amber-500/50 bg-amber-500/15 text-[10px] text-amber-900 dark:text-amber-200"
-                            >
-                              <Lock className="size-2.5" />
-                              {tx(zh, "整块锁定", "Locked")}
-                            </Badge>
-                          ) : null}
-                          {blockMarks.length > 0 && !wholeLocked ? (
-                            <Badge variant="outline" className="text-[10px]">
-                              {tx(zh, `${blockMarks.length} 处圈定`, `${blockMarks.length} marks`)}
-                            </Badge>
-                          ) : null}
-                          {blockRanges.length > 0 ? (
-                            <Badge variant="outline" className="text-[10px]">
-                              {tx(zh, `${blockRanges.length} 选段`, `${blockRanges.length} ranges`)}
-                            </Badge>
-                          ) : null}
-                        </label>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                        <div className="flex items-center gap-1">
-                          {markKinds.includes("lock") && block.content.trim() ? (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              disabled={busy}
-                              onClick={() => {
-                                if (wholeLocked) {
-                                  const match = blockMarks.find(
-                                    ({ mark }) =>
-                                      mark.kind === "lock" &&
-                                      mark.start === 0 &&
-                                      mark.end >= block.content.length,
-                                  );
-                                  if (match) onRemoveMark(match.idx);
-                                } else {
-                                  onAddMark(
-                                    makeForgeSpan({
-                                      blockId: block.id,
-                                      start: 0,
-                                      end: block.content.length,
-                                      quote: block.content,
-                                      kind: "lock",
-                                      comment: displayName,
-                                    }),
-                                  );
-                                }
-                              }}
-                              className="h-7 px-2 text-[11px]"
-                            >
-                              <Lock className="size-3" />
-                              {wholeLocked
-                                ? tx(zh, "解锁整块", "Unlock")
-                                : tx(zh, "锁整块", "Lock block")}
-                            </Button>
-                          ) : null}
-                          <Button
+                  {isEmptyBlockSelection ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                      <span>{tWork(zh, "materials.noBlocksSelected")}</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={selectAllEnabledBlocks}
+                          className="font-medium underline"
+                        >
+                          {tWork(zh, "materials.selectAllEnabled")}
+                        </button>
+                        {canRemove ? (
+                          <button
                             type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => {
-                              setActiveBlockId(isInspecting ? null : block.id);
-                              setPendingSelection(null);
-                            }}
-                            className="h-7 px-2 text-[11px]"
+                            onClick={onRemove}
+                            className="font-medium underline"
                           >
-                            <Scissors className="size-3" />
-                            {isInspecting
-                              ? tx(zh, "收起正文", "Hide text")
-                              : tx(zh, "选段 / 锁句", "Select span")}
-                          </Button>
-                        </div>
+                            {tWork(zh, "common.remove")}
+                          </button>
+                        ) : null}
                       </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
-                      {isInspecting ? (
-                        <div className="mt-2 space-y-2 border-t pt-2">
-                          <p className="text-[11px] text-muted-foreground">
-                            {tx(
-                              zh,
-                              "在下方正文框中划选一句或一段，然后设为授权选段或圈定锁定（UTF-16 精确区间）。",
-                              "Highlight any span below to add an authorized excerpt range or lock/mark (exact UTF-16 offsets).",
-                            )}
-                          </p>
-                          <Textarea
-                            readOnly
-                            rows={Math.min(8, Math.max(3, Math.ceil(block.content.length / 48)))}
-                            value={block.content}
-                            onSelect={(e) => {
-                              const el = e.currentTarget;
-                              const rawStart = el.selectionStart ?? 0;
-                              const rawEnd = el.selectionEnd ?? rawStart;
-                              const start = snapUtf16Offset(block.content, rawStart, false);
-                              const end = snapUtf16Offset(block.content, rawEnd, true);
-                              if (end > start) {
-                                setPendingSelection({
-                                  blockId: block.id,
-                                  start,
-                                  end,
-                                  quote: block.content.slice(start, end),
-                                });
-                              }
-                            }}
-                            className="font-serif text-sm leading-relaxed select-text bg-muted/20"
-                          />
+              {/* Version / Candidate row (all versions & candidates, no 8-item cap) */}
+              <div className="flex min-h-[40px] flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2 text-[13px]">
+                <span className="text-foreground">{tWork(zh, "materials.versionLabel")}</span>
+                <select
+                  aria-label={tWork(zh, "materials.versionLabel")}
+                  value={versionSelectValue}
+                  disabled={busy}
+                  onChange={(e) => handleVersionPick(e.target.value)}
+                  className="h-8 max-w-[240px] rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                >
+                  <option value="current">{tWork(zh, "materials.versionCurrent")}</option>
+                  {versions.map((ver) => (
+                    <option key={ver.id} value={`v:${ver.id}`}>
+                      {`v${ver.versionNumber}`}
+                      {ver.name ? ` · ${ver.name}` : ""}
+                      {ver.isFinalized ? ` (${tWork(zh, "materials.finalizedTag")})` : ""}
+                    </option>
+                  ))}
+                  {candidates.map((cand, idx) => (
+                    <option key={cand.id} value={`c:${cand.id}`}>
+                      {tWork(zh, "materials.candidateLabel", { n: idx + 1 })}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {versionsQuery.isError || candidatesQuery.isError ? (
+                <QueryErrorNotice
+                  zh={zh}
+                  hasCachedData={versions.length > 0 || candidates.length > 0}
+                  onRetry={() => {
+                    if (versionsQuery.isError) void versionsQuery.refetch();
+                    if (candidatesQuery.isError) void candidatesQuery.refetch();
+                  }}
+                />
+              ) : null}
 
-                          {pendingSelection && pendingSelection.blockId === block.id ? (
-                            <div className="space-y-2 rounded-lg border border-teal-700/30 bg-teal-950/[0.04] p-2.5 dark:bg-teal-900/20">
-                              <div className="text-[11px] text-muted-foreground">
-                                {tx(
-                                  zh,
-                                  `已划选 [${pendingSelection.start}, ${pendingSelection.end})：`,
-                                  `Selected [${pendingSelection.start}, ${pendingSelection.end}):`,
-                                )}
-                              </div>
-                              <div className="line-clamp-3 font-serif text-xs text-foreground">
-                                “{pendingSelection.quote}”
-                              </div>
-                              {markKinds.includes("comment") ? (
-                                <Input
-                                  value={markComment}
-                                  onChange={(e) => setMarkComment(e.target.value)}
-                                  placeholder={tx(zh, "批注说明（可选）", "Comment (optional)")}
-                                  className="h-8 text-xs"
-                                />
-                              ) : null}
-                              <div className="flex flex-wrap items-center gap-1.5">
+              {/* Material & extraction job selectors (Extract find_evidence & Blend) */}
+              {showMaterialRef && materials.length > 0 ? (
+                <div className="flex min-h-[40px] flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2 text-[13px]">
+                  <span className="text-foreground">{tWork(zh, "materials.materialLabel")}</span>
+                  <select
+                    aria-label={tWork(zh, "materials.materialLabel")}
+                    value={source.materialId ?? ""}
+                    disabled={busy}
+                    onChange={(e) =>
+                      onUpdateSource(rebuildSource({ materialId: e.target.value || null }))
+                    }
+                    className="h-8 max-w-[240px] rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  >
+                    <option value="">{tWork(zh, "materials.materialAll")}</option>
+                    {materials.map((mat) => (
+                      <option key={mat.id} value={mat.id}>
+                        {mat.title || mat.fileName} (
+                        {tWork(zh, "materials.charCount", {
+                          count: mat.charLength.toLocaleString(),
+                        })}
+                        )
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+              {showMaterialRef && materialsQuery.isError ? (
+                <QueryErrorNotice
+                  zh={zh}
+                  hasCachedData={materials.length > 0}
+                  onRetry={() => void materialsQuery.refetch()}
+                />
+              ) : null}
+
+              {showJobPicker && jobOptions.length > 0 ? (
+                <div className="flex min-h-[40px] flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2 text-[13px]">
+                  <span className="text-foreground">{tWork(zh, "materials.jobLabel")}</span>
+                  <select
+                    aria-label={tWork(zh, "materials.jobLabel")}
+                    value={source.jobId ?? ""}
+                    disabled={busy}
+                    onChange={(e) =>
+                      onUpdateSource(rebuildSource({ jobId: e.target.value || null }))
+                    }
+                    className="h-8 max-w-[240px] rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                  >
+                    <option value="">{tWork(zh, "materials.jobAuto")}</option>
+                    {jobOptions.map((opt) => (
+                      <option key={opt.jobId} value={opt.jobId}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+
+              {/* Verbatim locks & span ranges (collapsed by default behind clean row matching app.js sheets.src) */}
+              {blocks.length > 0 ? (
+                <div className="border-t border-border/70 pt-2">
+                  <button
+                    type="button"
+                    aria-expanded={locksOpen}
+                    onClick={() => setLocksOpen((v) => !v)}
+                    className="flex min-h-[36px] w-full items-center justify-between gap-2 text-[13px]"
+                  >
+                    <span className="text-foreground">
+                      {tWork(zh, "materials.locksRowLabel")}
+                    </span>
+                    <span className="flex items-center gap-1 text-muted-foreground">
+                      <span>
+                        {sourceMarks.length + ranges.length > 0
+                          ? tWork(zh, "materials.locksCount", {
+                              count: sourceMarks.length + ranges.length,
+                            })
+                          : tWork(zh, "materials.locksNone")}
+                      </span>
+                      {locksOpen ? (
+                        <ChevronUp className="size-3.5" />
+                      ) : (
+                        <ChevronRight className="size-3.5" />
+                      )}
+                    </span>
+                  </button>
+
+                  {locksOpen ? (
+                    <div className="mt-2 space-y-2">
+                      {blocks.map((block) => {
+                        const isInspecting = activeBlockId === block.id;
+                        const blockMarks = marks
+                          .map((mark, idx) => ({ mark, idx }))
+                          .filter(({ mark }) => mark.blockId === block.id);
+                        const blockRanges = ranges
+                          .map((span, idx) => ({ span, idx }))
+                          .filter(({ span }) => span.blockId === block.id);
+                        const wholeLocked = blockMarks.some(
+                          ({ mark }) =>
+                            mark.kind === "lock" &&
+                            mark.start === 0 &&
+                            mark.end >= block.content.length &&
+                            block.content.length > 0,
+                        );
+
+                        return (
+                          <div
+                            key={block.id}
+                            className="space-y-1.5 border-t border-border/50 pt-2 first:border-t-0 first:pt-0 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-medium text-foreground">
+                                {translateBlockTitle(block, zh)}
+                                {wholeLocked ? (
+                                  <span className="ml-1.5 text-[11px] font-normal text-primary">
+                                    · {tWork(zh, "materials.lockWholeBlock")}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <div className="flex items-center gap-1">
+                                {markKinds.includes("lock") && block.content.trim() ? (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      if (wholeLocked) {
+                                        const match = blockMarks.find(
+                                          ({ mark }) =>
+                                            mark.kind === "lock" &&
+                                            mark.start === 0 &&
+                                            mark.end >= block.content.length,
+                                        );
+                                        if (match) onRemoveMark(match.idx);
+                                      } else {
+                                        onAddMark(
+                                          makeForgeSpan({
+                                            blockId: block.id,
+                                            start: 0,
+                                            end: block.content.length,
+                                            quote: block.content,
+                                            kind: "lock",
+                                            comment: displayName,
+                                          }),
+                                        );
+                                      }
+                                    }}
+                                    className="h-7 px-2 text-[11px]"
+                                  >
+                                    <Lock className="size-3" />
+                                    {wholeLocked
+                                      ? tWork(zh, "materials.unlockWholeBlock")
+                                      : tWork(zh, "materials.lockWholeBlock")}
+                                  </Button>
+                                ) : null}
                                 <Button
                                   type="button"
+                                  variant="ghost"
                                   size="sm"
-                                  variant="outline"
-                                  disabled={busy}
-                                  className="h-7 px-2 text-xs"
                                   onClick={() => {
-                                    addRange(
-                                      makeForgeSpan({
-                                        blockId: block.id,
-                                        start: pendingSelection.start,
-                                        end: pendingSelection.end,
-                                        quote: pendingSelection.quote,
-                                        kind: "keep",
-                                      }),
-                                    );
+                                    setActiveBlockId(isInspecting ? null : block.id);
                                     setPendingSelection(null);
                                   }}
+                                  className="h-7 px-2 text-[11px]"
                                 >
                                   <Scissors className="size-3" />
-                                  {tx(zh, "仅送这段", "Add excerpt range")}
-                                </Button>
-                                {markKinds.map((mk) => (
-                                  <Button
-                                    key={mk}
-                                    type="button"
-                                    size="sm"
-                                    variant="secondary"
-                                    disabled={busy}
-                                    className="h-7 px-2 text-xs"
-                                    onClick={() => {
-                                      onAddMark(
-                                        makeForgeSpan({
-                                          blockId: block.id,
-                                          start: pendingSelection.start,
-                                          end: pendingSelection.end,
-                                          quote: pendingSelection.quote,
-                                          kind: mk,
-                                          comment: markComment.trim(),
-                                        }),
-                                      );
-                                      setPendingSelection(null);
-                                      setMarkComment("");
-                                    }}
-                                  >
-                                    {markKindLabel(mk, zh)}
-                                  </Button>
-                                ))}
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="ghost"
-                                  className="h-7 px-2 text-xs"
-                                  onClick={() => setPendingSelection(null)}
-                                >
-                                  {tx(zh, "取消", "Cancel")}
+                                  {isInspecting
+                                    ? tWork(zh, "materials.hideText")
+                                    : tWork(zh, "materials.selectSpan")}
                                 </Button>
                               </div>
                             </div>
-                          ) : null}
 
-                          {blockRanges.length > 0 ? (
-                            <div className="space-y-1">
-                              <div className="text-[11px] font-medium text-muted-foreground">
-                                {tx(zh, "已授权选段", "Authorized excerpt ranges")}
+                            {isInspecting ? (
+                              <div className="space-y-2 pt-1">
+                                <p className="text-[11px] text-muted-foreground">
+                                  {tWork(zh, "materials.spanHint")}
+                                </p>
+                                <Textarea
+                                  readOnly
+                                  rows={Math.min(
+                                    8,
+                                    Math.max(3, Math.ceil(block.content.length / 48)),
+                                  )}
+                                  value={block.content}
+                                  onSelect={(e) => {
+                                    const el = e.currentTarget;
+                                    const rawStart = el.selectionStart ?? 0;
+                                    const rawEnd = el.selectionEnd ?? rawStart;
+                                    const start = snapUtf16Offset(block.content, rawStart, false);
+                                    const end = snapUtf16Offset(block.content, rawEnd, true);
+                                    if (end > start) {
+                                      setPendingSelection({
+                                        blockId: block.id,
+                                        start,
+                                        end,
+                                        quote: block.content.slice(start, end),
+                                      });
+                                    }
+                                  }}
+                                  className="bg-muted/40 font-serif text-sm leading-relaxed select-text"
+                                />
+
+                                {pendingSelection && pendingSelection.blockId === block.id ? (
+                                  <div className="space-y-2 rounded-lg bg-primary/[0.08] p-2.5">
+                                    <div className="line-clamp-3 font-serif text-xs text-foreground">
+                                      “{pendingSelection.quote}”
+                                    </div>
+                                    {markKinds.includes("comment") ? (
+                                      <Input
+                                        value={markComment}
+                                        onChange={(e) => setMarkComment(e.target.value)}
+                                        placeholder={tWork(zh, "feedback.commentPlaceholder")}
+                                        className="h-8 text-xs"
+                                      />
+                                    ) : null}
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={busy}
+                                        className="h-7 px-2 text-xs"
+                                        onClick={() => {
+                                          onUpdateSource(
+                                            rebuildSource({
+                                              ranges: [
+                                                ...ranges,
+                                                makeForgeSpan({
+                                                  blockId: block.id,
+                                                  start: pendingSelection.start,
+                                                  end: pendingSelection.end,
+                                                  quote: pendingSelection.quote,
+                                                  kind: "keep",
+                                                }),
+                                              ],
+                                            }),
+                                          );
+                                          setPendingSelection(null);
+                                        }}
+                                      >
+                                        {tWork(zh, "materials.onlySendSpan")}
+                                      </Button>
+                                      {markKinds.map((mk) => (
+                                        <Button
+                                          key={mk}
+                                          type="button"
+                                          size="sm"
+                                          variant="secondary"
+                                          disabled={busy}
+                                          className="h-7 px-2 text-xs"
+                                          onClick={() => {
+                                            onAddMark(
+                                              makeForgeSpan({
+                                                blockId: block.id,
+                                                start: pendingSelection.start,
+                                                end: pendingSelection.end,
+                                                quote: pendingSelection.quote,
+                                                kind: mk,
+                                                comment: markComment.trim(),
+                                              }),
+                                            );
+                                            setPendingSelection(null);
+                                            setMarkComment("");
+                                          }}
+                                        >
+                                          {markKindLabel(mk, zh)}
+                                        </Button>
+                                      ))}
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="ghost"
+                                        className="h-7 px-2 text-xs"
+                                        onClick={() => setPendingSelection(null)}
+                                      >
+                                        {tWork(zh, "common.cancel")}
+                                      </Button>
+                                    </div>
+                                  </div>
+                                ) : null}
                               </div>
-                              <div className="flex flex-wrap gap-1.5">
+                            ) : null}
+
+                            {blockRanges.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
                                 {blockRanges.map(({ span, idx }) => (
                                   <span
                                     key={`${span.start}-${span.end}-${idx}`}
-                                    className="inline-flex max-w-full items-center gap-1 rounded-md border bg-muted/40 px-2 py-1 text-[11px]"
+                                    className="inline-flex max-w-full items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-foreground"
                                   >
-                                    <span className="truncate max-w-[240px]">
-                                      [{span.start},{span.end}) {span.quote}
-                                    </span>
+                                    <span className="max-w-[220px] truncate">{span.quote}</span>
                                     <button
                                       type="button"
                                       disabled={busy}
-                                      aria-label={tx(zh, "移除选段", "Remove range")}
-                                      onClick={() => removeRange(idx)}
-                                      className="rounded p-0.5 hover:bg-muted"
+                                      aria-label={tWork(zh, "materials.removeSpan")}
+                                      onClick={() =>
+                                        onUpdateSource(
+                                          rebuildSource({
+                                            ranges: ranges.filter((_, i) => i !== idx),
+                                          }),
+                                        )
+                                      }
+                                      className="rounded p-0.5 text-muted-foreground hover:text-foreground"
                                     >
                                       <X className="size-3" />
                                     </button>
                                   </span>
                                 ))}
                               </div>
-                            </div>
-                          ) : null}
+                            ) : null}
 
-                          {blockMarks.length > 0 ? (
-                            <div className="space-y-1">
-                              <div className="text-[11px] font-medium text-muted-foreground">
-                                {tx(zh, "已圈定标记", "Marks & locks")}
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
+                            {blockMarks.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
                                 {blockMarks.map(({ mark, idx }) => (
                                   <span
                                     key={`${mark.kind}-${mark.start}-${mark.end}-${idx}`}
-                                    className={cn(
-                                      "inline-flex max-w-full items-center gap-1 rounded-md border px-2 py-1 text-[11px]",
-                                      markKindBadgeClass(mark.kind ?? "lock"),
-                                    )}
+                                    className="inline-flex max-w-full items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 text-[11px] text-foreground"
                                   >
-                                    <span className="font-semibold">
+                                    <span className="font-medium text-primary">
                                       {markKindLabel(mark.kind ?? "lock", zh)}
                                     </span>
-                                    <span className="truncate max-w-[220px]">
-                                      {mark.quote.slice(0, 60)}
-                                      {mark.quote.length > 60 ? "…" : ""}
+                                    <span className="max-w-[200px] truncate">
+                                      {mark.quote.slice(0, 50)}
+                                      {mark.quote.length > 50 ? "…" : ""}
                                     </span>
-                                    {mark.comment ? (
-                                      <span className="opacity-80">· {mark.comment}</span>
-                                    ) : null}
                                     <button
                                       type="button"
                                       disabled={busy}
-                                      aria-label={tx(zh, "移除标记", "Remove mark")}
+                                      aria-label={tWork(zh, "materials.removeMark")}
                                       onClick={() => onRemoveMark(idx)}
-                                      className="rounded p-0.5 hover:bg-black/10 dark:hover:bg-white/10"
+                                      className="rounded p-0.5 text-muted-foreground hover:text-foreground"
                                     >
                                       <X className="size-3" />
                                     </button>
                                   </span>
                                 ))}
                               </div>
-                            </div>
-                          ) : null}
-                        </div>
-                      ) : null}
+                            ) : null}
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          ) : null}
         </div>
       ) : null}
     </div>
   );
 }
 
-// ---- Non-Style Source Card (prose / prompt / text) ----
+// ---- Non-Style Source Row (prose / prompt / text) ----
 
-function TextSourceCard({
+function TextSourceRow({
   source,
   index,
+  isFirstRow,
   canMoveUp,
   canMoveDown,
   canRemove,
@@ -928,6 +1040,7 @@ function TextSourceCard({
 }: {
   source: ForgeSource;
   index: number;
+  isFirstRow: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
   canRemove: boolean;
@@ -938,117 +1051,126 @@ function TextSourceCard({
   onMove: (delta: -1 | 1) => void;
 }) {
   const kind = (source.kind ?? "prose") as NonStyleSourceKind;
+  const [expanded, setExpanded] = React.useState(!(source.text ?? "").trim());
   const kindLabel =
     kind === "prose"
-      ? tx(zh, "小说正文", "Prose excerpt")
+      ? tWork(zh, "materials.addProseTitle")
       : kind === "prompt"
-        ? tx(zh, "提示词材料", "Prompt snippet")
-        : tx(zh, "粘贴文本", "Pasted text");
+        ? tWork(zh, "materials.addPromptTitle")
+        : tWork(zh, "materials.addTextTitle");
+
+  const title = source.name?.trim() || `${kindLabel} ${index + 1}`;
+  const charCount = (source.text ?? "").length;
 
   return (
-    <div className="space-y-2 rounded-xl border bg-card px-3.5 py-3 shadow-2xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <Badge variant="secondary" className="shrink-0">
-            <FileText className="size-3" />
-            {kindLabel}
-          </Badge>
-          <Input
-            value={source.name ?? ""}
+    <div className={cn(!isFirstRow && "border-t border-border/80")}>
+      <div className="flex min-h-[42px] items-center gap-2 py-1.5 text-sm">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          <span className="truncate font-semibold text-foreground">{title}</span>
+          <span className="shrink-0 text-xs text-muted-foreground">{kindLabel}</span>
+          <span className="ml-auto shrink-0 text-[13px] text-muted-foreground">
+            {tWork(zh, "materials.charCount", { count: charCount.toLocaleString() })}
+          </span>
+          {expanded ? (
+            <ChevronUp className="size-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+          )}
+        </button>
+
+        {canRemove ? (
+          <button
+            type="button"
             disabled={busy}
+            aria-label={tWork(zh, "common.remove")}
+            onClick={onRemove}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-destructive disabled:opacity-50"
+          >
+            <Trash2 className="size-3.5" />
+          </button>
+        ) : null}
+      </div>
+
+      {expanded ? (
+        <div className="space-y-2 pb-3 pt-1">
+          <div className="flex items-center gap-2">
+            <Input
+              value={source.name ?? ""}
+              disabled={busy}
+              onChange={(e) =>
+                onUpdateSource(
+                  makeForgeSource({
+                    kind,
+                    name: e.target.value,
+                    text: source.text ?? "",
+                    materialId: source.materialId ?? null,
+                    stepId: source.stepId ?? null,
+                    ranges: source.ranges ?? [],
+                  }),
+                )
+              }
+              placeholder={tWork(zh, "materials.sourceNamePlaceholder")}
+              className="h-8 flex-1 text-xs"
+            />
+            {canMoveUp ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={busy}
+                aria-label={tWork(zh, "materials.moveUp")}
+                onClick={() => onMove(-1)}
+                className="size-8"
+              >
+                <ArrowUp className="size-3.5" />
+              </Button>
+            ) : null}
+            {canMoveDown ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={busy}
+                aria-label={tWork(zh, "materials.moveDown")}
+                onClick={() => onMove(1)}
+                className="size-8"
+              >
+                <ArrowDown className="size-3.5" />
+              </Button>
+            ) : null}
+          </div>
+
+          <Textarea
+            rows={4}
+            disabled={busy}
+            value={source.text ?? ""}
             onChange={(e) =>
               onUpdateSource(
                 makeForgeSource({
                   kind,
-                  name: e.target.value,
-                  text: source.text ?? "",
+                  name: source.name ?? "",
+                  text: e.target.value,
                   materialId: source.materialId ?? null,
                   stepId: source.stepId ?? null,
                   ranges: source.ranges ?? [],
                 }),
               )
             }
-            placeholder={tx(zh, `材料 ${index + 1} 名称（可选）`, `Source ${index + 1} label (optional)`)}
-            className="h-8 text-xs"
+            placeholder={
+              kind === "prose"
+                ? tWork(zh, "materials.prosePlaceholder")
+                : kind === "prompt"
+                  ? tWork(zh, "materials.promptPlaceholder")
+                  : tWork(zh, "materials.textPlaceholder")
+            }
+            className="bg-muted/50 font-serif text-[15px] leading-relaxed"
           />
         </div>
-        <div className="flex items-center gap-1">
-          {canMoveUp ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              onClick={() => onMove(-1)}
-              className="size-8"
-            >
-              <ArrowUp className="size-3.5" />
-            </Button>
-          ) : null}
-          {canMoveDown ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              onClick={() => onMove(1)}
-              className="size-8"
-            >
-              <ArrowDown className="size-3.5" />
-            </Button>
-          ) : null}
-          {canRemove ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              onClick={onRemove}
-              className="size-8 text-muted-foreground hover:text-destructive"
-            >
-              <Trash2 className="size-3.5" />
-            </Button>
-          ) : null}
-        </div>
-      </div>
-
-      <Textarea
-        rows={4}
-        disabled={busy}
-        value={source.text ?? ""}
-        onChange={(e) =>
-          onUpdateSource(
-            makeForgeSource({
-              kind,
-              name: source.name ?? "",
-              text: e.target.value,
-              materialId: source.materialId ?? null,
-              stepId: source.stepId ?? null,
-              ranges: source.ranges ?? [],
-            }),
-          )
-        }
-        placeholder={
-          kind === "prose"
-            ? tx(zh, "粘贴小说正文，合炼会先提取可吸收的笔法与原句…", "Paste prose; Blend extracts craft and quotes first…")
-            : kind === "prompt"
-              ? tx(zh, "输入要融入的提示词片段…", "Enter prompt rules to incorporate…")
-              : tx(zh, "粘贴任意参考文本…", "Paste reference text…")
-        }
-        className="font-serif text-sm leading-relaxed"
-      />
-      <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-        <span>
-          {tx(
-            zh,
-            `${(source.text ?? "").length} 字符`,
-            `${(source.text ?? "").length} chars`,
-          )}
-        </span>
-        {source.stepId ? (
-          <span>{tx(zh, `来自步骤 ${source.stepId}`, `From step ${source.stepId}`)}</span>
-        ) : null}
-      </div>
+      ) : null}
     </div>
   );
 }
@@ -1065,9 +1187,13 @@ export function SourceMaterialsPanel({
   allowNonStyleKinds = [],
   showPrimaryBadge = false,
   showMaterialRef = false,
+  showJobPicker = false,
   showTemplatePicker = false,
-  minSourcesHint,
+  title,
+  addLabel,
+  sourceNote,
   onChange,
+  ui,
 }: {
   mode: "single" | "multi";
   draft: ForgeDraft;
@@ -1078,10 +1204,31 @@ export function SourceMaterialsPanel({
   allowNonStyleKinds?: readonly NonStyleSourceKind[];
   showPrimaryBadge?: boolean;
   showMaterialRef?: boolean;
+  showJobPicker?: boolean;
   showTemplatePicker?: boolean;
-  minSourcesHint?: string;
+  title?: string;
+  addLabel?: string;
+  sourceNote?: string;
   onChange: (next: ForgeDraft) => void;
+  ui: ForgeWorkBindings;
 }) {
+  const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const [addMenuOpen, setAddMenuOpen] = React.useState(false);
+  const [stylePickerOpen, setStylePickerOpen] = React.useState(false);
+  const [forceExpandSignal, setForceExpandSignal] = React.useState(0);
+
+  const inputWork = ui.workFor(null);
+  const emptySourceIndexes = inputWork.emptySourceIndexes;
+
+  const missingHighlighted = useMissingTarget(ui, "sources", containerRef, () => {
+    if (mode === "multi" && draft.sources.length === 0) {
+      setAddMenuOpen(true);
+      setStylePickerOpen(true);
+    } else {
+      setForceExpandSignal((n) => n + 1);
+    }
+  });
+
   const templatesQuery = useQuery({
     queryKey: ["distill", "forge-templates"],
     queryFn: ({ signal }) => distillApi.listTemplates({ signal }),
@@ -1094,13 +1241,58 @@ export function SourceMaterialsPanel({
   const sources = draft.sources;
   const marks = draft.marks;
 
-  const updateSourceAt = (idx: number, nextSource: ForgeSource) => {
+  const updateEmptyIndexes = (transform: (current: number[]) => number[]) => {
+    ui.updateWork(null, (w) => ({
+      ...w,
+      emptySourceIndexes: Array.from(new Set(transform(w.emptySourceIndexes))).sort(
+        (a, b) => a - b,
+      ),
+    }));
+  };
+
+  const setEmptyForIndex = (idx: number, empty: boolean) => {
+    updateEmptyIndexes((curr) =>
+      empty ? [...curr, idx] : curr.filter((item) => item !== idx),
+    );
+  };
+
+  const updateSourceAt = (
+    idx: number,
+    nextSource: ForgeSource,
+    primarySwitched?: boolean,
+    prevBlockIds?: string[],
+  ) => {
     const nextSources = sources.slice();
-    nextSources[idx] = nextSource;
+    if (nextSources.length === 0) {
+      nextSources.push(nextSource);
+    } else {
+      nextSources[idx] = nextSource;
+    }
+
+    if (primarySwitched && showPrimaryBadge) {
+      // actively changing primary clears old primary-only locks & prior blend decisions.
+      const prevSet = new Set(prevBlockIds ?? []);
+      const keptMarks = marks.filter(
+        (m) => m.blockId === "prose" || (prevSet.size > 0 && !prevSet.has(m.blockId)),
+      );
+      onChange({
+        ...draft,
+        sources: nextSources,
+        marks: keptMarks,
+        choices: [],
+      });
+      return;
+    }
+
     onChange({ ...draft, sources: nextSources });
   };
 
   const removeSourceAt = (idx: number) => {
+    updateEmptyIndexes((curr) =>
+      curr
+        .filter((i) => i !== idx)
+        .map((i) => (i > idx ? i - 1 : i)),
+    );
     onChange({ ...draft, sources: sources.filter((_, i) => i !== idx) });
   };
 
@@ -1110,6 +1302,9 @@ export function SourceMaterialsPanel({
     const nextSources = sources.slice();
     const [moved] = nextSources.splice(idx, 1);
     nextSources.splice(target, 0, moved);
+    updateEmptyIndexes((curr) =>
+      curr.map((i) => (i === idx ? target : i === target ? idx : i)),
+    );
     onChange({ ...draft, sources: nextSources });
   };
 
@@ -1118,22 +1313,47 @@ export function SourceMaterialsPanel({
     const nextSources = sources.slice();
     const [picked] = nextSources.splice(idx, 1);
     nextSources.unshift(picked);
-    onChange({ ...draft, sources: nextSources });
+    updateEmptyIndexes((curr) =>
+      curr.map((i) => (i === idx ? 0 : i < idx ? i + 1 : i)),
+    );
+    // switching primary clears old blend decisions & old non-prose locks tied to previous primary.
+    const nextMarks = showPrimaryBadge
+      ? marks.filter((m) => m.blockId === "prose")
+      : marks;
+    const nextChoices = showPrimaryBadge ? [] : draft.choices;
+    onChange({
+      ...draft,
+      sources: nextSources,
+      marks: nextMarks,
+      choices: nextChoices,
+    });
   };
 
-  const addStyleSource = () => {
-    const usedIds = new Set(sources.map((s) => s.styleId).filter(Boolean));
-    const candidate = styles.find((s) => !usedIds.has(s.id)) ?? styles[0];
+  // first style added into a primary-required blend without a primary style goes to index 0!
+  const addSpecificStyle = (summary: DistillStyleSummary) => {
     const nextSource = makeForgeSource({
       kind: "style",
-      styleId: candidate?.id ?? "",
-      revision: candidate?.revision ?? 0,
-      name: candidate?.name ?? "",
+      styleId: summary.id,
+      revision: summary.revision ?? 0,
+      name: summary.name ?? "",
       blockIds: null,
       ranges: [],
     });
     if (mode === "single") {
+      setEmptyForIndex(0, false);
       onChange({ ...draft, sources: [nextSource] });
+      setAddMenuOpen(false);
+      setStylePickerOpen(false);
+      return;
+    }
+
+    const firstIsValidStyle =
+      sources.length > 0 &&
+      (sources[0].kind ?? "style") === "style" &&
+      Boolean(sources[0].styleId?.trim());
+    if (showPrimaryBadge && !firstIsValidStyle) {
+      updateEmptyIndexes((curr) => curr.map((i) => i + 1));
+      onChange({ ...draft, sources: [nextSource, ...sources] });
     } else {
       onChange({ ...draft, sources: [...sources, nextSource] });
     }
@@ -1147,6 +1367,8 @@ export function SourceMaterialsPanel({
       ranges: [],
     });
     onChange({ ...draft, sources: [...sources, nextSource] });
+    setAddMenuOpen(false);
+    setStylePickerOpen(false);
   };
 
   const handleAddMark = (mark: ForgeSpan) => {
@@ -1164,102 +1386,187 @@ export function SourceMaterialsPanel({
         : [makeForgeSource({ kind: "style", styleId: "", revision: 0, name: "", blockIds: null })]
       : sources;
 
+  const extraSingleSources = mode === "single" && sources.length > 1 ? sources.slice(1) : [];
+
+  const firstSourceMissingPrimary =
+    showPrimaryBadge &&
+    sources.length > 0 &&
+    ((sources[0].kind ?? "style") !== "style" || !sources[0].styleId?.trim());
+
+  const headerTitle =
+    title ??
+    (mode === "single"
+      ? tWork(zh, "materials.titleSingle")
+      : tWork(zh, "materials.titleMulti"));
+
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <BookOpen className="size-4 text-teal-700 dark:text-teal-300" />
-          <h3 className="text-sm font-semibold text-foreground">
-            {mode === "single"
-              ? tx(zh, "来源文风与选段", "Source style & scope")
-              : tx(zh, "参与材料（按顺序）", "Sources (in order)")}
-          </h3>
-        </div>
-        {mode === "multi" ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busy || styles.length === 0}
-              onClick={addStyleSource}
-              className="h-8 px-2.5 text-xs"
-            >
-              <Plus className="size-3.5" />
-              {tx(zh, "添加文风", "Add style")}
-            </Button>
-            {allowNonStyleKinds.includes("prose") ? (
-              <Button
+    <div
+      ref={containerRef}
+      className={cn(
+        "space-y-2 rounded-lg transition-colors",
+        missingHighlighted && "bg-primary/[0.06] ring-1 ring-primary/40 px-2 py-1.5 -mx-2",
+      )}
+    >
+      {mode === "multi" || title ? (
+        <SectionHeader
+          title={headerTitle}
+          action={
+            mode === "multi" ? (
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
                 disabled={busy}
-                onClick={() => addTextSource("prose")}
-                className="h-8 px-2.5 text-xs"
+                onClick={() => {
+                  setAddMenuOpen((v) => !v);
+                  if (addMenuOpen) setStylePickerOpen(false);
+                }}
+                className="text-[13px] font-medium text-primary hover:underline disabled:opacity-50"
               >
-                <Plus className="size-3.5" />
-                {tx(zh, "添加正文", "Add prose")}
-              </Button>
-            ) : null}
-            {allowNonStyleKinds.includes("prose") && (
+                {addLabel ?? tWork(zh, "materials.addButton")}
+              </button>
+            ) : null
+          }
+        />
+      ) : null}
+
+      {/* Single unified "加材料" inline sheet/panel */}
+      {mode === "multi" && addMenuOpen ? (
+        <div className="space-y-1 rounded-lg bg-muted/40 px-3 py-2 text-sm">
+          <button
+            type="button"
+            disabled={busy || styles.length === 0}
+            onClick={() => setStylePickerOpen((v) => !v)}
+            className="flex min-h-[42px] w-full items-center justify-between gap-2 text-left disabled:opacity-50"
+          >
+            <span className="font-semibold text-foreground">
+              {tWork(zh, "materials.addStyleTitle")}
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {styles.length === 0
+                ? tWork(zh, "materials.noStylesAvailable")
+                : tWork(zh, "materials.addStyleDesc")}
+            </span>
+          </button>
+
+          {stylePickerOpen && styles.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5 pb-2">
+              {styles.map((item) => {
+                const alreadyAdded = sources.some(
+                  (s) => (s.kind ?? "style") === "style" && s.styleId === item.id,
+                );
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => addSpecificStyle(item)}
+                    className={cn(
+                      "inline-flex h-[30px] items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors",
+                      alreadyAdded
+                        ? "bg-primary/15 text-primary"
+                        : "bg-background text-foreground hover:bg-accent",
+                    )}
+                  >
+                    <Plus className="size-3" />
+                    <span>{item.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {allowNonStyleKinds.includes("prose") ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => addTextSource("prose")}
+              className="flex min-h-[42px] w-full items-center justify-between gap-2 border-t border-border/70 text-left disabled:opacity-50"
+            >
+              <span className="font-semibold text-foreground">
+                {tWork(zh, "materials.addProseTitle")}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {tWork(zh, "materials.addProseDesc")}
+              </span>
+            </button>
+          ) : null}
+
+          {allowNonStyleKinds.includes("prose") ? (
+            <div className="flex min-h-[42px] items-center justify-between gap-2 border-t border-border/70 py-1">
+              <div className="min-w-0">
+                <span className="font-semibold text-foreground">
+                  {tWork(zh, "materials.addBookTitle")}
+                </span>
+                <span className="ml-2 text-xs text-muted-foreground">
+                  {tWork(zh, "materials.addBookDesc")}
+                </span>
+              </div>
               <ForgeBookPicker
                 zh={zh}
-                onPicked={(source) => onChange({ ...draft, sources: [...sources, source] })}
+                onPicked={(pickedSource) => {
+                  onChange({ ...draft, sources: [...sources, pickedSource] });
+                  setAddMenuOpen(false);
+                }}
               />
-            )}
-            {allowNonStyleKinds.includes("prompt") ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => addTextSource("prompt")}
-                className="h-8 px-2.5 text-xs"
-              >
-                <Plus className="size-3.5" />
-                {tx(zh, "添加提示词", "Add prompt")}
-              </Button>
-            ) : null}
-            {allowNonStyleKinds.includes("text") ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => addTextSource("text")}
-                className="h-8 px-2.5 text-xs"
-              >
-                <Plus className="size-3.5" />
-                {tx(zh, "粘贴文本", "Paste text")}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
+            </div>
+          ) : null}
 
-      {minSourcesHint ? (
-        <p className="text-xs text-muted-foreground">{minSourcesHint}</p>
+          {allowNonStyleKinds.includes("prompt") ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => addTextSource("prompt")}
+              className="flex min-h-[42px] w-full items-center justify-between gap-2 border-t border-border/70 text-left disabled:opacity-50"
+            >
+              <span className="font-semibold text-foreground">
+                {tWork(zh, "materials.addPromptTitle")}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {tWork(zh, "materials.addPromptDesc")}
+              </span>
+            </button>
+          ) : null}
+
+          {allowNonStyleKinds.includes("text") ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => addTextSource("text")}
+              className="flex min-h-[42px] w-full items-center justify-between gap-2 border-t border-border/70 text-left disabled:opacity-50"
+            >
+              <span className="font-semibold text-foreground">
+                {tWork(zh, "materials.addTextTitle")}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {tWork(zh, "materials.addTextDesc")}
+              </span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {firstSourceMissingPrimary ? (
+        <p className="text-xs text-destructive">{tWork(zh, "materials.needPrimaryHint")}</p>
       ) : null}
 
       {mode === "multi" && sources.length === 0 ? (
-        <div className="rounded-xl border border-dashed bg-muted/20 px-4 py-5 text-center text-xs text-muted-foreground">
-          {tx(
-            zh,
-            "还没有添加材料，点上方按钮选择主稿文风或新增材料。",
-            "No sources yet. Use the buttons above to pick a primary style or add materials.",
-          )}
-        </div>
+        <p className="py-2 text-xs text-muted-foreground">
+          {tWork(zh, "materials.emptyMulti")}
+        </p>
       ) : (
-        <div className="space-y-2.5">
+        <div>
           {displaySources.map((src, idx) => {
             const isStyle = (src.kind ?? "style") === "style";
             if (isStyle) {
+              const isPrimarySlot =
+                showPrimaryBadge && idx === 0 && Boolean(src.styleId?.trim());
               return (
-                <StyleSourceCard
+                <StyleSourceRow
                   key={`src-${idx}-${src.styleId ?? ""}`}
                   source={src}
                   index={idx}
-                  isPrimary={showPrimaryBadge && idx === 0}
+                  isFirstRow={idx === 0}
+                  isPrimary={isPrimarySlot}
+                  isEmptyBlockSelection={emptySourceIndexes.includes(idx)}
                   canMoveUp={mode === "multi" && idx > 0}
                   canMoveDown={mode === "multi" && idx < sources.length - 1}
                   canRemove={mode === "multi"}
@@ -1267,15 +1574,16 @@ export function SourceMaterialsPanel({
                   marks={marks}
                   markKinds={markKinds}
                   showMaterialRef={showMaterialRef}
+                  showJobPicker={showJobPicker}
+                  sourceNote={idx === 0 ? sourceNote : undefined}
+                  defaultExpanded={mode === "single" && !src.styleId?.trim()}
+                  forceExpandSignal={forceExpandSignal}
                   busy={busy}
                   zh={zh}
-                  onUpdateSource={(next) => {
-                    if (sources.length === 0) {
-                      onChange({ ...draft, sources: [next] });
-                    } else {
-                      updateSourceAt(idx, next);
-                    }
-                  }}
+                  onUpdateSource={(next, switched, prevBlockIds) =>
+                    updateSourceAt(idx, next, switched, prevBlockIds)
+                  }
+                  onSetEmptySelection={(empty) => setEmptyForIndex(idx, empty)}
                   onRemove={() => removeSourceAt(idx)}
                   onMove={(delta) => moveSource(idx, delta)}
                   onMakePrimary={
@@ -1289,10 +1597,11 @@ export function SourceMaterialsPanel({
               );
             }
             return (
-              <TextSourceCard
+              <TextSourceRow
                 key={`txt-${idx}-${src.kind ?? "prose"}`}
                 source={src}
                 index={idx}
+                isFirstRow={idx === 0}
                 canMoveUp={mode === "multi" && idx > 0}
                 canMoveDown={mode === "multi" && idx < sources.length - 1}
                 canRemove={mode === "multi" || sources.length > 1}
@@ -1307,42 +1616,73 @@ export function SourceMaterialsPanel({
         </div>
       )}
 
-      {/* Template selector when method generates a new style */}
+      {/* Show unused extra materials on old multi-source single-parent records without deleting them */}
+      {extraSingleSources.length > 0 ? (
+        <div className="space-y-1 rounded-lg bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          <p>
+            {tWork(zh, "materials.singleExtraNotice", { count: extraSingleSources.length })}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {extraSingleSources.map((extra, offset) => {
+              const realIdx = offset + 1;
+              return (
+                <span key={realIdx} className="inline-flex items-center gap-1.5 text-foreground">
+                  <span>{sourceDisplayName(extra, styles, realIdx, zh)}</span>
+                  {(extra.kind ?? "style") === "style" && extra.styleId ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => makePrimaryAt(realIdx)}
+                      className="font-medium text-primary hover:underline"
+                    >
+                      {tWork(zh, "materials.switchToParent")}
+                    </button>
+                  ) : null}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Compact template row matching app.js */}
       {showTemplatePicker && templates.length > 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-xs">
-          <span className="font-medium text-muted-foreground">
-            {tx(zh, "目标文风模板", "Target style template")}
-          </span>
+        <div className="flex min-h-[42px] items-center justify-between gap-2 border-t border-border/80 text-sm">
+          <span className="text-foreground">{tWork(zh, "common.formatRowLabel")}</span>
           <select
-            aria-label={tx(zh, "目标文风模板", "Target style template")}
+            aria-label={tWork(zh, "common.formatRowLabel")}
             value={draft.templateId ?? ""}
             disabled={busy}
             onChange={(e) => {
               const val = e.target.value;
               const next: ForgeDraft = { ...draft };
-              if (val) {
-                next.templateId = val;
-              } else {
-                delete next.templateId;
-              }
+              if (val) next.templateId = val;
+              else delete next.templateId;
               onChange(next);
             }}
-            className="min-h-8 max-w-[260px] rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground"
+            className="h-8 max-w-[220px] rounded-md border border-input bg-background px-2 text-xs text-foreground"
           >
-            <option value="">{tx(zh, "默认模板", "Default template")}</option>
+            <option value="">{tWork(zh, "common.defaultTemplate")}</option>
             {templates.map((tpl) => (
               <option key={tpl.id} value={tpl.id}>
-                {tpl.name} ({tpl.blocks.length} {tx(zh, "块", "blocks")})
+                {tpl.name}
               </option>
             ))}
           </select>
         </div>
       ) : null}
+      {showTemplatePicker && templatesQuery.isError ? (
+        <QueryErrorNotice
+          zh={zh}
+          hasCachedData={templates.length > 0}
+          onRetry={() => void templatesQuery.refetch()}
+        />
+      ) : null}
     </div>
   );
 }
 
-// ---- Reusable Task Bank + Editable Snapshot Panel ----
+// ---- Reusable Task Bank + Writing Identity Panel ----
 
 export function TaskBankPanel({
   draft,
@@ -1352,9 +1692,9 @@ export function TaskBankPanel({
   busy,
   zh,
   title,
+  showIdentityPicker = true,
   onChange,
-  onGenerateTasks,
-  onPreviewGenerateTasks,
+  ui,
 }: {
   draft: ForgeDraft;
   styleId?: string | null;
@@ -1363,13 +1703,23 @@ export function TaskBankPanel({
   busy: boolean;
   zh: boolean;
   title?: string;
+  showIdentityPicker?: boolean;
   onChange: (next: ForgeDraft) => void;
-  onGenerateTasks?: () => void;
-  onPreviewGenerateTasks?: () => void;
+  ui: ForgeWorkBindings;
 }) {
+  const panelRef = React.useRef<HTMLDivElement | null>(null);
   const [libraryOpen, setLibraryOpen] = React.useState(false);
+  const [identityOpen, setIdentityOpen] = React.useState(false);
   const [editingTaskId, setEditingTaskId] = React.useState<string | null>(null);
   const [savingTaskId, setSavingTaskId] = React.useState<string | null>(null);
+
+  // Safe Zustand selector: fallback outside selector!
+  const settings = useSettingsStore((state) => state.settings);
+  const assistants = settings?.assistants ?? NO_ASSISTANTS;
+
+  const missingHighlighted = useMissingTarget(ui, "tasks", panelRef, () => {
+    if (draft.tasks.length === 0) setLibraryOpen(true);
+  });
 
   const publicTasksQuery = useQuery({
     queryKey: ["distill", "forge-public-tasks"],
@@ -1393,6 +1743,15 @@ export function TaskBankPanel({
 
   const draftTasks = draft.tasks;
 
+  const identityMode: "temp" | "assistant" = draft.assistantId?.trim() ? "assistant" : "temp";
+  const selectedAssistant = assistants.find((a) => a.id === draft.assistantId);
+  const identitySummary =
+    identityMode === "assistant"
+      ? selectedAssistant?.name?.trim() || tWork(zh, "tasks.pickAssistant")
+      : (draft.identity ?? "").trim() && draft.identity !== DEFAULT_FORGE_IDENTITY
+        ? draft.identity.trim().slice(0, 18) + (draft.identity.trim().length > 18 ? "…" : "")
+        : tWork(zh, "tasks.identityDefault");
+
   const addTaskSnapshot = (sourceTask: DistillTrialTask) => {
     const exists = draftTasks.some((t) => t.id === sourceTask.id);
     const snapshot: DistillTrialTask = {
@@ -1411,7 +1770,7 @@ export function TaskBankPanel({
     const blank: DistillTrialTask = {
       id,
       styleId: styleId ?? null,
-      title: tx(zh, `新题目 ${draftTasks.length + 1}`, `New task ${draftTasks.length + 1}`),
+      title: tWork(zh, "tasks.newTaskDefaultTitle", { n: draftTasks.length + 1 }),
       mode: "free",
       prompt: "",
       material: "",
@@ -1449,7 +1808,7 @@ export function TaskBankPanel({
 
   const saveTaskToLibrary = async (task: DistillTrialTask, scope: "public" | "style") => {
     if (!task.prompt.trim()) {
-      toast.error(tx(zh, "题面不能为空", "Task prompt cannot be empty"));
+      toast.error(tWork(zh, "tasks.emptyPromptError"));
       return;
     }
     setSavingTaskId(task.id);
@@ -1464,11 +1823,11 @@ export function TaskBankPanel({
       const saved = await distillTrialApi.saveTask(payload);
       toast.success(
         scope === "style"
-          ? tx(zh, `已存入文风题库：${saved.title}`, `Saved to style tasks: ${saved.title}`)
-          : tx(zh, `已存入公共题库：${saved.title}`, `Saved to public tasks: ${saved.title}`),
+          ? tWork(zh, "tasks.savedStyleToast", { title: saved.title })
+          : tWork(zh, "tasks.savedPublicToast", { title: saved.title }),
       );
-    } catch (error) {
-      toast.error(extractErrorMessage(error, tx(zh, "保存题目失败", "Failed to save task")));
+    } catch {
+      toast.error(tWork(zh, "tasks.saveFailedToast"));
     } finally {
       setSavingTaskId(null);
     }
@@ -1483,142 +1842,172 @@ export function TaskBankPanel({
   };
 
   return (
-    <div className="space-y-3 rounded-xl border bg-card px-3.5 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <ShieldCheck className="size-4 text-teal-700 dark:text-teal-300" />
-          <h3 className="text-sm font-semibold text-foreground">
-            {title ?? tx(zh, "试写试题", "Trial tasks")}
-          </h3>
-          <Badge variant="outline" className="text-[11px]">
-            {tx(
-              zh,
-              `已选 ${selectedTaskIds.size} / ${draftTasks.length} 题`,
-              `${selectedTaskIds.size} / ${draftTasks.length} selected`,
-            )}
-          </Badge>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {draftTasks.length > 0 ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-8 px-2 text-xs"
-              onClick={toggleAll}
-            >
-              {selectedTaskIds.size === draftTasks.length
-                ? tx(zh, "取消全选", "Clear")
-                : tx(zh, "全选", "Select all")}
-            </Button>
-          ) : null}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 px-2.5 text-xs"
-            onClick={() => setLibraryOpen((v) => !v)}
-          >
-            {tx(zh, "从题库选", "From library")}
-            {libraryOpen ? (
-              <ChevronUp className="size-3.5" />
-            ) : (
-              <ChevronDown className="size-3.5" />
-            )}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            className="h-8 px-2.5 text-xs"
-            onClick={addBlankTask}
-          >
-            <Plus className="size-3.5" />
-            {tx(zh, "新建题", "New task")}
-          </Button>
-          {onGenerateTasks ? (
-            <>
-              {onPreviewGenerateTasks ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy}
-                  className="h-8 px-2 text-xs"
-                  onClick={onPreviewGenerateTasks}
-                >
-                  {tx(zh, "预览出题", "Preview")}
-                </Button>
-              ) : null}
-              <Button
+    <div
+      ref={panelRef}
+      className={cn(
+        "space-y-2.5 rounded-lg transition-colors",
+        missingHighlighted && "bg-primary/[0.06] ring-1 ring-primary/40 px-2 py-1.5 -mx-2",
+      )}
+    >
+      <SectionHeader
+        title={title ?? tWork(zh, "tasks.title")}
+        hint={
+          draftTasks.length > 0
+            ? tWork(zh, "tasks.selectedCount", {
+                selected: selectedTaskIds.size,
+                total: draftTasks.length,
+              })
+            : undefined
+        }
+        action={
+          <div className="flex flex-wrap items-center gap-2 text-[13px]">
+            {draftTasks.length > 0 ? (
+              <button
                 type="button"
-                variant="secondary"
-                size="sm"
-                disabled={busy}
-                className="h-8 px-2.5 text-xs"
-                onClick={onGenerateTasks}
+                onClick={toggleAll}
+                className="text-muted-foreground hover:text-foreground"
               >
-                <Sparkles className="size-3.5" />
-                {tx(zh, "按文风出题", "Generate tasks")}
-              </Button>
-            </>
+                {selectedTaskIds.size === draftTasks.length
+                  ? tWork(zh, "common.clearAll")
+                  : tWork(zh, "common.selectAll")}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setLibraryOpen((v) => !v)}
+              className="font-medium text-primary hover:underline"
+            >
+              {tWork(zh, "tasks.fromLibrary")}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={addBlankTask}
+              className="font-medium text-primary hover:underline disabled:opacity-50"
+            >
+              {tWork(zh, "tasks.newTask")}
+            </button>
+          </div>
+        }
+      />
+
+      {/* Writing identity / assistant selector */}
+      {showIdentityPicker ? (
+        <div className="border-t border-border/70">
+          <button
+            type="button"
+            aria-expanded={identityOpen}
+            onClick={() => setIdentityOpen((v) => !v)}
+            className="flex min-h-[40px] w-full items-center justify-between gap-2 text-[13px]"
+          >
+            <span className="text-foreground">{tWork(zh, "tasks.identityRow")}</span>
+            <span className="flex items-center gap-1 text-muted-foreground">
+              <span className="max-w-[200px] truncate">{identitySummary}</span>
+              {identityOpen ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </span>
+          </button>
+
+          {identityOpen ? (
+            <div className="space-y-2 pb-2.5 pt-1">
+              <SegmentSwitch
+                value={identityMode}
+                onChange={(nextMode) => {
+                  if (nextMode === "assistant") {
+                    const fallbackId = draft.assistantId || assistants[0]?.id || "";
+                    onChange({ ...draft, assistantId: fallbackId || null });
+                  } else {
+                    onChange({ ...draft, assistantId: null });
+                  }
+                }}
+                options={[
+                  { value: "temp", label: tWork(zh, "tasks.identityTemp") },
+                  { value: "assistant", label: tWork(zh, "tasks.identityAssistant") },
+                ]}
+              />
+
+              {identityMode === "temp" ? (
+                <div className="space-y-1.5">
+                  <Textarea
+                    rows={2}
+                    disabled={busy}
+                    value={draft.identity ?? ""}
+                    onChange={(e) => onChange({ ...draft, identity: e.target.value })}
+                    placeholder={tWork(zh, "tasks.identityPlaceholder")}
+                    className="bg-muted/50 text-xs leading-relaxed"
+                  />
+                  {draft.identity !== DEFAULT_FORGE_IDENTITY ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        onChange({ ...draft, identity: DEFAULT_FORGE_IDENTITY })
+                      }
+                      className="text-xs text-primary hover:underline"
+                    >
+                      {tWork(zh, "tasks.identityReset")}
+                    </button>
+                  ) : null}
+                </div>
+              ) : assistants.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {tWork(zh, "tasks.noAssistants")}
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  <select
+                    aria-label={tWork(zh, "tasks.pickAssistant")}
+                    value={draft.assistantId ?? ""}
+                    disabled={busy}
+                    onChange={(e) =>
+                      onChange({ ...draft, assistantId: e.target.value || null })
+                    }
+                    className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+                  >
+                    <option value="">{tWork(zh, "tasks.pickAssistant")}</option>
+                    {assistants.map((assistant) => (
+                      <option key={assistant.id} value={assistant.id}>
+                        {assistant.name || tWork(zh, "tasks.pickAssistant")}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-muted-foreground">
+                    {tWork(zh, "tasks.assistantHint")}
+                  </p>
+                </div>
+              )}
+            </div>
           ) : null}
         </div>
-      </div>
+      ) : null}
 
+      {/* Collapsible Task Library */}
       {libraryOpen ? (
-        <div className="space-y-2.5 rounded-lg border bg-muted/25 p-3">
-          <div className="text-xs font-medium text-muted-foreground">
-            {tx(zh, "公共题库", "Public task library")}
-          </div>
-          {publicTasksQuery.isLoading ? (
-            <p className="text-xs text-muted-foreground">
-              {tx(zh, "正在加载公共题…", "Loading public tasks…")}
-            </p>
-          ) : publicTasks.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              {tx(zh, "暂无公共题。", "No public tasks available.")}
-            </p>
-          ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {publicTasks.map((task) => (
-                <div
-                  key={task.id}
-                  className="flex items-start justify-between gap-2 rounded-lg border bg-background px-2.5 py-2 text-xs"
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-medium text-foreground">{task.title}</div>
-                    <p className="line-clamp-2 text-[11px] text-muted-foreground">
-                      {task.prompt}
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={busy}
-                    className="h-7 shrink-0 px-2 text-[11px]"
-                    onClick={() => addTaskSnapshot(task)}
-                  >
-                    <Plus className="size-3" />
-                    {tx(zh, "加入", "Add")}
-                  </Button>
-                </div>
-              ))}
+        <div className="space-y-3 rounded-lg bg-muted/40 p-3">
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-muted-foreground">
+              {tWork(zh, "tasks.publicLibrary")}
             </div>
-          )}
-
-          {styleTasks.length > 0 ? (
-            <div className="space-y-2 border-t pt-2.5">
-              <div className="text-xs font-medium text-muted-foreground">
-                {tx(zh, "当前文风专用题", "Style-specific tasks")}
-              </div>
+            {publicTasksQuery.isError ? (
+              <QueryErrorNotice
+                zh={zh}
+                hasCachedData={publicTasks.length > 0}
+                onRetry={() => void publicTasksQuery.refetch()}
+              />
+            ) : null}
+            {publicTasksQuery.isLoading && publicTasks.length === 0 ? (
+              <p className="text-xs text-muted-foreground">{tWork(zh, "common.loading")}</p>
+            ) : !publicTasksQuery.isError && publicTasks.length === 0 ? (
+              <p className="text-xs text-muted-foreground">{tWork(zh, "tasks.emptyPublic")}</p>
+            ) : publicTasks.length > 0 ? (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {styleTasks.map((task) => (
+                {publicTasks.map((task) => (
                   <div
                     key={task.id}
-                    className="flex items-start justify-between gap-2 rounded-lg border bg-background px-2.5 py-2 text-xs"
+                    className="flex items-start justify-between gap-2 rounded-lg bg-background px-2.5 py-2 text-xs"
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="font-medium text-foreground">{task.title}</div>
@@ -1626,56 +2015,92 @@ export function TaskBankPanel({
                         {task.prompt}
                       </p>
                     </div>
-                    <Button
+                    <button
                       type="button"
-                      size="sm"
-                      variant="outline"
                       disabled={busy}
-                      className="h-7 shrink-0 px-2 text-[11px]"
                       onClick={() => addTaskSnapshot(task)}
+                      className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md bg-muted px-2 text-[11px] font-medium text-primary hover:bg-primary/15 disabled:opacity-50"
                     >
                       <Plus className="size-3" />
-                      {tx(zh, "加入", "Add")}
-                    </Button>
+                      {tWork(zh, "tasks.addTask")}
+                    </button>
                   </div>
                 ))}
               </div>
+            ) : null}
+          </div>
+
+          {styleId ? (
+            <div className="space-y-2 border-t border-border/70 pt-2.5">
+              <div className="text-xs font-medium text-muted-foreground">
+                {tWork(zh, "tasks.styleLibrary")}
+              </div>
+              {styleLibraryQuery.isError ? (
+                <QueryErrorNotice
+                  zh={zh}
+                  hasCachedData={styleTasks.length > 0}
+                  onRetry={() => void styleLibraryQuery.refetch()}
+                />
+              ) : null}
+              {styleLibraryQuery.isLoading && styleTasks.length === 0 ? (
+                <p className="text-xs text-muted-foreground">{tWork(zh, "common.loading")}</p>
+              ) : styleTasks.length > 0 ? (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {styleTasks.map((task) => (
+                    <div
+                      key={task.id}
+                      className="flex items-start justify-between gap-2 rounded-lg bg-background px-2.5 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="font-medium text-foreground">{task.title}</div>
+                        <p className="line-clamp-2 text-[11px] text-muted-foreground">
+                          {task.prompt}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => addTaskSnapshot(task)}
+                        className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md bg-muted px-2 text-[11px] font-medium text-primary hover:bg-primary/15 disabled:opacity-50"
+                      >
+                        <Plus className="size-3" />
+                        {tWork(zh, "tasks.addTask")}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
       ) : null}
 
+      {/* Draft task rows */}
       {draftTasks.length === 0 ? (
-        <div className="rounded-lg border border-dashed bg-muted/15 px-3 py-4 text-center text-xs text-muted-foreground">
-          {tx(
-            zh,
-            "尚未添加题目。可从题库挑选、新建自定义题，或按文风生成试题。",
-            "No tasks added yet. Pick from the library, create a custom task, or generate tasks.",
-          )}
-        </div>
+        <p className="py-1.5 text-xs text-muted-foreground">
+          {tWork(zh, "tasks.emptyDraft")}
+        </p>
       ) : (
-        <div className="space-y-2">
+        <div>
           {draftTasks.map((task, idx) => {
             const checked = selectedTaskIds.has(task.id);
             const isEditing = editingTaskId === task.id;
             const modeLabel =
               task.mode === "rewrite"
-                ? tx(zh, "改写", "Rewrite")
+                ? tWork(zh, "tasks.modeRewrite")
                 : task.mode === "continue"
-                  ? tx(zh, "续写", "Continue")
-                  : tx(zh, "自由创作", "Free");
+                  ? tWork(zh, "tasks.modeContinue")
+                  : tWork(zh, "tasks.modeFree");
 
             return (
               <div
                 key={task.id}
                 className={cn(
-                  "rounded-lg border px-3 py-2.5 text-xs transition-colors",
-                  checked
-                    ? "border-teal-700/35 bg-teal-950/[0.03] dark:border-teal-400/30 dark:bg-teal-900/15"
-                    : "bg-background",
+                  "py-2.5 text-xs",
+                  idx > 0 && "border-t border-border/70",
                 )}
               >
-                <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start justify-between gap-2">
                   <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
                     <Checkbox
                       checked={checked}
@@ -1688,23 +2113,21 @@ export function TaskBankPanel({
                         onSelectedTaskIdsChange(nextSel);
                       }}
                     />
-                    <div className="min-w-0 flex-1 space-y-1">
+                    <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-foreground">
-                          {task.title || tx(zh, `试题 ${idx + 1}`, `Task ${idx + 1}`)}
+                        <span className="text-[14px] font-semibold text-foreground">
+                          {task.title || tWork(zh, "tasks.newTaskDefaultTitle", { n: idx + 1 })}
                         </span>
-                        <Badge variant="outline" className="text-[10px]">
-                          {modeLabel}
-                        </Badge>
+                        <span className="text-[11px] text-muted-foreground">{modeLabel}</span>
                       </div>
                       {!isEditing ? (
                         <>
-                          <p className="whitespace-pre-wrap break-words select-text text-muted-foreground">
-                            {task.prompt || tx(zh, "（未填写题面）", "(Empty prompt)")}
+                          <p className="whitespace-pre-wrap break-words select-text text-[13.5px] leading-relaxed text-muted-foreground">
+                            {task.prompt || tWork(zh, "tasks.emptyPrompt")}
                           </p>
                           {task.focus ? (
-                            <p className="text-[11px] text-teal-800 dark:text-teal-300">
-                              {tx(zh, "观察重点：", "Reader focus: ")}
+                            <p className="text-[12px] text-primary">
+                              {tWork(zh, "tasks.focusLabel")}
                               {task.focus}
                             </p>
                           ) : null}
@@ -1714,38 +2137,34 @@ export function TaskBankPanel({
                   </label>
 
                   <div className="flex shrink-0 items-center gap-1">
-                    <Button
+                    <button
                       type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 px-2 text-[11px]"
                       onClick={() => setEditingTaskId(isEditing ? null : task.id)}
+                      className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
                     >
                       <Pencil className="size-3" />
-                      {isEditing ? tx(zh, "完成", "Done") : tx(zh, "编辑", "Edit")}
-                    </Button>
-                    <Button
+                      {isEditing ? tWork(zh, "common.done") : tWork(zh, "common.edit")}
+                    </button>
+                    <button
                       type="button"
-                      variant="ghost"
-                      size="icon"
                       disabled={busy}
-                      aria-label={tx(zh, "删除题目", "Remove task")}
-                      className="size-7 text-muted-foreground hover:text-destructive"
+                      aria-label={tWork(zh, "common.remove")}
                       onClick={() => removeTask(task.id)}
+                      className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-destructive disabled:opacity-50"
                     >
                       <Trash2 className="size-3.5" />
-                    </Button>
+                    </button>
                   </div>
                 </div>
 
                 {isEditing ? (
-                  <div className="mt-2.5 space-y-2 border-t pt-2.5">
+                  <div className="mt-2 space-y-2 pl-6">
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                       <Input
                         value={task.title}
                         disabled={busy}
                         onChange={(e) => updateTask(task.id, { title: e.target.value })}
-                        placeholder={tx(zh, "题目标题", "Task title")}
+                        placeholder={tWork(zh, "tasks.titlePlaceholder")}
                         className="h-8 text-xs sm:col-span-2"
                       />
                       <select
@@ -1754,9 +2173,9 @@ export function TaskBankPanel({
                         onChange={(e) => updateTask(task.id, { mode: e.target.value })}
                         className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                       >
-                        <option value="free">{tx(zh, "自由创作", "Free writing")}</option>
-                        <option value="rewrite">{tx(zh, "改写底稿", "Rewrite")}</option>
-                        <option value="continue">{tx(zh, "续写前文", "Continue")}</option>
+                        <option value="free">{tWork(zh, "tasks.modeFree")}</option>
+                        <option value="rewrite">{tWork(zh, "tasks.modeRewrite")}</option>
+                        <option value="continue">{tWork(zh, "tasks.modeContinue")}</option>
                       </select>
                     </div>
                     <Textarea
@@ -1764,8 +2183,8 @@ export function TaskBankPanel({
                       disabled={busy}
                       value={task.prompt}
                       onChange={(e) => updateTask(task.id, { prompt: e.target.value })}
-                      placeholder={tx(zh, "写给写作模型的题面与约束…", "Prompt & constraints for the writer…")}
-                      className="text-xs leading-relaxed"
+                      placeholder={tWork(zh, "tasks.promptPlaceholder")}
+                      className="bg-muted/50 text-xs leading-relaxed"
                     />
                     {task.mode === "rewrite" || task.mode === "continue" ? (
                       <Textarea
@@ -1775,46 +2194,42 @@ export function TaskBankPanel({
                         onChange={(e) => updateTask(task.id, { material: e.target.value })}
                         placeholder={
                           task.mode === "rewrite"
-                            ? tx(zh, "待改写的底稿正文…", "Base draft to rewrite…")
-                            : tx(zh, "需要续写的前文…", "Preceding text to continue…")
+                            ? tWork(zh, "tasks.materialRewritePlaceholder")
+                            : tWork(zh, "tasks.materialContinuePlaceholder")
                         }
-                        className="font-serif text-xs leading-relaxed"
+                        className="bg-muted/50 font-serif text-xs leading-relaxed"
                       />
                     ) : null}
                     <Input
                       value={task.focus}
                       disabled={busy}
                       onChange={(e) => updateTask(task.id, { focus: e.target.value })}
-                      placeholder={tx(
-                        zh,
-                        "观察重点（仅给阅读者/评审看，不发给写作模型）",
-                        "Observation focus (for reader/reviewer only; never sent to writer)",
-                      )}
+                      placeholder={tWork(zh, "tasks.focusPlaceholder")}
                       className="h-8 text-xs"
                     />
-                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <div className="flex flex-wrap items-center justify-end gap-2">
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="ghost"
                         size="sm"
                         disabled={savingTaskId === task.id || !task.prompt.trim()}
-                        className="h-7 px-2 text-[11px]"
-                        onClick={() => saveTaskToLibrary(task, "public")}
+                        className="h-7 px-2 text-xs"
+                        onClick={() => void saveTaskToLibrary(task, "public")}
                       >
                         <Save className="size-3" />
-                        {tx(zh, "存入公共题库", "Save to public")}
+                        {tWork(zh, "tasks.savePublic")}
                       </Button>
                       {styleId ? (
                         <Button
                           type="button"
-                          variant="outline"
+                          variant="ghost"
                           size="sm"
                           disabled={savingTaskId === task.id || !task.prompt.trim()}
-                          className="h-7 px-2 text-[11px]"
-                          onClick={() => saveTaskToLibrary(task, "style")}
+                          className="h-7 px-2 text-xs"
+                          onClick={() => void saveTaskToLibrary(task, "style")}
                         >
                           <Save className="size-3" />
-                          {tx(zh, "存入文风题库", "Save to style")}
+                          {tWork(zh, "tasks.saveStyle")}
                         </Button>
                       ) : null}
                     </div>

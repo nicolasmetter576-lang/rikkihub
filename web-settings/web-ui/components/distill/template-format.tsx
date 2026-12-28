@@ -18,8 +18,9 @@ import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
-import { SettingsField, SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { distillApi } from "@overlay/lib/distill";
+import { DistillSegmented } from "./library-surface";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
 import type {
   DistillAssistantPreview,
@@ -472,7 +473,7 @@ export function DistillOutputFormatEditor({
       <div className="space-y-1.5">
         <span className="text-sm font-medium">{t("template.writingMode")}</span>
         <div className={cn(disabled && "pointer-events-none opacity-60")}>
-          <SettingsSegmented<DistillWritingStyle>
+          <DistillSegmented<DistillWritingStyle>
             value={normalized.writingStyle}
             onChange={(writingStyle) => patch({ writingStyle })}
             options={[
@@ -733,7 +734,7 @@ export function DistillBlockFormatOverrideEditor({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium">{t("template.blockOverrideTitle")}</span>
         <div className={cn(disabled && "pointer-events-none opacity-60")}>
-          <SettingsSegmented<"global" | "custom">
+          <DistillSegmented<"global" | "custom">
             value={expanded ? "custom" : "global"}
             onChange={(mode) => {
               if (mode === "global") {
@@ -1279,7 +1280,7 @@ export function DistillDualPreviewPanel({
         </button>
 
         {open && (
-          <SettingsSegmented<"model" | "assistant">
+          <DistillSegmented<"model" | "assistant">
             value={target}
             onChange={setTarget}
             options={[
@@ -1307,7 +1308,7 @@ export function DistillDualPreviewPanel({
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  <SettingsSegmented<"entries" | "combined">
+                  <DistillSegmented<"entries" | "combined">
                     value={assistantView}
                     onChange={setAssistantView}
                     options={[

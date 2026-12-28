@@ -38,13 +38,21 @@ import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
-import {
-  SettingsField,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
-import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import {
+  DISTILL_QUERY_KEYS,
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import type {
   DistillCandidate,
@@ -622,6 +630,9 @@ function TrialGroupSession({
   );
 
   const tuneSiwcBlocked = isTrialSelectionSiwc(settings, tuneModelOverride);
+  const hasUnsavedTuneOrOverall =
+    tuneInstruction.trim().length > 0 || Object.values(dirtyOverallPieces).some(Boolean);
+  useBeforeUnloadGuard(hasUnsavedTuneOrOverall);
 
   const pendingReviewBaseRound = React.useMemo(() => {
     if (!group?.pendingReview) return null;
@@ -775,7 +786,7 @@ function TrialGroupSession({
           group.summary.errorCode,
           t,
           normalizedGroupErrorCode === "trial_no_changes" ? "adjust" : "generic",
-        ) ?? group.summary.errorCode)
+        ) ?? t("common.actionFailed"))
       : null;
 
   return (
@@ -972,9 +983,9 @@ function TrialGroupSession({
                     aria-pressed={selected}
                     onClick={() => setSelectedRoundId(r.id)}
                     className={cn(
-                      "inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors",
+                      "inline-flex min-h-9 items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors sm:min-h-7",
                       selected
-                        ? "border-primary bg-primary text-primary-foreground font-medium"
+                        ? "border-primary/40 bg-primary/15 font-medium text-primary"
                         : "bg-background text-foreground hover:bg-accent",
                     )}
                   >
@@ -1012,7 +1023,9 @@ function TrialGroupSession({
               </Button>
               <Button
                 type="button"
+                variant="secondary"
                 size="xs"
+                className={TOUCH_BTN_CLASS}
                 disabled={adoptingRoundId === currentRound.id}
                 onClick={() => void onAdoptRoundStyle(group.summary.id, currentRound)}
               >
@@ -1162,7 +1175,7 @@ function TrialGroupSession({
                   <SlidersHorizontal className="size-4 text-primary" />
                   <span>{t("tune.title")}</span>
                 </h3>
-                <SettingsSegmented
+                <DistillSegmented
                   value={tuneMode}
                   onChange={setTuneMode}
                   options={[
@@ -1413,14 +1426,18 @@ function TrialGroupSession({
               )}
 
               <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-3">
-                <Button
+                <BlockedActionButton
                   type="button"
                   size="sm"
-                  disabled={
-                    submittingRound ||
-                    effectiveRewriteIds.length === 0 ||
-                    (tuneMode === "adjust" && allBlocksLocked) ||
-                    (tuneMode === "adjust" && tuneSiwcBlocked)
+                  busy={submittingRound}
+                  blockedReason={
+                    effectiveRewriteIds.length === 0
+                      ? t("tune.noRewriteSelected")
+                      : tuneMode === "adjust" && allBlocksLocked
+                        ? t("tune.allLockedTitle")
+                        : tuneMode === "adjust" && tuneSiwcBlocked
+                          ? t("setup.siwcBlocked")
+                          : null
                   }
                   onClick={() => void handleSubmitNextRound()}
                 >
@@ -1440,7 +1457,7 @@ function TrialGroupSession({
                           : t("tune.submitAdjust", { count: effectiveRewriteIds.length })
                         : t("tune.submitAsIs", { count: effectiveRewriteIds.length })}
                   </span>
-                </Button>
+                </BlockedActionButton>
               </div>
             </section>
           )}
@@ -1491,13 +1508,26 @@ export function DistillTrialPanel({
   // Top-level navigation: either active group or hub sub-view.
   const [activeGroupId, setActiveGroupId] = React.useState<string | null>(initialGroupId);
   const [hubView, setHubView] = React.useState<HubView>("setup");
+  const groupDraftsKey = styleId ? `trial:group-drafts:${styleId}` : "";
+  const selectedQuestionsKey = styleId ? `trial:selected-questions:${styleId}` : "";
+  const aiDraftsKey = styleId ? `trial:ai-drafts:${styleId}` : "";
+
   const groupDraftsRef = React.useRef<Map<string, GroupSessionDraft>>(new Map());
+  React.useEffect(() => {
+    const saved = groupDraftsKey
+      ? readDistillLocalDraft<Record<string, GroupSessionDraft>>(groupDraftsKey)
+      : undefined;
+    groupDraftsRef.current = new Map(saved ? Object.entries(saved) : []);
+  }, [groupDraftsKey]);
 
   const handleGroupDraftChange = React.useCallback(
     (gid: string, next: GroupSessionDraft) => {
       groupDraftsRef.current.set(gid, next);
+      if (groupDraftsKey) {
+        writeDistillLocalDraft(groupDraftsKey, Object.fromEntries(groupDraftsRef.current.entries()));
+      }
     },
-    [],
+    [groupDraftsKey],
   );
 
   React.useEffect(() => {
@@ -1597,7 +1627,44 @@ export function DistillTrialPanel({
 
   const [modelOverride, setModelOverride] = React.useState<DistillModelSelection | null>(null);
   const [streamChoice, setStreamChoice] = React.useState<StreamChoice>("follow");
-  const [selectedQuestions, setSelectedQuestions] = React.useState<DistillTrialTask[]>([]);
+  const [selectedQuestions, setSelectedQuestions] = React.useState<DistillTrialTask[]>(() =>
+    selectedQuestionsKey
+      ? (readDistillLocalDraft<DistillTrialTask[]>(selectedQuestionsKey) ?? [])
+      : [],
+  );
+  // Lifted AI question drafts persisted per style so picking one never wipes the rest.
+  const [aiQuestionDrafts, setAiQuestionDrafts] = React.useState<DistillTrialTask[]>(() =>
+    aiDraftsKey ? (readDistillLocalDraft<DistillTrialTask[]>(aiDraftsKey) ?? []) : [],
+  );
+
+  const [loadedQuestionsKey, setLoadedQuestionsKey] = React.useState(selectedQuestionsKey);
+  React.useEffect(() => {
+    setLoadedQuestionsKey(selectedQuestionsKey);
+    setSelectedQuestions(
+      selectedQuestionsKey
+        ? (readDistillLocalDraft<DistillTrialTask[]>(selectedQuestionsKey) ?? [])
+        : [],
+    );
+    setAiQuestionDrafts(
+      aiDraftsKey ? (readDistillLocalDraft<DistillTrialTask[]>(aiDraftsKey) ?? []) : [],
+    );
+  }, [aiDraftsKey, selectedQuestionsKey]);
+
+  React.useEffect(() => {
+    if (!selectedQuestionsKey || loadedQuestionsKey !== selectedQuestionsKey) return;
+    writeDistillLocalDraft(
+      selectedQuestionsKey,
+      selectedQuestions.length > 0 ? selectedQuestions : undefined,
+    );
+  }, [loadedQuestionsKey, selectedQuestions, selectedQuestionsKey]);
+
+  React.useEffect(() => {
+    if (!aiDraftsKey || loadedQuestionsKey !== selectedQuestionsKey) return;
+    writeDistillLocalDraft(
+      aiDraftsKey,
+      aiQuestionDrafts.length > 0 ? aiQuestionDrafts : undefined,
+    );
+  }, [aiDraftsKey, aiQuestionDrafts, loadedQuestionsKey, selectedQuestionsKey]);
   const [adhocDialogOpen, setAdhocDialogOpen] = React.useState(false);
   const [editingSelectedIndex, setEditingSelectedIndex] = React.useState<number | null>(null);
   const [aiDialogOpen, setAiDialogOpen] = React.useState(false);
@@ -1673,9 +1740,19 @@ export function DistillTrialPanel({
     });
   }, []);
 
-  const handleAddDraftQuestion = React.useCallback((task: DistillTrialTask) => {
-    setSelectedQuestions((prev) => [...prev, { ...task, mode: normalizeTrialMode(task.mode) }]);
-  }, []);
+  const handleAddDraftQuestion = React.useCallback(
+    (task: DistillTrialTask) => {
+      const normalized = { ...task, mode: normalizeTrialMode(task.mode) };
+      setSelectedQuestions((prev) => {
+        if (prev.some((item) => item.id === normalized.id)) {
+          return prev.filter((item) => item.id !== normalized.id);
+        }
+        return [...prev, normalized];
+      });
+      toast.success(t("tasks.selectedBadge"));
+    },
+    [t],
+  );
 
   const validateSetupQuestions = (): boolean => {
     if (selectedQuestions.length === 0) {
@@ -1854,7 +1931,12 @@ export function DistillTrialPanel({
         <FlaskConical className="mx-auto size-8 text-muted-foreground" />
         <h2 className="text-base font-semibold">{t("emptyStyle.title")}</h2>
         <p className="text-sm text-muted-foreground">{t("emptyStyle.desc")}</p>
-        <Button type="button" size="sm" onClick={onOpenStyleTab}>
+        <Button
+          type="button"
+          size="sm"
+          className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+          onClick={onOpenStyleTab}
+        >
           <FilePenLine className="size-4" />
           <span>{t("emptyStyle.goStyle")}</span>
         </Button>
@@ -1878,7 +1960,7 @@ export function DistillTrialPanel({
       {!activeGroupId ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card/70 px-3 py-2">
-            <SettingsSegmented
+            <DistillSegmented
               value={hubView}
               onChange={setHubView}
               options={[
@@ -1967,7 +2049,7 @@ export function DistillTrialPanel({
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="space-y-2">
                     <SettingsField label={t("setup.styleSource")}>
-                      <SettingsSegmented
+                      <DistillSegmented
                         value={sourceMode}
                         onChange={setSourceMode}
                         options={[
@@ -1981,44 +2063,80 @@ export function DistillTrialPanel({
                       />
                     </SettingsField>
 
-                    {sourceMode === "version" && (
-                      <select
-                        value={selectedVersionId}
-                        aria-label={t("setup.pickVersion")}
-                        onChange={(event) => setSelectedVersionId(event.target.value)}
-                        className="h-9 w-full rounded-md border bg-background px-2.5 text-sm"
-                      >
-                        {versions.length === 0 ? (
-                          <option value="">{t("setup.noVersions")}</option>
-                        ) : (
-                          versions.map((v) => (
-                            <option key={v.id} value={v.id}>
-                              v{v.versionNumber} · {v.name || v.kind}
-                              {v.isFinalized ? ` (${tDistill("version.finalizedBadge")})` : ""}
-                            </option>
-                          ))
-                        )}
-                      </select>
-                    )}
+                    {sourceMode === "version" &&
+                      (versionsQuery.isError ? (
+                        <div
+                          role="alert"
+                          className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive"
+                        >
+                          <span>{formatTrialError(versionsQuery.error, t, t("common.loadFailed"))}</span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => void versionsQuery.refetch()}
+                          >
+                            <RefreshCw className="size-3" />
+                            <span>{t("common.retry")}</span>
+                          </Button>
+                        </div>
+                      ) : (
+                        <select
+                          value={selectedVersionId}
+                          aria-label={t("setup.pickVersion")}
+                          onChange={(event) => setSelectedVersionId(event.target.value)}
+                          className="h-9 w-full rounded-md border bg-background px-2.5 text-sm"
+                        >
+                          {versions.length === 0 ? (
+                            <option value="">{t("setup.noVersions")}</option>
+                          ) : (
+                            versions.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                v{v.versionNumber} · {v.name || v.kind}
+                                {v.isFinalized ? ` (${tDistill("version.finalizedBadge")})` : ""}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      ))}
 
-                    {sourceMode === "candidate" && (
-                      <select
-                        value={selectedCandidateId}
-                        aria-label={t("setup.pickCandidate")}
-                        onChange={(event) => setSelectedCandidateId(event.target.value)}
-                        className="h-9 w-full rounded-md border bg-background px-2.5 text-sm"
-                      >
-                        {activeCandidates.length === 0 ? (
-                          <option value="">{t("setup.noCandidates")}</option>
-                        ) : (
-                          activeCandidates.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              #{c.attempt} · {c.status} ({c.items.length})
-                            </option>
-                          ))
-                        )}
-                      </select>
-                    )}
+                    {sourceMode === "candidate" &&
+                      (candidatesQuery.isError ? (
+                        <div
+                          role="alert"
+                          className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive"
+                        >
+                          <span>
+                            {formatTrialError(candidatesQuery.error, t, t("common.loadFailed"))}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => void candidatesQuery.refetch()}
+                          >
+                            <RefreshCw className="size-3" />
+                            <span>{t("common.retry")}</span>
+                          </Button>
+                        </div>
+                      ) : (
+                        <select
+                          value={selectedCandidateId}
+                          aria-label={t("setup.pickCandidate")}
+                          onChange={(event) => setSelectedCandidateId(event.target.value)}
+                          className="h-9 w-full rounded-md border bg-background px-2.5 text-sm"
+                        >
+                          {activeCandidates.length === 0 ? (
+                            <option value="">{t("setup.noCandidates")}</option>
+                          ) : (
+                            activeCandidates.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                #{c.attempt} · {c.status} ({c.items.length})
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      ))}
                   </div>
 
                   {/* Model & streaming */}
@@ -2034,7 +2152,7 @@ export function DistillTrialPanel({
                     {effectiveSetupModel?.providerType !== "antigravity_cli" && (
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="text-muted-foreground">{t("setup.streamLabel")}:</span>
-                        <SettingsSegmented
+                        <DistillSegmented
                           value={streamChoice}
                           onChange={setStreamChoice}
                           options={[
@@ -2056,7 +2174,7 @@ export function DistillTrialPanel({
                 {/* Writing identity */}
                 <div className="space-y-2 border-t pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <SettingsSegmented
+                    <DistillSegmented
                       value={identityMode}
                       onChange={setIdentityMode}
                       options={[
@@ -2239,11 +2357,18 @@ export function DistillTrialPanel({
 
                 {/* Preview & Start action row */}
                 <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-3">
-                  <Button
+                  <BlockedActionButton
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={previewing || starting || selectedQuestions.length === 0 || setupSiwcBlocked}
+                    busy={previewing || starting}
+                    blockedReason={
+                      selectedQuestions.length === 0
+                        ? t("setup.noQuestionsError")
+                        : setupSiwcBlocked
+                          ? t("setup.siwcBlocked")
+                          : null
+                    }
                     onClick={() => void handlePreviewStart()}
                   >
                     {previewing ? (
@@ -2252,11 +2377,18 @@ export function DistillTrialPanel({
                       <Eye className="size-4" />
                     )}
                     <span>{previewing ? t("setup.previewing") : t("setup.previewBtn")}</span>
-                  </Button>
-                  <Button
+                  </BlockedActionButton>
+                  <BlockedActionButton
                     type="button"
                     size="sm"
-                    disabled={starting || selectedQuestions.length === 0 || setupSiwcBlocked}
+                    busy={starting}
+                    blockedReason={
+                      selectedQuestions.length === 0
+                        ? t("setup.noQuestionsError")
+                        : setupSiwcBlocked
+                          ? t("setup.siwcBlocked")
+                          : null
+                    }
                     onClick={() => void handleStartTrial()}
                   >
                     {starting ? (
@@ -2269,7 +2401,7 @@ export function DistillTrialPanel({
                         ? t("setup.starting")
                         : t("setup.startBtn", { count: selectedQuestions.length })}
                     </span>
-                  </Button>
+                  </BlockedActionButton>
                 </div>
 
                 {/* Actual assembled request preview */}
@@ -2390,6 +2522,11 @@ export function DistillTrialPanel({
                 <TrialTaskLibrary
                   styleId={style.id}
                   tasks={tasks}
+                  loading={libraryQuery.isLoading}
+                  error={libraryQuery.isError ? libraryQuery.error : null}
+                  onRetry={refreshLibrary}
+                  aiDrafts={aiQuestionDrafts}
+                  onAiDraftsChange={setAiQuestionDrafts}
                   selectedTaskIds={selectedTaskIds}
                   defaultModel={effectiveSetupModel}
                   onToggleSelectTask={handleToggleSelectTask}
@@ -2403,7 +2540,12 @@ export function DistillTrialPanel({
           {/* HUB VIEW 2: TRIAL GROUPS LIST */}
           {hubView === "groups" && (
             <section className="space-y-2.5">
-              {groups.length === 0 ? (
+              {libraryQuery.isLoading && groups.length === 0 ? (
+                <p role="status" className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+                  <Loader2 className="size-4 motion-safe:animate-spin" />
+                  <span>{t("common.loading")}</span>
+                </p>
+              ) : libraryQuery.isError && groups.length === 0 ? null : groups.length === 0 ? (
                 <div className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
                   {t("groups.empty")}
                 </div>
@@ -2453,7 +2595,7 @@ export function DistillTrialPanel({
                                   summary.errorCode.trim().toLowerCase() === "trial_no_changes"
                                     ? "adjust"
                                     : "generic",
-                                ) ?? summary.errorCode}
+                                ) ?? t("common.actionFailed")}
                               </span>
                             )}
                           </div>
@@ -2461,7 +2603,9 @@ export function DistillTrialPanel({
 
                         <Button
                           type="button"
+                          variant="secondary"
                           size="xs"
+                          className={TOUCH_BTN_CLASS}
                           onClick={() => openGroupSession(summary.id)}
                         >
                           <span>{t("groups.open")}</span>
@@ -2480,6 +2624,11 @@ export function DistillTrialPanel({
               <TrialTaskLibrary
                 styleId={style.id}
                 tasks={tasks}
+                loading={libraryQuery.isLoading}
+                error={libraryQuery.isError ? libraryQuery.error : null}
+                onRetry={refreshLibrary}
+                aiDrafts={aiQuestionDrafts}
+                onAiDraftsChange={setAiQuestionDrafts}
                 selectedTaskIds={selectedTaskIds}
                 defaultModel={effectiveSetupModel}
                 onToggleSelectTask={handleToggleSelectTask}
@@ -2495,6 +2644,9 @@ export function DistillTrialPanel({
               <TrialSamplesPanel
                 styleId={style.id}
                 samples={samples}
+                loading={libraryQuery.isLoading}
+                error={libraryQuery.isError ? libraryQuery.error : null}
+                onRetry={refreshLibrary}
                 onSamplesChanged={refreshLibrary}
               />
             </section>
@@ -2562,6 +2714,9 @@ export function DistillTrialPanel({
         open={aiDialogOpen}
         styleId={style.id}
         defaultModel={effectiveSetupModel}
+        drafts={aiQuestionDrafts}
+        onDraftsChange={setAiQuestionDrafts}
+        selectedTaskIds={selectedTaskIds}
         onOpenChange={setAiDialogOpen}
         onUseDraft={handleAddDraftQuestion}
         onSavedToLibrary={refreshLibrary}

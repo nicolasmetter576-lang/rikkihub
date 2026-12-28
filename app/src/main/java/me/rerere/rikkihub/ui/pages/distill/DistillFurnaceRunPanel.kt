@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,11 +36,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,8 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -81,31 +82,33 @@ import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillCandidate
 import me.rerere.rikkihub.data.distill.DistillCandidateScopeMode
 import me.rerere.rikkihub.data.distill.DistillCandidateStatus
+import me.rerere.rikkihub.data.distill.DistillErrorCodes
 import me.rerere.rikkihub.data.distill.DistillFurnaceAction
 import me.rerere.rikkihub.data.distill.DistillFurnaceGroup
 import me.rerere.rikkihub.data.distill.DistillFurnaceGroupStatus
 import me.rerere.rikkihub.data.distill.DistillFurnaceLockProblem
 import me.rerere.rikkihub.data.distill.DistillFurnaceMethod
 import me.rerere.rikkihub.data.distill.DistillFurnaceOutput
-import me.rerere.rikkihub.data.distill.DistillFurnaceOutputLock
 import me.rerere.rikkihub.data.distill.DistillFurnaceRun
 import me.rerere.rikkihub.data.distill.DistillFurnaceRunStatus
 import me.rerere.rikkihub.data.distill.DistillFurnaceRunSummary
 import me.rerere.rikkihub.data.distill.DistillFurnaceWeightMode
 import me.rerere.rikkihub.data.distill.DistillReceiptStatus
 import me.rerere.rikkihub.data.distill.DistillStyleDetail
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.composerSurface
 
-private data class PendingRetryConfirm(
+internal data class PendingRetryConfirm(
     val runId: String,
     val groupId: String,
     val isUnconfirmed: Boolean,
@@ -113,20 +116,20 @@ private data class PendingRetryConfirm(
     val streamOverride: Boolean?,
 )
 
-private data class PendingApplyOutputEdit(
+internal data class PendingApplyOutputEdit(
     val runId: String,
     val output: DistillFurnaceOutput,
     val expectedCurrent: String,
 )
 
-private data class PendingManualBlockEdit(
+internal data class PendingManualBlockEdit(
     val styleDetail: DistillStyleDetail,
     val blockId: String,
     val title: String,
     val initialText: String,
 )
 
-private data class PendingFileDialog(
+internal data class PendingFileDialog(
     val runId: String,
     val suggestedName: String,
     val forMerge: Boolean,
@@ -140,6 +143,7 @@ internal fun DistillFurnaceRunPanel(
     activeRunStyle: DistillStyleDetail?,
     activeRunCandidates: List<DistillCandidate>,
     activeRunAdjustmentWorks: List<DistillAdjustmentWork>,
+    lockedTargetIds: Map<String, String>,
     busy: Boolean,
     listState: LazyListState,
     onScrollChanged: (Int, Int) -> Unit,
@@ -147,24 +151,17 @@ internal fun DistillFurnaceRunPanel(
     onStopRun: (String) -> Unit,
     onRetryGroup: (runId: String, groupIds: List<String>, confirmResend: Boolean, streamOverride: Boolean?) -> Unit,
     onResolveConflict: (runId: String, targetId: String, keepLockId: String?, keepAll: Boolean) -> Unit,
-    onApplyOutput: (runId: String, targetId: String, text: String, expectedCurrent: String, onDone: () -> Unit) -> Unit,
-    onSaveManualBlockEdit: (styleDetail: DistillStyleDetail, blockId: String, expected: String, next: String, onDone: () -> Unit) -> Unit,
+    onToggleLockOutput: (runId: String, targetId: String, existingLockId: String?) -> Unit,
+    onRequestRetryConfirm: (PendingRetryConfirm) -> Unit,
+    onRequestApplyEdit: (PendingApplyOutputEdit) -> Unit,
+    onRequestManualEdit: (PendingManualBlockEdit) -> Unit,
     onOpenAiAdjust: (styleDetail: DistillStyleDetail, scopeMode: DistillCandidateScopeMode, blockIds: List<String>) -> Unit,
     onOpenCandidates: (candidateId: String?) -> Unit,
     onStopAdjustment: (String) -> Unit,
     onRetryAdjustment: (String, Boolean) -> Unit,
-    onOpenTrial: (styleId: String) -> Unit,
-    onLockOutputAndRebrew: (runId: String, targetId: String, extraOutputLocks: List<DistillFurnaceOutputLock>) -> Unit,
-    onRebrewSame: (runId: String, outputLocks: List<DistillFurnaceOutputLock>) -> Unit,
-    onLoadRunToEdit: (runId: String, lockTargetIds: Set<String>) -> Unit,
-    onFileRun: (runId: String, name: String, openMergeAfter: Boolean) -> Unit,
-    onOpenFiledStyle: (styleId: String) -> Unit,
-    onOpenMergeDirectly: (styleId: String) -> Unit,
-    onDiscardRun: (runId: String, ordinal: Int) -> Unit,
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
 
     LaunchedEffect(listState) {
@@ -189,15 +186,9 @@ internal fun DistillFurnaceRunPanel(
 
     val run = activeRun
     val runId = run?.summary?.runId
-    val lockedTargetIds = remember(runId) { mutableStateListOf<String>() }
     val showOriginalMap = remember(runId) { mutableStateMapOf<String, Boolean>() }
     var snapshotExpanded by remember(runId) { mutableStateOf(false) }
     var dismissedAdjustWorkId by remember(runId) { mutableStateOf<String?>(null) }
-
-    var pendingRetryConfirm by remember { mutableStateOf<PendingRetryConfirm?>(null) }
-    var pendingApplyEdit by remember { mutableStateOf<PendingApplyOutputEdit?>(null) }
-    var pendingManualEdit by remember { mutableStateOf<PendingManualBlockEdit?>(null) }
-    var pendingFileDialog by remember { mutableStateOf<PendingFileDialog?>(null) }
 
     val openCandidates = remember(activeRunCandidates) {
         activeRunCandidates.filter {
@@ -211,29 +202,12 @@ internal fun DistillFurnaceRunPanel(
         }
     }
 
-    fun collectSelectedOutputLocks(currentRun: DistillFurnaceRun): List<DistillFurnaceOutputLock> {
-        val styleBlocksById = activeRunStyle?.blocks?.associateBy { it.id }.orEmpty()
-        return lockedTargetIds.mapNotNull { tId ->
-            val output = currentRun.groups.asSequence()
-                .flatMap { it.outputs.asSequence() }
-                .firstOrNull { it.targetId == tId }
-                ?: return@mapNotNull null
-            val text = if (!currentRun.summary.styleDeleted) {
-                styleBlocksById[output.blockId]?.content?.takeIf { it.isNotBlank() } ?: output.text
-            } else {
-                output.text
-            }
-            if (text.isBlank()) null
-            else DistillFurnaceOutputLock(targetId = tId, runId = currentRun.summary.runId, text = text)
-        }
-    }
-
     Column(modifier = modifier.fillMaxSize()) {
         // Horizontal run switcher
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -281,8 +255,8 @@ internal fun DistillFurnaceRunPanel(
                 .fillMaxWidth()
                 .weight(1f)
                 .testTag("furnace_run_list"),
-            contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // Run summary header (status, stop button, pending candidates, deleted notice)
             if (
@@ -301,17 +275,17 @@ internal fun DistillFurnaceRunPanel(
 
             // Collapsible frozen materials & weights snapshot for this run
             item("run_snapshot_${run.summary.runId}") {
-                RunFrozenMaterialsCard(
+                RunFrozenMaterialsSection(
                     run = run,
                     expanded = snapshotExpanded,
                     onToggle = { snapshotExpanded = !snapshotExpanded },
                 )
             }
 
-            // Each group and its outputs
+            // Each group and its outputs (frameless with hairline dividers)
             items(run.groups, key = { "${run.summary.runId}_${it.id}" }) { group ->
                 val isTogether = run.recipe.method == DistillFurnaceMethod.TOGETHER
-                RunGroupCard(
+                RunGroupSection(
                     run = run,
                     group = group,
                     isTogether = isTogether,
@@ -326,204 +300,51 @@ internal fun DistillFurnaceRunPanel(
                     },
                     onRetryClicked = { streamOverride ->
                         if (group.status == DistillFurnaceGroupStatus.UNCONFIRMED) {
-                            pendingRetryConfirm = PendingRetryConfirm(
-                                runId = run.summary.runId,
-                                groupId = group.id,
-                                isUnconfirmed = true,
-                                isTogether = isTogether,
-                                streamOverride = streamOverride,
+                            onRequestRetryConfirm(
+                                PendingRetryConfirm(
+                                    runId = run.summary.runId,
+                                    groupId = group.id,
+                                    isUnconfirmed = true,
+                                    isTogether = isTogether,
+                                    streamOverride = streamOverride,
+                                ),
                             )
                         } else {
                             onRetryGroup(run.summary.runId, listOf(group.id), false, streamOverride)
                         }
                     },
                     onToggleLockTarget = { targetId ->
-                        if (targetId in lockedTargetIds) lockedTargetIds.remove(targetId)
-                        else lockedTargetIds.add(targetId)
+                        onToggleLockOutput(run.summary.runId, targetId, lockedTargetIds[targetId])
                     },
                     onToggleOriginal = { targetId ->
                         showOriginalMap[targetId] = !(showOriginalMap[targetId] ?: false)
                     },
                     onOpenApplyEdit = { output, expected ->
-                        pendingApplyEdit = PendingApplyOutputEdit(
-                            runId = run.summary.runId,
-                            output = output,
-                            expectedCurrent = expected,
+                        onRequestApplyEdit(
+                            PendingApplyOutputEdit(
+                                runId = run.summary.runId,
+                                output = output,
+                                expectedCurrent = expected,
+                            ),
                         )
                     },
                     onOpenManualEdit = { detail, blockId, title, currentText ->
-                        pendingManualEdit = PendingManualBlockEdit(
-                            styleDetail = detail,
-                            blockId = blockId,
-                            title = title,
-                            initialText = currentText,
+                        onRequestManualEdit(
+                            PendingManualBlockEdit(
+                                styleDetail = detail,
+                                blockId = blockId,
+                                title = title,
+                                initialText = currentText,
+                            ),
                         )
                     },
                     onOpenBlockAiAdjust = { detail, blockId ->
                         onOpenAiAdjust(detail, DistillCandidateScopeMode.BLOCK, listOf(blockId))
                     },
-                    onLockAndRebrew = { targetId ->
-                        onLockOutputAndRebrew(
-                            run.summary.runId,
-                            targetId,
-                            collectSelectedOutputLocks(run),
-                        )
-                    },
                     onCopyText = onCopyText,
                 )
             }
         }
-
-        // Bottom thumb-reachable run actions bar
-        RunBottomActionBar(
-            run = run,
-            activeRunStyle = activeRunStyle,
-            lockedCount = lockedTargetIds.size,
-            busy = busy,
-            onTryWrite = { onOpenTrial(run.summary.styleId) },
-            onFileToLibrary = {
-                val suggested = run.summary.name.ifBlank {
-                    context.getString(R.string.distill_furnace_default_run_name, run.summary.ordinal)
-                }
-                pendingFileDialog = PendingFileDialog(run.summary.runId, suggested, forMerge = false)
-            },
-            onOpenFiledStyle = { onOpenFiledStyle(run.summary.styleId) },
-            onMergeAssistant = {
-                if (run.summary.filed && !run.summary.styleDeleted) {
-                    onOpenMergeDirectly(run.summary.styleId)
-                } else {
-                    val suggested = run.summary.name.ifBlank {
-                        context.getString(R.string.distill_furnace_default_run_name, run.summary.ordinal)
-                    }
-                    pendingFileDialog = PendingFileDialog(run.summary.runId, suggested, forMerge = true)
-                }
-            },
-            onRebrewSame = { onRebrewSame(run.summary.runId, collectSelectedOutputLocks(run)) },
-            onLoadToEdit = { onLoadRunToEdit(run.summary.runId, lockedTargetIds.toSet()) },
-            onAiAdjustFull = {
-                activeRunStyle?.let { detail ->
-                    onOpenAiAdjust(detail, DistillCandidateScopeMode.FULL, emptyList())
-                }
-            },
-            onDiscardRun = { onDiscardRun(run.summary.runId, run.summary.ordinal) },
-        )
-    }
-
-    // Unconfirmed retry confirmation dialog (explains possible billing + together full-group resend)
-    pendingRetryConfirm?.let { req ->
-        AlertDialog(
-            onDismissRequest = { pendingRetryConfirm = null },
-            title = { Text(stringResource(R.string.distill_furnace_retry_unconfirmed_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = stringResource(R.string.distill_furnace_retry_unconfirmed_desc),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    if (req.isTogether) {
-                        Text(
-                            text = stringResource(R.string.distill_furnace_retry_together_note),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingRetryConfirm = null
-                        onRetryGroup(req.runId, listOf(req.groupId), true, req.streamOverride)
-                    },
-                ) {
-                    Text(stringResource(R.string.distill_furnace_retry_confirm_btn))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingRetryConfirm = null }) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
-    }
-
-    // Edit & Apply dialog for outputs with lock mismatches or unapplied results
-    pendingApplyEdit?.let { req ->
-        ApplyOutputEditDialog(
-            output = req.output,
-            busy = busy,
-            onCopyText = onCopyText,
-            onConfirm = { editedText ->
-                onApplyOutput(req.runId, req.output.targetId, editedText, req.expectedCurrent) {
-                    pendingApplyEdit = null
-                }
-            },
-            onDismiss = { pendingApplyEdit = null },
-        )
-    }
-
-    // In-place manual block edit dialog (updates run's style directly via repository.updateStyle)
-    pendingManualEdit?.let { req ->
-        ManualEditBlockDialog(
-            title = req.title,
-            initialText = req.initialText,
-            busy = busy,
-            onConfirm = { nextText ->
-                onSaveManualBlockEdit(req.styleDetail, req.blockId, req.initialText, nextText) {
-                    pendingManualEdit = null
-                }
-            },
-            onDismiss = { pendingManualEdit = null },
-        )
-    }
-
-    // Save to library / File-before-merge dialog
-    pendingFileDialog?.let { req ->
-        var styleName by remember(req) { mutableStateOf(req.suggestedName) }
-        AlertDialog(
-            onDismissRequest = { if (!busy) pendingFileDialog = null },
-            title = { Text(stringResource(R.string.distill_furnace_file_dialog_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (req.forMerge) {
-                        Text(
-                            text = stringResource(R.string.distill_furnace_file_for_merge_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    OutlinedTextField(
-                        value = styleName,
-                        onValueChange = { styleName = it },
-                        label = { Text(stringResource(R.string.distill_furnace_file_name_label)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("furnace_file_name_input"),
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val finalName = styleName.trim().ifBlank { req.suggestedName }
-                        pendingFileDialog = null
-                        onFileRun(req.runId, finalName, req.forMerge)
-                    },
-                    enabled = !busy && styleName.isNotBlank(),
-                ) {
-                    Text(
-                        stringResource(
-                            if (req.forMerge) R.string.distill_furnace_file_and_merge
-                            else R.string.distill_save,
-                        ),
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingFileDialog = null }, enabled = !busy) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
     }
 }
 
@@ -578,6 +399,121 @@ private fun lockProblemLabel(problem: DistillFurnaceLockProblem): String = strin
     },
 )
 
+@StringRes
+internal fun furnaceErrorAdviceRes(
+    errorCode: String?,
+    isUnconfirmed: Boolean = false,
+): Int = when {
+    isUnconfirmed || errorCode in setOf(
+        DistillErrorCodes.UNCONFIRMED_RESULT,
+        DistillErrorCodes.BATCH_UNCONFIRMED,
+        DistillErrorCodes.PROCESS_INTERRUPTED,
+        DistillErrorCodes.RESTORE_GENERATION_CHANGED,
+        "unconfirmed_result",
+    ) -> R.string.distill_furnace_err_advice_unconfirmed
+    errorCode in setOf(
+        DistillErrorCodes.NETWORK_ERROR,
+        DistillErrorCodes.NETWORK_TIMEOUT,
+    ) -> R.string.distill_furnace_err_advice_network
+    errorCode in setOf(
+        DistillErrorCodes.AUTH_FAILED,
+        DistillErrorCodes.PROVIDER_DISABLED,
+        DistillErrorCodes.MODEL_UNAVAILABLE,
+        DistillErrorCodes.NO_MODEL,
+        DistillErrorCodes.CLI_AUTH_REQUIRED,
+        DistillErrorCodes.CLI_ENV_UNBOUND,
+    ) -> R.string.distill_furnace_err_advice_auth
+    errorCode in setOf(
+        DistillErrorCodes.RATE_LIMITED,
+        DistillErrorCodes.SPEND_LIMIT_REACHED,
+    ) -> R.string.distill_furnace_err_advice_rate_limit
+    errorCode in setOf(
+        DistillErrorCodes.OUTPUT_INCOMPLETE,
+        DistillErrorCodes.OUTPUT_TRUNCATED,
+        DistillErrorCodes.EMPTY_OUTPUT,
+        DistillErrorCodes.STREAM_INCOMPATIBLE,
+        DistillErrorCodes.CONTENT_FILTERED,
+    ) -> R.string.distill_furnace_err_advice_incomplete
+    else -> R.string.distill_furnace_err_advice_generic
+}
+
+@Composable
+internal fun FurnaceErrorDetailBanner(
+    errorCode: String?,
+    httpStatus: Int? = null,
+    isUnconfirmed: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember(errorCode, httpStatus, isUnconfirmed) { mutableStateOf(false) }
+    val headline = if (errorCode != null) {
+        stringResource(distillJobErrorLabelRes(errorCode))
+    } else if (isUnconfirmed) {
+        stringResource(R.string.distill_furnace_run_status_unconfirmed)
+    } else {
+        stringResource(R.string.distill_furnace_err_generic)
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.Alert02,
+                contentDescription = null,
+                tint = colors.error,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = headline,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = colors.error,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                onClick = { expanded = !expanded },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                modifier = Modifier.height(26.dp),
+            ) {
+                Text(
+                    text = stringResource(
+                        if (expanded) R.string.distill_furnace_err_hide_detail
+                        else R.string.distill_furnace_err_what_to_do,
+                    ),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 21.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = stringResource(furnaceErrorAdviceRes(errorCode, isUnconfirmed)),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                if (httpStatus != null) {
+                    Text(
+                        text = stringResource(R.string.distill_furnace_err_http_hint, httpStatus),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun RunStatusHeaderCard(
     run: DistillFurnaceRun,
@@ -593,15 +529,15 @@ private fun RunStatusHeaderCard(
     Surface(
         shape = MaterialTheme.shapes.small,
         color = when {
-            isWarning -> colors.errorContainer.copy(alpha = 0.55f)
-            isActive -> colors.primaryContainer.copy(alpha = 0.5f)
+            isWarning -> colors.errorContainer.copy(alpha = 0.45f)
+            isActive -> colors.primaryContainer.copy(alpha = 0.45f)
             else -> colors.surfaceContainerLow
         },
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -611,30 +547,22 @@ private fun RunStatusHeaderCard(
                 if (isActive) {
                     CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
                 }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = buildString {
-                            append(stringResource(R.string.distill_furnace_run_ordinal, run.summary.ordinal))
+                Text(
+                    text = buildString {
+                        append(stringResource(R.string.distill_furnace_run_ordinal, run.summary.ordinal))
+                        append(" · ")
+                        append(runStatusShortLabel(run.summary))
+                        if (run.summary.filed && run.summary.name.isNotBlank()) {
                             append(" · ")
-                            append(runStatusShortLabel(run.summary))
-                            if (run.summary.filed && run.summary.name.isNotBlank()) {
-                                append(" · ")
-                                append(run.summary.name)
-                            }
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    run.summary.errorCode?.let { errCode ->
-                        Text(
-                            text = stringResource(distillJobErrorLabelRes(errCode)),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.error,
-                        )
-                    }
-                }
+                            append(run.summary.name)
+                        }
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 if (isActive) {
                     OutlinedButton(
                         onClick = onStop,
@@ -654,10 +582,16 @@ private fun RunStatusHeaderCard(
                         Spacer(Modifier.width(4.dp))
                         Text(
                             "${stringResource(R.string.distill_candidates)} $pendingCandidateCount",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelMedium,
                         )
                     }
                 }
+            }
+            if (run.summary.errorCode != null) {
+                FurnaceErrorDetailBanner(
+                    errorCode = run.summary.errorCode,
+                    isUnconfirmed = run.summary.status == DistillFurnaceRunStatus.NEEDS_VERIFICATION,
+                )
             }
             if (run.summary.styleDeleted) {
                 Text(
@@ -671,7 +605,7 @@ private fun RunStatusHeaderCard(
 }
 
 @Composable
-private fun RunFrozenMaterialsCard(
+private fun RunFrozenMaterialsSection(
     run: DistillFurnaceRun,
     expanded: Boolean,
     onToggle: () -> Unit,
@@ -687,120 +621,113 @@ private fun RunFrozenMaterialsCard(
         else R.string.distill_furnace_weight_overall,
     )
 
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.6f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggle)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_furnace_run_snapshot_header, run.recipe.items.size),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "$methodLabel · $weightLabel",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier.padding(bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.distill_furnace_run_snapshot_header, run.recipe.items.size),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "$methodLabel · $weightLabel",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = null,
-                    tint = colors.onSurfaceVariant,
-                    modifier = Modifier.size(15.dp),
-                )
-            }
-            if (expanded) {
-                HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.5f))
-                Column(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    val targetMap = remember(run.recipe.targets) { run.recipe.targets.associateBy { it.id } }
-                    val previewByTarget = remember(run.preview) { run.preview.associateBy { it.targetId } }
-                    run.recipe.items.forEach { item ->
-                        val itemTitle = resolveFurnaceItemTitle(item, context)
-                        val kindText = furnaceItemKindLabel(item.kind)
-                        val shareSummary = if (run.recipe.weightMode == DistillFurnaceWeightMode.OVERALL) {
-                            val firstPct = run.preview.asSequence()
-                                .flatMap { it.shares.asSequence() }
-                                .firstOrNull { it.itemId == item.id }
-                                ?.percent
-                            val pctStr = firstPct?.let { " ($it%)" }.orEmpty()
-                            "${item.overallWeight}$pctStr"
-                        } else {
-                            item.parts.mapNotNull { it.targetId }.distinct().joinToString(" / ") { tId ->
-                                val tTitle = targetMap[tId]?.let { resolveFurnaceTargetLabel(it, context) }.orEmpty()
-                                val w = item.blockWeights[tId] ?: 1
-                                val pct = previewByTarget[tId]?.shares?.firstOrNull { it.itemId == item.id }?.percent
-                                val pctStr = pct?.let { " $it%" }.orEmpty()
-                                "$tTitle $w$pctStr"
-                            }.ifBlank { "${item.blockWeights[""] ?: 1}" }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "$itemTitle ($kindText)",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = shareSummary,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                val targetMap = remember(run.recipe.targets) { run.recipe.targets.associateBy { it.id } }
+                val previewByTarget = remember(run.preview) { run.preview.associateBy { it.targetId } }
+                run.recipe.items.forEach { item ->
+                    val itemTitle = resolveFurnaceItemTitle(item, context)
+                    val kindText = furnaceItemKindLabel(item.kind)
+                    val shareSummary = if (run.recipe.weightMode == DistillFurnaceWeightMode.OVERALL) {
+                        val firstPct = run.preview.asSequence()
+                            .flatMap { it.shares.asSequence() }
+                            .firstOrNull { it.itemId == item.id }
+                            ?.percent
+                        val pctStr = firstPct?.let { " ($it%)" }.orEmpty()
+                        "${item.overallWeight}$pctStr"
+                    } else {
+                        item.parts.mapNotNull { it.targetId }.distinct().joinToString(" / ") { tId ->
+                            val tTitle = targetMap[tId]?.let { resolveFurnaceTargetLabel(it, context) }.orEmpty()
+                            val w = item.blockWeights[tId] ?: 1
+                            val pct = previewByTarget[tId]?.shares?.firstOrNull { it.itemId == item.id }?.percent
+                            val pctStr = pct?.let { " $it%" }.orEmpty()
+                            "$tTitle $w$pctStr"
+                        }.ifBlank { "${item.blockWeights[""] ?: 1}" }
                     }
-                    if (run.recipe.requirement.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = "${stringResource(R.string.distill_furnace_requirement_label)}：${run.recipe.requirement}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant,
+                            text = "$itemTitle ($kindText)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                    }
-                    run.recipe.model?.modelName?.takeIf { it.isNotBlank() }?.let { modelName ->
                         Text(
-                            text = "${stringResource(R.string.distill_furnace_model_label)}：$modelName",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = shareSummary,
+                            style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
+                if (run.recipe.requirement.isNotBlank()) {
+                    Text(
+                        text = "${stringResource(R.string.distill_furnace_requirement_label)}：${run.recipe.requirement}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+                run.recipe.model?.modelName?.takeIf { it.isNotBlank() }?.let { modelName ->
+                    Text(
+                        text = "${stringResource(R.string.distill_furnace_model_label)}：$modelName",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
             }
         }
+        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RunGroupCard(
+private fun RunGroupSection(
     run: DistillFurnaceRun,
     group: DistillFurnaceGroup,
     isTogether: Boolean,
     streamingText: String,
     styleDetail: DistillStyleDetail?,
     styleBlocksById: Map<String, DistillBlock>,
-    lockedTargetIds: List<String>,
+    lockedTargetIds: Map<String, String>,
     showOriginalMap: Map<String, Boolean>,
     busy: Boolean,
     onResolveConflict: (targetId: String, keepLockId: String?, keepAll: Boolean) -> Unit,
@@ -810,7 +737,6 @@ private fun RunGroupCard(
     onOpenApplyEdit: (DistillFurnaceOutput, String) -> Unit,
     onOpenManualEdit: (DistillStyleDetail, String, String, String) -> Unit,
     onOpenBlockAiAdjust: (DistillStyleDetail, String) -> Unit,
-    onLockAndRebrew: (String) -> Unit,
     onCopyText: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -831,254 +757,238 @@ private fun RunGroupCard(
         group.status == DistillFurnaceGroupStatus.PARTIAL ||
         group.status == DistillFurnaceGroupStatus.UNCONFIRMED
 
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(0.6.dp, colors.outlineVariant.copy(alpha = 0.65f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("furnace_group_${group.id}"),
-    ) {
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                // A finished single-block group would only repeat the block title below
-                if (group.targetIds.size > 1 || group.outputs.size != 1 || group.status != DistillFurnaceGroupStatus.DONE) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (group.status.isActive) {
-                            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
-                        }
-                        Text(
-                            text = groupTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (group.attempt > 1) {
-                            CompactInlineTag(
-                                text = stringResource(R.string.distill_furnace_run_attempt, group.attempt),
-                                containerColor = colors.surfaceContainerHighest,
-                                contentColor = colors.onSurfaceVariant,
-                            )
-                        }
-                        CompactInlineTag(
-                            text = groupStatusLabel(group.status),
-                            containerColor = when (group.status) {
-                                DistillFurnaceGroupStatus.FAILED,
-                                DistillFurnaceGroupStatus.UNCONFIRMED,
-                                DistillFurnaceGroupStatus.CONFLICT,
-                                -> colors.errorContainer
-                                DistillFurnaceGroupStatus.PARTIAL -> colors.tertiaryContainer
-                                DistillFurnaceGroupStatus.DONE -> colors.primaryContainer.copy(alpha = 0.7f)
-                                else -> colors.secondaryContainer
-                            },
-                            contentColor = when (group.status) {
-                                DistillFurnaceGroupStatus.FAILED,
-                                DistillFurnaceGroupStatus.UNCONFIRMED,
-                                DistillFurnaceGroupStatus.CONFLICT,
-                                -> colors.onErrorContainer
-                                DistillFurnaceGroupStatus.PARTIAL -> colors.onTertiaryContainer
-                                DistillFurnaceGroupStatus.DONE -> colors.onPrimaryContainer
-                                else -> colors.onSecondaryContainer
-                            },
-                        )
-                    }
-                }
-
-                // AGY delivery receipt warning when non-full
-                if (group.receipt != DistillReceiptStatus.NOT_APPLICABLE &&
-                    group.receipt != DistillReceiptStatus.VERIFIED_FULL
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("furnace_group_${group.id}"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // A finished single-block group would only repeat the block title below
+            if (group.targetIds.size > 1 || group.outputs.size != 1 || group.status != DistillFurnaceGroupStatus.DONE) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    val receiptRes = when (group.receipt) {
-                        DistillReceiptStatus.PARTIAL -> R.string.distill_job_receipt_partial_plain
-                        DistillReceiptStatus.ZERO -> R.string.distill_job_receipt_zero_plain
-                        else -> R.string.distill_receipt_unverified
+                    if (group.status.isActive) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
                     }
                     Text(
-                        text = stringResource(receiptRes),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.error,
+                        text = groupTitle,
+                        style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (group.attempt > 1) {
+                        CompactInlineTag(
+                            text = stringResource(R.string.distill_furnace_run_attempt, group.attempt),
+                            containerColor = colors.surfaceContainerHighest,
+                            contentColor = colors.onSurfaceVariant,
+                        )
+                    }
+                    CompactInlineTag(
+                        text = groupStatusLabel(group.status),
+                        containerColor = when (group.status) {
+                            DistillFurnaceGroupStatus.FAILED,
+                            DistillFurnaceGroupStatus.UNCONFIRMED,
+                            DistillFurnaceGroupStatus.CONFLICT,
+                            -> colors.errorContainer
+                            DistillFurnaceGroupStatus.PARTIAL -> colors.tertiaryContainer
+                            DistillFurnaceGroupStatus.DONE -> colors.primaryContainer.copy(alpha = 0.7f)
+                            else -> colors.secondaryContainer
+                        },
+                        contentColor = when (group.status) {
+                            DistillFurnaceGroupStatus.FAILED,
+                            DistillFurnaceGroupStatus.UNCONFIRMED,
+                            DistillFurnaceGroupStatus.CONFLICT,
+                            -> colors.onErrorContainer
+                            DistillFurnaceGroupStatus.PARTIAL -> colors.onTertiaryContainer
+                            DistillFurnaceGroupStatus.DONE -> colors.onPrimaryContainer
+                            else -> colors.onSecondaryContainer
+                        },
                     )
                 }
+            }
 
-                // Whole-block lock conflict inline resolution (no model request)
-                if (group.status == DistillFurnaceGroupStatus.CONFLICT) {
-                    group.targetIds.forEach { tId ->
-                        val target = targetMap[tId]
-                        if (target != null) {
-                            FurnaceWholeLockConflictCard(
-                                target = target,
-                                recipe = run.recipe,
-                                action = DistillFurnaceAction.CONFLICT,
-                                onChoose = { keepId, keepAll -> onResolveConflict(tId, keepId, keepAll) },
-                            )
-                        }
+            // AGY delivery receipt warning when non-full
+            if (group.receipt != DistillReceiptStatus.NOT_APPLICABLE &&
+                group.receipt != DistillReceiptStatus.VERIFIED_FULL
+            ) {
+                val receiptRes = when (group.receipt) {
+                    DistillReceiptStatus.PARTIAL -> R.string.distill_job_receipt_partial_plain
+                    DistillReceiptStatus.ZERO -> R.string.distill_job_receipt_zero_plain
+                    else -> R.string.distill_receipt_unverified
+                }
+                Text(
+                    text = stringResource(receiptRes),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.error,
+                )
+            }
+
+            // Whole-block lock conflict inline resolution (no model request)
+            if (group.status == DistillFurnaceGroupStatus.CONFLICT) {
+                group.targetIds.forEach { tId ->
+                    val target = targetMap[tId]
+                    if (target != null) {
+                        FurnaceWholeLockConflictCard(
+                            target = target,
+                            recipe = run.recipe,
+                            action = DistillFurnaceAction.CONFLICT,
+                            onChoose = { keepId, keepAll -> onResolveConflict(tId, keepId, keepAll) },
+                        )
                     }
                 }
+            }
 
-                // Error details + retry controls
-                if (group.errorCode != null || canRetryGroup) {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        group.errorCode?.let { err ->
-                            val httpSuffix = group.errorHttpStatus?.let { " (HTTP $it)" }.orEmpty()
-                            Text(
-                                text = stringResource(distillJobErrorLabelRes(err)) + httpSuffix,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.error,
-                            )
-                        }
-                        if (canRetryGroup && isTogether) {
-                            Text(
-                                text = stringResource(R.string.distill_furnace_retry_together_note),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant,
-                            )
-                        }
-                        if (canRetryGroup) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+            // Error details + retry controls
+            if (group.errorCode != null || canRetryGroup) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (group.errorCode != null || group.status == DistillFurnaceGroupStatus.UNCONFIRMED) {
+                        FurnaceErrorDetailBanner(
+                            errorCode = group.errorCode,
+                            httpStatus = group.errorHttpStatus,
+                            isUnconfirmed = group.status == DistillFurnaceGroupStatus.UNCONFIRMED,
+                        )
+                    }
+                    if (canRetryGroup && isTogether) {
+                        Text(
+                            text = stringResource(R.string.distill_furnace_retry_together_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (canRetryGroup) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { onRetryClicked(null) },
+                                enabled = !busy && !run.summary.status.isActive,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                modifier = Modifier.testTag("furnace_retry_${group.id}"),
                             ) {
+                                Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(
+                                        if (isTogether) R.string.distill_furnace_retry_together
+                                        else R.string.distill_furnace_retry_group,
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                            if (group.canRetryNonStream) {
                                 OutlinedButton(
-                                    onClick = { onRetryClicked(null) },
+                                    onClick = { onRetryClicked(false) },
                                     enabled = !busy && !run.summary.status.isActive,
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                    modifier = Modifier.testTag("furnace_retry_${group.id}"),
                                 ) {
-                                    Icon(HugeIcons.Refresh01, null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
                                     Text(
-                                        text = stringResource(
-                                            if (isTogether) R.string.distill_furnace_retry_together
-                                            else R.string.distill_furnace_retry_group,
-                                        ),
+                                        text = stringResource(R.string.distill_furnace_retry_non_stream),
                                         style = MaterialTheme.typography.labelMedium,
                                     )
                                 }
-                                if (group.canRetryNonStream) {
-                                    OutlinedButton(
-                                        onClick = { onRetryClicked(false) },
-                                        enabled = !busy && !run.summary.status.isActive,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.distill_furnace_retry_non_stream),
-                                            style = MaterialTheme.typography.labelMedium,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Live streaming text while running
-                if (group.status.isActive && streamingText.isNotBlank()) {
-                    Surface(
-                        shape = MaterialTheme.shapes.extraSmall,
-                        color = colors.surface,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        SelectionContainer {
-                            Text(
-                                text = streamingText,
-                                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
-                                modifier = Modifier.padding(8.dp),
-                            )
-                        }
-                    }
-                }
-
-                // Per-block outputs
-                group.outputs.forEachIndexed { idx, output ->
-                    if (idx > 0) {
-                        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f))
-                    }
-                    val currentBlock = styleBlocksById[output.blockId]
-                    val currentText = if (!run.summary.styleDeleted && currentBlock != null && currentBlock.content.isNotBlank()) {
-                        currentBlock.content
-                    } else {
-                        output.text
-                    }
-                    val isEdited = output.applied && !run.summary.styleDeleted &&
-                        currentBlock != null && currentBlock.content != output.text
-
-                    RunOutputBlockSection(
-                        output = output,
-                        displayedText = currentText,
-                        isManuallyEdited = isEdited,
-                        styleDeleted = run.summary.styleDeleted,
-                        runActive = run.summary.status.isActive,
-                        lockedForRebrew = output.targetId in lockedTargetIds,
-                        showOriginal = showOriginalMap[output.targetId] == true,
-                        canManualEdit = styleDetail != null && !run.summary.styleDeleted && currentBlock != null,
-                        busy = busy,
-                        onToggleLock = { onToggleLockTarget(output.targetId) },
-                        onToggleOriginal = { onToggleOriginal(output.targetId) },
-                        onEditAndApply = { onOpenApplyEdit(output, currentBlock?.content.orEmpty()) },
-                        onManualEdit = {
-                            if (styleDetail != null && currentBlock != null) {
-                                onOpenManualEdit(styleDetail, currentBlock.id, output.title, currentBlock.content)
-                            }
-                        },
-                        onAiAdjust = {
-                            if (styleDetail != null && currentBlock != null) {
-                                onOpenBlockAiAdjust(styleDetail, currentBlock.id)
-                            }
-                        },
-                        onLockAndRebrew = { onLockAndRebrew(output.targetId) },
-                        onCopyText = onCopyText,
-                    )
-                }
-
-                // Unassigned or partial raw text (copyable)
-                if (group.unassignedText.isNotBlank()) {
-                    Surface(
-                        shape = MaterialTheme.shapes.extraSmall,
-                        color = colors.surface,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.distill_furnace_raw_output_label),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                IconButton(
-                                    onClick = { onCopyText(group.unassignedText) },
-                                    modifier = Modifier.size(24.dp),
-                                ) {
-                                    Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(14.dp))
-                                }
-                            }
-                            SelectionContainer {
-                                Text(
-                                    text = group.unassignedText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
                             }
                         }
                     }
                 }
             }
+
+            // Live streaming text while running
+            if (group.status.isActive && streamingText.isNotBlank()) {
+                SelectionContainer {
+                    Text(
+                        text = streamingText,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 23.sp),
+                        color = colors.onSurface,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    )
+                }
+            }
+
+            // Per-block outputs
+            group.outputs.forEachIndexed { idx, output ->
+                if (idx > 0) {
+                    HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
+                }
+                val currentBlock = styleBlocksById[output.blockId]
+                val currentText = if (!run.summary.styleDeleted && currentBlock != null && currentBlock.content.isNotBlank()) {
+                    currentBlock.content
+                } else {
+                    output.text
+                }
+                val isEdited = output.applied && !run.summary.styleDeleted &&
+                    currentBlock != null && currentBlock.content != output.text
+
+                RunOutputBlockSection(
+                    output = output,
+                    displayedText = currentText,
+                    isManuallyEdited = isEdited,
+                    styleDeleted = run.summary.styleDeleted,
+                    runActive = run.summary.status.isActive,
+                    lockedForRebrew = output.targetId in lockedTargetIds,
+                    showOriginal = showOriginalMap[output.targetId] == true,
+                    canManualEdit = styleDetail != null && !run.summary.styleDeleted && currentBlock != null,
+                    busy = busy,
+                    onToggleLock = { onToggleLockTarget(output.targetId) },
+                    onToggleOriginal = { onToggleOriginal(output.targetId) },
+                    onEditAndApply = { onOpenApplyEdit(output, currentBlock?.content.orEmpty()) },
+                    onManualEdit = {
+                        if (styleDetail != null && currentBlock != null) {
+                            onOpenManualEdit(styleDetail, currentBlock.id, output.title, currentBlock.content)
+                        }
+                    },
+                    onAiAdjust = {
+                        if (styleDetail != null && currentBlock != null) {
+                            onOpenBlockAiAdjust(styleDetail, currentBlock.id)
+                        }
+                    },
+                    onCopyText = onCopyText,
+                )
+            }
+
+            // Unassigned or partial raw text (copyable)
+            if (group.unassignedText.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.extraSmall)
+                        .background(colors.surfaceContainerLow)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_furnace_raw_output_label),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { onCopyText(group.unassignedText) },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(15.dp))
+                        }
+                    }
+                    SelectionContainer {
+                        Text(
+                            text = group.unassignedText,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 23.sp),
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.45f))
         }
     }
 }
@@ -1100,7 +1010,6 @@ private fun RunOutputBlockSection(
     onEditAndApply: () -> Unit,
     onManualEdit: () -> Unit,
     onAiAdjust: () -> Unit,
-    onLockAndRebrew: () -> Unit,
     onCopyText: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1110,17 +1019,17 @@ private fun RunOutputBlockSection(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("furnace_output_${output.targetId}"),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Block title + source + status + lock toggle
+        // Block title + source + status
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
                 text = output.title,
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1131,42 +1040,25 @@ private fun RunOutputBlockSection(
                 containerColor = colors.secondaryContainer.copy(alpha = 0.7f),
                 contentColor = colors.onSecondaryContainer,
             )
-            CompactInlineTag(
-                text = stringResource(
-                    when {
-                        !output.applied && hasBlockingIssues -> R.string.distill_furnace_output_lock_mismatch
-                        !output.applied -> R.string.distill_furnace_output_unapplied
-                        isManuallyEdited -> R.string.distill_furnace_output_edited
-                        else -> R.string.distill_furnace_output_applied
-                    },
-                ),
-                containerColor = when {
-                    !output.applied && hasBlockingIssues -> colors.errorContainer
-                    !output.applied -> colors.tertiaryContainer
-                    isManuallyEdited -> colors.primaryContainer
-                    else -> colors.surfaceContainerHighest
-                },
-                contentColor = when {
-                    !output.applied && hasBlockingIssues -> colors.onErrorContainer
-                    !output.applied -> colors.onTertiaryContainer
-                    isManuallyEdited -> colors.onPrimaryContainer
-                    else -> colors.onSurfaceVariant
-                },
-            )
-            IconButton(
-                onClick = onToggleLock,
-                modifier = Modifier
-                    .size(28.dp)
-                    .testTag("furnace_output_lock_${output.targetId}"),
-            ) {
-                Icon(
-                    imageVector = if (lockedForRebrew) HugeIcons.Lock else HugeIcons.LockOpen,
-                    contentDescription = stringResource(
-                        if (lockedForRebrew) R.string.distill_furnace_locked_for_rebrew
-                        else R.string.distill_furnace_lock_for_rebrew,
+            if (!output.applied || isManuallyEdited) {
+                CompactInlineTag(
+                    text = stringResource(
+                        when {
+                            !output.applied && hasBlockingIssues -> R.string.distill_furnace_output_lock_mismatch
+                            !output.applied -> R.string.distill_furnace_output_unapplied
+                            else -> R.string.distill_furnace_output_edited
+                        },
                     ),
-                    tint = if (lockedForRebrew) colors.primary else colors.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
+                    containerColor = when {
+                        !output.applied && hasBlockingIssues -> colors.errorContainer
+                        !output.applied -> colors.tertiaryContainer
+                        else -> colors.primaryContainer
+                    },
+                    contentColor = when {
+                        !output.applied && hasBlockingIssues -> colors.onErrorContainer
+                        !output.applied -> colors.onTertiaryContainer
+                        else -> colors.onPrimaryContainer
+                    },
                 )
             }
         }
@@ -1175,13 +1067,13 @@ private fun RunOutputBlockSection(
         if (output.issues.isNotEmpty()) {
             Surface(
                 shape = MaterialTheme.shapes.extraSmall,
-                color = if (hasBlockingIssues) colors.errorContainer.copy(alpha = 0.55f)
-                else colors.tertiaryContainer.copy(alpha = 0.55f),
+                color = if (hasBlockingIssues) colors.errorContainer.copy(alpha = 0.5f)
+                else colors.tertiaryContainer.copy(alpha = 0.5f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
                     modifier = Modifier.padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     output.issues.forEach { issue ->
                         Row(
@@ -1225,14 +1117,14 @@ private fun RunOutputBlockSection(
                                 ) {
                                     Text(
                                         text = stringResource(R.string.distill_furnace_copy_locked_text),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelMedium,
                                     )
                                 }
                             }
                         }
                     }
                     if (!output.applied && !styleDeleted) {
-                        Button(
+                        FilledTonalButton(
                             onClick = onEditAndApply,
                             enabled = !busy && !runActive,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
@@ -1264,39 +1156,38 @@ private fun RunOutputBlockSection(
             }
         }
 
-        // Main output prose
+        // Main output prose rendered via MarkdownBlock at 14.5sp / 23sp
         if (displayedText.isNotBlank()) {
             SelectionContainer {
-                Text(
-                    text = displayedText,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 22.sp),
+                MarkdownBlock(
+                    content = displayedText,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 23.sp),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
 
         // Compare original run output when user has manually edited this block
         if (isManuallyEdited && showOriginal) {
-            Surface(
-                shape = MaterialTheme.shapes.extraSmall,
-                color = colors.surface,
-                modifier = Modifier.fillMaxWidth(),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.extraSmall)
+                    .background(colors.surfaceContainerLow)
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
+                Text(
+                    text = stringResource(R.string.distill_furnace_view_original_output),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                SelectionContainer {
                     Text(
-                        text = stringResource(R.string.distill_furnace_view_original_output),
-                        style = MaterialTheme.typography.labelSmall,
+                        text = output.text,
+                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
                         color = colors.onSurfaceVariant,
                     )
-                    SelectionContainer {
-                        Text(
-                            text = output.text,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                        )
-                    }
                 }
             }
         }
@@ -1304,64 +1195,88 @@ private fun RunOutputBlockSection(
         // Compact per-block actions
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (!runActive && displayedText.isNotBlank()) {
+                Surface(
+                    onClick = { if (!busy) onToggleLock() },
+                    shape = MaterialTheme.shapes.small,
+                    color = if (lockedForRebrew) colors.primaryContainer else colors.surfaceContainerLow,
+                    contentColor = if (lockedForRebrew) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                    border = BorderStroke(
+                        width = 0.65.dp,
+                        color = if (lockedForRebrew) colors.primary.copy(alpha = 0.55f)
+                        else colors.outlineVariant.copy(alpha = 0.6f),
+                    ),
+                    modifier = Modifier
+                        .height(30.dp)
+                        .testTag("furnace_output_lock_${output.targetId}"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (lockedForRebrew) HugeIcons.Lock else HugeIcons.LockOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = stringResource(
+                                if (lockedForRebrew) R.string.distill_furnace_locked_for_rebrew
+                                else R.string.distill_furnace_lock_for_rebrew,
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (lockedForRebrew) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
+                }
+            }
             if (canManualEdit && !runActive) {
                 TextButton(
                     onClick = onManualEdit,
                     enabled = !busy,
-                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
-                    modifier = Modifier.height(28.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(30.dp),
                 ) {
                     Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(13.dp))
                     Spacer(Modifier.width(3.dp))
-                    Text(stringResource(R.string.distill_furnace_manual_edit), style = MaterialTheme.typography.labelSmall)
+                    Text(stringResource(R.string.distill_furnace_manual_edit), style = MaterialTheme.typography.labelMedium)
                 }
                 TextButton(
                     onClick = onAiAdjust,
                     enabled = !busy,
-                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
-                    modifier = Modifier.height(28.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(30.dp),
                 ) {
                     Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(13.dp))
                     Spacer(Modifier.width(3.dp))
-                    Text(stringResource(R.string.distill_furnace_ai_adjust), style = MaterialTheme.typography.labelSmall)
-                }
-            }
-            if (!runActive && displayedText.isNotBlank()) {
-                TextButton(
-                    onClick = onLockAndRebrew,
-                    enabled = !busy,
-                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
-                    modifier = Modifier.height(28.dp),
-                ) {
-                    Icon(HugeIcons.Lock, null, modifier = Modifier.size(13.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text(stringResource(R.string.distill_furnace_lock_and_rebrew), style = MaterialTheme.typography.labelSmall)
+                    Text(stringResource(R.string.distill_furnace_ai_adjust), style = MaterialTheme.typography.labelMedium)
                 }
             }
             if (isManuallyEdited) {
                 TextButton(
                     onClick = onToggleOriginal,
-                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
-                    modifier = Modifier.height(28.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(30.dp),
                 ) {
                     Text(
                         text = stringResource(
                             if (showOriginal) R.string.distill_furnace_hide_original_output
                             else R.string.distill_furnace_view_original_output,
                         ),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
             }
             if (displayedText.isNotBlank()) {
                 IconButton(
                     onClick = { onCopyText(displayedText) },
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(30.dp),
                 ) {
-                    Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(14.dp))
+                    Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(15.dp))
                 }
             }
         }
@@ -1379,11 +1294,12 @@ private fun RunMenuItem(@StringRes label: Int, icon: ImageVector, enabled: Boole
 }
 
 @Composable
-private fun RunBottomActionBar(
+internal fun FurnaceRunBottomActionBar(
     run: DistillFurnaceRun,
     activeRunStyle: DistillStyleDetail?,
     lockedCount: Int,
     busy: Boolean,
+    applyNavigationBarsPadding: Boolean = true,
     onTryWrite: () -> Unit,
     onFileToLibrary: () -> Unit,
     onOpenFiledStyle: () -> Unit,
@@ -1392,6 +1308,7 @@ private fun RunBottomActionBar(
     onLoadToEdit: () -> Unit,
     onAiAdjustFull: () -> Unit,
     onDiscardRun: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val isActive = run.summary.status.isActive
@@ -1399,28 +1316,28 @@ private fun RunBottomActionBar(
     var moreExpanded by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .composerSurface()
-            .navigationBarsPadding(),
+            .then(if (applyNavigationBarsPadding) Modifier.navigationBarsPadding() else Modifier),
     ) {
-        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.5f))
+        HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (lockedCount > 0) {
-                    OutlinedButton(
+                    FilledTonalButton(
                         onClick = onRebrewSame,
                         enabled = !busy && !isActive,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("furnace_rebrew_same"),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth().height(38.dp).testTag("furnace_rebrew_same"),
                     ) {
                         Icon(HugeIcons.Fire, null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             text = stringResource(R.string.distill_furnace_rebrew_with_locks, lockedCount),
                             style = MaterialTheme.typography.labelMedium,
@@ -1432,14 +1349,14 @@ private fun RunBottomActionBar(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (!styleDeleted) {
                         OutlinedButton(
                             onClick = onTryWrite,
                             enabled = !busy && !isActive,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("furnace_run_trial"),
+                            modifier = Modifier.height(40.dp).testTag("furnace_run_trial"),
                         ) {
                             Icon(HugeIcons.QuillWrite01, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(4.dp))
@@ -1456,7 +1373,7 @@ private fun RunBottomActionBar(
                             onClick = onFileToLibrary,
                             enabled = !busy && !isActive && !styleDeleted,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.weight(1f).testTag("furnace_run_file"),
+                            modifier = Modifier.weight(1f).height(40.dp).testTag("furnace_run_file"),
                         ) {
                             Icon(HugeIcons.FloppyDisk, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
@@ -1472,7 +1389,7 @@ private fun RunBottomActionBar(
                             onClick = onOpenFiledStyle,
                             enabled = !busy,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.weight(1f).testTag("furnace_run_open_filed"),
+                            modifier = Modifier.weight(1f).height(40.dp).testTag("furnace_run_open_filed"),
                         ) {
                             Text(
                                 text = stringResource(R.string.distill_furnace_filed_open),
@@ -1488,7 +1405,7 @@ private fun RunBottomActionBar(
                     Box {
                         IconButton(
                             onClick = { moreExpanded = true },
-                            modifier = Modifier.size(34.dp).testTag("furnace_run_more"),
+                            modifier = Modifier.size(36.dp).testTag("furnace_run_more"),
                         ) {
                             Icon(HugeIcons.MoreVertical, stringResource(R.string.more_options), modifier = Modifier.size(18.dp))
                         }
@@ -1540,24 +1457,89 @@ private fun RunBottomActionBar(
     }
 }
 
+@Composable
+internal fun FurnaceRetryConfirmSheet(
+    req: PendingRetryConfirm,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_furnace_retry_unconfirmed_title),
+                style = MaterialTheme.typography.compactSheetTitle,
+            )
+            Text(
+                text = stringResource(R.string.distill_furnace_retry_unconfirmed_desc),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (req.isTogether) {
+                Text(
+                    text = stringResource(R.string.distill_furnace_retry_together_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(onClick = onConfirm) {
+                    Text(stringResource(R.string.distill_furnace_retry_confirm_btn))
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ApplyOutputEditDialog(
+internal fun FurnaceApplyOutputEditSheet(
+    draftKey: String,
     output: DistillFurnaceOutput,
     busy: Boolean,
     onCopyText: (String) -> Unit,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var draft by remember(output.targetId, output.text) { mutableStateOf(output.text) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val editDraft = rememberSheetTextDraft(draftKey, output.text)
+    var draft by editDraft::value
     val issuesWithText = remember(output.issues) { output.issues.filter { it.text.isNotBlank() } }
 
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(stringResource(R.string.distill_furnace_apply_title, output.title)) },
-        text = {
+    ModalBottomSheet(
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = busy, onDismiss = onDismiss),
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_furnace_apply_title, output.title),
+                style = MaterialTheme.typography.compactSheetTitle,
+            )
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (issuesWithText.isNotEmpty()) {
@@ -1578,14 +1560,17 @@ private fun ApplyOutputEditDialog(
                             ) {
                                 Text(
                                     text = "${stringResource(R.string.distill_furnace_insert_locked)} (${issue.marker})",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = MaterialTheme.typography.labelMedium,
                                 )
                             }
                             TextButton(
                                 onClick = { onCopyText(issue.text) },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                             ) {
-                                Text(stringResource(R.string.distill_furnace_copy_locked_text), style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = stringResource(R.string.distill_furnace_copy_locked_text),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
                             }
                         }
                     }
@@ -1599,57 +1584,157 @@ private fun ApplyOutputEditDialog(
                     modifier = Modifier.fillMaxWidth().testTag("furnace_apply_text_input"),
                 )
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(draft) },
-                enabled = !busy && draft.isNotBlank(),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             ) {
-                Text(stringResource(R.string.distill_furnace_apply_btn))
+                TextButton(
+                    onClick = {
+                        editDraft.discard()
+                        onDismiss()
+                    },
+                    enabled = !busy,
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = { onConfirm(draft) },
+                    enabled = !busy && draft.isNotBlank(),
+                ) {
+                    Text(stringResource(R.string.distill_furnace_apply_btn))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
-private fun ManualEditBlockDialog(
+internal fun FurnaceManualEditBlockSheet(
+    draftKey: String,
     title: String,
     initialText: String,
     busy: Boolean,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var draft by remember(initialText) { mutableStateOf(initialText) }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(stringResource(R.string.distill_furnace_edit_block_title, title)) },
-        text = {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val editDraft = rememberSheetTextDraft(draftKey, initialText)
+    var draft by editDraft::value
+
+    ModalBottomSheet(
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = busy, onDismiss = onDismiss),
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_furnace_edit_block_title, title),
+                style = MaterialTheme.typography.compactSheetTitle,
+            )
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
                 minLines = 6,
                 maxLines = 16,
                 enabled = !busy,
-                modifier = Modifier.fillMaxWidth().testTag("furnace_manual_edit_input"),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .testTag("furnace_manual_edit_input"),
             )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(draft) },
-                enabled = !busy && draft != initialText,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             ) {
-                Text(stringResource(R.string.distill_save))
+                TextButton(
+                    onClick = {
+                        editDraft.discard()
+                        onDismiss()
+                    },
+                    enabled = !busy,
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = { onConfirm(draft) },
+                    enabled = !busy && draft != initialText,
+                ) {
+                    Text(stringResource(R.string.distill_save))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text(stringResource(R.string.distill_cancel))
+        }
+    }
+}
+
+@Composable
+internal fun FurnaceFileRunSheet(
+    req: PendingFileDialog,
+    busy: Boolean,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var styleName by remember(req) { mutableStateOf(req.suggestedName) }
+
+    ModalBottomSheet(
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = busy, onDismiss = onDismiss),
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_furnace_file_dialog_title),
+                style = MaterialTheme.typography.compactSheetTitle,
+            )
+            if (req.forMerge) {
+                Text(
+                    text = stringResource(R.string.distill_furnace_file_for_merge_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-        },
-    )
+            OutlinedTextField(
+                value = styleName,
+                onValueChange = { styleName = it },
+                label = { Text(stringResource(R.string.distill_furnace_file_name_label)) },
+                singleLine = true,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().testTag("furnace_file_name_input"),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                TextButton(onClick = onDismiss, enabled = !busy) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = {
+                        val finalName = styleName.trim().ifBlank { req.suggestedName }
+                        onConfirm(finalName)
+                    },
+                    enabled = !busy && styleName.isNotBlank(),
+                ) {
+                    Text(
+                        stringResource(
+                            if (req.forMerge) R.string.distill_furnace_file_and_merge
+                            else R.string.distill_save,
+                        ),
+                    )
+                }
+            }
+        }
+    }
 }

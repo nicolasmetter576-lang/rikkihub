@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_refine_tab_export">Markdown 変換</string>
-    <string name="distill_refine_tab_ai">AI 整形</string>
+    <string name="distill_refine_tab_ai">整形クリーニング</string>
     <string name="distill_refine_refined_badge">整形済み</string>
     <string name="distill_refine_text_unavailable">本文ファイルが利用できません。添付ファイル付きのバックアップを復元するか、本を再読み込みしてください。</string>
 
@@ -51,7 +51,7 @@
     <string name="distill_refine_estimate_nothing_suspects">端末スキャンでは明らかな体裁ノイズは見つかりませんでした。</string>
     <string name="distill_refine_estimate_switch_full">全編通読に切り替え</string>
     <string name="distill_refine_estimate_nothing_scope">この範囲に検査可能な本文がありません。章選択や除外範囲を確認してください。</string>
-    <string name="distill_refine_start">AI 整形を開始</string>
+    <string name="distill_refine_start">整形を開始</string>
     <string name="distill_refine_start_full">全編整形を開始</string>
     <string name="distill_refine_new_pass">新しく整形</string>
     <string name="distill_refine_back_to_work">現在の履歴へ戻る</string>
@@ -72,12 +72,12 @@
     <string name="distill_refine_status_stopped">停止済み</string>
     <string name="distill_refine_status_completed">整形完了</string>
     <string name="distill_refine_status_failed">整形失敗</string>
-    <string name="distill_refine_status_needs_verification">要確認</string>
+    <string name="distill_refine_status_needs_verification">送信済みの可能性</string>
     <string name="distill_refine_progress_batches">%1$d / %2$d バッチ完了 · %3$s / %4$s</string>
     <string name="distill_refine_pause_note">現在のバッチが安全に完了した後に一時停止します。</string>
     <string name="distill_refine_needs_verification_desc">送信中にアプリが再起動または復元されました。自動再送は行いません。状態を確認してから続行してください。</string>
     <string name="distill_refine_resume">続行</string>
-    <string name="distill_refine_retry_non_stream">非ストリームで再試行</string>
+    <string name="distill_refine_retry_non_stream">別の方式で再試行</string>
     <string name="distill_refine_resume_with_model">モデル変更して続行</string>
     <string name="distill_refine_batches_toggle">バッチ一覧（%1$d / %2$d）</string>
     <string name="distill_refine_batch_stats">%1$d 断片 · %2$s · 提案 %3$d 件</string>

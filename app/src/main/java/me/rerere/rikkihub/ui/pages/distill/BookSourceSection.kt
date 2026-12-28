@@ -5,7 +5,6 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.annotation.StringRes
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,11 +14,16 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -29,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -51,12 +56,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -94,22 +101,23 @@ import me.rerere.rikkihub.data.distill.DistillMaterialIssueKind
 import me.rerere.rikkihub.data.distill.DistillMaterialResult
 import me.rerere.rikkihub.data.distill.DistillMaterialSection
 import me.rerere.rikkihub.data.distill.DistillMaterialService
+import me.rerere.rikkihub.data.distill.DistillPdfService
 import me.rerere.rikkihub.data.distill.DistillSampling
 import me.rerere.rikkihub.data.distill.DistillTemplateBlock
 import me.rerere.rikkihub.data.distill.DistillTextRange
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
-import me.rerere.rikkihub.ui.components.ui.SegmentedButton
-import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import me.rerere.rikkihub.ui.components.ui.inputSurface
 import me.rerere.rikkihub.ui.components.ui.keySurface
-import me.rerere.rikkihub.ui.components.ui.segmentShape
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.LocalFinishes
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
+import org.koin.compose.koinInject
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.uuid.Uuid
@@ -144,12 +152,26 @@ internal data class BookPreviewExcerpt(
     val truncated: Boolean,
 )
 
+internal class BookSourceUiState {
+    var multiMaterialMode: DistillMultiMaterialMode by mutableStateOf(DistillMultiMaterialMode.COMBINED)
+    var batchMode: DistillBatchMode by mutableStateOf(DistillBatchMode.AUTO)
+    var manualTokensInput: String by mutableStateOf("")
+    var manualChaptersInput: String by mutableStateOf("")
+    var pendingSamplingOpen: Boolean by mutableStateOf(false)
+    /** The user picked "full text" even though an AI pick is still waiting. */
+    var fullScopeChosen: Boolean by mutableStateOf(false)
+    var pendingSamplingMode: String by mutableStateOf(DistillSampling.MODE_UNIFORM)
+    var pendingSamplingCountInput: String by mutableStateOf(DEFAULT_SAMPLING_COUNT.toString())
+    var pendingSamplingLengthInput: String by mutableStateOf(DEFAULT_SAMPLING_LENGTH.toString())
+}
+
 internal class BookSourceController(
     private val context: Context,
     val materialService: DistillMaterialService,
     private val scope: CoroutineScope,
     private val flushScope: CoroutineScope,
     private val onShowMessage: (text: String, isError: Boolean, undoLabel: String?, onUndo: (() -> Unit)?) -> Unit,
+    val uiState: BookSourceUiState = BookSourceUiState(),
 ) {
     private var observedMaterials: List<DistillMaterial> by mutableStateOf(emptyList())
     private var confirmedById: Map<String, DistillMaterial> by mutableStateOf(emptyMap())
@@ -169,10 +191,33 @@ internal class BookSourceController(
     var busyMaterialId: String? by mutableStateOf(null)
         private set
 
-    var multiMaterialMode: DistillMultiMaterialMode by mutableStateOf(DistillMultiMaterialMode.COMBINED)
-    var batchMode: DistillBatchMode by mutableStateOf(DistillBatchMode.AUTO)
-    var manualTokensInput: String by mutableStateOf("")
-    var manualChaptersInput: String by mutableStateOf("")
+    var multiMaterialMode: DistillMultiMaterialMode
+        get() = uiState.multiMaterialMode
+        set(value) { uiState.multiMaterialMode = value }
+    var batchMode: DistillBatchMode
+        get() = uiState.batchMode
+        set(value) { uiState.batchMode = value }
+    var manualTokensInput: String
+        get() = uiState.manualTokensInput
+        set(value) { uiState.manualTokensInput = value }
+    var manualChaptersInput: String
+        get() = uiState.manualChaptersInput
+        set(value) { uiState.manualChaptersInput = value }
+    var pendingSamplingOpen: Boolean
+        get() = uiState.pendingSamplingOpen
+        set(value) { uiState.pendingSamplingOpen = value }
+    var fullScopeChosen: Boolean
+        get() = uiState.fullScopeChosen
+        set(value) { uiState.fullScopeChosen = value }
+    var pendingSamplingMode: String
+        get() = uiState.pendingSamplingMode
+        set(value) { uiState.pendingSamplingMode = value }
+    var pendingSamplingCountInput: String
+        get() = uiState.pendingSamplingCountInput
+        set(value) { uiState.pendingSamplingCountInput = value }
+    var pendingSamplingLengthInput: String
+        get() = uiState.pendingSamplingLengthInput
+        set(value) { uiState.pendingSamplingLengthInput = value }
 
     val manualTokensPerBatch: Int?
         get() = manualTokensInput.toIntOrNull()?.takeIf { it > 0 }
@@ -1033,6 +1078,9 @@ internal fun BookSourceSection(
     onOpenSamplingSheet: (DistillSamplingSheetTab) -> Unit,
     onOpenAiSelection: () -> Unit,
     onBatchOptionsChanged: () -> Unit = {},
+    hasActiveAiSelection: Boolean = false,
+    showBatchOptions: Boolean = false,
+    showUsageLine: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1129,19 +1177,19 @@ internal fun BookSourceSection(
                             )
                             IconButton(
                                 onClick = { controller.dismissImportFailure(failureItem.id) },
-                                modifier = Modifier.size(28.dp),
+                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
                                     imageVector = HugeIcons.Cancel01,
                                     contentDescription = stringResource(R.string.distill_close),
-                                    modifier = Modifier.size(15.dp),
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
                         }
                     }
                 }
                 OutlinedButton(
-                    onClick = if (materials.isEmpty()) onPickMoreFiles else onPickMoreFiles,
+                    onClick = onPickMoreFiles,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("distill_book_reselect"),
                 ) {
@@ -1200,7 +1248,6 @@ internal fun BookSourceSection(
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                     modifier = Modifier.fillMaxWidth().testTag("distill_book_empty"),
                 ) {
                     Column(
@@ -1247,8 +1294,14 @@ internal fun BookSourceSection(
             val showAssignedPerMaterial = activeMaterials.size >= 2 &&
                 controller.multiMaterialMode == DistillMultiMaterialMode.ASSIGNED
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 materials.forEachIndexed { index, material ->
+                    if (index > 0) {
+                        HorizontalDivider(
+                            thickness = 0.65.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        )
+                    }
                     val selectedSet = controller.selectedSetFor(material)
                     val matTaskSampling = if (material.active) {
                         taskSamplingActive
@@ -1406,14 +1459,20 @@ internal fun BookSourceSection(
                 )
             }
 
-            // Active materials: Reading Scope + Usage + Batch options
+            // Active materials: Reading Scope + optional Usage / Batch options
             if (activeMaterials.isNotEmpty()) {
+                HorizontalDivider(
+                    thickness = 0.65.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
                 DistillReadingScopeSection(
                     activeMaterials = activeMaterials,
                     controller = controller,
                     onOpenSamplingSheet = onOpenSamplingSheet,
                     onOpenAiSelection = onOpenAiSelection,
                     onOpenBookForManualPick = { matId -> onOpenContents(matId, null) },
+                    hasActiveAiSelection = hasActiveAiSelection,
                 )
 
                 val participatingMaterials = remember(
@@ -1450,65 +1509,72 @@ internal fun BookSourceSection(
                 }
 
                 val batchOptions = controller.effectiveBatchOptions()
-                val estimatedManualBatches = remember(
-                    participatingMaterials,
-                    taskSamplingActive,
-                    controller.selectionRevisionToken,
-                    batchOptions,
-                ) {
-                    if (batchOptions.mode == DistillBatchMode.MANUAL) {
-                        participatingMaterials.sumOf { mat ->
-                            val selSet = controller.selectedSetFor(mat)
-                            val ranges = effectiveRangesForMaterial(
-                                mat,
-                                selSet,
-                                taskSamplingActive = taskSamplingActive,
-                            )
-                            estimateManualBatchCount(
-                                sections = mat.sections,
-                                selectedIndices = selSet,
-                                maxTokens = batchOptions.tokensPerBatch,
-                                maxChapters = batchOptions.chaptersPerBatch,
-                                effectiveRanges = ranges,
-                            ) ?: 0
-                        }.takeIf { it > 0 }
-                    } else {
-                        null
+                val singleOverWarning = batchOptions.mode == DistillBatchMode.SINGLE &&
+                    controller.capacity?.availableTokens?.let { selectedTokens > it } == true
+
+                if (showUsageLine || singleOverWarning) {
+                    val estimatedManualBatches = remember(
+                        participatingMaterials,
+                        taskSamplingActive,
+                        controller.selectionRevisionToken,
+                        batchOptions,
+                    ) {
+                        if (batchOptions.mode == DistillBatchMode.MANUAL) {
+                            participatingMaterials.sumOf { mat ->
+                                val selSet = controller.selectedSetFor(mat)
+                                val ranges = effectiveRangesForMaterial(
+                                    mat,
+                                    selSet,
+                                    taskSamplingActive = taskSamplingActive,
+                                )
+                                estimateManualBatchCount(
+                                    sections = mat.sections,
+                                    selectedIndices = selSet,
+                                    maxTokens = batchOptions.tokensPerBatch,
+                                    maxChapters = batchOptions.chaptersPerBatch,
+                                    effectiveRanges = ranges,
+                                ) ?: 0
+                            }.takeIf { it > 0 }
+                        } else {
+                            null
+                        }
                     }
+
+                    BookUsageLine(
+                        selectedTokens = selectedTokens,
+                        capacity = controller.capacity,
+                        batchOptions = batchOptions,
+                        estimatedManualBatches = estimatedManualBatches,
+                    )
                 }
 
-                BookUsageLine(
-                    selectedTokens = selectedTokens,
-                    capacity = controller.capacity,
-                    batchOptions = batchOptions,
-                    estimatedManualBatches = estimatedManualBatches,
-                )
-
-                BookBatchOptionsRow(
-                    mode = controller.batchMode,
-                    manualTokensInput = controller.manualTokensInput,
-                    manualChaptersInput = controller.manualChaptersInput,
-                    onModeChange = { next ->
-                        if (controller.batchMode != next) {
-                            controller.batchMode = next
-                            onBatchOptionsChanged()
-                        }
-                    },
-                    onManualTokensChange = { raw ->
-                        val cleaned = raw.filter { it.isDigit() }.take(9)
-                        if (controller.manualTokensInput != cleaned) {
-                            controller.manualTokensInput = cleaned
-                            onBatchOptionsChanged()
-                        }
-                    },
-                    onManualChaptersChange = { raw ->
-                        val cleaned = raw.filter { it.isDigit() }.take(9)
-                        if (controller.manualChaptersInput != cleaned) {
-                            controller.manualChaptersInput = cleaned
-                            onBatchOptionsChanged()
-                        }
-                    },
-                )
+                if (showBatchOptions) {
+                    BookBatchOptionsRow(
+                        mode = controller.batchMode,
+                        manualTokensInput = controller.manualTokensInput,
+                        manualChaptersInput = controller.manualChaptersInput,
+                        onModeChange = { next ->
+                            if (controller.batchMode != next) {
+                                controller.batchMode = next
+                                onBatchOptionsChanged()
+                            }
+                        },
+                        onManualTokensChange = { raw ->
+                            val cleaned = raw.filter { it.isDigit() }.take(9)
+                            if (controller.manualTokensInput != cleaned) {
+                                controller.manualTokensInput = cleaned
+                                onBatchOptionsChanged()
+                            }
+                        },
+                        onManualChaptersChange = { raw ->
+                            val cleaned = raw.filter { it.isDigit() }.take(9)
+                            if (controller.manualChaptersInput != cleaned) {
+                                controller.manualChaptersInput = cleaned
+                                onBatchOptionsChanged()
+                            }
+                        },
+                    )
+                }
             }
         }
     }
@@ -1556,29 +1622,18 @@ private fun MultiMaterialModeSection(
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier.fillMaxWidth().testTag("distill_multi_material_mode_row"),
-        ) {
-            val options = listOf(
-                DistillMultiMaterialMode.COMBINED to R.string.distill_mat_mode_combined,
-                DistillMultiMaterialMode.SEPARATE to R.string.distill_mat_mode_separate,
-                DistillMultiMaterialMode.ASSIGNED to R.string.distill_mat_mode_assigned,
-            )
-            options.forEachIndexed { index, (option, labelRes) ->
-                SegmentedButton(
-                    selected = mode == option,
-                    onClick = { onModeChange(option) },
-                    shape = segmentShape(index, options.size),
-                    modifier = Modifier.testTag("distill_multi_mode_${option.wireValue}"),
-                ) {
-                    Text(
-                        text = stringResource(labelRes),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
+        val options = listOf(
+            DistillMultiMaterialMode.COMBINED to R.string.distill_mat_mode_combined,
+            DistillMultiMaterialMode.SEPARATE to R.string.distill_mat_mode_separate,
+            DistillMultiMaterialMode.ASSIGNED to R.string.distill_mat_mode_assigned,
+        )
+        DistillFlatSegmentedBar(
+            labels = options.map { stringResource(it.second) },
+            selectedIndex = options.indexOfFirst { it.first == mode }.coerceAtLeast(0),
+            itemTestTags = options.map { "distill_multi_mode_${it.first.wireValue}" },
+            onSelect = { idx -> onModeChange(options[idx].first) },
+            modifier = Modifier.testTag("distill_multi_material_mode_row"),
+        )
 
         if (mode == DistillMultiMaterialMode.SEPARATE) {
             Text(
@@ -1655,11 +1710,17 @@ private fun BookItemCard(
     onRemove: () -> Unit,
 ) {
     val context = LocalContext.current
+    val pdfService = koinInject<DistillPdfService>()
     var menuExpanded by remember { mutableStateOf(false) }
     var issuesExpanded by remember(material.id) { mutableStateOf(false) }
     var charsetMenuExpanded by remember(material.id) { mutableStateOf(false) }
 
     val isPdf = material.format.equals("pdf", ignoreCase = true)
+    val pdfStateFlow = remember(pdfService, material.id, isPdf) {
+        if (isPdf) pdfService.observeState(material.id) else flowOf(null)
+    }
+    val pdfState by pdfStateFlow.collectAsStateWithLifecycle(initialValue = null)
+    val activePdfRun = pdfState?.run?.takeIf { it.status.isActive && it.totalInRun > 0 }
     val showCharsetChoices = !isPdf && material.charsetChoices.isNotEmpty()
     val displayTitle = material.title.ifBlank { material.fileName }
     val summaryText = stringResource(
@@ -1669,30 +1730,14 @@ private fun BookItemCard(
         formatBookChars(context, effectiveChars),
     )
 
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = if (material.active) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        border = BorderStroke(
-            width = if (material.active) 1.dp else 0.75.dp,
-            color = if (material.active) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-            },
-        ),
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (material.active) 1f else 0.72f)
+            .alpha(if (material.active) 1f else 0.62f)
+            .padding(vertical = 8.dp)
             .testTag("distill_book_row_${material.id}"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1784,7 +1829,7 @@ private fun BookItemCard(
                         IconButton(
                             onClick = onMoveUp,
                             enabled = !busy,
-                            modifier = Modifier.size(30.dp).testTag("distill_book_move_up_${material.id}"),
+                            modifier = Modifier.size(36.dp).testTag("distill_book_move_up_${material.id}"),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.ArrowUp01,
@@ -1797,7 +1842,7 @@ private fun BookItemCard(
                         IconButton(
                             onClick = onMoveDown,
                             enabled = !busy,
-                            modifier = Modifier.size(30.dp).testTag("distill_book_move_down_${material.id}"),
+                            modifier = Modifier.size(36.dp).testTag("distill_book_move_down_${material.id}"),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.ArrowDown01,
@@ -1811,7 +1856,7 @@ private fun BookItemCard(
                 Box {
                     IconButton(
                         onClick = { menuExpanded = true },
-                        modifier = Modifier.size(34.dp).testTag("distill_book_menu_${material.id}"),
+                        modifier = Modifier.size(36.dp).testTag("distill_book_menu_${material.id}"),
                     ) {
                         Icon(
                             imageVector = HugeIcons.MoreVertical,
@@ -1845,7 +1890,7 @@ private fun BookItemCard(
                                 onToggleActive()
                             },
                         )
-                        if (onMoveUp != null) {
+                        if (onMoveUp != null && !(showMultiControls && totalCount > 1)) {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.distill_mat_move_up)) },
                                 leadingIcon = { Icon(HugeIcons.ArrowUp01, null, modifier = Modifier.size(16.dp)) },
@@ -1855,7 +1900,7 @@ private fun BookItemCard(
                                 },
                             )
                         }
-                        if (onMoveDown != null) {
+                        if (onMoveDown != null && !(showMultiControls && totalCount > 1)) {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.distill_mat_move_down)) },
                                 leadingIcon = { Icon(HugeIcons.ArrowDown01, null, modifier = Modifier.size(16.dp)) },
@@ -1967,14 +2012,19 @@ private fun BookItemCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (isPdf) {
-                        val pdfChipLabel = if (material.pendingScanPages > 0) {
-                            "${stringResource(R.string.distill_mat_pdf_proofread)} (${material.pendingScanPages})"
-                        } else {
-                            stringResource(R.string.distill_mat_pdf_proofread)
+                        val pdfChipLabel = when {
+                            activePdfRun != null -> stringResource(
+                                R.string.distill_mat_pdf_ocr_running_chip,
+                                activePdfRun.completedInRun,
+                                activePdfRun.totalInRun,
+                            )
+                            material.pendingScanPages > 0 ->
+                                "${stringResource(R.string.distill_mat_pdf_proofread)} (${material.pendingScanPages})"
+                            else -> stringResource(R.string.distill_mat_pdf_proofread)
                         }
                         CliChoiceChip(
                             label = pdfChipLabel,
-                            selected = material.pendingScanPages > 0,
+                            selected = activePdfRun != null || material.pendingScanPages > 0,
                             onClick = { onOpenPdfProofread(null) },
                             modifier = Modifier.testTag("distill_pdf_proofread_btn_${material.id}"),
                         )
@@ -2044,9 +2094,8 @@ private fun BookItemCard(
 
             if (issuesExpanded && material.issues.isNotEmpty()) {
                 Surface(
-                    shape = MaterialTheme.shapes.extraSmall,
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth().testTag("distill_book_issues_list"),
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -2152,7 +2201,6 @@ private fun BookItemCard(
                     }
                 }
             }
-        }
     }
 }
 
@@ -2164,14 +2212,53 @@ internal fun PasteMaterialDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var title by remember(defaultTitle) { mutableStateOf(defaultTitle) }
-    var content by remember(initialText) { mutableStateOf(initialText) }
+    val contentDraft = rememberSheetTextDraft("paste_material", initialText)
+    var content by contentDraft::value
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_mat_paste_dialog_title)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AppSpacing.md)
+                .padding(bottom = AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_mat_paste_dialog_title),
+                    style = MaterialTheme.typography.compactSheetTitle,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.Cancel01,
+                        contentDescription = stringResource(R.string.distill_close),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -2217,69 +2304,78 @@ internal fun PasteMaterialDialog(
                     onValueChange = { content = it },
                     placeholder = { Text(stringResource(R.string.distill_mat_paste_content_placeholder)) },
                     minLines = 4,
-                    maxLines = 10,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_paste_material_content"),
+                    maxLines = 8,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .testTag("distill_paste_material_content"),
                 )
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(title.trim().ifBlank { defaultTitle }, content) },
-                enabled = content.isNotBlank(),
-                modifier = Modifier.testTag("distill_paste_material_confirm"),
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.distill_save))
+                TextButton(
+                    onClick = {
+                        contentDraft.discard()
+                        onDismiss()
+                    },
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = {
+                        val pasted = content
+                        contentDraft.discard()
+                        onConfirm(title.trim().ifBlank { defaultTitle }, pasted)
+                    },
+                    enabled = content.isNotBlank(),
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .testTag("distill_paste_material_confirm"),
+                ) {
+                    Text(stringResource(R.string.distill_save))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
-private fun BookBatchOptionsRow(
+internal fun BookBatchOptionsRow(
     mode: DistillBatchMode,
     manualTokensInput: String,
     manualChaptersInput: String,
     onModeChange: (DistillBatchMode) -> Unit,
     onManualTokensChange: (String) -> Unit,
     onManualChaptersChange: (String) -> Unit,
+    showLabel: Boolean = true,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth().testTag("distill_batch_options"),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            text = stringResource(R.string.distill_batch_label),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier.fillMaxWidth().testTag("distill_batch_mode_row"),
-        ) {
-            val modes = listOf(
-                DistillBatchMode.AUTO to R.string.distill_batch_mode_auto,
-                DistillBatchMode.SINGLE to R.string.distill_batch_mode_single,
-                DistillBatchMode.MANUAL to R.string.distill_batch_mode_manual,
+        if (showLabel) {
+            Text(
+                text = stringResource(R.string.distill_batch_label),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            modes.forEachIndexed { index, (option, labelRes) ->
-                SegmentedButton(
-                    selected = mode == option,
-                    onClick = { onModeChange(option) },
-                    shape = segmentShape(index, modes.size),
-                    modifier = Modifier.testTag("distill_batch_mode_${option.name.lowercase()}"),
-                ) {
-                    Text(
-                        text = stringResource(labelRes),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
         }
+        val modes = listOf(
+            DistillBatchMode.AUTO to R.string.distill_batch_mode_auto,
+            DistillBatchMode.SINGLE to R.string.distill_batch_mode_single,
+            DistillBatchMode.MANUAL to R.string.distill_batch_mode_manual,
+        )
+        DistillFlatSegmentedBar(
+            labels = modes.map { stringResource(it.second) },
+            selectedIndex = modes.indexOfFirst { it.first == mode }.coerceAtLeast(0),
+            itemTestTags = modes.map { "distill_batch_mode_${it.first.name.lowercase()}" },
+            onSelect = { idx -> onModeChange(modes[idx].first) },
+            modifier = Modifier.testTag("distill_batch_mode_row"),
+        )
 
         if (mode == DistillBatchMode.MANUAL) {
             val hasAtLeastOne = (manualTokensInput.toIntOrNull()?.takeIf { it > 0 } != null) ||
@@ -2472,6 +2568,53 @@ internal fun BookTriStateCheckbox(
 }
 
 @Composable
+internal fun BookRenameContent(
+    @StringRes titleRes: Int,
+    @StringRes labelRes: Int,
+    initialValue: String,
+    allowBlank: Boolean = false,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var value by remember(initialValue) { mutableStateOf(initialValue) }
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = stringResource(titleRes),
+            style = MaterialTheme.typography.compactSheetTitle,
+        )
+        OutlinedTextField(
+            value = value,
+            onValueChange = { value = it },
+            label = { Text(stringResource(labelRes)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("distill_book_rename_input"),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.distill_cancel))
+            }
+            Button(
+                onClick = { onConfirm(value.trim()) },
+                enabled = allowBlank || value.isNotBlank(),
+                modifier = Modifier
+                    .padding(start = 8.dp)
+                    .testTag("distill_book_rename_confirm"),
+            ) {
+                Text(stringResource(R.string.distill_save))
+            }
+        }
+    }
+}
+
+@Composable
 internal fun BookRenameDialog(
     @StringRes titleRes: Int,
     @StringRes labelRes: Int,
@@ -2480,34 +2623,25 @@ internal fun BookRenameDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var value by remember(initialValue) { mutableStateOf(initialValue) }
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(titleRes)) },
-        text = {
-            OutlinedTextField(
-                value = value,
-                onValueChange = { value = it },
-                label = { Text(stringResource(labelRes)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().testTag("distill_book_rename_input"),
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(value.trim()) },
-                enabled = allowBlank || value.isNotBlank(),
-                modifier = Modifier.testTag("distill_book_rename_confirm"),
-            ) {
-                Text(stringResource(R.string.distill_save))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        sheetState = sheetState,
+    ) {
+        BookRenameContent(
+            titleRes = titleRes,
+            labelRes = labelRes,
+            initialValue = initialValue,
+            allowBlank = allowBlank,
+            onConfirm = onConfirm,
+            onDismiss = onDismiss,
+            modifier = Modifier
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AppSpacing.md)
+                .padding(bottom = AppSpacing.md),
+        )
+    }
 }
 
 /** Indexes that count as chapters: a volume title without text of its own is only a heading. */

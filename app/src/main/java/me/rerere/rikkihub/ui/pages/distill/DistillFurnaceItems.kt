@@ -47,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -79,6 +80,7 @@ import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Lock
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Sparkles
+import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillFurnaceAction
 import me.rerere.rikkihub.data.distill.DistillFurnaceEngine
@@ -95,6 +97,7 @@ import me.rerere.rikkihub.data.distill.DistillFurnaceRecipe
 import me.rerere.rikkihub.data.distill.DistillFurnaceRole
 import me.rerere.rikkihub.data.distill.DistillFurnaceTarget
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
+import me.rerere.rikkihub.data.distill.snapSplitOffset
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
@@ -149,7 +152,7 @@ internal fun FurnaceMaterialRow(
     item: DistillFurnaceItem,
     targets: List<DistillFurnaceTarget>,
     focusedTargetId: String?,
-    targetBadgeText: String,
+    targetBadgeText: String?,
     isUnassignedHighlight: Boolean,
     weight: Int,
     percent: Int?,
@@ -168,6 +171,7 @@ internal fun FurnaceMaterialRow(
     onOpenManualSplit: (() -> Unit)?,
     onOpenAiSplit: (() -> Unit)?,
     onRemove: () -> Unit,
+    onRemoveFromBlock: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -186,11 +190,11 @@ internal fun FurnaceMaterialRow(
 
     Surface(
         shape = MaterialTheme.shapes.small,
-        color = colors.surfaceContainerLow,
+        color = if (expanded || isUnassignedHighlight) colors.surfaceContainerLow else Color.Transparent,
         border = when {
             isUnassignedHighlight -> BorderStroke(0.8.dp, colors.error.copy(alpha = 0.55f))
             expanded -> BorderStroke(0.8.dp, colors.primary.copy(alpha = 0.45f))
-            else -> BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.6f))
+            else -> null
         },
         modifier = modifier
             .fillMaxWidth()
@@ -200,7 +204,7 @@ internal fun FurnaceMaterialRow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                    .padding(horizontal = if (expanded || isUnassignedHighlight) 10.dp else 0.dp, vertical = 7.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 // Header row: Name (click to expand), kind, target, lock indicator, expand chevron.
@@ -233,19 +237,21 @@ internal fun FurnaceMaterialRow(
                             contentColor = colors.onPrimaryContainer,
                         )
                     }
-                    CompactInlineTag(
-                        text = targetBadgeText,
-                        containerColor = if (isUnassignedHighlight) {
-                            colors.errorContainer
-                        } else {
-                            colors.secondaryContainer.copy(alpha = 0.65f)
-                        },
-                        contentColor = if (isUnassignedHighlight) {
-                            colors.onErrorContainer
-                        } else {
-                            colors.onSecondaryContainer
-                        },
-                    )
+                    if (!targetBadgeText.isNullOrBlank()) {
+                        CompactInlineTag(
+                            text = targetBadgeText,
+                            containerColor = if (isUnassignedHighlight) {
+                                colors.errorContainer
+                            } else {
+                                colors.secondaryContainer.copy(alpha = 0.65f)
+                            },
+                            contentColor = if (isUnassignedHighlight) {
+                                colors.onErrorContainer
+                            } else {
+                                colors.onSecondaryContainer
+                            },
+                        )
+                    }
                     if (isLocked) {
                         val lockDesc = if (hasWholeLock) {
                             stringResource(R.string.distill_furnace_locked_whole_badge)
@@ -327,6 +333,7 @@ internal fun FurnaceMaterialRow(
                         onOpenManualSplit = onOpenManualSplit,
                         onOpenAiSplit = onOpenAiSplit,
                         onRemove = onRemove,
+                        onRemoveFromBlock = onRemoveFromBlock,
                     )
                 }
             }
@@ -439,20 +446,21 @@ private fun ExpandedMaterialDetails(
     onOpenManualSplit: (() -> Unit)?,
     onOpenAiSplit: (() -> Unit)?,
     onRemove: () -> Unit,
+    onRemoveFromBlock: (() -> Unit)?,
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val itemTitle = remember(item, context) { resolveFurnaceItemTitle(item, context) }
-
-    val initialPartId = remember(item.id, focusedTargetId) {
+    val visibleParts = remember(item.parts, focusedTargetId) {
         if (focusedTargetId != null) {
-            item.parts.firstOrNull { it.targetId == focusedTargetId }?.id ?: item.parts.firstOrNull()?.id
+            item.parts.filter { it.targetId == focusedTargetId }.ifEmpty { item.parts }
         } else {
-            item.parts.firstOrNull()?.id
+            item.parts
         }
     }
-    var selectedPartId by remember(item.id, focusedTargetId) { mutableStateOf(initialPartId) }
-    val activePart = item.parts.firstOrNull { it.id == selectedPartId } ?: item.parts.firstOrNull()
+
+    var selectedPartId by remember(item.id, focusedTargetId) { mutableStateOf(visibleParts.firstOrNull()?.id) }
+    val activePart = visibleParts.firstOrNull { it.id == selectedPartId } ?: visibleParts.firstOrNull()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -474,13 +482,13 @@ private fun ExpandedMaterialDetails(
             }
         }
 
-        // Part selector strip when a material has multiple parts (e.g., whole Style)
-        if (item.parts.size > 1) {
+        // Part selector strip when multiple parts are shown in this view
+        if (visibleParts.size > 1) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                items(item.parts, key = { it.id }) { part ->
+                items(visibleParts, key = { it.id }) { part ->
                     val target = targets.firstOrNull { it.id == part.targetId }
                     val partLabel = target?.let { resolveFurnaceTargetLabel(it, context) }
                         ?: part.title.ifBlank { stringResource(R.string.distill_furnace_unassigned) }
@@ -580,6 +588,19 @@ private fun ExpandedMaterialDetails(
                     }
                 }
             }
+            val canRemoveSingleBlock = onRemoveFromBlock != null && focusedTargetId != null && item.parts.size > 1
+            if (canRemoveSingleBlock) {
+                TextButton(
+                    onClick = onRemoveFromBlock!!,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_furnace_remove_from_block),
+                        color = colors.error,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
             TextButton(
                 onClick = onRemove,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -587,7 +608,10 @@ private fun ExpandedMaterialDetails(
                 Icon(HugeIcons.Delete01, null, tint = colors.error, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    text = stringResource(R.string.distill_furnace_remove_item),
+                    text = stringResource(
+                        if (canRemoveSingleBlock) R.string.distill_furnace_remove_whole_item
+                        else R.string.distill_furnace_remove_item,
+                    ),
                     color = colors.error,
                     style = MaterialTheme.typography.labelMedium,
                 )
@@ -770,9 +794,9 @@ private fun FurnacePartDetailEditor(
             }
         }
 
-        val textStyle = MaterialTheme.typography.bodySmall.copy(
-            fontSize = 13.5.sp,
-            lineHeight = 20.sp,
+        val textStyle = MaterialTheme.typography.bodyMedium.copy(
+            fontSize = 14.5.sp,
+            lineHeight = 23.sp,
             color = colors.onSurface,
         )
         Box(
@@ -877,14 +901,19 @@ private fun LockedSpanChip(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Icon(HugeIcons.Lock, null, modifier = Modifier.size(11.dp))
+            val snippet = lock.text.replace('\n', ' ')
             Text(
-                text = lock.text.replace('\n', ' '),
+                text = snippet,
                 style = MaterialTheme.typography.labelSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 180.dp),
             )
-            Icon(HugeIcons.Cancel01, null, modifier = Modifier.size(11.dp))
+            Icon(
+                HugeIcons.Cancel01,
+                contentDescription = stringResource(R.string.distill_furnace_remove_lock_desc, snippet.take(24)),
+                modifier = Modifier.size(11.dp),
+            )
         }
     }
 }
@@ -1035,8 +1064,10 @@ internal fun FurnaceLibraryPickerSheet(
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val pickedWholeStyles = remember { mutableStateListOf<String>() }
     val pickedBlocks = remember { mutableStateListOf<Pair<String, String>>() }
     var search by remember { mutableStateOf("") }
+    var needSelectionHint by remember { mutableStateOf(false) }
     val filtered = remember(styles, search) {
         val q = search.trim().lowercase()
         if (q.isEmpty()) styles
@@ -1044,6 +1075,7 @@ internal fun FurnaceLibraryPickerSheet(
             s.name.lowercase().contains(q) || s.tags.any { it.lowercase().contains(q) }
         }
     }
+    val totalPickedCount = pickedWholeStyles.size + pickedBlocks.size
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1071,9 +1103,16 @@ internal fun FurnaceLibraryPickerSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (filtered.isEmpty()) {
+                if (styles.isEmpty()) {
                     Text(
                         text = stringResource(R.string.distill_furnace_library_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 20.dp),
+                    )
+                } else if (filtered.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.distill_empty_filtered),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 20.dp),
@@ -1083,44 +1122,56 @@ internal fun FurnaceLibraryPickerSheet(
                         modifier = Modifier
                             .weight(1f, fill = false)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        filtered.forEach { style ->
+                        filtered.forEachIndexed { idx, style ->
+                            if (idx > 0) {
+                                HorizontalDivider(
+                                    thickness = 0.65.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                )
+                            }
                             val usableBlocks = style.blocks.filter { it.hasContent }
                             val styleTitle = style.name.ifBlank { stringResource(R.string.distill_untitled) }
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxWidth(),
+                            val wholeSelected = style.id in pickedWholeStyles
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Text(
-                                            text = styleTitle,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
+                                    Text(
+                                        text = styleTitle,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (wholeSelected) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                pickedWholeStyles.remove(style.id)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) {
+                                            Icon(HugeIcons.Tick01, null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                text = stringResource(R.string.distill_furnace_add_whole_selected),
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                        }
+                                    } else {
                                         OutlinedButton(
                                             onClick = {
-                                                onAddInputs(
-                                                    listOf(
-                                                        DistillFurnaceInput(
-                                                            kind = DistillFurnaceItemKind.STYLE,
-                                                            styleId = style.id,
-                                                        ),
-                                                    ),
-                                                )
-                                                onDismiss()
+                                                needSelectionHint = false
+                                                pickedBlocks.removeAll { it.first == style.id }
+                                                pickedWholeStyles.add(style.id)
                                             },
                                             enabled = usableBlocks.isNotEmpty(),
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -1131,33 +1182,42 @@ internal fun FurnaceLibraryPickerSheet(
                                             )
                                         }
                                     }
-                                    if (usableBlocks.isNotEmpty()) {
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            usableBlocks.forEach { block ->
-                                                val pair = style.id to block.id
-                                                val selected = pair in pickedBlocks
-                                                val blockLabel = block.title.ifBlank {
-                                                    distillBuiltInBlockLabelRes(block.key)?.let { stringResource(it) }
-                                                        ?: stringResource(R.string.distill_untitled)
-                                                }
-                                                CliChoiceChip(
-                                                    label = blockLabel,
-                                                    selected = selected,
-                                                    onClick = {
-                                                        if (selected) pickedBlocks.remove(pair)
-                                                        else pickedBlocks.add(pair)
-                                                    },
-                                                )
+                                }
+                                if (usableBlocks.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        usableBlocks.forEach { block ->
+                                            val pair = style.id to block.id
+                                            val selected = pair in pickedBlocks
+                                            val blockLabel = block.title.ifBlank {
+                                                distillBuiltInBlockLabelRes(block.key)?.let { stringResource(it) }
+                                                    ?: stringResource(R.string.distill_untitled)
                                             }
+                                            CliChoiceChip(
+                                                label = blockLabel,
+                                                selected = selected,
+                                                onClick = {
+                                                    needSelectionHint = false
+                                                    if (wholeSelected) pickedWholeStyles.remove(style.id)
+                                                    if (selected) pickedBlocks.remove(pair)
+                                                    else pickedBlocks.add(pair)
+                                                },
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
+                if (needSelectionHint && totalPickedCount == 0) {
+                    Text(
+                        text = stringResource(R.string.distill_furnace_pick_at_least_one),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.xs),
@@ -1167,41 +1227,60 @@ internal fun FurnaceLibraryPickerSheet(
                     TextButton(onClick = onDismiss) {
                         Text(stringResource(R.string.distill_cancel))
                     }
-                    if (pickedBlocks.isNotEmpty()) {
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = {
-                                val styleById = styles.associateBy { it.id }
-                                val grouped = LinkedHashMap<String, MutableList<String>>()
-                                for ((sId, bId) in pickedBlocks) {
-                                    grouped.getOrPut(sId) { mutableListOf() }.add(bId)
-                                }
-                                val inputs = grouped.flatMap { (sId, bIds) ->
-                                    val style = styleById[sId]
-                                    val available = style?.blocks
-                                        ?.filter { it.enabled && it.hasContent }
-                                        ?.map { it.id }
-                                        ?.toSet()
-                                        .orEmpty()
-                                    val uniquePicked = bIds.distinct()
-                                    if (available.size > 1 && uniquePicked.toSet() == available) {
-                                        listOf(DistillFurnaceInput(kind = DistillFurnaceItemKind.STYLE, styleId = sId))
-                                    } else {
-                                        uniquePicked.map { bId ->
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            if (totalPickedCount == 0) {
+                                needSelectionHint = true
+                                return@Button
+                            }
+                            val styleById = styles.associateBy { it.id }
+                            val inputs = mutableListOf<DistillFurnaceInput>()
+                            pickedWholeStyles.distinct().forEach { sId ->
+                                inputs.add(DistillFurnaceInput(kind = DistillFurnaceItemKind.STYLE, styleId = sId))
+                            }
+                            val wholeSet = pickedWholeStyles.toSet()
+                            val grouped = LinkedHashMap<String, MutableList<String>>()
+                            for ((sId, bId) in pickedBlocks) {
+                                if (sId in wholeSet) continue
+                                grouped.getOrPut(sId) { mutableListOf() }.add(bId)
+                            }
+                            grouped.forEach { (sId, bIds) ->
+                                val style = styleById[sId]
+                                val available = style?.blocks
+                                    ?.filter { it.enabled && it.hasContent }
+                                    ?.map { it.id }
+                                    ?.toSet()
+                                    .orEmpty()
+                                val uniquePicked = bIds.distinct()
+                                if (available.size > 1 && uniquePicked.toSet() == available) {
+                                    inputs.add(DistillFurnaceInput(kind = DistillFurnaceItemKind.STYLE, styleId = sId))
+                                } else {
+                                    uniquePicked.forEach { bId ->
+                                        inputs.add(
                                             DistillFurnaceInput(
                                                 kind = DistillFurnaceItemKind.BLOCK,
                                                 styleId = sId,
                                                 blockId = bId,
-                                            )
-                                        }
+                                            ),
+                                        )
                                     }
                                 }
+                            }
+                            if (inputs.isNotEmpty()) {
                                 onAddInputs(inputs)
                                 onDismiss()
+                            }
+                        },
+                        modifier = Modifier.alpha(if (totalPickedCount > 0) 1f else 0.5f),
+                    ) {
+                        Text(
+                            if (totalPickedCount > 0) {
+                                stringResource(R.string.distill_furnace_add_picked_items, totalPickedCount)
+                            } else {
+                                stringResource(R.string.distill_furnace_confirm_add)
                             },
-                        ) {
-                            Text(stringResource(R.string.distill_furnace_add_picked_blocks, pickedBlocks.size))
-                        }
+                        )
                     }
                 }
             }
@@ -1218,6 +1297,15 @@ private data class ManualSplitSegment(
  * Sheet to paste/type custom prompt text, optionally read from a text file via a page-level
  * launcher, add directly, split manually by paragraph, or hand off to D's [TextSplitSheet].
  */
+private const val FURNACE_TITLE_DRAFT_KEY = "furnace_custom_title"
+private const val FURNACE_TEXT_DRAFT_KEY = "furnace_custom_text"
+
+/** The pasted text waits here while the AI split runs, and is dropped once its result has been added. */
+internal fun clearFurnaceCustomTextDraft() {
+    SheetInputDrafts.put(FURNACE_TITLE_DRAFT_KEY, emptyMap())
+    SheetInputDrafts.put(FURNACE_TEXT_DRAFT_KEY, emptyMap())
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun FurnaceCustomTextSheet(
@@ -1235,11 +1323,17 @@ internal fun FurnaceCustomTextSheet(
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var title by remember { mutableStateOf(initialTitle) }
-    var text by remember { mutableStateOf(initialText) }
+    // Editing an existing item must not touch the draft of a new paste.
+    val draftSuffix = if (initialText.isEmpty()) "" else ":edit"
+    val titleDraft = rememberSheetTextDraft(FURNACE_TITLE_DRAFT_KEY + draftSuffix, initialTitle)
+    val textDraft = rememberSheetTextDraft(FURNACE_TEXT_DRAFT_KEY + draftSuffix, initialText)
+    var title by titleDraft::value
+    var text by textDraft::value
     var directTargetIdx by remember { mutableStateOf<Int?>(null) }
     var targetMenuOpen by remember { mutableStateOf(false) }
     var manualMode by remember { mutableStateOf(startInManualSplit) }
+    var splittingIndex by remember { mutableStateOf<Int?>(null) }
+    var splitCursor by remember { mutableStateOf(-1) }
     val manualSegments = remember {
         mutableStateListOf<ManualSplitSegment>().apply {
             if (startInManualSplit && initialText.isNotBlank()) {
@@ -1412,6 +1506,8 @@ internal fun FurnaceCustomTextSheet(
                                         ),
                                     ),
                                 )
+                                titleDraft.discard()
+                                textDraft.discard()
                                 onDismiss()
                             },
                             enabled = hasText,
@@ -1496,6 +1592,7 @@ internal fun FurnaceCustomTextSheet(
                                                     val prev = manualSegments[idx - 1]
                                                     manualSegments[idx - 1] = prev.copy(text = "${prev.text}\n\n${seg.text}")
                                                     manualSegments.removeAt(idx)
+                                                    if (splittingIndex != null) splittingIndex = null
                                                 },
                                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                                 modifier = Modifier.height(24.dp),
@@ -1503,31 +1600,119 @@ internal fun FurnaceCustomTextSheet(
                                                 Text(stringResource(R.string.distill_furnace_merge_prev), style = MaterialTheme.typography.labelSmall)
                                             }
                                         }
-                                        if (seg.text.contains('\n')) {
+                                        val initialSnap = remember(seg.text) {
+                                            snapSplitOffset(seg.text, 0, seg.text.length, seg.text.length / 2)
+                                        }
+                                        if (initialSnap > 0) {
                                             TextButton(
                                                 onClick = {
-                                                    val lines = seg.text.lines()
-                                                    val mid = (lines.size / 2).coerceAtLeast(1)
-                                                    val first = lines.take(mid).joinToString("\n").trim()
-                                                    val second = lines.drop(mid).joinToString("\n").trim()
-                                                    if (first.isNotEmpty() && second.isNotEmpty()) {
-                                                        manualSegments[idx] = seg.copy(text = first)
-                                                        manualSegments.add(idx + 1, seg.copy(text = second))
+                                                    if (splittingIndex == idx) {
+                                                        splittingIndex = null
+                                                    } else {
+                                                        splittingIndex = idx
+                                                        splitCursor = initialSnap
                                                     }
                                                 },
                                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                                 modifier = Modifier.height(24.dp),
                                             ) {
-                                                Text(stringResource(R.string.distill_furnace_split_here), style = MaterialTheme.typography.labelSmall)
+                                                Text(
+                                                    stringResource(
+                                                        if (splittingIndex == idx) R.string.distill_cancel
+                                                        else R.string.distill_furnace_split_here,
+                                                    ),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                )
                                             }
                                         }
                                     }
-                                    Text(
-                                        text = seg.text,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 4,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    if (splittingIndex == idx && splitCursor in 1 until seg.text.length) {
+                                        val rangeStart = 1f
+                                        val rangeEnd = (seg.text.length - 1).coerceAtLeast(1).toFloat()
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(MaterialTheme.shapes.extraSmall)
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.distill_split_split_pos,
+                                                    splitCursor,
+                                                    seg.text.length,
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                            if (rangeEnd > rangeStart) {
+                                                Slider(
+                                                    value = splitCursor.toFloat().coerceIn(rangeStart, rangeEnd),
+                                                    onValueChange = { raw ->
+                                                        val snapped = snapSplitOffset(
+                                                            seg.text,
+                                                            0,
+                                                            seg.text.length,
+                                                            raw.roundToInt(),
+                                                        )
+                                                        if (snapped > 0) splitCursor = snapped
+                                                    },
+                                                    valueRange = rangeStart..rangeEnd,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            }
+                                            Text(
+                                                text = stringResource(R.string.distill_split_split_first) + "：",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Text(
+                                                text = seg.text.substring(0, splitCursor),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 4,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.distill_split_split_second) + "：",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Text(
+                                                text = seg.text.substring(splitCursor),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 4,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.End,
+                                            ) {
+                                                TextButton(onClick = { splittingIndex = null }) {
+                                                    Text(stringResource(R.string.distill_cancel))
+                                                }
+                                                Button(
+                                                    onClick = {
+                                                        val first = seg.text.substring(0, splitCursor).trim()
+                                                        val second = seg.text.substring(splitCursor).trim()
+                                                        if (first.isNotEmpty() && second.isNotEmpty()) {
+                                                            manualSegments[idx] = seg.copy(text = first)
+                                                            manualSegments.add(idx + 1, seg.copy(text = second))
+                                                        }
+                                                        splittingIndex = null
+                                                    },
+                                                ) {
+                                                    Text(stringResource(R.string.distill_split_split_confirm))
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = seg.text,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 4,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1556,6 +1741,8 @@ internal fun FurnaceCustomTextSheet(
                                     }
                                 if (parts.isNotEmpty()) {
                                     onConfirmParts(title.trim(), parts)
+                                    titleDraft.discard()
+                                    textDraft.discard()
                                     onDismiss()
                                 }
                             },

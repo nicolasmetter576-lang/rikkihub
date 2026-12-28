@@ -1,0 +1,36 @@
+<resources>
+    <string name="distill_settings_home_group_defaults">基本設定</string>
+    <string name="distill_settings_home_group_library">テンプレートと文体</string>
+    <string name="distill_settings_model_unconfigured">モデル未設定</string>
+    <string name="distill_settings_model_unavailable_short">モデル利用不可・タップして変更</string>
+    <string name="distill_settings_templates_summary">%1$s・計 %2$d 件</string>
+    <string name="distill_settings_templates_new">新規</string>
+    <string name="distill_settings_templates_unsaved_badge">未保存</string>
+    <string name="distill_settings_library_count">%1$d 件</string>
+    <string name="distill_settings_habit_saved_off">%1$d 件保存済み・オフ</string>
+    <string name="distill_settings_habit_need_model">先に上で利用可能な執筆モデルを選んでください。</string>
+    <string name="distill_settings_format_live_preview">リアルタイム書式プレビュー</string>
+    <string name="distill_settings_format_sample_block_1_title">文体</string>
+    <string name="distill_settings_format_sample_block_1_bullet">- 短文を中心に、動作をテンポよく連ねる。\n- ためらいは説明せず、小さな仕草で示す。</string>
+    <string name="distill_settings_format_sample_block_1_prose">短文を基本に、連続する動作を読点で軽やかにつなぐ。\nためらいや拒絶は言い切らず、小さな仕草で自然に伝える。</string>
+    <string name="distill_settings_format_sample_block_2_title">描写</string>
+    <string name="distill_settings_format_sample_block_2_bullet">- まず光と音を描き、その後に人物を出す。\n- 各場面で小さな物を一つ繰り返し登場させる。</string>
+    <string name="distill_settings_format_sample_block_2_prose">まず光と音を描いてから人物の動作へ移る。\n各場面で身近な小物を一つ繰り返し登場させる。</string>
+    <string name="distill_settings_format_insert_title">+ ブロック名</string>
+    <string name="distill_settings_format_insert_index">+ 番号</string>
+    <string name="distill_settings_format_block_excluded_preview">執筆アシスタントへの出力から除外</string>
+    <string name="distill_settings_format_full_preview">全体のプレビュー</string>
+    <string name="distill_settings_block_detail_level">このブロックの詳しさ</string>
+    <string name="distill_settings_block_detail_keep_note">切り替えても各段階の編集内容は保持されます。</string>
+    <string name="distill_settings_duplicate_to_edit">複製して編集</string>
+    <string name="distill_settings_save_missing_name">先にテンプレート名を入力してください。</string>
+    <string name="distill_settings_save_missing_blocks">ブロックを 1 つ以上残してください。</string>
+    <string name="distill_settings_save_no_changes">保存する変更はまだありません。</string>
+    <string name="distill_settings_export_save_first">エクスポートする前に変更を保存してください。</string>
+    <string name="distill_settings_add_block_missing_name">先にブロック名を入力してください。</string>
+    <string name="distill_settings_template_block_detail_override">ブロック詳しさ：%1$s</string>
+    <string name="distill_settings_template_saved_variants">%1$d 通りの詳しさ</string>
+    <string name="distill_settings_back_to_edit">編集に戻る</string>
+    <string name="distill_settings_confirm_delete">削除する</string>
+    <string name="distill_settings_discard_unsaved">変更を破棄</string>
+</resources>

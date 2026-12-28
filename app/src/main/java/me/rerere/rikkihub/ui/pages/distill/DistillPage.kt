@@ -7,8 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,16 +20,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -61,10 +65,7 @@ import me.rerere.hugeicons.stroke.Fire
 import me.rerere.hugeicons.stroke.Layout2Column
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.MoreVertical
-import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Settings02
-import me.rerere.hugeicons.stroke.Sorting01
-import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
@@ -75,11 +76,15 @@ import me.rerere.rikkihub.data.distill.DistillLibrarySort
 import me.rerere.rikkihub.data.distill.DistillPublicationConflict
 import me.rerere.rikkihub.data.distill.DistillPublicationPreview
 import me.rerere.rikkihub.data.distill.DistillSessionService
+import me.rerere.rikkihub.data.distill.ForgeSource
 import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilterChip
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
+import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalNavController
@@ -87,7 +92,10 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.setting.SettingSearchField
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.Glyph
+import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.LocalDesign
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.TitleGlyph
 import org.koin.androidx.compose.koinViewModel
@@ -97,6 +105,13 @@ import kotlin.time.Duration.Companion.seconds
 internal typealias RegisterDistillDraftFlusher = (draftId: String, flusher: suspend () -> Unit) -> (() -> Unit)
 
 internal val LocalRegisterDistillDraftFlusher = staticCompositionLocalOf<RegisterDistillDraftFlusher?> { null }
+
+private val DistillForgeEntryGlyph = Glyph(
+    id = "drawer/distill",
+    label = R.string.forge_shell_title,
+    physical = R.drawable.rk_object_furnace,
+    line = R.drawable.rk_line_furnace,
+)
 
 /**
  * Unified mobile Distill page hosting the Style Library, Reader Sheet, Metadata/Cover Sheet,
@@ -131,10 +146,22 @@ internal fun DistillPage(
         onOpenStyle = { styleId -> vm.openStyle(styleId, DistillWorkspaceTab.STYLE, fromForge = true) },
         onShowMessage = vm::showMessage,
         onSelectionChanged = vm::updateForgeSelection,
+        onUseForAssistant = { styleId -> vm.openMergeForStyle(styleId) },
+        onCreatePlainStyle = vm::createStyle,
     )
     val forgeUiState by forgeController.state.collectAsStateWithLifecycle()
     var forgeGridExpanded by rememberSaveable { mutableStateOf(true) }
     var forgeIsWide by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.activeJobs) {
+        forgeController.mergeExternalMethodStatus(state.activeJobs)
+    }
+
+    LaunchedEffect(forgeUiState.restoreGeneration, state.styles, state.activeJobs) {
+        if (state.loaded) {
+            vm.syncExtractResumableTarget(forgeUiState.restoreGeneration.orEmpty())
+        }
+    }
 
     DisposableEffect(state.route is DistillRouteView.Forge, forgeController) {
         if (state.route is DistillRouteView.Forge) {
@@ -167,11 +194,31 @@ internal fun DistillPage(
         )
     }
     reviewingConflict?.let { conflict ->
-        AlertDialog(
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+        ModalBottomSheet(
             onDismissRequest = { reviewingConflict = null },
-            title = { Text(stringResource(R.string.distill_follow_recovery_title)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp)
+                    .padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_follow_recovery_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         stringResource(R.string.distill_follow_recovery_desc),
                         style = MaterialTheme.typography.bodySmall,
@@ -190,23 +237,28 @@ internal fun DistillPage(
                         HorizontalDivider()
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        vm.dismissPublicationConflict(conflict.operationId, activeStyleIdForConflicts)
-                        reviewingConflict = null
-                    },
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(stringResource(R.string.distill_follow_recovery_keep))
+                    OutlinedButton(
+                        onClick = { reviewingConflict = null },
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    ) {
+                        Text(stringResource(R.string.distill_close))
+                    }
+                    Button(
+                        onClick = {
+                            vm.dismissPublicationConflict(conflict.operationId, activeStyleIdForConflicts)
+                            reviewingConflict = null
+                        },
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                    ) {
+                        Text(stringResource(R.string.distill_follow_recovery_keep))
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { reviewingConflict = null }) {
-                    Text(stringResource(R.string.distill_close))
-                }
-            },
-        )
+            }
+        }
     }
 
     LaunchedEffect(initialStyleId, initialTab, targetAssistantId, targetEntryId, initialJobId, initialMethod, initialSessionId) {
@@ -278,13 +330,20 @@ internal fun DistillPage(
         }
     }
 
-    val targetAssistantName = remember(state.rememberedTargetAssistantId, settings.assistants) {
-        val id = state.rememberedTargetAssistantId ?: return@remember null
+    val pickingTarget by vm.pickingForAssistant.collectAsStateWithLifecycle()
+    val targetAssistantName = remember(pickingTarget?.assistantId, settings.assistants) {
+        val id = pickingTarget?.assistantId ?: return@remember null
         settings.assistants.firstOrNull { it.id.toString().equals(id, ignoreCase = true) }?.name
     }?.let { raw ->
-        val id = state.rememberedTargetAssistantId
+        val id = pickingTarget?.assistantId
         val matched = settings.assistants.firstOrNull { it.id.toString().equals(id, ignoreCase = true) }
         raw.ifBlank { matched?.let { stringResource(assistantNameFallback(it.id)) } ?: "" }.takeIf { it.isNotBlank() }
+    }
+    LaunchedEffect(pickingTarget?.assistantId, settings.assistants) {
+        val id = pickingTarget?.assistantId ?: return@LaunchedEffect
+        if (settings.assistants.isNotEmpty() && settings.assistants.none { it.id.toString().equals(id, ignoreCase = true) }) {
+            vm.clearPickingAssistant()
+        }
     }
 
     val captureCurrentAnchor: () -> DistillScrollAnchor? = {
@@ -297,12 +356,14 @@ internal fun DistillPage(
     var trialRequest by rememberSaveable(stateSaver = DistillTrialLaunchRequestSaver) {
         mutableStateOf<DistillTrialLaunchRequest?>(null)
     }
+    val embeddedFurnaceHost = rememberFurnaceUiHostState()
 
     val navigateBack: () -> Unit = {
         when {
             trialRequest != null -> trialRequest = null
             state.mergeRequest != null -> vm.dismissMerge()
             furnaceState.isOpen -> furnaceVm.closeFurnace()
+            state.route is DistillRouteView.Forge && embeddedFurnaceHost.dismissOverlay() -> Unit
             state.route is DistillRouteView.Forge && forgeController.dismissTopOverlay() -> Unit
             state.createConflict != null -> vm.dismissCreateConflict()
             state.metadataDraft != null -> vm.dismissMetadataDraft()
@@ -317,13 +378,21 @@ internal fun DistillPage(
             }
             state.route is DistillRouteView.Library && state.returnToForgeFromLibrary -> vm.openForge()
             state.route is DistillRouteView.Forge -> {
-                forgeController.flushBeforeLeave { navController.popBackStack() }
+                forgeController.flushBeforeLeave {
+                    val returnPoint = vm.consumeForgeReturn()
+                    if (returnPoint != null) {
+                        vm.returnFromForge(returnPoint)
+                    } else {
+                        navController.popBackStack()
+                    }
+                }
             }
             else -> navController.popBackStack()
         }
     }
 
-    val hasForgeOverlay = state.route is DistillRouteView.Forge && forgeController.hasOpenOverlay()
+    val hasForgeOverlay = state.route is DistillRouteView.Forge &&
+        (forgeController.hasOpenOverlay() || embeddedFurnaceHost.hasActiveOverlay)
     val interceptBack = trialRequest != null ||
         state.mergeRequest != null ||
         furnaceState.isOpen ||
@@ -333,10 +402,9 @@ internal fun DistillPage(
         state.readerStyleId != null ||
         state.route is DistillRouteView.Workspace ||
         (state.route is DistillRouteView.Library && (state.multiSelectActive || state.searchOpen || state.returnToForgeFromLibrary)) ||
-        (state.route is DistillRouteView.Forge && forgeUiState.buffers.values.any { it.dirty || it.saving })
+        (state.route is DistillRouteView.Forge && (state.hasForgeReturn || forgeUiState.buffers.values.any { it.dirty || it.saving }))
     BackHandler(enabled = interceptBack, onBack = navigateBack)
 
-    var sortMenuExpanded by remember { mutableStateOf(false) }
     var overflowMenuExpanded by remember { mutableStateOf(false) }
 
     CompositionLocalProvider(
@@ -352,13 +420,15 @@ internal fun DistillPage(
                                 controller = forgeController,
                                 styleCount = state.styles.size,
                                 furnaceItemCount = furnaceState.itemCount,
-                                gridExpanded = forgeGridExpanded,
-                                showGridToggle = !forgeIsWide,
-                                onToggleGrid = { forgeGridExpanded = !forgeGridExpanded },
                                 onOpenLibrary = { vm.openLibrary(fromForge = true) },
                                 onOpenFreeBlend = { furnaceVm.openFurnace() },
-                                onOpenSettings = { navController.navigate(Screen.SettingDistill) },
+                                onOpenSettings = {
+                                    forgeController.flushBeforeLeave { navController.navigate(Screen.SettingDistill) }
+                                },
                                 onBack = navigateBack,
+                                onNewExtractDraft = {
+                                    vm.resetExtractDraft(forgeUiState.restoreGeneration.orEmpty())
+                                },
                             )
                         }
                         DistillRouteView.Loading, DistillRouteView.Library -> {
@@ -385,21 +455,31 @@ internal fun DistillPage(
                                                 Text(
                                                     text = state.styles.size.toString(),
                                                     style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    color = LocalContentColor.current.copy(alpha = 0.72f),
                                                 )
                                             }
                                         }
                                     }
                                 },
                                 actions = {
+                                    val topBarActionInk = if (LocalDesign.current.id == "classic") {
+                                        LocalContentColor.current
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    }
                                     if (!state.searchOpen) {
                                         TextButton(
                                             onClick = { vm.openForge() },
+                                            colors = ButtonDefaults.textButtonColors(contentColor = topBarActionInk),
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                             modifier = Modifier.testTag("distill_library_open_forge"),
                                         ) {
-                                            Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(3.dp))
+                                            GlyphIcon(
+                                                icon = DistillForgeEntryGlyph,
+                                                contentDescription = null,
+                                                size = 18.dp,
+                                            )
+                                            Spacer(Modifier.width(4.dp))
                                             Text(
                                                 text = stringResource(R.string.forge_shell_open_forge),
                                                 style = MaterialTheme.typography.labelMedium,
@@ -422,62 +502,6 @@ internal fun DistillPage(
                                         } else {
                                             TitleGlyph(Glyphs.Find, stringResource(R.string.distill_search_hint))
                                         }
-                                    }
-
-                                    Box {
-                                        IconButton(
-                                            onClick = { sortMenuExpanded = true },
-                                            modifier = Modifier.testTag("distill_sort_button"),
-                                        ) {
-                                            Icon(
-                                                HugeIcons.Sorting01,
-                                                stringResource(R.string.distill_sort_recent),
-                                                modifier = Modifier.size(19.dp),
-                                            )
-                                        }
-                                        DropdownMenu(
-                                            expanded = sortMenuExpanded,
-                                            onDismissRequest = { sortMenuExpanded = false },
-                                        ) {
-                                            DropdownMenuItem(
-                                                text = { Text(stringResource(R.string.distill_sort_recent)) },
-                                                trailingIcon = {
-                                                    if (state.sort == DistillLibrarySort.RECENTLY_UPDATED) {
-                                                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
-                                                    }
-                                                },
-                                                onClick = {
-                                                    sortMenuExpanded = false
-                                                    vm.setSort(DistillLibrarySort.RECENTLY_UPDATED)
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text(stringResource(R.string.distill_sort_manual)) },
-                                                trailingIcon = {
-                                                    if (state.sort == DistillLibrarySort.MANUAL_ORDER) {
-                                                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
-                                                    }
-                                                },
-                                                onClick = {
-                                                    sortMenuExpanded = false
-                                                    vm.setSort(DistillLibrarySort.MANUAL_ORDER)
-                                                },
-                                            )
-                                        }
-                                    }
-
-                                    IconButton(
-                                        onClick = { vm.toggleLayout(captureCurrentAnchor()) },
-                                        modifier = Modifier.testTag("distill_layout_toggle"),
-                                    ) {
-                                        val isMasonry = state.layout == DistillLibraryLayout.MASONRY
-                                        Icon(
-                                            imageVector = if (isMasonry) HugeIcons.LeftToRightListBullet else HugeIcons.Layout2Column,
-                                            contentDescription = stringResource(
-                                                if (isMasonry) R.string.distill_layout_single else R.string.distill_layout_masonry,
-                                            ),
-                                            modifier = Modifier.size(19.dp),
-                                        )
                                     }
 
                                     Box {
@@ -506,6 +530,54 @@ internal fun DistillPage(
                                                     stylePicker.launch(arrayOf("*/*"))
                                                 },
                                             )
+                                            HorizontalDivider()
+                                            DropdownMenuItem(
+                                                text = { Text(stringResource(R.string.distill_sort_recent)) },
+                                                trailingIcon = {
+                                                    if (state.sort == DistillLibrarySort.RECENTLY_UPDATED) {
+                                                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
+                                                    }
+                                                },
+                                                onClick = {
+                                                    overflowMenuExpanded = false
+                                                    vm.setSort(DistillLibrarySort.RECENTLY_UPDATED)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text(stringResource(R.string.distill_sort_manual)) },
+                                                trailingIcon = {
+                                                    if (state.sort == DistillLibrarySort.MANUAL_ORDER) {
+                                                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(16.dp))
+                                                    }
+                                                },
+                                                onClick = {
+                                                    overflowMenuExpanded = false
+                                                    vm.setSort(DistillLibrarySort.MANUAL_ORDER)
+                                                },
+                                            )
+                                            val isMasonry = state.layout == DistillLibraryLayout.MASONRY
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        stringResource(
+                                                            if (isMasonry) R.string.distill_layout_single else R.string.distill_layout_masonry,
+                                                        ),
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        if (isMasonry) HugeIcons.LeftToRightListBullet else HugeIcons.Layout2Column,
+                                                        null,
+                                                        modifier = Modifier.size(17.dp),
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("distill_layout_toggle"),
+                                                onClick = {
+                                                    overflowMenuExpanded = false
+                                                    vm.toggleLayout(captureCurrentAnchor())
+                                                },
+                                            )
+                                            HorizontalDivider()
                                             DropdownMenuItem(
                                                 text = { Text(stringResource(R.string.distill_settings_title)) },
                                                 leadingIcon = { Icon(HugeIcons.Settings02, null, modifier = Modifier.size(17.dp)) },
@@ -557,8 +629,14 @@ internal fun DistillPage(
                                         } else {
                                             stringResource(R.string.forge_shell_free_blend)
                                         }
+                                        val workspaceActionInk = if (LocalDesign.current.id == "classic") {
+                                            LocalContentColor.current
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        }
                                         TextButton(
                                             onClick = { furnaceVm.openFurnace() },
+                                            colors = ButtonDefaults.textButtonColors(contentColor = workspaceActionInk),
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                             modifier = Modifier.testTag("distill_workspace_furnace"),
                                         ) {
@@ -568,18 +646,6 @@ internal fun DistillPage(
                                                 text = furnaceLabel,
                                                 style = MaterialTheme.typography.labelMedium,
                                                 maxLines = 1,
-                                            )
-                                        }
-                                    }
-                                    if (route.styleId != null) {
-                                        IconButton(
-                                            onClick = { vm.openMetadataById(route.styleId) },
-                                            modifier = Modifier.testTag("distill_workspace_info"),
-                                        ) {
-                                            Icon(
-                                                HugeIcons.PencilEdit01,
-                                                stringResource(R.string.distill_action_edit_info),
-                                                modifier = Modifier.size(19.dp),
                                             )
                                         }
                                     }
@@ -614,6 +680,142 @@ internal fun DistillPage(
                     } else when (val route = state.route) {
                         DistillRouteView.Loading -> Unit
                         is DistillRouteView.Forge -> {
+                            val activeForgeSegment = forgeUiState.activeBuffer.record?.segment
+                                ?.ifBlank { defaultSegmentForMethod(forgeUiState.method) }
+                                ?: defaultSegmentForMethod(forgeUiState.method)
+                            val showEmbeddedExtract = forgeUiState.method == "extract" && activeForgeSegment == "source"
+                            val showEmbeddedBlendRatio = forgeUiState.method == "blend" && activeForgeSegment == "ratio"
+
+                            val extractEmbeddedPage: ForgeEmbeddedPage? = if (showEmbeddedExtract) {
+                                val extractSourceServices = remember(vm) {
+                                    SourcePaneServices(
+                                        builtIns = vm.builtInTemplates,
+                                        jobService = vm.jobService,
+                                        materialService = vm.materialService,
+                                        flushScope = vm.flushScope,
+                                    )
+                                }
+                                val extractSourceCallbacks = remember(vm, navController, forgeController) {
+                                    SourcePaneCallbacks(
+                                        onCreateStyle = vm::createStyle,
+                                        onUpdateStyle = vm::updateStyle,
+                                        onSaveTemplate = vm::saveTemplate,
+                                        onDeleteTemplate = vm::deleteTemplate,
+                                        onRestoreDeletedTemplate = vm::restoreDeletedTemplate,
+                                        onSetDefaultTemplate = vm::setDefaultTemplate,
+                                        onCopyText = vm::copyPlainText,
+                                        onShowMessage = vm::showMessage,
+                                        onOpenSettings = {
+                                            forgeController.flushBeforeLeave { navController.navigate(Screen.SettingDistill) }
+                                        },
+                                        onOpenProviders = {
+                                            forgeController.flushBeforeLeave { navController.navigate(Screen.SettingProvider) }
+                                        },
+                                        onSwitchToStyle = {
+                                            val targetId = state.extractStyleId
+                                            if (targetId != null) {
+                                                vm.openStyle(targetId, DistillWorkspaceTab.STYLE, fromForge = true)
+                                            } else {
+                                                vm.openNewDraft(DistillWorkspaceTab.STYLE, fromForge = true)
+                                            }
+                                        },
+                                        onOpenStyle = { targetId, targetTab, targetJobId ->
+                                            vm.openStyle(targetId, targetTab, jobId = targetJobId, fromForge = true)
+                                        },
+                                        onDraftCreated = vm::onDraftCreated,
+                                        onLoadDraftRecovery = { id ->
+                                            vm.loadDraftRecovery(id, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
+                                        },
+                                        onSaveDraftRecovery = { id, baseRev, opId, payload ->
+                                            vm.saveDraftRecovery(id, baseRev, opId, payload, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
+                                        },
+                                        onClearDraftRecovery = { id ->
+                                            vm.clearDraftRecovery(id, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
+                                        },
+                                    )
+                                }
+                                val extractState = rememberSourcePaneState(
+                                    input = SourcePaneInput(
+                                        state = state.copy(draftId = state.extractDraftId),
+                                        settings = settings,
+                                        styleId = state.extractStyleId,
+                                        styleDetail = state.extractStyleDetail,
+                                        focusBlockIds = emptySet(),
+                                        initialJobId = state.extractJobId,
+                                    ),
+                                    services = extractSourceServices,
+                                    callbacks = extractSourceCallbacks,
+                                )
+                                ForgeEmbeddedPage(
+                                    content = {
+                                        SourcePaneContent(
+                                            state = extractState,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    },
+                                    bottomBar = {
+                                        SourcePaneBottomBar(state = extractState)
+                                    },
+                                )
+                            } else null
+
+                            val blendRatioEmbeddedPage: ForgeEmbeddedPage? = if (showEmbeddedBlendRatio) {
+                                ForgeEmbeddedPage(
+                                    content = {
+                                        FurnaceContent(
+                                            furnaceVm = furnaceVm,
+                                            styles = state.styles,
+                                            templates = state.templates,
+                                            settings = settings,
+                                            configDefaultModel = state.config.defaultModel,
+                                            onOpenProviders = {
+                                                forgeController.flushBeforeLeave { navController.navigate(Screen.SettingProvider) }
+                                            },
+                                            onOpenTrial = { styleId, candidateId ->
+                                                trialRequest = DistillTrialLaunchRequest(
+                                                    styleId = styleId,
+                                                    initialSection = DistillTrialSection.TRIALS,
+                                                    candidateId = candidateId,
+                                                )
+                                            },
+                                            onPreviewAdjustment = vm::previewAdjustment,
+                                            onStartAdjustment = vm::startAdjustment,
+                                            onStopAdjustment = vm::stopAdjustment,
+                                            onRetryAdjustment = vm::retryAdjustment,
+                                            onAdoptCandidate = vm::adoptCandidate,
+                                            onUpdateCandidateItem = vm::updateCandidateItem,
+                                            onDiscardCandidate = vm::discardCandidate,
+                                            onRestoreVersion = vm::restoreVersion,
+                                            onCreateStyleCopy = vm::createStyle,
+                                            onCopyText = vm::copyPlainText,
+                                            hostState = embeddedFurnaceHost,
+                                            embedded = true,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    },
+                                    bottomBar = {
+                                        FurnaceBottomBar(
+                                            furnaceVm = furnaceVm,
+                                            settings = settings,
+                                            configDefaultModel = state.config.defaultModel,
+                                            onOpenTrial = { styleId, candidateId ->
+                                                trialRequest = DistillTrialLaunchRequest(
+                                                    styleId = styleId,
+                                                    initialSection = DistillTrialSection.TRIALS,
+                                                    candidateId = candidateId,
+                                                )
+                                            },
+                                            onOpenMerge = { styleId -> vm.openMergeForStyle(styleId) },
+                                            onOpenFiledStyle = { styleId ->
+                                                vm.openStyle(styleId, DistillWorkspaceTab.STYLE, fromForge = true)
+                                            },
+                                            hostState = embeddedFurnaceHost,
+                                            applyNavigationBarsPadding = false,
+                                        )
+                                    },
+                                )
+                            } else null
+
                             ForgeShellBody(
                                 controller = forgeController,
                                 route = route,
@@ -627,8 +829,8 @@ internal fun DistillPage(
                                 onWideLayoutChanged = { forgeIsWide = it },
                                 onConsumeIncoming = vm::consumePendingForgeMaterial,
                                 onCopyText = vm::copyPlainText,
-                                onExtract = { vm.openNewDraft(DistillWorkspaceTab.SOURCE, fromForge = true) },
-                                onFreeBlend = { furnaceVm.openFurnace() },
+                                onExtract = { forgeController.setSegment("source") },
+                                onFreeBlend = { forgeController.setSegment("ratio") },
                                 onTrial = { styleId ->
                                     trialRequest = DistillTrialLaunchRequest(
                                         styleId = styleId,
@@ -636,7 +838,14 @@ internal fun DistillPage(
                                     )
                                 },
                                 onOpenLibrary = { vm.openLibrary(fromForge = true) },
-                                onOpenProviders = { navController.navigate(Screen.SettingProvider) },
+                                onOpenProviders = {
+                                    forgeController.flushBeforeLeave { navController.navigate(Screen.SettingProvider) }
+                                },
+                                extractEmbeddedPage = extractEmbeddedPage,
+                                blendRatioEmbeddedPage = blendRatioEmbeddedPage,
+                                onOpenSettings = {
+                                    forgeController.flushBeforeLeave { navController.navigate(Screen.SettingDistill) }
+                                },
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -644,6 +853,9 @@ internal fun DistillPage(
                             LibrarySection(
                                 state = state,
                                 targetAssistantName = targetAssistantName,
+                                pickingForAssistantId = pickingTarget?.assistantId.takeIf { targetAssistantName != null },
+                                pickingForEntryId = pickingTarget?.entryId.takeIf { targetAssistantName != null },
+                                flushScope = vm.flushScope,
                                 resolveCoverFile = vm::resolveCoverFile,
                                 listState = listState,
                                 staggeredState = staggeredState,
@@ -662,6 +874,33 @@ internal fun DistillPage(
                                 onDuplicate = { style -> vm.duplicateStyle(style.id) },
                                 onCopyCardText = { style -> vm.copyStyleText(style, state.browseView) },
                                 onMergeStyle = { style -> vm.openMergeForStyle(style.id) },
+                                onPickingApplied = { result ->
+                                    vm.onMergeApplied(result)
+                                    navController.popBackStack()
+                                },
+                                onSendToForge = { styleId ->
+                                    val summary = state.styles.firstOrNull { it.id == styleId }
+                                    if (summary != null) {
+                                        vm.openForge(
+                                            method = null,
+                                            incoming = ForgeIncomingMaterial(
+                                                source = ForgeSource(
+                                                    styleId = summary.id,
+                                                    revision = summary.revision,
+                                                    versionId = null,
+                                                    candidateId = null,
+                                                    blockIds = null,
+                                                    kind = "style",
+                                                    name = summary.name,
+                                                ),
+                                                label = summary.name,
+                                                suggestedMethod = null,
+                                            ),
+                                        )
+                                    } else {
+                                        vm.openForge()
+                                    }
+                                },
                                 onOpenTrial = { style ->
                                     trialRequest = DistillTrialLaunchRequest(
                                         styleId = style.id,
@@ -874,6 +1113,7 @@ internal fun DistillPage(
                                                 )
                                             },
                                             onOpenInfo = { route.styleId?.let(vm::openMetadataById) },
+                                            onExportStyle = state.activeStyleSummary?.let { summary -> { vm.fileSession.export(summary) } },
                                             onDraftCreated = vm::onDraftCreated,
                                             onAddToFurnace = { inputs ->
                                                 furnaceVm.addInputs(inputs, showFloatingNotice = true)
@@ -913,9 +1153,12 @@ internal fun DistillPage(
                         vm.openStyle(id, DistillWorkspaceTab.STYLE)
                     },
                     onReadSamples = { id ->
-                        vm.closeReader()
                         trialRequest = DistillTrialLaunchRequest(id, DistillTrialSection.SAMPLES)
                     },
+                    onMergeStyle = { id ->
+                        vm.openMergeForStyle(id)
+                    },
+                    pickingForAssistantName = targetAssistantName,
                     onAddSelectionToFurnace = { inputs ->
                         furnaceVm.addInputs(inputs, showFloatingNotice = true)
                     },
@@ -1034,7 +1277,7 @@ internal fun DistillPage(
 }
 
 /**
- * Settings screen mounted at `Screen.SettingDistill` (`设置 → 写作 → 提炼`, also opened in-place
+ * Settings screen mounted at `Screen.SettingDistill` (`设置 → 写作 → 炼丹炉`, also opened in-place
  * from the Source tab without discarding draft input).
  */
 @Composable
@@ -1146,12 +1389,29 @@ private fun DistillPublicationReviewDialog(
             }.toMap()
         )
     }
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_follow_impact)) },
-        text = {
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_follow_impact),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
             Column(
-                Modifier.verticalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 preview.changes.forEach { change ->
@@ -1224,16 +1484,23 @@ private fun DistillPublicationReviewDialog(
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(resolutions) }) {
-                Text(stringResource(R.string.distill_confirm))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = { onConfirm(resolutions) },
+                    modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                ) {
+                    Text(stringResource(R.string.distill_confirm))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
 }

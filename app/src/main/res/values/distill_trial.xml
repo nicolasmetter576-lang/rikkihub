@@ -13,7 +13,7 @@
     <string name="distill_trial_source_candidate">Candidate</string>
     <string name="distill_trial_source_version">Version</string>
     <string name="distill_trial_source_candidate_named">Candidate #%1$d</string>
-    <string name="distill_trial_identity_label">Identity &amp; layout</string>
+    <string name="distill_trial_identity_label">Writing identity</string>
     <string name="distill_trial_identity_temp">Temporary identity</string>
     <string name="distill_trial_identity_assistant">Use assistant</string>
     <string name="distill_trial_identity_hint">Main identity prompt for trial writing</string>
@@ -36,7 +36,7 @@
     <string name="distill_trial_preview_role_system">System</string>
     <string name="distill_trial_preview_role_user">User</string>
     <string name="distill_trial_preview_role_assistant">Assistant</string>
-    <string name="distill_trial_bank_global">Global</string>
+    <string name="distill_trial_bank_global">Public Bank</string>
     <string name="distill_trial_bank_style">This Style</string>
     <string name="distill_trial_mode_all">All</string>
     <string name="distill_trial_mode_free">Free write</string>
@@ -48,7 +48,7 @@
     <string name="distill_trial_task_edit_once">Edit for This Run</string>
     <string name="distill_trial_task_duplicate">Duplicate</string>
     <string name="distill_trial_task_move_to_style">Move to This Style</string>
-    <string name="distill_trial_task_move_to_global">Move to Global</string>
+    <string name="distill_trial_task_move_to_global">Move to Public Bank</string>
     <string name="distill_trial_task_reset">Reset Built-in</string>
     <string name="distill_trial_task_delete">Delete</string>
     <string name="distill_trial_task_hide">Hide</string>
@@ -66,8 +66,8 @@
     <string name="distill_trial_task_material_continue">Preceding text (required)</string>
     <string name="distill_trial_task_material_free">Reference excerpt (optional)</string>
     <string name="distill_trial_task_material_hint">Kept verbatim in this trial group</string>
-    <string name="distill_trial_task_focus_label">Observation focus (author only)</string>
-    <string name="distill_trial_task_focus_hint">Not sent to the writing model</string>
+    <string name="distill_trial_task_focus_label">Observation focus (for you only)</string>
+    <string name="distill_trial_task_focus_hint">Not sent to AI, e.g. check if actions replace telling</string>
     <string name="distill_trial_task_scope_label">Library</string>
     <string name="distill_trial_task_search_hint">Search tasks</string>
     <string name="distill_trial_task_empty">No tasks here yet.</string>
@@ -84,14 +84,14 @@
     <string name="distill_trial_gen_running">Generating…</string>
     <string name="distill_trial_gen_results">Generated Drafts (%1$d)</string>
     <string name="distill_trial_gen_use_now">Use Now</string>
-    <string name="distill_trial_gen_save_global">Save Global</string>
+    <string name="distill_trial_gen_save_global">Save Public</string>
     <string name="distill_trial_gen_save_style">Save Style</string>
     <string name="distill_trial_status_running">Running</string>
     <string name="distill_trial_status_ready">Ready</string>
     <string name="distill_trial_status_review">Review Changes</string>
     <string name="distill_trial_status_failed">Failed</string>
     <string name="distill_trial_status_stopped">Stopped</string>
-    <string name="distill_trial_status_unconfirmed">Needs Check</string>
+    <string name="distill_trial_status_unconfirmed">May have been sent</string>
     <string name="distill_trial_piece_queued">Queued</string>
     <string name="distill_trial_piece_running">Writing…</string>
     <string name="distill_trial_piece_completed">Completed</string>
@@ -149,7 +149,7 @@
     <string name="distill_trial_tune_instruction_label">Additional tuning instruction</string>
     <string name="distill_trial_tune_instruction_hint">Optional overall guidance for style adjustment</string>
     <string name="distill_trial_tune_model_label">Tuning model</string>
-    <string name="distill_trial_tune_confirm_unconfirmed">Resend requests with unconfirmed results</string>
+    <string name="distill_trial_tune_confirm_unconfirmed">Confirm resending requests that may have been sent</string>
     <string name="distill_trial_tune_submit_direct">Tune &amp; Rewrite (%1$d)</string>
     <string name="distill_trial_tune_submit_review">Generate Candidate for Review</string>
     <string name="distill_trial_tune_submit_plain">Rewrite As-Is (%1$d)</string>
@@ -170,7 +170,7 @@
     <string name="distill_trial_err_not_found">Trial record not found.</string>
     <string name="distill_trial_err_revision_conflict">Data changed elsewhere. Refresh and try again.</string>
     <string name="distill_trial_err_invalid_question">Check task prompt and required material.</string>
-    <string name="distill_trial_err_builtin_global">Built-in tasks stay in the global library.</string>
+    <string name="distill_trial_err_builtin_global">Built-in tasks stay in the public bank.</string>
     <string name="distill_trial_err_empty_sample">Sample text cannot be empty.</string>
     <string name="distill_trial_err_busy">This trial group is currently running.</string>
     <string name="distill_trial_err_note_mismatch">Annotation span does not match piece text.</string>
@@ -184,6 +184,23 @@
     <string name="distill_trial_err_piece_mismatch">Selected feedback piece does not belong to this round.</string>
     <string name="distill_trial_err_round_missing">Selected round was not found.</string>
     <string name="distill_trial_err_empty_feedback">Add at least one annotation, review, or tuning instruction.</string>
-    <string name="distill_trial_err_unconfirmed">Selected tasks include unconfirmed results. Confirm before resending.</string>
+    <string name="distill_trial_err_unconfirmed">Selected tasks include requests that may have been sent. Confirm before resending.</string>
     <string name="distill_trial_err_generic">Operation failed. Please try again.</string>
+
+    <string name="distill_trial_gen_used_badge">Selected</string>
+    <string name="distill_trial_gen_stop">Stop generating</string>
+    <string name="distill_trial_prompt_bar_prefix">Prompt: %1$s</string>
+    <string name="distill_trial_prompt_bar_label">Prompt &amp; Source</string>
+    <string name="distill_trial_annotate_hint">Long-press and select text to annotate or mark phrases to keep</string>
+    <string name="distill_trial_version_number">Version %1$d</string>
+    <string name="distill_trial_identity_default_summary">Default writing partner</string>
+    <string name="distill_trial_identity_custom_summary">Custom identity</string>
+    <string name="distill_trial_model_default_summary">Follow default model</string>
+    <string name="distill_trial_need_questions">Select at least one task first</string>
+    <string name="distill_trial_need_style_ready">Loading style, please wait</string>
+    <string name="distill_trial_new_group_restored">Loaded previous group settings</string>
+    <string name="distill_trial_library_load_failed">Failed to load trial records. Try again.</string>
+    <string name="distill_trial_reextract_unavailable">No source book here. Return to the editor to fill missing blocks.</string>
+    <string name="distill_trial_err_style_not_found">The linked style no longer exists.</string>
+    <string name="distill_trial_err_sample_order">Sample order changed. Refresh and try again.</string>
 </resources>

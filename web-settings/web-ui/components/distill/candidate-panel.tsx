@@ -19,22 +19,11 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
-import {
-  CreateNameDialog,
-  SettingsDialogContent,
-} from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
 import {
   applySpanEditsDescending,
@@ -42,6 +31,7 @@ import {
   extractCandidateConflict,
 } from "@overlay/lib/distill-adjust";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
+import { readDistillLocalDraft, useBeforeUnloadGuard, writeDistillLocalDraft } from "@overlay/lib/distill-state";
 import type {
   DistillAdoptConflict,
   DistillAdoptConflictKind,
@@ -62,6 +52,11 @@ import {
   type DistillRevisionConflictContext,
   type DistillRevisionConflictDetails,
 } from "./editor-buffer";
+import {
+  BlockedActionButton,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 const NEW_BLOCK_TARGET = "__new_block__";
 
@@ -83,6 +78,16 @@ interface EditableCandidateItem {
   spanEdits: DistillCandidateTextSpanEdit[];
   expandedToWholeBlock: boolean;
   dirtyEdit: boolean;
+  /** Monotonic per-item local edit counter so async save only clears dirtyEdit if no newer edits arrived. */
+  editSeq: number;
+  /** True once the user explicitly modified selection, target, title, or text. */
+  userTouched: boolean;
+  /** Last server-observed content for detecting remote changes while dirtyEdit is true. */
+  remoteBaselineContent: string;
+  /** Incoming remote content when server changed an item that has local dirty edits. */
+  remoteConflictContent?: string | null;
+  /** True if server discarded/removed this item while local dirty edits exist. */
+  remoteRemoved?: boolean;
 }
 
 function classifyMatchKind(matchKind: string): CandidateBucket {
@@ -143,6 +148,11 @@ function buildEditableItems(
         spanEdits: item.spanEdits ?? [],
         expandedToWholeBlock: Boolean(item.expandedToWholeBlock),
         dirtyEdit: false,
+        editSeq: 0,
+        userTouched: false,
+        remoteBaselineContent: item.content,
+        remoteConflictContent: null,
+        remoteRemoved: false,
       };
     });
 }
@@ -220,6 +230,7 @@ export function DistillCandidatePanel({
   const [conflictMergeDrafts, setConflictMergeDrafts] = React.useState<Record<string, string>>({});
   const [busy, setBusy] = React.useState(false);
   const [saveAsNewOpen, setSaveAsNewOpen] = React.useState(false);
+  const [saveAsNewName, setSaveAsNewName] = React.useState("");
 
   // Raw output & extra-note manual slicing state.
   const [rawOpen, setRawOpen] = React.useState(false);
@@ -241,39 +252,140 @@ export function DistillCandidatePanel({
   const baseVersionBlocksRef = React.useRef(baseVersionBlocks);
   baseVersionBlocksRef.current = baseVersionBlocks;
   const initializedKeyRef = React.useRef<string | null>(null);
+  const lastRevisionRef = React.useRef<number | null>(null);
 
-  const candidateSessionKey = candidate
-    ? `${candidate.id}:${candidate.attempt}:${candidate.revision ?? 1}`
-    : "";
+  // New Discovery D: Key full reset only on `${candidate.id}:${candidate.attempt}` (NOT revision).
+  // When candidate.revision advances after saving or adopting one item, merge per-item by
+  // serverItemId so unsaved edits and choices in other items are preserved.
+  const candidateIdentityKey = candidate ? `${candidate.id}:${candidate.attempt}` : "";
+  const candidateRevision = candidate?.revision ?? 1;
+  const draftKey = candidateIdentityKey ? "candidate:" + style.id + ":" + candidateIdentityKey : "";
+  const [loadedDraftKey, setLoadedDraftKey] = React.useState("");
+  type LocalCandidateEdits = { items: EditableCandidateItem[]; name: string; rawTitle: string; merges: Record<string, string> };
+  React.useEffect(() => {
+    if (!open || !draftKey || loadedDraftKey !== draftKey) return;
+    const changed = items.filter((item) => !item.adopted && (item.dirtyEdit || item.userTouched || item.manual));
+    const hasDraft = changed.length || saveAsNewName || rawNewTitle || Object.keys(conflictMergeDrafts).length;
+    writeDistillLocalDraft<LocalCandidateEdits>(draftKey, hasDraft ? {
+      items: changed, name: saveAsNewName, rawTitle: rawNewTitle, merges: conflictMergeDrafts,
+    } : undefined);
+  }, [conflictMergeDrafts, draftKey, items, loadedDraftKey, open, rawNewTitle, saveAsNewName]);
   React.useEffect(() => {
     if (!open) {
       initializedKeyRef.current = null;
+      setLoadedDraftKey("");
+      lastRevisionRef.current = null;
+      setSaveAsNewOpen(false);
       return;
     }
     if (!candidate) return;
-    if (initializedKeyRef.current === candidateSessionKey) return;
-    initializedKeyRef.current = candidateSessionKey;
-    setSelectedCandidateId(candidate.id);
     const built = buildEditableItems(
       candidate,
       currentBlocksRef.current,
       baseVersionBlocksRef.current,
     );
-    setItems(built);
-    setAdoptConflicts([]);
-    setConflictMergeDrafts({});
-    const hasEditableNonExtra = built.some((item) => item.bucket !== "extra_note");
-    setRawOpen(
-      Boolean(candidate.adjustmentMeta?.parsePartial) ||
-        (!hasEditableNonExtra && Boolean(candidate.rawText)),
-    );
-    setRawSlice({ start: 0, end: 0 });
-    setRawTargetBlockId(currentBlocksRef.current[0]?.id ?? NEW_BLOCK_TARGET);
-    setRawNewTitle("");
-    setExtraSliceById({});
-    setExtraTargetById({});
-    cursorByItemRef.current.clear();
-  }, [candidate, candidateSessionKey, open]);
+    if (initializedKeyRef.current !== candidateIdentityKey) {
+      initializedKeyRef.current = candidateIdentityKey;
+      lastRevisionRef.current = candidateRevision;
+      setSelectedCandidateId(candidate.id);
+      const recovered = readDistillLocalDraft<LocalCandidateEdits>(draftKey);
+      setLoadedDraftKey(draftKey);
+      const remaining = [...built];
+      for (const local of recovered?.items ?? []) {
+        const index = local.serverItemId ? remaining.findIndex((row) => row.serverItemId === local.serverItemId) : -1;
+        if (index < 0) {
+          remaining.push({ ...local, remoteRemoved: Boolean(local.serverItemId) });
+          continue;
+        }
+        const remote = remaining[index];
+        if (remote.adopted) {
+          if (local.dirtyEdit && local.content !== remote.content) {
+            remaining.push({ ...local, id: createId(), serverItemId: null, manual: true, checked: false });
+          }
+          continue;
+        }
+        remaining[index] = {
+          ...local,
+          content: local.dirtyEdit ? local.content : remote.content,
+          remoteBaselineContent: remote.content,
+          remoteConflictContent: local.dirtyEdit && local.remoteBaselineContent !== remote.content &&
+            local.content !== remote.content ? remote.content : local.remoteConflictContent,
+        };
+      }
+      setItems(remaining);
+      setAdoptConflicts([]);
+      setSaveAsNewName(recovered?.name ?? "");
+      setConflictMergeDrafts(recovered?.merges ?? {});
+      const hasEditableNonExtra = built.some((item) => item.bucket !== "extra_note");
+      setRawOpen(
+        Boolean(candidate.adjustmentMeta?.parsePartial) ||
+          (!hasEditableNonExtra && Boolean(candidate.rawText)),
+      );
+      setRawSlice({ start: 0, end: 0 });
+      setRawTargetBlockId(currentBlocksRef.current[0]?.id ?? NEW_BLOCK_TARGET);
+      setRawNewTitle(recovered?.rawTitle ?? "");
+      setExtraSliceById({});
+      setExtraTargetById({});
+      setSaveAsNewOpen(false);
+      cursorByItemRef.current.clear();
+      return;
+    }
+
+    if (lastRevisionRef.current === candidateRevision) return;
+    lastRevisionRef.current = candidateRevision;
+    setItems((prev) => {
+      const incomingByServerId = new Map<string, EditableCandidateItem>();
+      for (const row of built) {
+        if (row.serverItemId) incomingByServerId.set(row.serverItemId, row);
+      }
+      const seenServerIds = new Set<string>();
+      const merged: EditableCandidateItem[] = [];
+      for (const existing of prev) {
+        if (!existing.serverItemId) {
+          merged.push(existing);
+          continue;
+        }
+        seenServerIds.add(existing.serverItemId);
+        const incoming = incomingByServerId.get(existing.serverItemId);
+        if (!incoming) {
+          if (existing.dirtyEdit) {
+            merged.push({ ...existing, remoteRemoved: true });
+          }
+          continue;
+        }
+        if (!existing.dirtyEdit && !existing.userTouched) {
+          merged.push({ ...incoming, id: existing.id });
+          continue;
+        }
+        const remoteChanged =
+          incoming.content !== existing.remoteBaselineContent &&
+          incoming.content !== existing.content;
+        merged.push({
+          ...existing,
+          adopted: incoming.adopted,
+          checked: incoming.adopted ? false : existing.checked,
+          baseContent: existing.baseContent ?? incoming.baseContent,
+          remoteBaselineContent: incoming.content,
+          remoteConflictContent:
+            existing.dirtyEdit && remoteChanged
+              ? incoming.content
+              : incoming.content === existing.content
+                ? null
+                : existing.remoteConflictContent,
+          remoteRemoved: false,
+        });
+      }
+      for (const incoming of built) {
+        if (incoming.serverItemId && !seenServerIds.has(incoming.serverItemId)) {
+          merged.push(incoming);
+        }
+      }
+      return merged;
+    });
+  }, [candidate, candidateIdentityKey, candidateRevision, draftKey, open]);
+
+  useBeforeUnloadGuard(open && Boolean(saveAsNewName || rawNewTitle || Object.keys(conflictMergeDrafts).length ||
+    items.some((item) => item.dirtyEdit && !item.adopted)));
 
   // Lazily backfill the Original column once baseVersionBlocks arrives without wiping edits or conflicts.
   React.useEffect(() => {
@@ -368,13 +480,24 @@ export function DistillCandidatePanel({
       spanEdits: [],
       expandedToWholeBlock: false,
       dirtyEdit: true,
+      editSeq: 1,
+      userTouched: true,
+      remoteBaselineContent: "",
+      remoteConflictContent: null,
+      remoteRemoved: false,
     };
 
     setItems((prev) => {
       const idx = prev.findIndex((entry) => entry.id === item.id);
       if (idx < 0) return prev;
       const next = prev.slice();
-      next[idx] = { ...item, content: firstHalf };
+      next[idx] = {
+        ...item,
+        content: firstHalf,
+        dirtyEdit: true,
+        editSeq: item.editSeq + 1,
+        userTouched: true,
+      };
       next.splice(idx + 1, 0, secondItem);
       return next;
     });
@@ -414,6 +537,11 @@ export function DistillCandidatePanel({
       spanEdits: [],
       expandedToWholeBlock: false,
       dirtyEdit: true,
+      editSeq: 1,
+      userTouched: true,
+      remoteBaselineContent: "",
+      remoteConflictContent: null,
+      remoteRemoved: false,
     };
 
     setItems((prev) => [...prev, newItem]);
@@ -667,6 +795,8 @@ export function DistillCandidatePanel({
     expandToWholeBlock = false,
   ) => {
     if (!candidate || !item.serverItemId || isSyntheticPartial || busy) return;
+    const sentEditSeq = item.editSeq;
+    const sentContent = item.content;
     setBusy(true);
     try {
       const isSpanMode =
@@ -675,7 +805,7 @@ export function DistillCandidatePanel({
         itemId: item.serverItemId,
         targetBlockId: item.targetBlockId,
         updateTargetBlockId: true,
-        content: isSpanMode ? null : item.content,
+        content: isSpanMode ? null : sentContent,
         expectedCandidateRevision: candidate.revision ?? null,
         spanEdits: isSpanMode ? item.spanEdits : null,
         expandToWholeBlock,
@@ -683,7 +813,9 @@ export function DistillCandidatePanel({
       updateItem(item.id, (prev) => ({
         ...prev,
         expandedToWholeBlock: prev.expandedToWholeBlock || expandToWholeBlock,
-        dirtyEdit: false,
+        dirtyEdit: prev.editSeq === sentEditSeq ? false : prev.dirtyEdit,
+        remoteBaselineContent: sentContent,
+        remoteConflictContent: prev.editSeq === sentEditSeq ? null : prev.remoteConflictContent,
       }));
       onCandidateChanged();
       toast.success(ta("editSaved"));
@@ -829,7 +961,11 @@ export function DistillCandidatePanel({
             disabled={busy || item.adopted}
             aria-label={`${t("candidate.applyBlock")} ${item.title || t("blocks.unnamed")}`}
             onCheckedChange={(checked) =>
-              updateItem(item.id, (prev) => ({ ...prev, checked: checked === true }))
+              updateItem(item.id, (prev) => ({
+                ...prev,
+                checked: checked === true,
+                userTouched: true,
+              }))
             }
           />
 
@@ -844,7 +980,12 @@ export function DistillCandidatePanel({
             )}
             {item.bucket === "unclassified" && (
               <Badge variant="outline" className="text-[11px]">
-                {item.matchKind}
+                {t("candidate.unclassifiedTitle")}
+              </Badge>
+            )}
+            {item.remoteRemoved && (
+              <Badge variant="destructive" className="text-[11px]">
+                {isZh ? "远端已移除，本地编辑已保留" : "Removed remotely; local edit kept"}
               </Badge>
             )}
             {item.adopted && (
@@ -873,9 +1014,12 @@ export function DistillCandidatePanel({
                       ? (baseBlockById.get(nextTargetId)?.content ?? prev.baseContent)
                       : null,
                     title: nextTarget ? resolveBlockDisplayTitle(nextTarget, t) : prev.title,
+                    dirtyEdit: true,
+                    editSeq: prev.editSeq + 1,
+                    userTouched: true,
                   }));
                 }}
-                className="h-8 max-w-[180px] rounded-md border bg-background px-2 text-xs text-foreground"
+                className="h-9 max-w-[180px] rounded-md border bg-background px-2 text-xs text-foreground sm:h-8"
               >
                 <option value={NEW_BLOCK_TARGET}>+ {t("editor.addBlock")}</option>
                 {currentBlocks.map((block) => (
@@ -891,10 +1035,16 @@ export function DistillCandidatePanel({
                 value={item.title}
                 disabled={busy || item.adopted}
                 onChange={(event) =>
-                  updateItem(item.id, (prev) => ({ ...prev, title: event.target.value }))
+                  updateItem(item.id, (prev) => ({
+                    ...prev,
+                    title: event.target.value,
+                    dirtyEdit: true,
+                    editSeq: prev.editSeq + 1,
+                    userTouched: true,
+                  }))
                 }
                 placeholder={t("editor.renameBlock")}
-                className="h-8 w-32 text-xs"
+                className="h-9 w-32 text-xs sm:h-8"
               />
             )}
 
@@ -1052,6 +1202,51 @@ export function DistillCandidatePanel({
               </div>
             </div>
 
+            {item.remoteConflictContent && (
+              <div
+                role="alert"
+                className="space-y-1.5 rounded-md border border-amber-500/45 bg-amber-500/10 p-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="font-medium text-amber-800 dark:text-amber-200">
+                    {isZh
+                      ? "该块在手机端已有更新，已为你保留当前编辑"
+                      : "This block updated remotely; your local edits were preserved"}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        updateItem(item.id, (prev) => ({ ...prev, remoteConflictContent: null }))
+                      }
+                    >
+                      {t("editor.conflictKeepMine")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      onClick={() =>
+                        updateItem(item.id, (prev) => ({
+                          ...prev,
+                          content: prev.remoteConflictContent ?? prev.content,
+                          remoteConflictContent: null,
+                          dirtyEdit: false,
+                        }))
+                      }
+                    >
+                      {t("editor.conflictKeepLatest")}
+                    </Button>
+                  </div>
+                </div>
+                <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded border bg-background/80 p-1.5 font-sans text-[11px]">
+                  {item.remoteConflictContent}
+                </pre>
+              </div>
+            )}
+
             {item.spanEdits.length > 0 && !item.expandedToWholeBlock ? (
               <div className="space-y-2">
                 {item.spanEdits.map((span, spanIdx) => (
@@ -1098,6 +1293,8 @@ export function DistillCandidatePanel({
                             spanEdits: nextSpans,
                             content: recomputed,
                             dirtyEdit: true,
+                            editSeq: prev.editSeq + 1,
+                            userTouched: true,
                           };
                         });
                       }}
@@ -1131,6 +1328,8 @@ export function DistillCandidatePanel({
                     ...prev,
                     content: event.target.value,
                     dirtyEdit: true,
+                    editSeq: prev.editSeq + 1,
+                    userTouched: true,
                   }));
                 }}
                 className="text-xs leading-relaxed"
@@ -1149,44 +1348,197 @@ export function DistillCandidatePanel({
   const rawSelectionCount = Math.max(0, Math.abs(rawSlice.end - rawSlice.start));
 
   return (
-    <>
-      <Dialog open={open && candidate !== null} onOpenChange={onOpenChange}>
-        <SettingsDialogContent className="sm:max-w-5xl">
-          <DialogHeader>
-            <DialogTitle className="flex flex-wrap items-center gap-2">
-              <span>{t("candidate.title")}</span>
-              {isIncomplete ? (
-                <Badge
-                  variant="outline"
-                  className="border-amber-500/50 text-amber-600 dark:text-amber-400"
-                >
-                  <AlertTriangle className="mr-1 size-3" />
-                  {t("candidate.incompleteBadge")}
-                </Badge>
-              ) : (
-                <Badge variant="secondary">{t("candidate.badge")}</Badge>
-              )}
-              {candidates.length > 1 && candidate && (
-                <select
-                  value={candidate.id}
-                  onChange={(event) => setSelectedCandidateId(event.target.value)}
-                  className="ml-auto h-7 rounded-md border bg-background px-2 text-xs font-normal"
-                  aria-label={t("candidate.title")}
-                >
-                  {candidates.map((cand, idx) => (
-                    <option key={cand.id} value={cand.id}>
-                      #{idx + 1} · r{cand.baseStyleRevision} ({cand.items.length})
-                    </option>
-                  ))}
-                </select>
-              )}
-            </DialogTitle>
-            <DialogDescription>{t("candidate.versionSavedNote")}</DialogDescription>
-          </DialogHeader>
+    <DistillSideSheet
+      open={open && candidate !== null}
+      onOpenChange={onOpenChange}
+      size="xl"
+      dismissDisabled={busy}
+      title={
+        <>
+          <span>{t("candidate.title")}</span>
+          {isIncomplete ? (
+            <Badge
+              variant="outline"
+              className="border-amber-500/50 text-amber-600 dark:text-amber-400"
+            >
+              <AlertTriangle className="mr-1 size-3" />
+              {t("candidate.incompleteBadge")}
+            </Badge>
+          ) : (
+            <Badge variant="secondary">{t("candidate.badge")}</Badge>
+          )}
+          {candidates.length > 1 && candidate && (
+            <select
+              value={candidate.id}
+              disabled={busy}
+              onChange={(event) => setSelectedCandidateId(event.target.value)}
+              className="ml-auto h-8 rounded-md border bg-background px-2 text-xs font-normal"
+              aria-label={t("candidate.title")}
+            >
+              {candidates.map((cand, idx) => (
+                <option key={cand.id} value={cand.id}>
+                  {isZh
+                    ? `候选 #${idx + 1}（${cand.items.length} 块）`
+                    : `Candidate #${idx + 1} (${cand.items.length} blocks)`}
+                </option>
+              ))}
+            </select>
+          )}
+        </>
+      }
+      description={t("candidate.versionSavedNote")}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={busy}
+            className={cn("text-destructive hover:text-destructive", TOUCH_BTN_CLASS)}
+            onClick={() => void handleDiscard()}
+          >
+            <Trash2 className="size-4" />
+            <span>{t("candidate.discard")}</span>
+          </Button>
 
-          {candidate && (
-            <div className="space-y-4">
-              {candidate.adjustmentMeta?.parsePartial && (
+          <BlockedActionButton
+            type="button"
+            variant="outline"
+            busy={busy}
+            blockedReason={
+              allUnadoptedAdoptableItems.length === 0
+                ? isZh
+                  ? "没有可另存的候选内容"
+                  : "No candidate blocks available to save"
+                : null
+            }
+            className="mr-auto"
+            onClick={() => {
+              if (!saveAsNewName) setSaveAsNewName(
+                `${style.name || t("library.untitled")} (${t("candidate.badge")})`,
+              );
+              setSaveAsNewOpen(true);
+            }}
+          >
+            <CopyPlus className="size-4" />
+            <span>{t("candidate.saveAsNew")}</span>
+          </BlockedActionButton>
+
+          {onContinueAdjustCandidate && candidate && !isSyntheticPartial && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              className={TOUCH_BTN_CLASS}
+              onClick={() => onContinueAdjustCandidate(candidate)}
+            >
+              <Sparkles className="size-4 text-primary" />
+              <span>{ta("continueCandidate")}</span>
+            </Button>
+          )}
+
+          {onTrialCandidate && candidate && !isSyntheticPartial && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              className={TOUCH_BTN_CLASS}
+              onClick={() => {
+                const id = candidate.id;
+                onOpenChange(false);
+                onTrialCandidate(id);
+              }}
+            >
+              <FlaskConical className="size-4" />
+              <span>{t("candidate.trialCandidate")}</span>
+            </Button>
+          )}
+
+          {allUnadoptedAdoptableItems.length > checkedAdoptableItems.length &&
+            allUnadoptedAdoptableItems.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                className={TOUCH_BTN_CLASS}
+                onClick={() => void applyItemsToCurrentStyle(allUnadoptedAdoptableItems, true)}
+              >
+                <CheckCheck className="size-4" />
+                <span>{t("candidate.applyAll")}</span>
+              </Button>
+            )}
+
+          <BlockedActionButton
+            type="button"
+            busy={busy}
+            blockedReason={
+              checkedAdoptableItems.length === 0
+                ? isZh
+                  ? "请先勾选至少一条候选内容再采用"
+                  : "Select at least one candidate block to apply"
+                : null
+            }
+            onClick={() => void applyItemsToCurrentStyle(checkedAdoptableItems, true)}
+          >
+            {busy ? (
+              <Loader2 className="size-4 motion-safe:animate-spin" />
+            ) : (
+              <Check className="size-4" />
+            )}
+            <span>
+              {checkedAdoptableItems.length === allUnadoptedAdoptableItems.length &&
+              checkedAdoptableItems.length > 0
+                ? t("candidate.applyAll")
+                : t("candidate.applySelected")}
+            </span>
+          </BlockedActionButton>
+        </>
+      }
+    >
+      {candidate && (
+        <div className="space-y-4">
+          {saveAsNewOpen && (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSaveAsNewStyle(saveAsNewName);
+              }}
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-primary/35 bg-primary/5 p-3"
+            >
+              <span className="text-xs font-medium text-foreground">
+                {t("candidate.saveAsNew")}
+              </span>
+              <Input
+                value={saveAsNewName}
+                disabled={busy}
+                onChange={(event) => setSaveAsNewName(event.target.value)}
+                placeholder={t("meta.namePlaceholder")}
+                className="h-9 min-w-[180px] flex-1 bg-background text-sm"
+                autoFocus
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                className={TOUCH_BTN_CLASS}
+                onClick={() => setSaveAsNewOpen(false)}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button
+                type="submit"
+                variant="secondary"
+                size="sm"
+                disabled={busy}
+                className={TOUCH_BTN_CLASS}
+              >
+                {busy && <Loader2 className="size-4 motion-safe:animate-spin" />}
+                <span>{busy ? t("common.saving") : t("common.save")}</span>
+              </Button>
+            </form>
+          )}
+
+          {candidate.adjustmentMeta?.parsePartial && (
                 <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
                   <AlertTriangle className="size-4 shrink-0" />
                   <span>{ta("parsePartial")}</span>
@@ -1571,103 +1923,6 @@ export function DistillCandidatePanel({
               )}
             </div>
           )}
-
-          <DialogFooter className="flex-wrap gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              disabled={busy}
-              className="text-destructive hover:text-destructive"
-              onClick={() => void handleDiscard()}
-            >
-              <Trash2 className="size-4" />
-              <span>{t("candidate.discard")}</span>
-            </Button>
-
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy || allUnadoptedAdoptableItems.length === 0}
-              className="mr-auto"
-              onClick={() => setSaveAsNewOpen(true)}
-            >
-              <CopyPlus className="size-4" />
-              <span>{t("candidate.saveAsNew")}</span>
-            </Button>
-
-            {onContinueAdjustCandidate && candidate && !isSyntheticPartial && (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy}
-                onClick={() => onContinueAdjustCandidate(candidate)}
-              >
-                <Sparkles className="size-4 text-primary" />
-                <span>{ta("continueCandidate")}</span>
-              </Button>
-            )}
-
-            {onTrialCandidate && candidate && !isSyntheticPartial && (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy}
-                onClick={() => {
-                  const id = candidate.id;
-                  onOpenChange(false);
-                  onTrialCandidate(id);
-                }}
-              >
-                <FlaskConical className="size-4" />
-                <span>{t("candidate.trialCandidate")}</span>
-              </Button>
-            )}
-
-            {allUnadoptedAdoptableItems.length > checkedAdoptableItems.length &&
-              allUnadoptedAdoptableItems.length > 0 && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void applyItemsToCurrentStyle(allUnadoptedAdoptableItems, true)}
-                >
-                  <CheckCheck className="size-4" />
-                  <span>{t("candidate.applyAll")}</span>
-                </Button>
-              )}
-
-            <Button
-              type="button"
-              disabled={busy || checkedAdoptableItems.length === 0}
-              onClick={() => void applyItemsToCurrentStyle(checkedAdoptableItems, true)}
-            >
-              {busy ? (
-                <Loader2 className="size-4 motion-safe:animate-spin" />
-              ) : (
-                <Check className="size-4" />
-              )}
-              <span>
-                {checkedAdoptableItems.length === allUnadoptedAdoptableItems.length &&
-                checkedAdoptableItems.length > 0
-                  ? t("candidate.applyAll")
-                  : t("candidate.applySelected")}
-              </span>
-            </Button>
-          </DialogFooter>
-        </SettingsDialogContent>
-      </Dialog>
-
-      <CreateNameDialog
-        open={saveAsNewOpen}
-        onOpenChange={setSaveAsNewOpen}
-        title={t("candidate.saveAsNew")}
-        placeholder={t("meta.namePlaceholder")}
-        initialName={`${style.name || t("library.untitled")} (${t("candidate.badge")})`}
-        submitLabel={t("common.save")}
-        submittingLabel={t("common.saving")}
-        loading={busy}
-        onSubmit={handleSaveAsNewStyle}
-      />
-    </>
+    </DistillSideSheet>
   );
 }

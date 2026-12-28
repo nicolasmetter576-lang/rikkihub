@@ -17,21 +17,17 @@ import { useTranslation } from "react-i18next";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
 import { chatChoice } from "~/lib/cli-models";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
-import {
-  SettingsDialogContent,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi } from "@overlay/lib/distill";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  DistillSideSheet,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
 import {
   buildTrialModelSelection,
@@ -342,19 +338,51 @@ export function TextSplitDialog({
   };
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !isRunning) onDismiss(); }}>
-      <SettingsDialogContent className="sm:max-w-3xl max-h-[88dvh] flex flex-col">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Sparkles className="size-4 text-primary" />
-            <span>{t("distill_split_title")}</span>
-          </DialogTitle>
-        </DialogHeader>
-
-        <div className="flex flex-col gap-3 min-h-0 flex-1 overflow-y-auto pr-0.5">
+    <DistillSideSheet
+      open
+      onOpenChange={(open) => {
+        if (!open && !isRunning) onDismiss();
+      }}
+      size="xl"
+      dismissDisabled={isRunning}
+      title={
+        <>
+          <Sparkles className="size-4 text-primary" />
+          <span>{t("distill_split_title")}</span>
+        </>
+      }
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={isRunning}
+            className={TOUCH_BTN_CLASS}
+            onClick={onDismiss}
+          >
+            {t("distill_split_cancel")}
+          </Button>
+          <BlockedActionButton
+            type="button"
+            busy={isRunning}
+            blockedReason={
+              !canAdopt
+                ? needsExplicitConfirm && !unconfirmedAccepted
+                  ? t("distill_split_confirm_unconfirmed")
+                  : t("distill_split_empty_result")
+                : null
+            }
+            onClick={handleAdopt}
+          >
+            {t(mode === "classify" ? "distill_split_adopt" : "distill_split_adopt_rewrite")}
+          </BlockedActionButton>
+        </>
+      }
+    >
+        <div className="flex flex-col gap-3">
           {/* Mode selector + model entry */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <SettingsSegmented
+            <DistillSegmented
               value={mode}
               onChange={(next) => {
                 if (isRunning) return;
@@ -429,15 +457,20 @@ export function TextSplitDialog({
                 </span>
               </>
             ) : (
-              <Button
+              <BlockedActionButton
                 type="button"
+                variant="secondary"
                 size="sm"
-                disabled={text.trim().length === 0 || targets.length === 0}
+                blockedReason={
+                  text.trim().length === 0 || targets.length === 0
+                    ? t("distill_split_empty_result")
+                    : null
+                }
                 onClick={() => void startSplit()}
               >
                 <Sparkles className="mr-1.5 size-3.5" />
                 {t(splitState ? "distill_split_restart" : "distill_split_start")}
-              </Button>
+              </BlockedActionButton>
             )}
           </div>
 
@@ -513,7 +546,7 @@ export function TextSplitDialog({
                     ? t("distill_split_summary_conflict", { conflict: segmentStats.conflicted })
                     : ""}
                 </span>
-                <SettingsSegmented
+                <DistillSegmented
                   value={classifyTab}
                   onChange={(v) => setClassifyTab(v as "segments" | "preview")}
                   options={[
@@ -814,16 +847,6 @@ export function TextSplitDialog({
             </div>
           )}
         </div>
-
-        <DialogFooter>
-          <Button type="button" variant="outline" disabled={isRunning} onClick={onDismiss}>
-            {t("distill_split_cancel")}
-          </Button>
-          <Button type="button" disabled={!canAdopt} onClick={handleAdopt}>
-            {t(mode === "classify" ? "distill_split_adopt" : "distill_split_adopt_rewrite")}
-          </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+    </DistillSideSheet>
   );
 }

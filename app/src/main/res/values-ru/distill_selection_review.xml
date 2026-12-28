@@ -3,8 +3,8 @@
     <string name="distill_selection_review_context_none">Точно</string>
     <string name="distill_selection_review_context_chars">±%1$d симв.</string>
     <string name="distill_selection_review_all_sources">Все источники</string>
-    <string name="distill_selection_review_start_offset_label">Начало</string>
-    <string name="distill_selection_review_end_offset_label">Конец</string>
+    <string name="distill_selection_review_start_offset_label">Начальная позиция</string>
+    <string name="distill_selection_review_end_offset_label">Конечная позиция</string>
     <string name="distill_selection_review_expand_before">-%1$d начало</string>
     <string name="distill_selection_review_shrink_before">+%1$d начало</string>
     <string name="distill_selection_review_shrink_after">-%1$d конец</string>

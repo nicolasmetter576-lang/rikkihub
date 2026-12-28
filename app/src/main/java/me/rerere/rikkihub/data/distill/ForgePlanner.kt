@@ -128,12 +128,7 @@ internal class ForgePlanner(
                         !ctx.command.stepId.isNullOrBlank() ||
                         !ctx.draft.resultId.isNullOrBlank()
                     if (!hasStyle) throw ForgeFailure(DistillErrorCodes.EMPTY_SOURCE, 400)
-                    val hasFeedback = ctx.draft.feedback.isNotBlank() ||
-                        ctx.draft.direction.isNotBlank() ||
-                        ctx.draft.intent.isNotBlank() ||
-                        ctx.draft.marks.any { it.kind == "comment" || it.comment.isNotBlank() } ||
-                        ctx.draft.choices.isNotEmpty()
-                    if (!hasFeedback) throw ForgeFailure("trial_empty_feedback", 400)
+                    if (!ctx.draft.hasFeedback()) throw ForgeFailure("trial_empty_feedback", 400)
                     Plan(requests = listOf(withAnalysisConditions(ctx, ForgeCreation.request(ctx))))
                 }
                 else -> throw ForgeFailure("forge_unsupported_action", 400)
@@ -908,14 +903,14 @@ internal class ForgePlanner(
             if (tag != null && tag != analysisStep.id) continue
             if (tag == null && multipleAnalyses) continue
             if (choice.choice !in VALID_BLEND_CHOICES) {
-                throw ForgeFailure("invalid_choice:${choice.id}", 400)
+                throw ForgeFailure("invalid_choice", 400)
             }
             if (choice.choice == "custom" && choice.comment.isBlank()) {
-                throw ForgeFailure("custom_choice_empty:${choice.id}", 400)
+                throw ForgeFailure("custom_choice_empty", 400)
             }
             if (choice.id !in itemById) {
                 if (tag == analysisStep.id) {
-                    throw ForgeFailure("choice_item_not_found:${choice.id}", 409)
+                    throw ForgeFailure("choice_item_not_found", 409)
                 }
                 continue
             }
@@ -932,7 +927,7 @@ internal class ForgePlanner(
             ?: normalizeId(ctx.draft.analysisId)
             ?: throw ForgeFailure("analysis_missing", 409)
         val analysisStep = ctx.history.firstOrNull { it.id == analysisId && it.kind == "analyze_blend" }
-        if (analysisStep == null || analysisStep.status != "done" || analysisStep.output == null) {
+        if (analysisStep == null || analysisStep.output == null || !assessOutput(analysisStep).canUseAnalysis) {
             throw ForgeFailure("analysis_missing", 409)
         }
 
@@ -1353,13 +1348,10 @@ internal class ForgePlanner(
         // Strict approval gate: require an explicit completed diagnose step containing every approved finding ID.
         val retestCtx = resolveRetestContext(ctx, requireDiagnose = true)
         val diagnoseStep = retestCtx.diagnoseStep ?: throw ForgeFailure("diagnose_missing", 409)
-        val validFindingIds = diagnoseStep.output?.items
-            .orEmpty()
-            .filter { it.kind == "finding" }
-            .mapTo(HashSet()) { it.id }
+        val validFindingIds = assessOutput(diagnoseStep).usableItemIds.toSet()
         for (id in approvedIds) {
             if (id !in validFindingIds) {
-                throw ForgeFailure("approved_item_not_found:$id", 409)
+                throw ForgeFailure("approved_item_not_found", 409)
             }
         }
 
@@ -1443,7 +1435,7 @@ internal class ForgePlanner(
                 ?: normalizeId(ctx.draft.analysisId)
                 ?: throw ForgeFailure("diagnose_missing", 409)
             val diagnoseStep = ctx.history.firstOrNull { it.id == diagnoseId && it.kind == "diagnose" }
-            if (diagnoseStep == null || diagnoseStep.status != "done" || diagnoseStep.output == null) {
+            if (diagnoseStep == null || diagnoseStep.output == null || !assessOutput(diagnoseStep).canUseAnalysis) {
                 throw ForgeFailure("diagnose_missing", 409)
             }
             val targetParentId = inferDiagnoseTargetParentId(ctx, diagnoseStep)
@@ -1459,7 +1451,7 @@ internal class ForgePlanner(
             val step = ctx.history.firstOrNull { it.id == explicitStepId }
                 ?: throw ForgeFailure("forge_candidate_missing", 404)
             if (step.kind == "diagnose") {
-                if (step.status != "done" || step.output == null) {
+                if (step.output == null || !assessOutput(step).canUseAnalysis) {
                     throw ForgeFailure("diagnose_missing", 409)
                 }
                 val targetParentId = inferDiagnoseTargetParentId(ctx, step)
@@ -1524,7 +1516,7 @@ internal class ForgePlanner(
         val analysisId = normalizeId(ctx.draft.analysisId) ?: return null
         val diag = ctx.history.firstOrNull { it.id == analysisId && it.kind == "diagnose" }
             ?: return null
-        if (diag.status != "done" || diag.output == null) return null
+        if (diag.output == null || !assessOutput(diag).canUseAnalysis) return null
         return if (inferDiagnoseTargetParentId(ctx, diag) == targetParentId) diag else null
     }
 

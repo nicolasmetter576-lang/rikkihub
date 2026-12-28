@@ -16,18 +16,18 @@
     <string name="distill_selection_status_stopping">停止中</string>
     <string name="distill_selection_status_stopped">停止済み</string>
     <string name="distill_selection_status_awaiting_review">確認待ち</string>
-    <string name="distill_selection_status_needs_verification">要確認</string>
+    <string name="distill_selection_status_needs_verification">送信済みの可能性</string>
     <string name="distill_selection_status_needs_input">条件調整が必要</string>
     <string name="distill_selection_status_ready">準備完了</string>
     <string name="distill_selection_status_handing_off">抽出を開始中</string>
-    <string name="distill_selection_status_handed_off">抽出を開始済み</string>
+    <string name="distill_selection_status_handed_off">抽出を開始しました</string>
     <string name="distill_selection_status_failed">失敗</string>
 
     <string name="distill_selection_phase_searching">候補箇所を検索中</string>
     <string name="distill_selection_phase_reviewing">候補の確認待ち</string>
     <string name="distill_selection_phase_reading">抽出モデルが本文を読み込み中</string>
     <string name="distill_selection_phase_followup_search">追加検索を実行中</string>
-    <string name="distill_selection_phase_finalizing">最終範囲を確定中</string>
+    <string name="distill_selection_phase_finalizing">選択範囲を確定中</string>
     <string name="distill_selection_phase_done">完了</string>
 
     <string name="distill_selection_banner_pending_review">新規 %1$d 件が確認待ち</string>
@@ -39,8 +39,8 @@
     <string name="distill_selection_banner_open_input">条件を調整</string>
     <string name="distill_selection_banner_open_detail">詳細を見る</string>
     <string name="distill_selection_banner_start_extract">この結果で抽出</string>
-    <string name="distill_selection_banner_expand_trace">履歴を展開</string>
-    <string name="distill_selection_banner_collapse_trace">履歴を閉じる</string>
+    <string name="distill_selection_banner_expand_trace">選材明細を見る</string>
+    <string name="distill_selection_banner_collapse_trace">明細を閉じる</string>
     <string name="distill_selection_history_count">選定履歴（%1$d）</string>
 
     <string name="distill_selection_active_exists_title">未完了の AI 素材選定タスクがあります（%1$s）</string>
@@ -68,7 +68,7 @@
     <string name="distill_selection_review_every_time_desc">新規候補や確認済み範囲を超える拡張のたびに一時停止します。確認済み・除外済みは再確認しません。</string>
 
     <string name="distill_selection_auto_handoff_switch">選定完了後に自動で抽出を開始</string>
-    <string name="distill_selection_auto_handoff_desc">最終範囲の確定後、再度開始を押さずにそのまま抽出へ引き継ぎます。</string>
+    <string name="distill_selection_auto_handoff_desc">選択範囲が確定したら自動で抽出を始めます。</string>
 
     <string name="distill_selection_focus_switch">手動の重点範囲を含める（%1$d 件 · %2$s）</string>
     <string name="distill_selection_focus_desc">手動重点範囲は常に抽出モデルへ渡されます。均等・ランダム抽出は AI 検索範囲を制限しません。</string>
@@ -98,7 +98,7 @@
     <string name="distill_selection_stopping_note">停止処理中。後続リクエストを中止しています。</string>
     <string name="distill_selection_resume">再開</string>
     <string name="distill_selection_retry_manual">手動で再試行</string>
-    <string name="distill_selection_retry_non_stream">非ストリーミングで再試行</string>
+    <string name="distill_selection_retry_non_stream">別の方法で再試行</string>
     <string name="distill_selection_proceed_current">取得済み素材で抽出</string>
     <string name="distill_selection_change_model">モデルを変更</string>
     <string name="distill_selection_apply_model_resume">モデルを適用して再開</string>
@@ -109,7 +109,7 @@
     <string name="distill_selection_unconfirmed_title">未確認リクエストの対応が必要です</string>
     <string name="distill_selection_unconfirmed_desc">中断または切断前に送信されたリクエストは、サーバー側で処理・課金済みの可能性があります。再送すると二重課金となる恐れがあります。この手順をスキップして続行することもできます。</string>
     <string name="distill_selection_unconfirmed_kind_search_batch">検索バッチ</string>
-    <string name="distill_selection_unconfirmed_kind_search_clarify">範囲外項目の再確認</string>
+    <string name="distill_selection_unconfirmed_kind_search_clarify">範囲外の段落を再確認</string>
     <string name="distill_selection_unconfirmed_kind_distill_turn">抽出読込ターン</string>
     <string name="distill_selection_unconfirmed_resend">この手順を再送（二重課金の恐れあり）</string>
     <string name="distill_selection_unconfirmed_skip">スキップして続行</string>
@@ -178,8 +178,8 @@
     <string name="distill_selection_needs_input_title">利用可能な本文がまだありません</string>
     <string name="distill_selection_needs_input_desc">検索条件を見直すか、手動で箇所を追加して続行してください。空の文体は生成されません。</string>
     <string name="distill_selection_insufficient_blocks">有効素材が不足している項目：%1$s</string>
-    <string name="distill_selection_handoff_section">後続の文体抽出</string>
-    <string name="distill_selection_handoff_ready_desc">最終範囲が確定しました（%1$s）。このまま抽出を開始できます。</string>
+    <string name="distill_selection_handoff_section">抽出を始める</string>
+    <string name="distill_selection_handoff_ready_desc">%1$s を選択済み。このまま抽出できます。</string>
     <string name="distill_selection_handoff_started_item">抽出を開始済み</string>
     <string name="distill_selection_handoff_open_job">抽出を開く</string>
     <string name="distill_selection_handoff_retry_failed">引き継ぎを再試行</string>
@@ -224,11 +224,11 @@
     <string name="distill_selection_error_empty_query">検索条件を 1 つ以上入力してください。</string>
     <string name="distill_selection_error_invalid_mode">現在の複数素材モードには対応していません。</string>
     <string name="distill_selection_error_seq_conflict">別の端末または画面で更新されました。最新状態を読み込みましたので確認してから再実行してください。</string>
-    <string name="distill_selection_error_invalid_state">現在の状態ではこの操作を実行できません。</string>
+    <string name="distill_selection_error_invalid_state">現在は実行できません。更新してからもう一度お試しください。</string>
     <string name="distill_selection_error_candidate_not_found">対象の候補箇所が見つかりません。</string>
     <string name="distill_selection_error_range_outside_allowed">指定範囲が許可範囲外または除外範囲内にあります。</string>
-    <string name="distill_selection_error_invalid_selector_response">選定モデルの応答形式が無効でした。</string>
-    <string name="distill_selection_error_invalid_distill_response">抽出モデルの読込指示が無効でした。</string>
+    <string name="distill_selection_error_invalid_selector_response">選材モデルの応答形式が想定と異なりました。再試行するかモデルを変えてください。</string>
+    <string name="distill_selection_error_invalid_distill_response">抽出モデルの読み取り指示が正しくありませんでした。再試行するかモデルを変えてください。</string>
     <string name="distill_selection_error_no_usable_text">利用可能な本文箇所が見つかりませんでした。</string>
     <string name="distill_selection_error_unconfirmed_pending">続行前に未確認リクエストの対応を選択してください。</string>
     <string name="distill_selection_error_handoff_failed">後続の抽出開始に失敗しました。下から引き継ぎを再試行できます。</string>

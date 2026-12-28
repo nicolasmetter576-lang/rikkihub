@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.distill
 
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -45,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -113,7 +115,6 @@ import me.rerere.rikkihub.data.distill.DistillRefineStatus
 import me.rerere.rikkihub.data.distill.DistillRefineWork
 import me.rerere.rikkihub.data.distill.DistillTransportMode
 import me.rerere.rikkihub.data.distill.DistillUsageState
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
@@ -862,9 +863,112 @@ internal fun DistillMarkdownRefineSheet(
                     }
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                if (!material.textAvailable) {
+                val pendingUnconfirmed = pendingUnconfirmedResume
+                val pendingRestore = pendingForceRestore
+                BackHandler(enabled = pendingUnconfirmed != null || pendingRestore != null) {
+                    pendingUnconfirmedResume = null
+                    pendingForceRestore = null
+                }
+
+                if (pendingUnconfirmed != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(AppSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_refine_unconfirmed_dialog_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.distill_refine_unconfirmed_dialog_body,
+                                pendingUnconfirmed.unconfirmedCount,
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { pendingUnconfirmedResume = null },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(stringResource(R.string.distill_cancel))
+                            }
+                            Button(
+                                onClick = {
+                                    pendingUnconfirmedResume = null
+                                    executeResume(
+                                        workId = pendingUnconfirmed.workId,
+                                        expectedSeq = pendingUnconfirmed.expectedSeq,
+                                        modelOverride = pendingUnconfirmed.modelOverride,
+                                        streamOverride = pendingUnconfirmed.streamOverride,
+                                        resendUnconfirmed = true,
+                                        knownUnconfirmedCount = pendingUnconfirmed.unconfirmedCount,
+                                    )
+                                },
+                                modifier = Modifier.weight(1f).testTag("distill_refine_unconfirmed_confirm"),
+                            ) {
+                                Text(stringResource(R.string.distill_refine_unconfirmed_confirm))
+                            }
+                        }
+                    }
+                } else if (pendingRestore != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(AppSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.distill_refine_restore_conflict_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = stringResource(R.string.distill_refine_restore_conflict_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    pendingForceRestore = null
+                                    executeRestore(
+                                        workId = pendingRestore.workId,
+                                        baseRevision = pendingRestore.latestRevision,
+                                        expectedSeq = pendingRestore.latestSeq,
+                                        forceOverwrite = true,
+                                    )
+                                },
+                                modifier = Modifier.weight(1f).testTag("distill_refine_restore_force"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.distill_refine_restore_force),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            Button(
+                                onClick = { pendingForceRestore = null },
+                                modifier = Modifier.weight(1f).testTag("distill_refine_restore_keep_newer"),
+                            ) {
+                                Text(stringResource(R.string.distill_refine_restore_keep_newer))
+                            }
+                        }
+                    }
+                } else if (!material.textAvailable) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -891,12 +995,12 @@ internal fun DistillMarkdownRefineSheet(
                         onSave = { triggerMarkdownHostExport(isShare = false) },
                         onShare = { triggerMarkdownHostExport(isShare = true) },
                         onCopyPreview = { text -> onCopyText(text) },
-                        onSwitchToRefine = { activeTab = DistillMarkdownRefineMode.REFINE },
                         modifier = Modifier.weight(1f),
                     )
                 } else {
                     AiRefineTabContent(
                         material = material,
+                        selectedSectionCount = selectedSectionIndices.size,
                         settings = settings,
                         defaultModel = defaultModel,
                         materialWorks = materialWorks,
@@ -956,88 +1060,12 @@ internal fun DistillMarkdownRefineSheet(
                         },
                         onCopyText = onCopyText,
                         onOpenProviders = onOpenProviders,
+                        onShowMessage = onShowMessage,
                         modifier = Modifier.weight(1f),
                     )
                 }
             }
         }
-    }
-
-    // Explicit confirmation dialog for resending batches with unknown delivery outcomes.
-    val pendingUnconfirmed = pendingUnconfirmedResume
-    if (pendingUnconfirmed != null) {
-        AlertDialog(
-            onDismissRequest = { pendingUnconfirmedResume = null },
-            title = { Text(stringResource(R.string.distill_refine_unconfirmed_dialog_title)) },
-            text = {
-                Text(
-                    text = stringResource(
-                        R.string.distill_refine_unconfirmed_dialog_body,
-                        pendingUnconfirmed.unconfirmedCount,
-                    ),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingUnconfirmedResume = null
-                        executeResume(
-                            workId = pendingUnconfirmed.workId,
-                            expectedSeq = pendingUnconfirmed.expectedSeq,
-                            modelOverride = pendingUnconfirmed.modelOverride,
-                            streamOverride = pendingUnconfirmed.streamOverride,
-                            resendUnconfirmed = true,
-                            knownUnconfirmedCount = pendingUnconfirmed.unconfirmedCount,
-                        )
-                    },
-                    modifier = Modifier.testTag("distill_refine_unconfirmed_confirm"),
-                ) {
-                    Text(stringResource(R.string.distill_refine_unconfirmed_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingUnconfirmedResume = null }) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
-    }
-
-    // Conflict protection dialog when manual edits occurred after AI refine was applied.
-    val pendingRestore = pendingForceRestore
-    if (pendingRestore != null) {
-        AlertDialog(
-            onDismissRequest = { pendingForceRestore = null },
-            title = { Text(stringResource(R.string.distill_refine_restore_conflict_title)) },
-            text = { Text(stringResource(R.string.distill_refine_restore_conflict_body)) },
-            confirmButton = {
-                Button(
-                    onClick = { pendingForceRestore = null },
-                    modifier = Modifier.testTag("distill_refine_restore_keep_newer"),
-                ) {
-                    Text(stringResource(R.string.distill_refine_restore_keep_newer))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        pendingForceRestore = null
-                        executeRestore(
-                            workId = pendingRestore.workId,
-                            baseRevision = pendingRestore.latestRevision,
-                            expectedSeq = pendingRestore.latestSeq,
-                            forceOverwrite = true,
-                        )
-                    },
-                    modifier = Modifier.testTag("distill_refine_restore_force"),
-                ) {
-                    Text(
-                        text = stringResource(R.string.distill_refine_restore_force),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            },
-        )
     }
 }
 
@@ -1058,7 +1086,6 @@ private fun MarkdownExportTabContent(
     onSave: () -> Unit,
     onShare: () -> Unit,
     onCopyPreview: (String) -> Unit,
-    onSwitchToRefine: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1072,15 +1099,6 @@ private fun MarkdownExportTabContent(
         contentPadding = PaddingValues(AppSpacing.md),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item(key = "local_note") {
-            RefineNoticeBanner(
-                text = stringResource(R.string.distill_refine_export_local_note),
-                isError = false,
-                isWarning = false,
-                tag = "distill_export_local_note",
-            )
-        }
-
         if (material.preRefineAvailable) {
             item(key = "using_refined") {
                 RefineNoticeBanner(
@@ -1311,46 +1329,6 @@ private fun MarkdownExportTabContent(
                 }
             }
         }
-
-        item(key = "go_refine_cta") {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Sparkles,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = stringResource(R.string.distill_refine_export_go_refine_title),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    Text(
-                        text = stringResource(R.string.distill_refine_export_go_refine_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedButton(
-                        onClick = onSwitchToRefine,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("distill_export_go_refine_btn"),
-                    ) {
-                        Text(stringResource(R.string.distill_refine_export_go_refine_action))
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1362,6 +1340,7 @@ private fun MarkdownExportTabContent(
 @Composable
 private fun AiRefineTabContent(
     material: DistillMaterial,
+    selectedSectionCount: Int,
     settings: Settings,
     defaultModel: DistillModelSelection?,
     materialWorks: List<DistillRefineWork>,
@@ -1400,6 +1379,7 @@ private fun AiRefineTabContent(
     onRestoreOriginal: (DistillRefineWork?) -> Unit,
     onCopyText: (String) -> Unit,
     onOpenProviders: () -> Unit,
+    onShowMessage: (text: String, isError: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1414,191 +1394,231 @@ private fun AiRefineTabContent(
             RefineItemFilter.MARK_ONLY -> all.filter { it.markOnly }
         }
     }
+    val hasModelError = !estimate?.modelErrorCode.isNullOrBlank()
+    val canStart = estimate != null && !estimateLoading && !refineBusy && !estimate.nothingToCheck && !hasModelError
+    val busyHint = stringResource(R.string.distill_refine_busy_hint)
+    val emptyHint = stringResource(R.string.distill_refine_empty_hint)
 
-    LazyColumn(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("distill_refine_list"),
-        contentPadding = PaddingValues(AppSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        if (material.rangesNeedReview) {
-            item(key = "ranges_review") {
-                RefineNoticeBanner(
-                    text = stringResource(R.string.distill_refine_ranges_review_hint),
-                    isError = false,
-                    isWarning = true,
-                    tag = "distill_refine_ranges_review_banner",
-                )
+    Column(modifier = modifier.fillMaxWidth()) {
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .testTag("distill_refine_list"),
+            contentPadding = PaddingValues(AppSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (material.rangesNeedReview) {
+                item(key = "ranges_review") {
+                    RefineNoticeBanner(
+                        text = stringResource(R.string.distill_refine_ranges_review_hint),
+                        isError = false,
+                        isWarning = true,
+                        tag = "distill_refine_ranges_review_banner",
+                    )
+                }
             }
-        }
 
-        // Historical run switcher / new pass bar when runs exist.
-        if (materialWorks.isNotEmpty()) {
-            item(key = "work_bar") {
-                RefineWorkHistoryBar(
-                    works = materialWorks,
-                    selectedWorkId = work?.id,
-                    creatingNewPass = creatingNewPass,
-                    hasActiveWork = materialWorks.any { it.status.isActive },
-                    onSelectWork = onSelectWork,
-                    onEnterNewPass = onEnterNewPass,
-                    onBackToLatestWork = onBackToLatestWork,
-                )
+            // Historical run switcher / new pass bar when runs exist.
+            if (materialWorks.isNotEmpty()) {
+                item(key = "work_bar") {
+                    RefineWorkHistoryBar(
+                        works = materialWorks,
+                        selectedWorkId = work?.id,
+                        creatingNewPass = creatingNewPass,
+                        hasActiveWork = materialWorks.any { it.status.isActive },
+                        onSelectWork = onSelectWork,
+                        onEnterNewPass = onEnterNewPass,
+                        onBackToLatestWork = onBackToLatestWork,
+                    )
+                }
             }
-        }
 
-        if (work == null) {
-            // Standalone restore card if book already has pre-refine backup even when starting a new pass.
-            if (material.preRefineAvailable) {
-                item(key = "standalone_restore") {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.distill_refine_refined_badge),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            OutlinedButton(
-                                onClick = { onRestoreOriginal(null) },
-                                enabled = !refineBusy,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                modifier = Modifier.testTag("distill_refine_restore_standalone_btn"),
+            if (work == null) {
+                // Standalone restore card if book already has pre-refine backup even when starting a new pass.
+                if (material.preRefineAvailable) {
+                    item(key = "standalone_restore") {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Icon(HugeIcons.ArrowTurnBackward, null, modifier = Modifier.size(15.dp))
                                 Text(
-                                    text = stringResource(R.string.distill_refine_restore_btn),
-                                    modifier = Modifier.padding(start = 5.dp),
+                                    text = stringResource(R.string.distill_refine_refined_badge),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
+                                OutlinedButton(
+                                    onClick = { onRestoreOriginal(null) },
+                                    enabled = !refineBusy,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.testTag("distill_refine_restore_standalone_btn"),
+                                ) {
+                                    Icon(HugeIcons.ArrowTurnBackward, null, modifier = Modifier.size(15.dp))
+                                    Text(
+                                        text = stringResource(R.string.distill_refine_restore_btn),
+                                        modifier = Modifier.padding(start = 5.dp),
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            item(key = "safety_note") {
-                RefineNoticeBanner(
-                    text = stringResource(R.string.distill_refine_safety_note),
-                    isError = false,
-                    isWarning = false,
-                    tag = "distill_refine_safety_note",
-                )
-            }
-
-            item(key = "refine_config") {
-                RefineConfigCard(
-                    settings = settings,
-                    defaultModel = defaultModel,
-                    refineMode = refineMode,
-                    onRefineModeChange = onRefineModeChange,
-                    refineScope = refineScope,
-                    onRefineScopeChange = onRefineScopeChange,
-                    modelOverride = refineModelOverride,
-                    onModelOverrideChange = onRefineModelOverrideChange,
-                    showModelPicker = showConfigModelPicker,
-                    onToggleModelPicker = onToggleConfigModelPicker,
-                    onOpenProviders = onOpenProviders,
-                )
-            }
-
-            item(key = "refine_estimate") {
-                RefineEstimateCard(
-                    context = context,
-                    mode = refineMode,
-                    estimate = estimate,
-                    loading = estimateLoading,
-                    busy = refineBusy,
-                    onSwitchToFull = { onRefineModeChange(DistillRefineMode.FULL) },
-                    onStart = onStartRefine,
-                    onOpenProviders = onOpenProviders,
-                )
-            }
-        } else {
-            item(key = "work_status") {
-                RefineWorkStatusCard(
-                    context = context,
-                    work = work,
-                    material = material,
-                    settings = settings,
-                    defaultModel = defaultModel,
-                    busy = refineBusy,
-                    batchesExpanded = batchesExpanded,
-                    onToggleBatchesExpanded = onToggleBatchesExpanded,
-                    showResumeModelPicker = showResumeModelPicker,
-                    onToggleResumeModelPicker = onToggleResumeModelPicker,
-                    resumeModelOverride = resumeModelOverride,
-                    onResumeModelOverrideChange = onResumeModelOverrideChange,
-                    onPause = { onPause(work) },
-                    onStop = { onStop(work) },
-                    onResume = { modelOverride, streamOverride ->
-                        onResume(work, modelOverride, streamOverride)
-                    },
-                    onRestoreOriginal = { onRestoreOriginal(work) },
-                    onOpenProviders = onOpenProviders,
-                )
-            }
-
-            if (work.restoredOriginal) {
-                item(key = "restored_banner") {
-                    RefineNoticeBanner(
-                        text = stringResource(R.string.distill_refine_restored_banner),
-                        isError = false,
-                        isWarning = false,
-                        tag = "distill_refine_restored_banner",
+                item(key = "refine_config") {
+                    RefineConfigCard(
+                        selectedSectionCount = selectedSectionCount,
+                        settings = settings,
+                        defaultModel = defaultModel,
+                        refineMode = refineMode,
+                        onRefineModeChange = onRefineModeChange,
+                        refineScope = refineScope,
+                        onRefineScopeChange = onRefineScopeChange,
+                        modelOverride = refineModelOverride,
+                        onModelOverrideChange = onRefineModelOverrideChange,
+                        showModelPicker = showConfigModelPicker,
+                        onToggleModelPicker = onToggleConfigModelPicker,
+                        onOpenProviders = onOpenProviders,
                     )
                 }
-            }
 
-            if (work.rejectedCount > 0) {
-                item(key = "rejected_summary") {
-                    RefineRejectedSummaryCard(
-                        rejectedCount = work.rejectedCount,
-                        rejectedReasonCounts = work.rejectedReasonCounts,
-                        expanded = rejectedExpanded,
-                        onToggleExpanded = onToggleRejectedExpanded,
-                    )
-                }
-            }
-
-            item(key = "items_header") {
-                RefineItemsControlCard(
-                    work = work,
-                    filter = itemFilter,
-                    onFilterChange = onItemFilterChange,
-                    busy = refineBusy,
-                    onAcceptAll = { count -> onApplyAll(work, DistillRefineItemDecision.ACCEPTED, count) },
-                    onIgnoreAll = { count -> onApplyAll(work, DistillRefineItemDecision.IGNORED, count) },
-                )
-            }
-
-            if (filteredItems.isEmpty()) {
-                item(key = "items_empty") {
-                    Text(
-                        text = stringResource(
-                            if (work.status.isActive) R.string.distill_refine_items_empty_active
-                            else R.string.distill_refine_items_empty_done,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                item(key = "refine_estimate") {
+                    RefineEstimateCard(
+                        context = context,
+                        mode = refineMode,
+                        estimate = estimate,
+                        loading = estimateLoading,
+                        onSwitchToFull = { onRefineModeChange(DistillRefineMode.FULL) },
+                        onOpenProviders = onOpenProviders,
                     )
                 }
             } else {
-                items(
-                    items = filteredItems,
-                    key = { it.id },
-                ) { item ->
-                    RefineDiffItemCard(
-                        item = item,
-                        canApply = work.status.canApplyItems && !refineBusy,
-                        onDecision = { decision -> onApplyItem(work, item, decision) },
-                        onCopyOriginal = { onCopyText(item.original) },
+                item(key = "work_status") {
+                    RefineWorkStatusCard(
+                        context = context,
+                        work = work,
+                        material = material,
+                        settings = settings,
+                        defaultModel = defaultModel,
+                        busy = refineBusy,
+                        batchesExpanded = batchesExpanded,
+                        onToggleBatchesExpanded = onToggleBatchesExpanded,
+                        showResumeModelPicker = showResumeModelPicker,
+                        onToggleResumeModelPicker = onToggleResumeModelPicker,
+                        resumeModelOverride = resumeModelOverride,
+                        onResumeModelOverrideChange = onResumeModelOverrideChange,
+                        onPause = { onPause(work) },
+                        onStop = { onStop(work) },
+                        onResume = { modelOverride, streamOverride ->
+                            onResume(work, modelOverride, streamOverride)
+                        },
+                        onRestoreOriginal = { onRestoreOriginal(work) },
+                        onOpenProviders = onOpenProviders,
+                    )
+                }
+
+                if (work.restoredOriginal) {
+                    item(key = "restored_banner") {
+                        RefineNoticeBanner(
+                            text = stringResource(R.string.distill_refine_restored_banner),
+                            isError = false,
+                            isWarning = false,
+                            tag = "distill_refine_restored_banner",
+                        )
+                    }
+                }
+
+                if (work.rejectedCount > 0) {
+                    item(key = "rejected_summary") {
+                        RefineRejectedSummaryCard(
+                            rejectedCount = work.rejectedCount,
+                            rejectedReasonCounts = work.rejectedReasonCounts,
+                            expanded = rejectedExpanded,
+                            onToggleExpanded = onToggleRejectedExpanded,
+                        )
+                    }
+                }
+
+                item(key = "items_header") {
+                    RefineItemsControlCard(
+                        work = work,
+                        filter = itemFilter,
+                        onFilterChange = onItemFilterChange,
+                        busy = refineBusy,
+                        onAcceptAll = { count -> onApplyAll(work, DistillRefineItemDecision.ACCEPTED, count) },
+                        onIgnoreAll = { count -> onApplyAll(work, DistillRefineItemDecision.IGNORED, count) },
+                    )
+                }
+
+                if (filteredItems.isEmpty()) {
+                    item(key = "items_empty") {
+                        Text(
+                            text = stringResource(
+                                if (work.status.isActive) R.string.distill_refine_items_empty_active
+                                else R.string.distill_refine_items_empty_done,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                        )
+                    }
+                } else {
+                    items(
+                        items = filteredItems,
+                        key = { it.id },
+                    ) { item ->
+                        RefineDiffItemCard(
+                            item = item,
+                            canApply = work.status.canApplyItems && !refineBusy,
+                            onDecision = { decision -> onApplyItem(work, item, decision) },
+                            onCopyOriginal = { onCopyText(item.original) },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Fixed bottom start bar so users never have to scroll past cards to begin formatting cleanup.
+        if (work == null) {
+            HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+            ) {
+                Button(
+                    onClick = {
+                        when {
+                            estimateLoading || refineBusy -> onShowMessage(busyHint, false)
+                            hasModelError -> onShowMessage(
+                                context.getString(refineErrorLabelRes(estimate?.modelErrorCode)),
+                                true,
+                            )
+                            estimate == null || estimate.nothingToCheck -> onShowMessage(emptyHint, false)
+                            else -> onStartRefine()
+                        }
+                    },
+                    enabled = !refineBusy,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (canStart) 1f else 0.45f)
+                        .testTag("distill_refine_start_btn"),
+                ) {
+                    if (refineBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        text = stringResource(
+                            if (refineMode == DistillRefineMode.FULL) R.string.distill_refine_start_full
+                            else R.string.distill_refine_start,
+                        ),
+                        modifier = Modifier.padding(start = 6.dp),
                     )
                 }
             }
@@ -1676,6 +1696,7 @@ private fun RefineWorkHistoryBar(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RefineConfigCard(
+    selectedSectionCount: Int,
     settings: Settings,
     defaultModel: DistillModelSelection?,
     refineMode: DistillRefineMode,
@@ -1749,7 +1770,7 @@ private fun RefineConfigCard(
                         modifier = Modifier.testTag("distill_refine_scope_all"),
                     )
                     CliChoiceChip(
-                        label = stringResource(R.string.distill_refine_scope_selected),
+                        label = "${stringResource(R.string.distill_refine_scope_selected)} ($selectedSectionCount)",
                         selected = refineScope == DistillRefineScope.SELECTED,
                         onClick = { onRefineScopeChange(DistillRefineScope.SELECTED) },
                         modifier = Modifier.testTag("distill_refine_scope_selected"),
@@ -1791,6 +1812,7 @@ private fun RefineConfigCard(
                         selection = modelOverride,
                         configDefault = defaultModel,
                         isSettingsDefaultMode = false,
+                        inlineInSheet = true,
                         onSelectionChange = onModelOverrideChange,
                         onOpenProviders = onOpenProviders,
                     )
@@ -1807,14 +1829,11 @@ private fun RefineEstimateCard(
     mode: DistillRefineMode,
     estimate: DistillRefineEstimate?,
     loading: Boolean,
-    busy: Boolean,
     onSwitchToFull: () -> Unit,
-    onStart: () -> Unit,
     onOpenProviders: () -> Unit,
 ) {
     val formatter = remember { NumberFormat.getIntegerInstance() }
     val hasModelError = !estimate?.modelErrorCode.isNullOrBlank()
-    val canStart = estimate != null && !loading && !busy && !estimate.nothingToCheck && !hasModelError
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -1970,28 +1989,6 @@ private fun RefineEstimateCard(
                         )
                     }
                 }
-            }
-
-            Button(
-                onClick = onStart,
-                enabled = canStart,
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("distill_refine_start_btn"),
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
-                }
-                Text(
-                    text = stringResource(
-                        if (mode == DistillRefineMode.FULL) R.string.distill_refine_start_full
-                        else R.string.distill_refine_start,
-                    ),
-                    modifier = Modifier.padding(start = 6.dp),
-                )
             }
         }
     }
@@ -2240,6 +2237,7 @@ private fun RefineWorkStatusCard(
                             selection = resumeModelOverride,
                             configDefault = defaultModel,
                             isSettingsDefaultMode = false,
+                            inlineInSheet = true,
                             onSelectionChange = onResumeModelOverrideChange,
                             onOpenProviders = onOpenProviders,
                         )
@@ -3124,7 +3122,7 @@ private fun formatSuspectReasonLabel(context: Context, key: String, count: Int):
     "residual_tag" -> context.getString(R.string.distill_refine_suspect_residual_tag, count)
     "image_placeholder" -> context.getString(R.string.distill_refine_suspect_image_placeholder, count)
     "garbled" -> context.getString(R.string.distill_refine_suspect_garbled, count)
-    else -> "$key ($count)"
+    else -> context.getString(R.string.distill_refine_suspect_other, count)
 }
 
 private fun formatRejectReasonLabel(context: Context, key: String): String = when (key) {
@@ -3143,7 +3141,7 @@ private fun formatRejectReasonLabel(context: Context, key: String): String = whe
     "cross_section_boundary" -> context.getString(R.string.distill_refine_reject_cross_section)
     "conflicting_overlap" -> context.getString(R.string.distill_refine_reject_overlap)
     "excluded_range" -> context.getString(R.string.distill_refine_reject_excluded_range)
-    else -> key
+    else -> context.getString(R.string.distill_refine_reject_other)
 }
 
 // ============================================================================

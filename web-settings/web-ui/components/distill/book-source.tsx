@@ -45,8 +45,12 @@ import {
 } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
 import { cn } from "~/lib/utils";
-import { CreateNameDialog, SettingsSegmented } from "@overlay/components/settings/settings-ui";
 import { createId } from "@overlay/lib/id";
+import {
+  DistillSegmented,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import {
   distillApi,
   extractDistillErrorInfo,
@@ -2094,6 +2098,47 @@ export function BookSourceSection({
                     </div>
                   </div>
 
+                  {/* Inline rename material bar (zero centered modal) */}
+                  {renamingMaterial?.id === material.id && (
+                    <form
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        const input = event.currentTarget.elements.namedItem(
+                          "rename-book-input",
+                        ) as HTMLInputElement | null;
+                        void handleConfirmRenameBook(input?.value ?? material.title);
+                      }}
+                      className="flex flex-wrap items-center gap-2 rounded-md border border-primary/35 bg-primary/5 p-2"
+                    >
+                      <Input
+                        name="rename-book-input"
+                        defaultValue={material.title}
+                        disabled={busyEdit}
+                        placeholder={t("book.renameBookPlaceholder")}
+                        className="h-9 min-w-[160px] flex-1 bg-background text-xs sm:h-8"
+                        autoFocus
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        className={TOUCH_BTN_CLASS}
+                        disabled={busyEdit}
+                        onClick={() => setRenamingMaterial(null)}
+                      >
+                        {t("common.cancel")}
+                      </Button>
+                      <Button
+                        type="submit"
+                        size="xs"
+                        className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                        disabled={busyEdit}
+                      >
+                        {t("common.save")}
+                      </Button>
+                    </form>
+                  )}
+
                   {/* Per-material missing text alert */}
                   {material.active && !material.textAvailable && (
                     <div
@@ -2299,7 +2344,7 @@ export function BookSourceSection({
                 <span className="text-xs font-medium text-muted-foreground">
                   {t("book.multiModeLabel")}
                 </span>
-                <SettingsSegmented<DistillMultiMaterialMode>
+                <DistillSegmented<DistillMultiMaterialMode>
                   value={materialMode}
                   onChange={onMaterialModeChange}
                   options={[
@@ -2370,7 +2415,7 @@ export function BookSourceSection({
                 <span className="text-xs font-medium text-muted-foreground">
                   {t("book.batchLabel")}
                 </span>
-                <SettingsSegmented<DistillBatchMode>
+                <DistillSegmented<DistillBatchMode>
                   value={batchOptions.mode}
                   onChange={(mode) => onBatchOptionsChange({ ...batchOptions, mode })}
                   options={[
@@ -2462,20 +2507,6 @@ export function BookSourceSection({
           const created = await controller.pasteNamedMaterial(title, text, materialId);
           return created !== null;
         }}
-      />
-
-      {/* Rename material dialog */}
-      <CreateNameDialog
-        open={renamingMaterial !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setRenamingMaterial(null);
-        }}
-        title={t("book.renameBook")}
-        initialName={renamingMaterial?.title ?? ""}
-        placeholder={t("book.renameBookPlaceholder")}
-        submitLabel={t("common.save")}
-        loading={busyEdit}
-        onSubmit={handleConfirmRenameBook}
       />
 
       {/* Independent Component 1: PDF Proofread & Local OCR */}

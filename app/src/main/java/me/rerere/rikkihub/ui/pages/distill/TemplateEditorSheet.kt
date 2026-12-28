@@ -1,7 +1,11 @@
 package me.rerere.rikkihub.ui.pages.distill
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -9,13 +13,15 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
@@ -25,45 +31,51 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Eye
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.distill.DistillBlockFormatOverride
 import me.rerere.rikkihub.data.distill.DistillBuiltInTemplates
 import me.rerere.rikkihub.data.distill.DistillFormatBlockInput
+import me.rerere.rikkihub.data.distill.DistillOutputFormat
 import me.rerere.rikkihub.data.distill.DistillTemplate
 import me.rerere.rikkihub.data.distill.DistillTemplateBlock
 import me.rerere.rikkihub.data.distill.DistillTemplateSaveResult
 import me.rerere.rikkihub.data.distill.DistillTier
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
-import me.rerere.rikkihub.ui.components.ui.Button
-import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
-import me.rerere.rikkihub.ui.components.ui.SegmentedButton
-import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.components.ui.SwitchSize
-import me.rerere.rikkihub.ui.components.ui.segmentShape
-import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
+import me.rerere.rikkihub.ui.theme.LocalDesign
+import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 
 internal val DistillTier.labelRes: Int
@@ -73,22 +85,793 @@ internal val DistillTier.labelRes: Int
         DistillTier.PROFESSIONAL -> R.string.distill_template_professional
     }
 
-private enum class TemplateEditorSectionTab {
+internal enum class TemplateEditorSectionTab {
     PROMPTS,
     FORMAT,
 }
 
 /**
- * Full-featured modal sheet for viewing read-only built-in templates or editing user templates:
- * - General prompt + per-block prompts (no length caps, no character blacklists).
- * - Add / delete / rename / reorder / enable-disable / per-block tier switch ("局部选档") /
- *   per-block format override ("块内例外"), strictly keyed by immutable `block.id`.
- * - Independent Output Format settings (distinct from the 7th "格式" block).
- * - Duplicate as user template, restore baseline with instant undo, delete with non-retroactive notice.
- * - Live dual preview ("发给提炼模型" / "交给写作助手").
- * - Compare-and-update conflict resolution (keep mine / keep latest / save as copy).
+ * Uncommitted working copy & UI layer state for editing a single [DistillTemplate].
+ * Hoisted by [TemplateSettingsContent] so switching to preview, returning a layer, or resolving
+ * conflicts never loses draft text, block order, expanded state, or scroll anchor.
+ */
+internal data class TemplateEditorSessionState(
+    val templateId: String,
+    val baseSnapshot: DistillTemplate,
+    val draft: DistillTemplate,
+    val activeTab: TemplateEditorSectionTab = TemplateEditorSectionTab.PROMPTS,
+    val expandedBlockIds: Set<String> = baseSnapshot.blocks.firstOrNull()?.id?.let(::setOf) ?: emptySet(),
+    val expandedFormatOverrideBlockId: String? = null,
+    val undoSnapshot: DistillTemplate? = null,
+    val showPreview: Boolean = false,
+    val previewInitialTab: DistillPreviewTab = DistillPreviewTab.TO_MODEL,
+    val showAddBlockPanel: Boolean = false,
+    val showRestorePanel: Boolean = false,
+    val showDeleteConfirm: Boolean = false,
+) {
+    val hasChanges: Boolean
+        get() = !baseSnapshot.builtIn && draft != baseSnapshot
+
+    val hasInnerLayer: Boolean
+        get() = showPreview || showDeleteConfirm || showRestorePanel || showAddBlockPanel
+
+    fun popInnerLayer(): TemplateEditorSessionState? = when {
+        showPreview -> copy(showPreview = false)
+        showDeleteConfirm -> copy(showDeleteConfirm = false)
+        showRestorePanel -> copy(showRestorePanel = false)
+        showAddBlockPanel -> copy(showAddBlockPanel = false)
+        else -> null
+    }
+
+    companion object {
+        fun initial(template: DistillTemplate): TemplateEditorSessionState = TemplateEditorSessionState(
+            templateId = template.id,
+            baseSnapshot = template,
+            draft = template,
+        )
+    }
+}
+
+/**
+ * Full-featured template editor content (no modal sheet or centered dialog inside).
+ * Mounted in-page inside [TemplateSettingsContent] or hosted inside a single [ModalBottomSheet]
+ * by [TemplateEditorSheet] for external callers (e.g. Source tab).
+ *
+ * - Per-block formatting expands in-place inside the block (no second modal sheet).
+ * - Dual preview replaces the editor content in-place and returns to the exact scroll offset.
+ * - Add block, restore baseline, and delete confirmation expand in-place (no centered AlertDialog).
+ * - Built-in read-only templates render clean selectable prose + a clear "复制一份来改" action.
  */
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TemplateEditorContent(
+    template: DistillTemplate,
+    sessionState: TemplateEditorSessionState,
+    onSessionStateChange: (TemplateEditorSessionState) -> Unit,
+    builtIns: DistillBuiltInTemplates,
+    isDefault: Boolean,
+    saving: Boolean,
+    conflict: DistillTemplateSaveResult.Conflict?,
+    sourceTextForPreview: String = "",
+    currentStyleBlocksForPreview: List<DistillFormatBlockInput> = emptyList(),
+    onSave: (draft: DistillTemplate, baseTemplate: DistillTemplate, forceOverwrite: Boolean) -> Unit,
+    onDuplicate: (DistillTemplate) -> Unit,
+    onDelete: (DistillTemplate) -> Unit,
+    onSetDefault: (templateId: String) -> Unit,
+    onClearConflict: () -> Unit,
+    onCopyText: (String) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    editorScrollState: ScrollState = rememberScrollState(),
+    showHeader: Boolean = true,
+    onExport: ((DistillTemplate) -> Unit)? = null,
+    onShowHint: ((String) -> Unit)? = null,
+) {
+    val readOnly = template.builtIn
+    val draft = sessionState.draft
+    val baseSnapshot = sessionState.baseSnapshot
+    val hasChanges = sessionState.hasChanges
+    val nameFocusRequester = remember { FocusRequester() }
+    var inlineHint by remember(template.id, draft.name, draft.blocks.size, hasChanges) {
+        mutableStateOf<String?>(null)
+    }
+
+    val missingNameMsg = stringResource(R.string.distill_settings_save_missing_name)
+    val missingBlocksMsg = stringResource(R.string.distill_settings_save_missing_blocks)
+    val noChangesMsg = stringResource(R.string.distill_settings_save_no_changes)
+    val exportSaveFirstMsg = stringResource(R.string.distill_settings_export_save_first)
+
+    fun notifyHint(message: String) {
+        inlineHint = message
+        onShowHint?.invoke(message)
+    }
+
+    fun openPreview(tab: DistillPreviewTab) {
+        onSessionStateChange(
+            sessionState.copy(
+                showPreview = true,
+                previewInitialTab = tab,
+            ),
+        )
+    }
+
+    fun updateDraft(nextDraft: DistillTemplate) {
+        inlineHint = null
+        onSessionStateChange(sessionState.copy(draft = nextDraft))
+    }
+
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (sessionState.showPreview) {
+                if (showHeader) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(LocalDesign.current.corner))
+                                .clickable { onSessionStateChange(sessionState.copy(showPreview = false)) }
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                        ) {
+                            Icon(HugeIcons.ArrowLeft01, null, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = stringResource(R.string.distill_settings_back_to_edit),
+                                fontSize = 14.sp,
+                                lineHeight = 19.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.distill_preview_title),
+                            style = MaterialTheme.typography.compactSheetTitle,
+                        )
+                    }
+                }
+
+                TemplateDualPreviewContent(
+                    template = draft,
+                    builtIns = builtIns,
+                    sourceText = sourceTextForPreview,
+                    currentStyleBlocks = currentStyleBlocksForPreview,
+                    onCopyText = onCopyText,
+                    initialTab = sessionState.previewInitialTab,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                if (showHeader) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = draft.name.ifBlank { stringResource(draft.tier.labelRes) },
+                                style = MaterialTheme.typography.compactSheetTitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            DistillSettingsTag(
+                                text = stringResource(
+                                    if (readOnly) R.string.distill_template_builtin_badge
+                                    else R.string.distill_template_custom_badge,
+                                ),
+                                highlighted = !readOnly,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                openPreview(
+                                    if (sessionState.activeTab == TemplateEditorSectionTab.FORMAT) {
+                                        DistillPreviewTab.TO_ASSISTANT
+                                    } else {
+                                        DistillPreviewTab.TO_MODEL
+                                    },
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .testTag("distill_template_open_preview"),
+                        ) {
+                            Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
+                            Text(
+                                text = stringResource(R.string.distill_preview_title),
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                modifier = Modifier.padding(start = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Quick actions strip
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val copyName = stringResource(R.string.distill_template_duplicate_name, draft.name)
+                    if (!readOnly) {
+                        DistillSettingsChip(
+                            label = stringResource(R.string.distill_template_duplicate),
+                            selected = false,
+                            enabled = !saving,
+                            onClick = { onDuplicate(draft.duplicateAsUserTemplate(newName = copyName)) },
+                            modifier = Modifier.testTag("distill_template_duplicate"),
+                        )
+                    }
+                    if (!isDefault) {
+                        DistillSettingsChip(
+                            label = stringResource(R.string.distill_template_set_default),
+                            selected = false,
+                            enabled = !saving,
+                            onClick = { onSetDefault(template.id) },
+                            modifier = Modifier.testTag("distill_template_set_default"),
+                        )
+                    }
+                    if (onExport != null) {
+                        DistillSettingsChip(
+                            label = stringResource(R.string.distill_exchange_template_export),
+                            selected = false,
+                            enabled = !saving,
+                            onClick = {
+                                if (hasChanges) {
+                                    notifyHint(exportSaveFirstMsg)
+                                } else {
+                                    onExport(template)
+                                }
+                            },
+                            modifier = Modifier.testTag("distill_template_export"),
+                        )
+                    }
+                    if (!readOnly) {
+                        DistillSettingsChip(
+                            label = stringResource(R.string.distill_template_restore_default),
+                            selected = sessionState.showRestorePanel,
+                            enabled = !saving,
+                            onClick = {
+                                onSessionStateChange(
+                                    sessionState.copy(
+                                        showRestorePanel = !sessionState.showRestorePanel,
+                                        showDeleteConfirm = false,
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.testTag("distill_template_restore"),
+                        )
+                        if (hasChanges) {
+                            DistillSettingsChip(
+                                label = stringResource(R.string.distill_settings_discard_unsaved),
+                                selected = false,
+                                enabled = !saving,
+                                onClick = {
+                                    inlineHint = null
+                                    onClearConflict()
+                                    onSessionStateChange(
+                                        sessionState.copy(
+                                            draft = baseSnapshot,
+                                            undoSnapshot = null,
+                                            showRestorePanel = false,
+                                            showDeleteConfirm = false,
+                                            showAddBlockPanel = false,
+                                        ),
+                                    )
+                                },
+                                modifier = Modifier.testTag("distill_template_discard"),
+                            )
+                        }
+                        DistillSettingsChip(
+                            label = stringResource(R.string.delete),
+                            selected = sessionState.showDeleteConfirm,
+                            enabled = !saving,
+                            onClick = {
+                                onSessionStateChange(
+                                    sessionState.copy(
+                                        showDeleteConfirm = !sessionState.showDeleteConfirm,
+                                        showRestorePanel = false,
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.testTag("distill_template_delete"),
+                        )
+                    }
+                }
+
+                // Inline Restore Baseline Panel (replaces centered AlertDialog)
+                if (sessionState.showRestorePanel && !readOnly) {
+                    InlineRestoreBaselinePanel(
+                        defaultTier = draft.tier,
+                        onRestore = { targetTier ->
+                            inlineHint = null
+                            onSessionStateChange(
+                                sessionState.copy(
+                                    undoSnapshot = draft,
+                                    draft = draft.restoreFrom(builtIns.forTier(targetTier), preserveMetadata = true),
+                                    showRestorePanel = false,
+                                ),
+                            )
+                        },
+                        onCancel = { onSessionStateChange(sessionState.copy(showRestorePanel = false)) },
+                    )
+                }
+
+                // Inline Delete Confirmation Panel (replaces centered AlertDialog)
+                if (sessionState.showDeleteConfirm && !readOnly) {
+                    val shape = RoundedCornerShape(LocalDesign.current.corner)
+                    Surface(
+                        shape = shape,
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .amoledOutline(shape)
+                            .testTag("distill_template_delete_inline"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_template_delete_title),
+                                fontSize = 14.5.sp,
+                                lineHeight = 19.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = stringResource(R.string.distill_template_delete_confirm, draft.name),
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        onSessionStateChange(sessionState.copy(showDeleteConfirm = false))
+                                    },
+                                ) {
+                                    Text(stringResource(R.string.distill_cancel))
+                                }
+                                TextButton(
+                                    onClick = {
+                                        onSessionStateChange(sessionState.copy(showDeleteConfirm = false))
+                                        onDelete(template)
+                                    },
+                                    modifier = Modifier.testTag("distill_template_delete_confirm"),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.distill_settings_confirm_delete),
+                                        color = MaterialTheme.colorScheme.error,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Undo banner after restore or block deletion
+                sessionState.undoSnapshot?.let { previous ->
+                    val shape = RoundedCornerShape(LocalDesign.current.corner)
+                    Surface(
+                        shape = shape,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .amoledOutline(shape)
+                            .testTag("distill_template_undo_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_template_undo_available),
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    onSessionStateChange(
+                                        sessionState.copy(
+                                            draft = previous,
+                                            undoSnapshot = null,
+                                        ),
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.testTag("distill_template_undo_action"),
+                            ) {
+                                Text(stringResource(R.string.distill_undo))
+                            }
+                        }
+                    }
+                }
+
+                // Compare-and-update conflict bar
+                if (conflict != null) {
+                    val shape = RoundedCornerShape(LocalDesign.current.corner)
+                    Surface(
+                        shape = shape,
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .amoledOutline(shape)
+                            .testTag("distill_template_conflict_bar"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.distill_conflict_title),
+                                fontSize = 14.5.sp,
+                                lineHeight = 19.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = stringResource(R.string.distill_conflict_desc),
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                DistillSettingsChip(
+                                    label = stringResource(R.string.distill_conflict_keep_mine),
+                                    selected = false,
+                                    onClick = { onSave(draft, baseSnapshot, true) },
+                                )
+                                DistillSettingsChip(
+                                    label = stringResource(R.string.distill_conflict_keep_latest),
+                                    selected = false,
+                                    onClick = {
+                                        onSessionStateChange(
+                                            sessionState.copy(
+                                                baseSnapshot = conflict.currentTemplate,
+                                                draft = conflict.currentTemplate,
+                                            ),
+                                        )
+                                        onClearConflict()
+                                    },
+                                )
+                                val copyName = stringResource(R.string.distill_template_duplicate_name, draft.name)
+                                DistillSettingsChip(
+                                    label = stringResource(R.string.distill_conflict_save_copy),
+                                    selected = false,
+                                    onClick = {
+                                        onClearConflict()
+                                        onDuplicate(draft.duplicateAsUserTemplate(newName = copyName))
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Prompts vs Output Format segmented strip
+                DistillSegmentedStrip(
+                    options = TemplateEditorSectionTab.entries,
+                    selected = sessionState.activeTab,
+                    label = { tab ->
+                        when (tab) {
+                            TemplateEditorSectionTab.PROMPTS -> stringResource(R.string.distill_template_tab_prompts)
+                            TemplateEditorSectionTab.FORMAT -> stringResource(R.string.distill_template_tab_format)
+                        }
+                    },
+                    onSelect = { tab -> onSessionStateChange(sessionState.copy(activeTab = tab)) },
+                    optionTag = { tab ->
+                        when (tab) {
+                            TemplateEditorSectionTab.PROMPTS -> "distill_template_tab_prompts"
+                            TemplateEditorSectionTab.FORMAT -> "distill_template_tab_format"
+                        }
+                    },
+                )
+
+                // Scrollable editor body (hoisted scroll state survives preview round-trips)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(editorScrollState),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    when (sessionState.activeTab) {
+                        TemplateEditorSectionTab.PROMPTS -> {
+                            if (readOnly) {
+                                ReadOnlyTemplatePromptsBody(
+                                    draft = draft,
+                                    expandedBlockIds = sessionState.expandedBlockIds,
+                                    onToggleExpand = { blockId ->
+                                        val next = if (blockId in sessionState.expandedBlockIds) {
+                                            sessionState.expandedBlockIds - blockId
+                                        } else {
+                                            sessionState.expandedBlockIds + blockId
+                                        }
+                                        onSessionStateChange(sessionState.copy(expandedBlockIds = next))
+                                    },
+                                )
+                            } else {
+                                OutlinedTextField(
+                                    value = draft.name,
+                                    onValueChange = { updateDraft(draft.withRenamed(it)) },
+                                    label = { Text(stringResource(R.string.distill_meta_name)) },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(nameFocusRequester)
+                                        .testTag("distill_template_name_input"),
+                                )
+
+                                OutlinedTextField(
+                                    value = draft.generalPrompt,
+                                    onValueChange = { updateDraft(draft.withGeneralPrompt(it)) },
+                                    label = { Text(stringResource(R.string.distill_template_general_prompt)) },
+                                    minLines = 3,
+                                    maxLines = 12,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("distill_template_general_input"),
+                                )
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.distill_template_blocks_title, draft.blocks.size),
+                                        fontSize = 14.5.sp,
+                                        lineHeight = 19.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            onSessionStateChange(
+                                                sessionState.copy(showAddBlockPanel = !sessionState.showAddBlockPanel),
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.testTag("distill_template_add_block"),
+                                    ) {
+                                        Icon(HugeIcons.Add01, null, modifier = Modifier.size(15.dp))
+                                        Text(
+                                            text = stringResource(R.string.distill_template_add_block),
+                                            fontSize = 13.sp,
+                                            lineHeight = 18.sp,
+                                            modifier = Modifier.padding(start = 4.dp),
+                                        )
+                                    }
+                                }
+
+                                if (sessionState.showAddBlockPanel) {
+                                    InlineAddTemplateBlockPanel(
+                                        onConfirm = { title, prompt ->
+                                            val updated = draft.withAddedBlock(title = title.trim(), prompt = prompt)
+                                            val addedId = updated.blocks.lastOrNull()?.id
+                                            inlineHint = null
+                                            onSessionStateChange(
+                                                sessionState.copy(
+                                                    draft = updated,
+                                                    expandedBlockIds = if (addedId != null) {
+                                                        sessionState.expandedBlockIds + addedId
+                                                    } else {
+                                                        sessionState.expandedBlockIds
+                                                    },
+                                                    showAddBlockPanel = false,
+                                                ),
+                                            )
+                                        },
+                                        onCancel = {
+                                            onSessionStateChange(sessionState.copy(showAddBlockPanel = false))
+                                        },
+                                    )
+                                }
+
+                                draft.blocks.forEachIndexed { index, block ->
+                                    if (index > 0) DistillSettingsDivider()
+                                    TemplateBlockEditorItem(
+                                        index = index,
+                                        totalCount = draft.blocks.size,
+                                        block = block,
+                                        templateTier = draft.tier,
+                                        globalFormat = draft.outputFormat,
+                                        expanded = block.id in sessionState.expandedBlockIds,
+                                        formatOverrideExpanded = sessionState.expandedFormatOverrideBlockId == block.id,
+                                        onToggleExpand = {
+                                            val next = if (block.id in sessionState.expandedBlockIds) {
+                                                sessionState.expandedBlockIds - block.id
+                                            } else {
+                                                sessionState.expandedBlockIds + block.id
+                                            }
+                                            val nextOverrideId = if (block.id !in next &&
+                                                sessionState.expandedFormatOverrideBlockId == block.id
+                                            ) {
+                                                null
+                                            } else {
+                                                sessionState.expandedFormatOverrideBlockId
+                                            }
+                                            onSessionStateChange(
+                                                sessionState.copy(
+                                                    expandedBlockIds = next,
+                                                    expandedFormatOverrideBlockId = nextOverrideId,
+                                                ),
+                                            )
+                                        },
+                                        onToggleEnabled = { enabled ->
+                                            updateDraft(draft.withBlockEnabled(block.id, enabled))
+                                        },
+                                        onRename = { newTitle ->
+                                            updateDraft(draft.withBlockRenamed(block.id, newTitle))
+                                        },
+                                        onPromptChange = { newPrompt ->
+                                            updateDraft(draft.withBlockPrompt(block.id, newPrompt))
+                                        },
+                                        onTierChange = { targetTier ->
+                                            updateDraft(draft.withBlockTier(block.id, targetTier, builtIns))
+                                        },
+                                        onMoveUp = {
+                                            updateDraft(draft.withMovedBlock(index, index - 1))
+                                        },
+                                        onMoveDown = {
+                                            updateDraft(draft.withMovedBlock(index, index + 1))
+                                        },
+                                        onToggleFormatOverride = {
+                                            val nextId = if (sessionState.expandedFormatOverrideBlockId == block.id) {
+                                                null
+                                            } else {
+                                                block.id
+                                            }
+                                            onSessionStateChange(
+                                                sessionState.copy(expandedFormatOverrideBlockId = nextId),
+                                            )
+                                        },
+                                        onFormatOverrideChange = { nextOverride ->
+                                            updateDraft(draft.withBlockFormatOverride(block.id, nextOverride))
+                                        },
+                                        onDelete = {
+                                            inlineHint = null
+                                            onSessionStateChange(
+                                                sessionState.copy(
+                                                    undoSnapshot = draft,
+                                                    draft = draft.withRemovedBlock(block.id),
+                                                    expandedFormatOverrideBlockId =
+                                                        sessionState.expandedFormatOverrideBlockId.takeUnless { it == block.id },
+                                                ),
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        TemplateEditorSectionTab.FORMAT -> {
+                            TemplateFormatEditorSection(
+                                format = draft.outputFormat,
+                                onFormatChange = { updateDraft(draft.withOutputFormat(it)) },
+                                readOnly = readOnly,
+                                onOpenFullPreview = { openPreview(DistillPreviewTab.TO_ASSISTANT) },
+                            )
+                        }
+                    }
+                }
+
+                inlineHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("distill_template_inline_hint"),
+                    )
+                }
+
+                DistillSettingsDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = AppSpacing.xs),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (readOnly) {
+                        if (showHeader) {
+                            TextButton(
+                                onClick = onDismiss,
+                                enabled = !saving,
+                            ) {
+                                Text(stringResource(R.string.distill_close))
+                            }
+                        }
+                        val copyName = stringResource(R.string.distill_template_duplicate_name, draft.name)
+                        DistillSettingsPrimaryButton(
+                            text = stringResource(R.string.distill_settings_duplicate_to_edit),
+                            onClick = { onDuplicate(draft.duplicateAsUserTemplate(newName = copyName)) },
+                            busy = saving,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("distill_template_duplicate_to_edit"),
+                        )
+                    } else {
+                        if (showHeader) {
+                            TextButton(
+                                onClick = onDismiss,
+                                enabled = !saving,
+                            ) {
+                                Text(stringResource(R.string.distill_cancel))
+                            }
+                        }
+                        val canSave = !saving && hasChanges && draft.name.isNotBlank() && draft.blocks.isNotEmpty()
+                        DistillSettingsPrimaryButton(
+                            text = stringResource(if (saving) R.string.distill_saving else R.string.distill_save),
+                            ready = canSave,
+                            busy = saving,
+                            onClick = {
+                                when {
+                                    draft.name.isBlank() -> {
+                                        notifyHint(missingNameMsg)
+                                        if (sessionState.activeTab != TemplateEditorSectionTab.PROMPTS) {
+                                            onSessionStateChange(
+                                                sessionState.copy(activeTab = TemplateEditorSectionTab.PROMPTS),
+                                            )
+                                        } else {
+                                            runCatching { nameFocusRequester.requestFocus() }
+                                        }
+                                    }
+                                    draft.blocks.isEmpty() -> notifyHint(missingBlocksMsg)
+                                    !hasChanges -> notifyHint(noChangesMsg)
+                                    else -> {
+                                        inlineHint = null
+                                        onSave(draft, baseSnapshot, false)
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("distill_template_save"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Edits left behind when the sheet is dismissed without cancelling; a saved template gets a new revision and key. */
+private val sheetTemplateDrafts = HashMap<String, TemplateEditorSessionState>()
+
+/**
+ * Modal bottom sheet host for external callers (e.g. Source tab).
+ * Uses a single [ModalBottomSheet] with all sub-views (block format override, dual preview,
+ * add block, restore, delete) handled in-place — never stacks a second sheet or AlertDialog.
+ */
 @Composable
 internal fun TemplateEditorSheet(
     template: DistillTemplate,
@@ -108,461 +891,204 @@ internal fun TemplateEditorSheet(
     onExport: ((DistillTemplate) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val readOnly = template.builtIn
-    var baseSnapshot by remember(template.id, template.revision) { mutableStateOf(template) }
-    var draft by remember(template.id, template.revision) { mutableStateOf(template) }
-    var activeTab by remember(template.id) { mutableStateOf(TemplateEditorSectionTab.PROMPTS) }
-    var expandedBlockIds by remember(template.id) {
-        mutableStateOf(template.blocks.firstOrNull()?.id?.let(::setOf) ?: emptySet())
+    val draftKey = remember(template.id) { "${template.id}:${template.revision}" }
+    var sessionState by remember(template.id) {
+        mutableStateOf(sheetTemplateDrafts[draftKey] ?: TemplateEditorSessionState.initial(template))
     }
-    var undoSnapshot by remember(template.id) { mutableStateOf<DistillTemplate?>(null) }
-    var editingOverrideBlockId by remember { mutableStateOf<String?>(null) }
-    var showAddBlockDialog by remember { mutableStateOf(false) }
-    var showRestoreDialog by remember { mutableStateOf(false) }
-    var showDeleteDialog by remember { mutableStateOf(false) }
-    var showPreviewSheet by remember { mutableStateOf(false) }
+    DisposableEffect(draftKey) {
+        onDispose {
+            if (sessionState.hasChanges) sheetTemplateDrafts[draftKey] = sessionState
+            else sheetTemplateDrafts.remove(draftKey)
+        }
+    }
+    LaunchedEffect(template) {
+        if (!sessionState.hasChanges && template.revision != sessionState.baseSnapshot.revision) {
+            sessionState = sessionState.copy(baseSnapshot = template, draft = template)
+        }
+    }
+    val editorScrollState = remember(template.id) { ScrollState(0) }
 
-    val hasChanges = !readOnly && draft != baseSnapshot
-
+    val scope = rememberCoroutineScope()
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            val popped = sessionState.popInnerLayer()
+            if (popped != null) {
+                sessionState = popped
+                scope.launch { sheetState.show() }
+            } else {
+                onDismiss()
+            }
+        },
         sheetState = sheetState,
     ) {
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        BackHandler(enabled = sessionState.hasInnerLayer) {
+            sessionState.popInnerLayer()?.let { sessionState = it }
+        }
+        TemplateEditorContent(
+            template = template,
+            sessionState = sessionState,
+            onSessionStateChange = { sessionState = it },
+            builtIns = builtIns,
+            isDefault = isDefault,
+            saving = saving,
+            conflict = conflict,
+            sourceTextForPreview = sourceTextForPreview,
+            currentStyleBlocksForPreview = currentStyleBlocksForPreview,
+            onSave = onSave,
+            onDuplicate = onDuplicate,
+            onDelete = onDelete,
+            onSetDefault = onSetDefault,
+            onClearConflict = onClearConflict,
+            onCopyText = onCopyText,
+            onDismiss = {
+                sessionState = TemplateEditorSessionState.initial(template)
+                onDismiss()
+            },
+            editorScrollState = editorScrollState,
+            showHeader = true,
+            onExport = onExport,
+            modifier = Modifier
+                .fillMaxHeight(0.9f)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+        )
+    }
+}
+
+@Composable
+private fun ReadOnlyTemplatePromptsBody(
+    draft: DistillTemplate,
+    expandedBlockIds: Set<String>,
+    onToggleExpand: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (draft.generalPrompt.isNotBlank()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(R.string.distill_template_general_prompt),
+                    fontSize = 14.5.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                SelectionContainer {
+                    Text(
+                        text = draft.generalPrompt,
+                        fontSize = 14.5.sp,
+                        lineHeight = 23.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+            DistillSettingsDivider()
+        }
+
+        Text(
+            text = stringResource(R.string.distill_template_blocks_title, draft.blocks.size),
+            fontSize = 14.5.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+
+        draft.blocks.forEachIndexed { index, block ->
+            if (index > 0) DistillSettingsDivider()
+            val expanded = block.id in expandedBlockIds
+            val hasFormatOverride = block.formatOverride != null && !block.formatOverride.isEmpty
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.9f)
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .testTag("distill_template_block_${block.id}"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // Header: template title + read-only/custom badge + dual preview button
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 42.dp)
+                        .clickable { onToggleExpand(block.id) }
+                        .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = draft.name.ifBlank {
-                                stringResource(
-                                    draft.tier.labelRes,
-                                )
-                            },
-                            style = MaterialTheme.typography.compactSheetTitle,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = stringResource(
-                                if (readOnly) R.string.distill_template_builtin_readonly
-                                else R.string.distill_template_unaffected_note,
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = { showPreviewSheet = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("distill_template_open_preview"),
-                    ) {
-                        Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
-                        Text(
-                            text = stringResource(R.string.distill_preview_title),
-                            modifier = Modifier.padding(start = 4.dp),
-                        )
-                    }
-                }
-
-                // Quick actions strip (duplicate / set default / restore / delete)
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val copyName = stringResource(R.string.distill_template_duplicate_name, draft.name)
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_template_duplicate),
-                        selected = false,
-                        enabled = !saving,
-                        onClick = { onDuplicate(draft.duplicateAsUserTemplate(newName = copyName)) },
-                        modifier = Modifier.testTag("distill_template_duplicate"),
-                    )
-                    if (!isDefault) {
-                        CliChoiceChip(
-                            label = stringResource(R.string.distill_template_set_default),
-                            selected = false,
-                            enabled = !saving,
-                            onClick = { onSetDefault(template.id) },
-                            modifier = Modifier.testTag("distill_template_set_default"),
-                        )
-                    }
-                    if (onExport != null) {
-                        CliChoiceChip(
-                            label = stringResource(R.string.distill_exchange_template_export),
-                            selected = false,
-                            enabled = !saving && !hasChanges,
-                            onClick = { onExport(template) },
-                            modifier = Modifier.testTag("distill_template_export"),
-                        )
-                    }
-                    if (!readOnly) {
-                        CliChoiceChip(
-                            label = stringResource(R.string.distill_template_restore_default),
-                            selected = false,
-                            enabled = !saving,
-                            onClick = { showRestoreDialog = true },
-                            modifier = Modifier.testTag("distill_template_restore"),
-                        )
-                        CliChoiceChip(
-                            label = stringResource(R.string.delete),
-                            selected = false,
-                            enabled = !saving,
-                            onClick = { showDeleteDialog = true },
-                            modifier = Modifier.testTag("distill_template_delete"),
-                        )
-                    }
-                }
-
-                // Undo banner after restore or block deletion
-                undoSnapshot?.let { previous ->
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                        modifier = Modifier.fillMaxWidth().testTag("distill_template_undo_banner"),
-                    ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = stringResource(R.string.distill_template_undo_available),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = {
-                                    draft = previous
-                                    undoSnapshot = null
+                                text = "${index + 1}. ${block.title}",
+                                fontSize = 15.sp,
+                                lineHeight = 21.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (block.enabled) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.testTag("distill_template_undo_action"),
-                            ) {
-                                Text(stringResource(R.string.distill_undo))
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!block.enabled) {
+                                DistillSettingsTag(text = stringResource(R.string.distill_editor_disabled_badge))
+                            }
+                            if (hasFormatOverride) {
+                                DistillSettingsTag(
+                                    text = stringResource(R.string.distill_format_override_badge),
+                                    highlighted = true,
+                                )
                             }
                         }
-                    }
-                }
-
-                // Compare-and-update conflict bar
-                if (conflict != null) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
-                        modifier = Modifier.fillMaxWidth().testTag("distill_template_conflict_bar"),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
+                        if (!expanded && block.prompt.isNotBlank()) {
                             Text(
-                                text = stringResource(R.string.distill_conflict_title),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                            Text(
-                                text = stringResource(R.string.distill_conflict_desc),
-                                style = MaterialTheme.typography.bodySmall,
+                                text = block.prompt.lineSequence().firstOrNull().orEmpty(),
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_conflict_keep_mine),
-                                    selected = false,
-                                    onClick = { onSave(draft, baseSnapshot, true) },
-                                )
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_conflict_keep_latest),
-                                    selected = false,
-                                    onClick = {
-                                        baseSnapshot = conflict.currentTemplate
-                                        draft = conflict.currentTemplate
-                                        onClearConflict()
-                                    },
-                                )
-                                val copyName = stringResource(R.string.distill_template_duplicate_name, draft.name)
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_conflict_save_copy),
-                                    selected = false,
-                                    onClick = {
-                                        onClearConflict()
-                                        onDuplicate(draft.duplicateAsUserTemplate(newName = copyName))
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Prompts vs Output Format tabs
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = activeTab == TemplateEditorSectionTab.PROMPTS,
-                        onClick = { activeTab = TemplateEditorSectionTab.PROMPTS },
-                        shape = segmentShape(0, 2),
-                        modifier = Modifier.testTag("distill_template_tab_prompts"),
-                    ) {
-                        Text(stringResource(R.string.distill_template_tab_prompts))
-                    }
-                    SegmentedButton(
-                        selected = activeTab == TemplateEditorSectionTab.FORMAT,
-                        onClick = { activeTab = TemplateEditorSectionTab.FORMAT },
-                        shape = segmentShape(1, 2),
-                        modifier = Modifier.testTag("distill_template_tab_format"),
-                    ) {
-                        Text(stringResource(R.string.distill_template_tab_format))
-                    }
-                }
-
-                // Scrollable editor body
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    when (activeTab) {
-                        TemplateEditorSectionTab.PROMPTS -> {
-                            if (!readOnly) {
-                                OutlinedTextField(
-                                    value = draft.name,
-                                    onValueChange = { draft = draft.withRenamed(it) },
-                                    label = { Text(stringResource(R.string.distill_meta_name)) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth().testTag("distill_template_name_input"),
-                                )
-                            }
-
-                            OutlinedTextField(
-                                value = draft.generalPrompt,
-                                onValueChange = { if (!readOnly) draft = draft.withGeneralPrompt(it) },
-                                label = { Text(stringResource(R.string.distill_template_general_prompt)) },
-                                readOnly = readOnly,
-                                minLines = 3,
-                                maxLines = 12,
-                                modifier = Modifier.fillMaxWidth().testTag("distill_template_general_input"),
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.distill_template_blocks_title, draft.blocks.size),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                if (!readOnly) {
-                                    TextButton(
-                                        onClick = { showAddBlockDialog = true },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        modifier = Modifier.testTag("distill_template_add_block"),
-                                    ) {
-                                        Icon(HugeIcons.Add01, null, modifier = Modifier.size(15.dp))
-                                        Text(
-                                            text = stringResource(R.string.distill_template_add_block),
-                                            modifier = Modifier.padding(start = 4.dp),
-                                        )
-                                    }
-                                }
-                            }
-
-                            draft.blocks.forEachIndexed { index, block ->
-                                TemplateBlockEditorCard(
-                                    index = index,
-                                    totalCount = draft.blocks.size,
-                                    block = block,
-                                    templateTier = draft.tier,
-                                    expanded = block.id in expandedBlockIds,
-                                    readOnly = readOnly,
-                                    onToggleExpand = {
-                                        expandedBlockIds = if (block.id in expandedBlockIds) {
-                                            expandedBlockIds - block.id
-                                        } else {
-                                            expandedBlockIds + block.id
-                                        }
-                                    },
-                                    onToggleEnabled = { enabled ->
-                                        draft = draft.withBlockEnabled(block.id, enabled)
-                                    },
-                                    onRename = { newTitle ->
-                                        draft = draft.withBlockRenamed(block.id, newTitle)
-                                    },
-                                    onPromptChange = { newPrompt ->
-                                        draft = draft.withBlockPrompt(block.id, newPrompt)
-                                    },
-                                    onTierChange = { targetTier ->
-                                        draft = draft.withBlockTier(block.id, targetTier, builtIns)
-                                    },
-                                    onMoveUp = {
-                                        draft = draft.withMovedBlock(index, index - 1)
-                                    },
-                                    onMoveDown = {
-                                        draft = draft.withMovedBlock(index, index + 1)
-                                    },
-                                    onEditFormatOverride = {
-                                        editingOverrideBlockId = block.id
-                                    },
-                                    onDelete = {
-                                        undoSnapshot = draft
-                                        draft = draft.withRemovedBlock(block.id)
-                                    },
-                                )
-                            }
-                        }
-
-                        TemplateEditorSectionTab.FORMAT -> {
-                            TemplateFormatEditorSection(
-                                format = draft.outputFormat,
-                                onFormatChange = { draft = draft.withOutputFormat(it) },
-                                readOnly = readOnly,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
+                    Icon(
+                        imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                        contentDescription = stringResource(
+                            if (expanded) R.string.distill_collapse_card else R.string.distill_expand_card,
+                        ),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.xs),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(
-                        onClick = onDismiss,
-                        enabled = !saving,
-                    ) {
-                        Text(stringResource(if (readOnly) R.string.distill_close else R.string.distill_cancel))
-                    }
-                    if (!readOnly) {
-                        Button(
-                            onClick = { onSave(draft, baseSnapshot, false) },
-                            enabled = !saving && hasChanges && draft.name.isNotBlank() && draft.blocks.isNotEmpty(),
-                            modifier = Modifier.padding(start = 8.dp).testTag("distill_template_save"),
-                        ) {
-                            Text(stringResource(if (saving) R.string.distill_saving else R.string.distill_save))
-                        }
+                if (expanded) {
+                    SelectionContainer {
+                        Text(
+                            text = block.prompt,
+                            fontSize = 14.5.sp,
+                            lineHeight = 23.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
                     }
                 }
             }
         }
     }
-
-    editingOverrideBlockId?.let { blockId ->
-        val block = draft.findBlock(blockId)
-        if (block != null) {
-            TemplateBlockFormatOverrideSheet(
-                blockTitle = block.title,
-                globalFormat = draft.outputFormat,
-                initialOverride = block.formatOverride,
-                readOnly = readOnly,
-                onSave = { nextOverride ->
-                    draft = draft.withBlockFormatOverride(blockId, nextOverride)
-                },
-                onDismiss = { editingOverrideBlockId = null },
-            )
-        } else {
-            editingOverrideBlockId = null
-        }
-    }
-
-    if (showAddBlockDialog && !readOnly) {
-        AddTemplateBlockDialog(
-            onConfirm = { title, prompt ->
-                val updated = draft.withAddedBlock(title = title.trim(), prompt = prompt)
-                val addedId = updated.blocks.lastOrNull()?.id
-                draft = updated
-                if (addedId != null) expandedBlockIds = expandedBlockIds + addedId
-                showAddBlockDialog = false
-            },
-            onDismiss = { showAddBlockDialog = false },
-        )
-    }
-
-    if (showRestoreDialog && !readOnly) {
-        RestoreTemplateBaselineDialog(
-            defaultTier = draft.tier,
-            onRestore = { targetTier ->
-                undoSnapshot = draft
-                draft = draft.restoreFrom(builtIns.forTier(targetTier), preserveMetadata = true)
-                showRestoreDialog = false
-            },
-            onDismiss = { showRestoreDialog = false },
-        )
-    }
-
-    if (showDeleteDialog && !readOnly) {
-        AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
-            title = { Text(stringResource(R.string.distill_template_delete_title)) },
-            text = {
-                Text(stringResource(R.string.distill_template_delete_confirm, draft.name))
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteDialog = false
-                        onDelete(template)
-                    },
-                ) {
-                    Text(stringResource(R.string.delete))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteDialog = false }) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
-    }
-
-    if (showPreviewSheet) {
-        TemplateDualPreviewSheet(
-            template = draft,
-            builtIns = builtIns,
-            sourceText = sourceTextForPreview,
-            currentStyleBlocks = currentStyleBlocksForPreview,
-            onCopyText = onCopyText,
-            onDismiss = { showPreviewSheet = false },
-            initialTab = if (activeTab == TemplateEditorSectionTab.FORMAT) {
-                DistillPreviewTab.TO_ASSISTANT
-            } else {
-                DistillPreviewTab.TO_MODEL
-            },
-        )
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TemplateBlockEditorCard(
+private fun TemplateBlockEditorItem(
     index: Int,
     totalCount: Int,
     block: DistillTemplateBlock,
     templateTier: DistillTier,
+    globalFormat: DistillOutputFormat,
     expanded: Boolean,
-    readOnly: Boolean,
+    formatOverrideExpanded: Boolean,
     onToggleExpand: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onRename: (String) -> Unit,
@@ -570,173 +1096,312 @@ private fun TemplateBlockEditorCard(
     onTierChange: (DistillTier) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
-    onEditFormatOverride: () -> Unit,
+    onToggleFormatOverride: () -> Unit,
+    onFormatOverrideChange: (DistillBlockFormatOverride?) -> Unit,
     onDelete: () -> Unit,
 ) {
     val activeTier = block.effectiveTier(templateTier)
     val hasFormatOverride = block.formatOverride != null && !block.formatOverride.isEmpty
-    Card(
+    val showTierKeepHint = block.tierOverride != null || block.tierPrompts.size > 1
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(vertical = 4.dp)
             .testTag("distill_template_block_${block.id}"),
-        border = if (!block.enabled) {
-            BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-        } else null,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 42.dp)
+                .clickable(onClick = onToggleExpand),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "${index + 1}. ${block.title}",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (block.enabled) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (hasFormatOverride) {
-                            Surface(
-                                shape = MaterialTheme.shapes.extraSmall,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.distill_format_override_badge),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                )
-                            }
-                        }
-                    }
-                    if (!expanded && block.prompt.isNotBlank()) {
-                        Text(
-                            text = block.prompt.lineSequence().firstOrNull().orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "${index + 1}. ${block.title}",
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (block.enabled) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (hasFormatOverride) {
+                        DistillSettingsTag(
+                            text = stringResource(R.string.distill_format_override_badge),
+                            highlighted = true,
                         )
                     }
                 }
-
-                Switch(
-                    checked = block.enabled,
-                    onCheckedChange = if (readOnly) null else onToggleEnabled,
-                    enabled = !readOnly,
-                    size = SwitchSize.Small,
-                    contentDescription = block.title,
-                    modifier = Modifier.testTag("distill_template_block_enable_${block.id}"),
-                )
-
-                TextButton(
-                    onClick = onToggleExpand,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                ) {
+                if (!expanded && block.prompt.isNotBlank()) {
                     Text(
-                        text = stringResource(
-                            if (expanded) R.string.distill_collapse_card else R.string.distill_expand_card,
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
+                        text = block.prompt.lineSequence().firstOrNull().orEmpty(),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            if (expanded) {
-                if (!readOnly) {
-                    OutlinedTextField(
-                        value = block.title,
-                        onValueChange = onRename,
-                        label = { Text(stringResource(R.string.distill_template_block_name)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("distill_template_block_title_${block.id}"),
-                    )
-                }
+            Switch(
+                checked = block.enabled,
+                onCheckedChange = onToggleEnabled,
+                size = SwitchSize.Small,
+                contentDescription = block.title,
+                modifier = Modifier.testTag("distill_template_block_enable_${block.id}"),
+            )
 
-                // Per-block tier switch ("局部选档"), format override, reorder, delete
-                FlowRow(
+            Icon(
+                imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                contentDescription = stringResource(
+                    if (expanded) R.string.distill_collapse_card else R.string.distill_expand_card,
+                ),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+
+        if (expanded) {
+            OutlinedTextField(
+                value = block.title,
+                onValueChange = onRename,
+                label = { Text(stringResource(R.string.distill_template_block_name)) },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("distill_template_block_title_${block.id}"),
+            )
+
+            // Per-block detail tier with plain-language label
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    DistillTier.entries.forEach { tier ->
-                        CliChoiceChip(
-                            label = stringResource(tier.labelRes),
-                            selected = activeTier == tier,
-                            enabled = !readOnly,
-                            onClick = { onTierChange(tier) },
-                            modifier = Modifier.testTag("distill_template_block_tier_${tier.name.lowercase()}_${block.id}"),
-                        )
-                    }
-                    CliChoiceChip(
-                        label = stringResource(R.string.distill_format_block_override_action),
-                        selected = hasFormatOverride,
-                        onClick = onEditFormatOverride,
-                        modifier = Modifier.testTag("distill_template_block_format_${block.id}"),
+                    Text(
+                        text = stringResource(R.string.distill_settings_block_detail_level),
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (!readOnly) {
-                        if (index > 0) {
-                            IconButton(
-                                onClick = onMoveUp,
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(
-                                    HugeIcons.ArrowUp01,
-                                    stringResource(R.string.distill_move_up),
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-                        if (index < totalCount - 1) {
-                            IconButton(
-                                onClick = onMoveDown,
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(
-                                    HugeIcons.ArrowDown01,
-                                    stringResource(R.string.distill_move_down),
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-                        if (totalCount > 1) {
-                            IconButton(
-                                onClick = onDelete,
-                                modifier = Modifier.size(28.dp).testTag("distill_template_block_delete_${block.id}"),
-                            ) {
-                                Icon(
-                                    HugeIcons.Delete01,
-                                    stringResource(R.string.delete),
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DistillTier.entries.forEach { tier ->
+                            DistillSettingsChip(
+                                label = stringResource(tier.labelRes),
+                                selected = activeTier == tier,
+                                onClick = { onTierChange(tier) },
+                                modifier = Modifier.testTag(
+                                    "distill_template_block_tier_${tier.name.lowercase()}_${block.id}",
+                                ),
+                            )
                         }
                     }
                 }
+                if (showTierKeepHint) {
+                    Text(
+                        text = stringResource(R.string.distill_settings_block_detail_keep_note),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
-                OutlinedTextField(
-                    value = block.prompt,
-                    onValueChange = { if (!readOnly) onPromptChange(it) },
-                    label = { Text(stringResource(R.string.distill_template_block_prompt)) },
-                    readOnly = readOnly,
-                    minLines = 3,
-                    maxLines = 14,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_template_block_prompt_${block.id}"),
+            // Block format override toggle + reorder + delete
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                DistillSettingsChip(
+                    label = stringResource(R.string.distill_format_block_override_action),
+                    selected = hasFormatOverride || formatOverrideExpanded,
+                    onClick = onToggleFormatOverride,
+                    modifier = Modifier.testTag("distill_template_block_format_${block.id}"),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (index > 0) {
+                        IconButton(
+                            onClick = onMoveUp,
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                HugeIcons.ArrowUp01,
+                                stringResource(R.string.distill_move_up),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (index < totalCount - 1) {
+                        IconButton(
+                            onClick = onMoveDown,
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                HugeIcons.ArrowDown01,
+                                stringResource(R.string.distill_move_down),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (totalCount > 1) {
+                        IconButton(
+                            onClick = onDelete,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("distill_template_block_delete_${block.id}"),
+                        ) {
+                            Icon(
+                                HugeIcons.Delete01,
+                                stringResource(R.string.delete),
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // In-place per-block format override expansion (zero nested modal sheet)
+            if (formatOverrideExpanded) {
+                val shape = RoundedCornerShape(LocalDesign.current.corner)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .amoledOutline(shape)
+                        .padding(10.dp)
+                        .testTag("distill_template_block_format_panel_${block.id}"),
+                ) {
+                    TemplateBlockFormatOverrideContent(
+                        blockTitle = block.title,
+                        globalFormat = globalFormat,
+                        override = block.formatOverride,
+                        readOnly = false,
+                        onOverrideChange = onFormatOverrideChange,
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = block.prompt,
+                onValueChange = onPromptChange,
+                label = { Text(stringResource(R.string.distill_template_block_prompt)) },
+                minLines = 3,
+                maxLines = 14,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("distill_template_block_prompt_${block.id}"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineAddTemplateBlockPanel(
+    onConfirm: (title: String, prompt: String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    var title by remember { mutableStateOf("") }
+    var prompt by remember { mutableStateOf("") }
+    var missingTitleHint by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(LocalDesign.current.corner)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .amoledOutline(shape)
+            .padding(10.dp)
+            .testTag("distill_add_block_inline"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.distill_template_add_block),
+            fontSize = 14.5.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        OutlinedTextField(
+            value = title,
+            onValueChange = {
+                title = it
+                if (it.isNotBlank()) missingTitleHint = false
+            },
+            label = { Text(stringResource(R.string.distill_template_block_name)) },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("distill_add_block_title"),
+        )
+        OutlinedTextField(
+            value = prompt,
+            onValueChange = { prompt = it },
+            label = { Text(stringResource(R.string.distill_template_block_prompt)) },
+            minLines = 2,
+            maxLines = 6,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("distill_add_block_prompt"),
+        )
+        if (missingTitleHint) {
+            Text(
+                text = stringResource(R.string.distill_settings_add_block_missing_name),
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onCancel) {
+                Text(stringResource(R.string.distill_cancel))
+            }
+            TextButton(
+                onClick = {
+                    if (title.isBlank()) {
+                        missingTitleHint = true
+                    } else {
+                        onConfirm(title, prompt)
+                    }
+                },
+                modifier = Modifier.testTag("distill_add_block_confirm"),
+            ) {
+                Text(
+                    text = stringResource(R.string.add),
+                    color = if (title.isBlank()) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
         }
@@ -744,89 +1409,59 @@ private fun TemplateBlockEditorCard(
 }
 
 @Composable
-private fun AddTemplateBlockDialog(
-    onConfirm: (title: String, prompt: String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var title by remember { mutableStateOf("") }
-    var prompt by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_template_add_block)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text(stringResource(R.string.distill_template_block_name)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_add_block_title"),
-                )
-                OutlinedTextField(
-                    value = prompt,
-                    onValueChange = { prompt = it },
-                    label = { Text(stringResource(R.string.distill_template_block_prompt)) },
-                    minLines = 3,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_add_block_prompt"),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(title, prompt) },
-                enabled = title.isNotBlank(),
-                modifier = Modifier.testTag("distill_add_block_confirm"),
-            ) {
-                Text(stringResource(R.string.add))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
-}
-
-@Composable
-private fun RestoreTemplateBaselineDialog(
+private fun InlineRestoreBaselinePanel(
     defaultTier: DistillTier,
     onRestore: (DistillTier) -> Unit,
-    onDismiss: () -> Unit,
+    onCancel: () -> Unit,
 ) {
-    var selectedTier by remember { mutableStateOf(defaultTier) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_template_restore_default)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = stringResource(R.string.distill_template_restore_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    DistillTier.entries.forEachIndexed { index, tier ->
-                        SegmentedButton(
-                            selected = selectedTier == tier,
-                            onClick = { selectedTier = tier },
-                            shape = segmentShape(index, DistillTier.entries.size),
-                        ) {
-                            Text(stringResource(tier.labelRes))
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(onClick = { onRestore(selectedTier) }) {
-                Text(stringResource(R.string.distill_confirm))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
+    var selectedTier by remember(defaultTier) { mutableStateOf(defaultTier) }
+    val shape = RoundedCornerShape(LocalDesign.current.corner)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .amoledOutline(shape)
+            .padding(10.dp)
+            .testTag("distill_restore_baseline_inline"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.distill_template_restore_default),
+            fontSize = 14.5.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = stringResource(R.string.distill_template_restore_desc),
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        DistillSegmentedStrip(
+            options = DistillTier.entries,
+            selected = selectedTier,
+            label = { tier -> stringResource(tier.labelRes) },
+            onSelect = { selectedTier = it },
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onCancel) {
                 Text(stringResource(R.string.distill_cancel))
             }
-        },
-    )
+            TextButton(
+                onClick = { onRestore(selectedTier) },
+                modifier = Modifier.testTag("distill_restore_baseline_confirm"),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_confirm),
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
 }

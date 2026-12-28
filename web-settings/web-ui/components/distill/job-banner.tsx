@@ -20,14 +20,6 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Progress } from "~/components/ui/progress";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { isCliModel } from "~/lib/cli-models";
@@ -39,6 +31,11 @@ import {
   isDistillJobActive,
 } from "@overlay/lib/distill";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
+import {
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import type {
   DistillBatch,
   DistillBatchStatus,
@@ -250,7 +247,7 @@ export function resolveDistillErrorMessage(
       base = l(
         t,
         "job.errorEmptyOutput",
-        "模型未返回可见正文，草稿已保留，可更换模型或改用非流式重试。",
+        "模型未返回可见正文，草稿已保留，可更换模型或换种方式重试。",
         "The model returned no visible text. Your draft is kept; retry or switch modes.",
         isZh,
       );
@@ -385,15 +382,10 @@ export function resolveDistillErrorMessage(
       break;
   }
 
-  const parts: string[] = [];
-  if (errorCode && errorCode.trim().length > 0) {
-    parts.push(errorCode.trim());
-  }
   if (typeof httpStatus === "number" && httpStatus > 0) {
-    parts.push(`HTTP ${httpStatus}`);
+    return t("job.errorWithCode", { message: base, code: `HTTP ${httpStatus}` });
   }
-  if (parts.length === 0) return base;
-  return t("job.errorWithCode", { message: base, code: parts.join(" · ") });
+  return base;
 }
 
 export function formatDistillApiError(
@@ -1468,24 +1460,44 @@ export function DistillJobBanner({
         </div>
       )}
 
-      <Dialog
+      <DistillSideSheet
         open={unconfirmedDialogMode !== null}
         onOpenChange={(open) => {
           if (!open && !submittingRetry) setUnconfirmedDialogMode(null);
         }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("job.batchUnconfirmedTitle")}</DialogTitle>
-            <DialogDescription>
-              {unconfirmedDialogIsSingleOrFinal
-                ? t("job.unconfirmedResendBody")
-                : t("job.batchUnconfirmedBody", { count: dialogUnconfirmedCount })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
+        size="sm"
+        dismissDisabled={submittingRetry}
+        title={t("job.batchUnconfirmedTitle")}
+        description={
+          unconfirmedDialogIsSingleOrFinal
+            ? t("job.unconfirmedResendBody")
+            : t("job.batchUnconfirmedBody", { count: dialogUnconfirmedCount })
+        }
+        footer={
+          <>
             <Button
               type="button"
+              variant="outline"
+              className={TOUCH_BTN_CLASS}
+              disabled={submittingRetry}
+              onClick={() => setUnconfirmedDialogMode(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+            {isBatched && progressDone > 0 && progressDone < progressTotal && onUseFinishedBatches && (
+              <Button
+                type="button"
+                variant="secondary"
+                className={TOUCH_BTN_CLASS}
+                disabled={submittingRetry}
+                onClick={() => void handleTriggerUseFinished()}
+              >
+                {t("job.batchUseFinished")}
+              </Button>
+            )}
+            <Button
+              type="button"
+              className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
               disabled={submittingRetry}
               onClick={() => {
                 if (unconfirmedDialogMode) {
@@ -1495,27 +1507,15 @@ export function DistillJobBanner({
             >
               {t("job.batchUnconfirmedResend")}
             </Button>
-            {isBatched && progressDone > 0 && progressDone < progressTotal && onUseFinishedBatches && (
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={submittingRetry}
-                onClick={() => void handleTriggerUseFinished()}
-              >
-                {t("job.batchUseFinished")}
-              </Button>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              disabled={submittingRetry}
-              onClick={() => setUnconfirmedDialogMode(null)}
-            >
-              {t("common.cancel")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          </>
+        }
+      >
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {unconfirmedDialogIsSingleOrFinal
+            ? t("job.unconfirmedResendBody")
+            : t("job.batchUnconfirmedBody", { count: dialogUnconfirmedCount })}
+        </p>
+      </DistillSideSheet>
     </section>
   );
 }

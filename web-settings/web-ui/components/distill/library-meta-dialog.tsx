@@ -4,18 +4,33 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
-import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
-import { SettingsDialogContent, SettingsField } from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { createDistillOperationId, distillApi, distillCoverUrl } from "@overlay/lib/distill";
 import { parseTagsInput } from "@overlay/lib/distill-library";
+import {
+  clearDistillLocalDraft,
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
 import type {
   DistillSourceAttribution,
   DistillStyleDetail,
   DistillStyleSummary,
 } from "@overlay/lib/distill-types";
+import { DistillSideSheet, PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS } from "./library-surface";
+
+interface LocalMetaDraft {
+  revision: number;
+  name: string;
+  summary: string;
+  sourceTitle: string;
+  sourceAuthor: string;
+  tagsInput: string;
+}
 
 export interface LibraryMetaDialogProps {
   style: DistillStyleSummary | null;
@@ -44,18 +59,60 @@ export function LibraryMetaDialog({
   const [coverBusy, setCoverBusy] = React.useState(false);
   const [errorText, setErrorText] = React.useState<string | null>(null);
 
+  const formId = React.useId();
+  const draftKey = style ? `meta:${style.id}` : "";
+
   React.useEffect(() => {
     if (!open || !style) return;
     const primarySource = style.sourceMeta[0];
-    setName(style.name);
-    setSummary(style.summary);
-    setSourceTitle(primarySource?.workTitle ?? "");
-    setSourceAuthor(primarySource?.author ?? "");
-    setTagsInput(style.tags.join(", "));
+    const saved = readDistillLocalDraft<LocalMetaDraft>(draftKey);
+    if (saved && saved.revision === style.revision) {
+      setName(saved.name);
+      setSummary(saved.summary);
+      setSourceTitle(saved.sourceTitle);
+      setSourceAuthor(saved.sourceAuthor);
+      setTagsInput(saved.tagsInput);
+    } else {
+      setName(style.name);
+      setSummary(style.summary);
+      setSourceTitle(primarySource?.workTitle ?? "");
+      setSourceAuthor(primarySource?.author ?? "");
+      setTagsInput(style.tags.join(", "));
+    }
     setCoverId(style.coverId ?? null);
     setCoverBroken(false);
     setErrorText(null);
-  }, [open, style]);
+  }, [draftKey, open, style]);
+
+  const isDirty = React.useMemo(() => {
+    if (!style) return false;
+    const primarySource = style.sourceMeta[0];
+    return (
+      name !== style.name ||
+      summary !== style.summary ||
+      sourceTitle !== (primarySource?.workTitle ?? "") ||
+      sourceAuthor !== (primarySource?.author ?? "") ||
+      tagsInput !== style.tags.join(", ")
+    );
+  }, [name, sourceAuthor, sourceTitle, style, summary, tagsInput]);
+
+  React.useEffect(() => {
+    if (!open || !style || !draftKey) return;
+    if (isDirty) {
+      writeDistillLocalDraft<LocalMetaDraft>(draftKey, {
+        revision: style.revision,
+        name,
+        summary,
+        sourceTitle,
+        sourceAuthor,
+        tagsInput,
+      });
+    } else {
+      clearDistillLocalDraft(draftKey);
+    }
+  }, [draftKey, isDirty, name, open, sourceAuthor, sourceTitle, style, summary, tagsInput]);
+
+  useBeforeUnloadGuard(open && isDirty);
 
   const handleSave = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -84,6 +141,7 @@ export function LibraryMetaDialog({
         },
       });
       if (result.type === "applied") {
+        clearDistillLocalDraft(draftKey);
         toast.success(t("meta.saved"));
         onUpdated(result.style);
         onOpenChange(false);
@@ -137,136 +195,145 @@ export function LibraryMetaDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <SettingsDialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{t("meta.title")}</DialogTitle>
-        </DialogHeader>
-
-        <form className="space-y-3" onSubmit={(event) => void handleSave(event)}>
-          <div className="space-y-1.5">
-            <span className="text-sm font-medium">{t("meta.cover")}</span>
-            <div className="flex items-start gap-3">
-              {coverId && !coverBroken ? (
-                <div className="w-[74px] shrink-0 overflow-hidden rounded-md border bg-muted aspect-[3/4.25]">
-                  <img
-                    src={distillCoverUrl(coverId)}
-                    alt={t("library.coverAlt", { name: name || t("library.untitled") })}
-                    className="size-full object-cover"
-                    onError={() => setCoverBroken(true)}
-                  />
-                </div>
-              ) : (
-                <p className="py-1 text-xs text-muted-foreground">{t("meta.coverNone")}</p>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  className="hidden"
-                  onChange={(event) => void handleCoverPick(event)}
+    <DistillSideSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t("meta.title")}
+      size="md"
+      dismissDisabled={saving}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            className={TOUCH_BTN_CLASS}
+            onClick={() => onOpenChange(false)}
+            disabled={saving}
+          >
+            {t("meta.cancel")}
+          </Button>
+          <Button
+            type="submit"
+            form={formId}
+            disabled={saving}
+            className={`${PRIMARY_BTN_CLASS} ${TOUCH_BTN_CLASS}`}
+          >
+            {saving ? t("meta.saving") : t("meta.save")}
+          </Button>
+        </>
+      }
+    >
+      <form id={formId} className="space-y-3" onSubmit={(event) => void handleSave(event)}>
+        <div className="space-y-1.5">
+          <span className="text-sm font-medium">{t("meta.cover")}</span>
+          <div className="flex items-start gap-3">
+            {coverId && !coverBroken ? (
+              <div className="w-[74px] shrink-0 overflow-hidden rounded-md border bg-muted aspect-[3/4.25]">
+                <img
+                  src={distillCoverUrl(coverId)}
+                  alt={t("library.coverAlt", { name: name || t("library.untitled") })}
+                  className="size-full object-cover"
+                  onError={() => setCoverBroken(true)}
                 />
+              </div>
+            ) : (
+              <p className="py-1 text-xs text-muted-foreground">{t("meta.coverNone")}</p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={(event) => void handleCoverPick(event)}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className={TOUCH_BTN_CLASS}
+                disabled={coverBusy}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {coverBusy ? (
+                  <Loader2 className="size-4 motion-safe:animate-spin" />
+                ) : (
+                  <ImagePlus className="size-4" />
+                )}
+                <span>
+                  {coverBusy
+                    ? t("meta.coverSaving")
+                    : coverId
+                      ? t("meta.coverReplace")
+                      : t("meta.coverPick")}
+                </span>
+              </Button>
+              {coverId && (
                 <Button
                   type="button"
-                  variant="outline"
+                  variant="ghost"
                   size="sm"
+                  className={TOUCH_BTN_CLASS}
                   disabled={coverBusy}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => void handleCoverRemove()}
                 >
-                  {coverBusy ? (
-                    <Loader2 className="size-4 motion-safe:animate-spin" />
-                  ) : (
-                    <ImagePlus className="size-4" />
-                  )}
-                  <span>
-                    {coverBusy
-                      ? t("meta.coverSaving")
-                      : coverId
-                        ? t("meta.coverReplace")
-                        : t("meta.coverPick")}
-                  </span>
+                  <Trash2 className="size-4" />
+                  <span>{t("meta.coverRemove")}</span>
                 </Button>
-                {coverId && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={coverBusy}
-                    onClick={() => void handleCoverRemove()}
-                  >
-                    <Trash2 className="size-4" />
-                    <span>{t("meta.coverRemove")}</span>
-                  </Button>
-                )}
-              </div>
+              )}
             </div>
           </div>
+        </div>
 
-          <SettingsField label={t("meta.name")}>
+        <SettingsField label={t("meta.name")}>
+          <Input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder={t("meta.namePlaceholder")}
+          />
+        </SettingsField>
+
+        <SettingsField label={t("meta.summary")} hint={t("meta.summaryHint")}>
+          <Textarea
+            rows={3}
+            value={summary}
+            onChange={(event) => setSummary(event.target.value)}
+            placeholder={t("meta.summaryPlaceholder")}
+          />
+        </SettingsField>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <SettingsField label={t("meta.sourceWork")}>
             <Input
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={t("meta.namePlaceholder")}
+              value={sourceTitle}
+              onChange={(event) => setSourceTitle(event.target.value)}
+              placeholder={t("meta.sourceWorkPlaceholder")}
             />
           </SettingsField>
-
-          <SettingsField label={t("meta.summary")} hint={t("meta.summaryHint")}>
-            <Textarea
-              rows={3}
-              value={summary}
-              onChange={(event) => setSummary(event.target.value)}
-              placeholder={t("meta.summaryPlaceholder")}
-            />
-          </SettingsField>
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <SettingsField label={t("meta.sourceWork")}>
-              <Input
-                value={sourceTitle}
-                onChange={(event) => setSourceTitle(event.target.value)}
-                placeholder={t("meta.sourceWorkPlaceholder")}
-              />
-            </SettingsField>
-            <SettingsField label={t("meta.author")}>
-              <Input
-                value={sourceAuthor}
-                onChange={(event) => setSourceAuthor(event.target.value)}
-                placeholder={t("meta.authorPlaceholder")}
-              />
-            </SettingsField>
-          </div>
-
-          <SettingsField label={t("meta.tags")} hint={t("meta.tagsHint")}>
+          <SettingsField label={t("meta.author")}>
             <Input
-              value={tagsInput}
-              onChange={(event) => setTagsInput(event.target.value)}
-              placeholder={t("meta.tagsPlaceholder")}
+              value={sourceAuthor}
+              onChange={(event) => setSourceAuthor(event.target.value)}
+              placeholder={t("meta.authorPlaceholder")}
             />
           </SettingsField>
+        </div>
 
-          {errorText && (
-            <p role="alert" className="text-xs text-destructive">
-              {errorText}
-            </p>
-          )}
+        <SettingsField label={t("meta.tags")} hint={t("meta.tagsHint")}>
+          <Input
+            value={tagsInput}
+            onChange={(event) => setTagsInput(event.target.value)}
+            placeholder={t("meta.tagsPlaceholder")}
+          />
+        </SettingsField>
 
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-              disabled={saving}
-            >
-              {t("meta.cancel")}
-            </Button>
-            <Button type="submit" disabled={saving}>
-              {saving ? t("meta.saving") : t("meta.save")}
-            </Button>
-          </DialogFooter>
-        </form>
-      </SettingsDialogContent>
-    </Dialog>
+        {errorText && (
+          <p role="alert" className="text-xs text-destructive">
+            {errorText}
+          </p>
+        )}
+      </form>
+    </DistillSideSheet>
   );
 }

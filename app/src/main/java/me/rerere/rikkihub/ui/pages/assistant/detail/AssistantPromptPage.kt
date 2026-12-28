@@ -45,9 +45,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.OutlinedTextField
 import kotlinx.coroutines.launch
+import me.rerere.rikkihub.data.distill.DistillBlock
 import me.rerere.rikkihub.data.distill.DistillBlockPatch
 import me.rerere.rikkihub.data.distill.DistillBlockPatchAction
 import me.rerere.rikkihub.data.distill.DistillFieldChange
+import me.rerere.rikkihub.data.distill.DistillFormatRenderer
+import me.rerere.rikkihub.data.distill.DistillHeadingBodySpacing
+import me.rerere.rikkihub.data.distill.DistillOutputFormat
 import me.rerere.rikkihub.data.distill.DistillRepository
 import me.rerere.rikkihub.data.distill.DistillStyleDetail
 import me.rerere.rikkihub.data.distill.DistillStyleUpdateRequest
@@ -81,6 +85,7 @@ import me.rerere.hugeicons.stroke.Alert02
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Refresh03
 import me.rerere.rikkihub.R
@@ -131,6 +136,7 @@ import sh.calvin.reorderable.ReorderableColumn
 @Composable
 fun AssistantPromptPage(id: String) {
     val vm: AssistantDetailVM = koinViewModel(parameters = { parametersOf(id) })
+    val navController = LocalNavController.current
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val retainedConflicts by vm.promptDraftConflicts.collectAsStateWithLifecycle()
@@ -140,6 +146,23 @@ fun AssistantPromptPage(id: String) {
             AppTopBar(
                 title = { Text(stringResource(R.string.assistant_page_tab_prompt)) },
                 navigationIcon = { BackButton() },
+                actions = {
+                    TextButton(
+                        onClick = {
+                            vm.commitPendingPromptDrafts()
+                            navController.navigate(Screen.Distill(targetAssistantId = id))
+                        },
+                        modifier = Modifier.testTag("assistant_prompt_add_from_library"),
+                    ) {
+                        Icon(HugeIcons.BookOpen01, null, Modifier.size(16.dp))
+                        Text(
+                            text = stringResource(R.string.distill_add_from_library),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+                },
             )
         },
         containerColor = LocalFinishes.current.linen,
@@ -209,10 +232,16 @@ private fun AssistantPromptContent(
             when (receipt) {
                 is PromptWriteReceipt.Committed -> Unit
                 is PromptWriteReceipt.Conflict -> {
+                    val isLinked = receipt.conflict.linkedSource != null
                     toaster.show(
                         message = context.getString(receipt.titleRes),
-                        type = ToastType.Warning,
-                        action = ToastAction(context.getString(R.string.distill_prompt_conflict_review)) {
+                        type = if (isLinked) ToastType.Info else ToastType.Warning,
+                        action = ToastAction(
+                            context.getString(
+                                if (isLinked) R.string.distill_prompt_linked_save_action
+                                else R.string.distill_prompt_conflict_review,
+                            ),
+                        ) {
                             conflictDialogOpen = true
                         },
                     )
@@ -392,10 +421,13 @@ private fun PromptConflictBanner(
     onReview: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val containerColor = if (linked) colors.secondaryContainer.copy(alpha = 0.72f)
+    else colors.errorContainer.copy(alpha = 0.65f)
+    val contentColor = if (linked) colors.onSecondaryContainer else colors.onErrorContainer
     Surface(
         onClick = onReview,
         shape = MaterialTheme.shapes.small,
-        color = colors.errorContainer.copy(alpha = 0.65f),
+        color = containerColor,
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 6.dp)
@@ -406,25 +438,35 @@ private fun PromptConflictBanner(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(HugeIcons.Alert02, null, Modifier.size(16.dp), tint = colors.error)
+            Icon(
+                imageVector = if (linked) HugeIcons.BookOpen01 else HugeIcons.Alert02,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = if (linked) colors.primary else colors.error,
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = stringResource(if (linked) R.string.distill_follow_review else R.string.distill_conflict_title) + if (count > 1) " ($count)" else "",
                     style = MaterialTheme.typography.labelLarge,
-                    color = colors.onErrorContainer,
+                    color = contentColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = stringResource(if (linked) R.string.distill_follow_review_hint else R.string.distill_conflict_desc),
                     style = MaterialTheme.typography.bodySmall,
-                    color = colors.onErrorContainer,
+                    color = contentColor,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
             TextButton(onClick = onReview) {
-                Text(stringResource(R.string.distill_prompt_conflict_review))
+                Text(
+                    stringResource(
+                        if (linked) R.string.distill_prompt_linked_save_action
+                        else R.string.distill_prompt_conflict_review,
+                    ),
+                )
             }
         }
     }
@@ -505,7 +547,7 @@ private fun PromptDraftConflictSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = conflict.entryName.ifBlank { conflict.entryId },
+                                text = conflict.entryName.ifBlank { stringResource(R.string.distill_candidate_unnamed_block) },
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             if (conflict.entryMissing) {
@@ -527,14 +569,14 @@ private fun PromptDraftConflictSheet(
                                 }
                                 if (conflict.latestContent != null) {
                                     PromptConflictTextBox(
-                                        label = stringResource(R.string.distill_conflict_keep_latest),
+                                        label = stringResource(R.string.distill_prompt_compare_original),
                                         text = conflict.latestContent,
                                         highlighted = false,
                                     )
                                 }
                             }
                             PromptConflictTextBox(
-                                label = stringResource(R.string.distill_conflict_keep_mine),
+                                label = stringResource(R.string.distill_prompt_compare_mine),
                                 text = conflict.draftContent,
                                 highlighted = true,
                             )
@@ -583,6 +625,67 @@ private fun PromptDraftConflictSheet(
     }
 }
 
+private data class LinkedSourceUnwrapResult(
+    val prefill: String,
+    val ambiguous: Boolean,
+)
+
+/**
+ * Losslessly strips automatic heading wrappers added during assistant merge so "修改原文风"
+ * pre-fills the user's just-edited prose instead of discarding it or writing heading syntax back
+ * into raw block content. Fails closed (`ambiguous = true`) whenever unwrapping is not lossless.
+ */
+private fun unwrapDraftForSourceBlock(
+    detail: DistillStyleDetail,
+    block: DistillBlock,
+    baselineContent: String,
+    draftContent: String,
+): LinkedSourceUnwrapResult {
+    if (baselineContent == block.content) {
+        return LinkedSourceUnwrapResult(prefill = draftContent, ambiguous = false)
+    }
+    val baseFormat = detail.outputFormat ?: detail.templateSnapshot?.outputFormat ?: DistillOutputFormat()
+    val resolvedFormat = baseFormat.resolveForBlock(block.formatOverride)
+    if (DistillFormatRenderer.formatBody(block.content, resolvedFormat) == block.content) {
+        val candidateIndices = buildList {
+            val allIdx = detail.blocks.indexOfFirst { it.id == block.id }
+            if (allIdx >= 0) add(allIdx + 1)
+            val previewEntries = DistillFormatRenderer.renderAssistantPreview(
+                blocks = detail.blocks.map { it.toFormatInput() },
+                outputFormat = baseFormat,
+                isSample = false,
+                includeDisabled = false,
+                includeEmpty = false,
+            ).entries
+            val renderedIdx = previewEntries.indexOfFirst { it.blockId == block.id }
+            if (renderedIdx >= 0 && (renderedIdx + 1) !in this) add(renderedIdx + 1)
+        }
+        val glue = when (resolvedFormat.headingBodySpacing) {
+            DistillHeadingBodySpacing.SINGLE_NEWLINE -> "\n"
+            DistillHeadingBodySpacing.BLANK_LINE -> "\n\n"
+            DistillHeadingBodySpacing.INLINE_COLON -> "："
+        }
+        for (displayIdx in candidateIndices) {
+            val heading = DistillFormatRenderer.renderHeading(block.title, displayIdx, resolvedFormat)
+            val headingPrefix = if (heading.isNotEmpty()) "$heading$glue" else ""
+            val expectedRendered = if (block.content.isEmpty()) heading else "$headingPrefix${block.content}"
+            if (expectedRendered == baselineContent) {
+                return when {
+                    headingPrefix.isEmpty() -> LinkedSourceUnwrapResult(prefill = draftContent, ambiguous = false)
+                    draftContent.startsWith(headingPrefix) -> LinkedSourceUnwrapResult(
+                        prefill = draftContent.removePrefix(headingPrefix),
+                        ambiguous = false,
+                    )
+                    draftContent == heading -> LinkedSourceUnwrapResult(prefill = "", ambiguous = false)
+                    else -> LinkedSourceUnwrapResult(prefill = block.content, ambiguous = true)
+                }
+            }
+        }
+    }
+    return LinkedSourceUnwrapResult(prefill = block.content, ambiguous = true)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LinkedSourceEditor(conflict: PromptDraftConflict, onSaved: () -> Unit) {
     val source = conflict.linkedSource ?: return
@@ -591,68 +694,148 @@ private fun LinkedSourceEditor(conflict: PromptDraftConflict, onSaved: () -> Uni
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var style by remember(source) { mutableStateOf<DistillStyleDetail?>(null) }
-    var value by remember(source) { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
+    val stateKey = Triple(conflict.entryId, styleId, source.blockId)
+
+    var style by remember(stateKey) { mutableStateOf<DistillStyleDetail?>(null) }
+    var value by remember(stateKey) { mutableStateOf("") }
+    var unwrapAmbiguous by remember(stateKey) { mutableStateOf(false) }
+    var showOriginalCompare by remember(stateKey) { mutableStateOf(false) }
+    var busy by remember(stateKey) { mutableStateOf(false) }
+    var statusMessage by remember(stateKey) { mutableStateOf<String?>(null) }
+    val latestDraftContent by rememberUpdatedState(conflict.draftContent)
+    val latestBaselineContent by rememberUpdatedState(conflict.baselineContent)
+
     val current = style
     val block = current?.blocks?.firstOrNull { it.id == source.blockId }
     if (current != null && block != null) {
+        if (unwrapAmbiguous) {
+            Text(
+                text = stringResource(R.string.distill_prompt_source_unwrap_conflict),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TextButton(
+                onClick = { showOriginalCompare = !showOriginalCompare },
+            ) {
+                Text(stringResource(R.string.distill_prompt_source_compare_toggle))
+            }
+            if (unwrapAmbiguous) {
+                TextButton(
+                    onClick = { value = latestDraftContent },
+                    enabled = !busy,
+                ) {
+                    Text(stringResource(R.string.distill_prompt_source_use_assistant_text))
+                }
+            }
+            if (value != block.content) {
+                TextButton(
+                    onClick = { value = block.content },
+                    enabled = !busy,
+                ) {
+                    Text(stringResource(R.string.distill_prompt_source_restore_original))
+                }
+            }
+        }
+        if (showOriginalCompare) {
+            PromptConflictTextBox(
+                label = stringResource(R.string.distill_prompt_source_original_label),
+                text = block.content,
+                highlighted = false,
+            )
+        }
+        val unnamedBlock = stringResource(R.string.distill_candidate_unnamed_block)
         OutlinedTextField(
             value = value,
             onValueChange = { value = it },
-            label = { Text("${current.name} · ${block.title}") },
+            label = {
+                Text("${current.name.ifBlank { stringResource(R.string.distill_untitled) }} · ${block.title.ifBlank { unnamedBlock }}")
+            },
             modifier = Modifier.fillMaxWidth(),
             minLines = 3,
             maxLines = 10,
             enabled = !busy,
         )
     }
-    if (failed) Text(stringResource(R.string.distill_save_failed), color = MaterialTheme.colorScheme.error)
+    statusMessage?.let { msg ->
+        Text(
+            text = msg,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
     OutlinedButton(
         enabled = !busy && (block == null || block.content != value),
         onClick = {
             busy = true
-            failed = false
+            statusMessage = null
             scope.launch {
                 try {
                     if (current == null || block == null) {
                         val detail = repository.getStyleDetail(styleId, includeSourceText = false)
                         val original = detail?.blocks?.firstOrNull { it.id == source.blockId }
-                        failed = original == null
-                        style = detail
-                        value = original?.content.orEmpty()
+                        if (detail == null || original == null) {
+                            style = null
+                            statusMessage = context.getString(R.string.distill_save_failed)
+                        } else {
+                            val unwrapped = unwrapDraftForSourceBlock(
+                                detail = detail,
+                                block = original,
+                                baselineContent = latestBaselineContent,
+                                draftContent = latestDraftContent,
+                            )
+                            style = detail
+                            value = unwrapped.prefill
+                            unwrapAmbiguous = unwrapped.ambiguous
+                            showOriginalCompare = unwrapped.ambiguous
+                        }
                     } else {
+                        val submittedDraft = latestDraftContent
                         val update = repository.updateStyle(
                             DistillStyleUpdateRequest(
-                                operationId = Uuid.random().toString(), styleId = styleId, baseRevision = current.revision,
+                                operationId = Uuid.random().toString(),
+                                styleId = styleId,
+                                baseRevision = current.revision,
                                 blockPatches = listOf(
                                     DistillBlockPatch(
-                                        blockId = block.id, action = DistillBlockPatchAction.UPDATE,
+                                        blockId = block.id,
+                                        action = DistillBlockPatchAction.UPDATE,
                                         content = DistillFieldChange(block.content, value),
-                                    )
+                                    ),
                                 ),
-                            )
+                            ),
                         )
                         when (update) {
                             is DistillStyleUpdateResult.Applied -> {
                                 toaster.show(context.getString(R.string.distill_follow_source_saved), type = ToastType.Info)
-                                onSaved()
+                                if (latestDraftContent == submittedDraft) {
+                                    onSaved()
+                                } else {
+                                    style = update.style
+                                    statusMessage = context.getString(R.string.distill_prompt_source_changed_warning)
+                                }
                             }
                             is DistillStyleUpdateResult.PartialConflict -> {
+                                // Keep user's typed value intact while refreshing base style for review & retry.
                                 style = update.style
-                                failed = true
+                                showOriginalCompare = true
+                                statusMessage = context.getString(R.string.distill_prompt_source_conflict_kept)
                             }
                             is DistillStyleUpdateResult.NotFound -> {
                                 style = null
-                                failed = true
+                                statusMessage = context.getString(R.string.distill_save_failed)
                             }
                         }
                     }
                 } catch (cancel: kotlinx.coroutines.CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
-                    failed = true
+                    statusMessage = context.getString(R.string.distill_save_failed)
                 } finally {
                     busy = false
                 }

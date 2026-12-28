@@ -4,7 +4,7 @@
     <string name="distill_exchange_samples_count">试读样文（%1$d 篇）</string>
     <string name="distill_exchange_samples_append_note">将追加到已有样文后，标题与正文相同的不会重复添加，原有样文与默认篇保持不变。</string>
     <string name="distill_exchange_sample_empty_error">已勾选的试读样文正文不能为空。</string>
-    <string name="distill_exchange_err_template_in_style">这是模板文件，请到「设置 → 写作 → 提炼」的模板管理中导入。</string>
+    <string name="distill_exchange_err_template_in_style">这是模板文件，请到「设置 → 写作 → 炼丹炉」的模板管理中导入。</string>
     <string name="distill_exchange_template_import">导入模板</string>
     <string name="distill_exchange_template_export">导出模板</string>
     <string name="distill_exchange_template_privacy">仅包含模板名称、档位、提示词、类块与输出格式，不含模型设置、文风或选材。可直接修改导出副本，原模板不变。</string>

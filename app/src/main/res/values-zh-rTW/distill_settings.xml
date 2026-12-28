@@ -1,0 +1,36 @@
+<resources>
+    <string name="distill_settings_home_group_defaults">預設設定</string>
+    <string name="distill_settings_home_group_library">範本與文風</string>
+    <string name="distill_settings_model_unconfigured">未設定可用模型</string>
+    <string name="distill_settings_model_unavailable_short">目前模型不可用，點此更換</string>
+    <string name="distill_settings_templates_summary">%1$s · 共 %2$d 份</string>
+    <string name="distill_settings_templates_new">新增</string>
+    <string name="distill_settings_templates_unsaved_badge">未儲存</string>
+    <string name="distill_settings_library_count">%1$d 份</string>
+    <string name="distill_settings_habit_saved_off">已存 %1$d 份 · 未開啟</string>
+    <string name="distill_settings_habit_need_model">請先在上方選擇可用的寫作模型</string>
+    <string name="distill_settings_format_live_preview">即時排版預覽</string>
+    <string name="distill_settings_format_sample_block_1_title">行文</string>
+    <string name="distill_settings_format_sample_block_1_bullet">- 短句為主，逗號串聯動作，句末多用句號。\n- 拒絕與為難不直接說破，借小動作帶出。</string>
+    <string name="distill_settings_format_sample_block_1_prose">以短句為主，逗號串聯連續動作，句末多用句號。\n拒絕與為難不直接說破，借小動作自然帶出。</string>
+    <string name="distill_settings_format_sample_block_2_title">描寫</string>
+    <string name="distill_settings_format_sample_block_2_bullet">- 先寫光線與聲響，再寫人物。\n- 每一場挑一件小物件反覆出現。</string>
+    <string name="distill_settings_format_sample_block_2_prose">先寫光線與聲響，再落到人物動作上。\n每一場挑一件隨手的小物件反覆出現。</string>
+    <string name="distill_settings_format_insert_title">+ 區塊名</string>
+    <string name="distill_settings_format_insert_index">+ 序號</string>
+    <string name="distill_settings_format_block_excluded_preview">此區塊已設為不輸出到寫作助手</string>
+    <string name="distill_settings_format_full_preview">完整效果預覽</string>
+    <string name="distill_settings_block_detail_level">本塊詳略</string>
+    <string name="distill_settings_block_detail_keep_note">切換詳略時會自動記住你改過的文字</string>
+    <string name="distill_settings_duplicate_to_edit">複製一份來改</string>
+    <string name="distill_settings_save_missing_name">請先填寫範本名稱</string>
+    <string name="distill_settings_save_missing_blocks">請至少保留一個區塊</string>
+    <string name="distill_settings_save_no_changes">還沒有改動</string>
+    <string name="distill_settings_export_save_first">請先儲存修改後再匯出</string>
+    <string name="distill_settings_add_block_missing_name">請先填寫區塊名稱</string>
+    <string name="distill_settings_template_block_detail_override">本塊詳略：%1$s</string>
+    <string name="distill_settings_template_saved_variants">含 %1$d 種詳略寫法</string>
+    <string name="distill_settings_back_to_edit">返回編輯</string>
+    <string name="distill_settings_confirm_delete">確認刪除</string>
+    <string name="distill_settings_discard_unsaved">放棄未儲存改動</string>
+</resources>

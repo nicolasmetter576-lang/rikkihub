@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_refine_tab_export">转为 Markdown</string>
-    <string name="distill_refine_tab_ai">AI 精修</string>
+    <string name="distill_refine_tab_ai">清理排版</string>
     <string name="distill_refine_refined_badge">已精修</string>
     <string name="distill_refine_text_unavailable">正文文件不可用，请恢复包含附件的备份或重新导入本书。</string>
 
@@ -51,8 +51,8 @@
     <string name="distill_refine_estimate_nothing_suspects">本机扫描未发现明显排版噪声。</string>
     <string name="distill_refine_estimate_switch_full">改用通读全书</string>
     <string name="distill_refine_estimate_nothing_scope">当前范围内无可检查正文，请检查章节勾选或排除范围。</string>
-    <string name="distill_refine_start">开始 AI 精修</string>
-    <string name="distill_refine_start_full">开始通读精修</string>
+    <string name="distill_refine_start">开始清理排版</string>
+    <string name="distill_refine_start_full">开始通读清理</string>
     <string name="distill_refine_new_pass">新建精修</string>
     <string name="distill_refine_back_to_work">返回当前记录</string>
     <string name="distill_refine_history_label">精修记录（%1$d）</string>
@@ -72,12 +72,12 @@
     <string name="distill_refine_status_stopped">已停止</string>
     <string name="distill_refine_status_completed">精修完成</string>
     <string name="distill_refine_status_failed">精修失败</string>
-    <string name="distill_refine_status_needs_verification">待核实</string>
+    <string name="distill_refine_status_needs_verification">可能已发出</string>
     <string name="distill_refine_progress_batches">已处理 %1$d / %2$d 批 · %3$s / %4$s</string>
     <string name="distill_refine_pause_note">当前批次安全结束后将自动暂停。</string>
     <string name="distill_refine_needs_verification_desc">应用重启或恢复备份时存在在途请求，系统不会自动重发，请确认状态后再继续。</string>
     <string name="distill_refine_resume">继续</string>
-    <string name="distill_refine_retry_non_stream">非流式重试</string>
+    <string name="distill_refine_retry_non_stream">换种方式重试</string>
     <string name="distill_refine_resume_with_model">换模并继续</string>
     <string name="distill_refine_batches_toggle">批次进度（%1$d / %2$d）</string>
     <string name="distill_refine_batch_stats">%1$d 片段 · %2$s · %3$d 条建议</string>

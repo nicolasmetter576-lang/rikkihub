@@ -3,8 +3,8 @@
     <string name="distill_selection_review_context_none">僅候選</string>
     <string name="distill_selection_review_context_chars">前後 %1$d 字</string>
     <string name="distill_selection_review_all_sources">全部材料</string>
-    <string name="distill_selection_review_start_offset_label">起始偏移</string>
-    <string name="distill_selection_review_end_offset_label">結束偏移</string>
+    <string name="distill_selection_review_start_offset_label">起始字數位置</string>
+    <string name="distill_selection_review_end_offset_label">結束字數位置</string>
     <string name="distill_selection_review_expand_before">前擴 %1$d</string>
     <string name="distill_selection_review_shrink_before">前縮 %1$d</string>
     <string name="distill_selection_review_shrink_after">後縮 %1$d</string>

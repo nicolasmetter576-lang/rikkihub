@@ -1,0 +1,36 @@
+<resources>
+    <string name="distill_settings_home_group_defaults">Standard</string>
+    <string name="distill_settings_home_group_library">Vorlagen &amp; Stile</string>
+    <string name="distill_settings_model_unconfigured">Kein Modell gewählt</string>
+    <string name="distill_settings_model_unavailable_short">Modell nicht verfügbar, zum Ändern tippen</string>
+    <string name="distill_settings_templates_summary">%1$s · %2$d gesamt</string>
+    <string name="distill_settings_templates_new">Neu</string>
+    <string name="distill_settings_templates_unsaved_badge">Ungespeichert</string>
+    <string name="distill_settings_library_count">%1$d Stile</string>
+    <string name="distill_settings_habit_saved_off">%1$d gespeichert · aus</string>
+    <string name="distill_settings_habit_need_model">Wähle zuerst oben ein verfügbares Schreibmodell.</string>
+    <string name="distill_settings_format_live_preview">Live-Formatvorschau</string>
+    <string name="distill_settings_format_sample_block_1_title">Stil</string>
+    <string name="distill_settings_format_sample_block_1_bullet">- Kurze Sätze, Handlungen mit Kommas verbinden.\n- Zögern über kleine Gesten statt über Erklärungen zeigen.</string>
+    <string name="distill_settings_format_sample_block_1_prose">Schreibe in kurzen Sätzen und verbinde Handlungen mit Kommas.\nZeige Zögern über kleine Gesten, ohne Gefühle auszusprechen.</string>
+    <string name="distill_settings_format_sample_block_2_title">Beschreibung</string>
+    <string name="distill_settings_format_sample_block_2_bullet">- Beginne mit Licht und Geräuschen, erst danach mit Figuren.\n- Lass einen kleinen Gegenstand pro Szene wiederkehren.</string>
+    <string name="distill_settings_format_sample_block_2_prose">Beginne mit Licht und Geräuschen, bevor du zu den Figuren gehst.\nLass einen kleinen Alltagsgegenstand pro Szene wiederkehren.</string>
+    <string name="distill_settings_format_insert_title">+ Blockname</string>
+    <string name="distill_settings_format_insert_index">+ Nummer</string>
+    <string name="distill_settings_format_block_excluded_preview">Wird nicht an den Schreibassistenten ausgegeben</string>
+    <string name="distill_settings_format_full_preview">Vollständige Vorschau</string>
+    <string name="distill_settings_block_detail_level">Detailgrad</string>
+    <string name="distill_settings_block_detail_keep_note">Deine Änderungen pro Stufe bleiben beim Wechseln erhalten.</string>
+    <string name="distill_settings_duplicate_to_edit">Zum Bearbeiten kopieren</string>
+    <string name="distill_settings_save_missing_name">Gib zuerst einen Vorlagennamen ein.</string>
+    <string name="distill_settings_save_missing_blocks">Behalte mindestens einen Block.</string>
+    <string name="distill_settings_save_no_changes">Noch keine Änderungen vorhanden.</string>
+    <string name="distill_settings_export_save_first">Speichere zuerst deine Änderungen vor dem Export.</string>
+    <string name="distill_settings_add_block_missing_name">Gib zuerst einen Blocknamen ein.</string>
+    <string name="distill_settings_template_block_detail_override">Block-Detailgrad: %1$s</string>
+    <string name="distill_settings_template_saved_variants">%1$d Detailvarianten</string>
+    <string name="distill_settings_back_to_edit">Zurück zum Bearbeiten</string>
+    <string name="distill_settings_confirm_delete">Löschen</string>
+    <string name="distill_settings_discard_unsaved">Änderungen verwerfen</string>
+</resources>

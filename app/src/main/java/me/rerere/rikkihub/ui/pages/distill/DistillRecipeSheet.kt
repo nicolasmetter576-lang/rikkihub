@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.ui.pages.distill
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,10 +18,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -50,7 +49,6 @@ import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillRecipeSummary
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.FilledTonalButton
@@ -63,7 +61,7 @@ import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 
 /**
- * Dialog to save the current furnace as a new recipe or update the recipe it was loaded from.
+ * Bottom sheet to save the current furnace as a new recipe or update the recipe it was loaded from.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -74,16 +72,29 @@ internal fun DistillRecipeSaveDialog(
     onConfirm: (name: String, updateRecipeId: String?, updateBaseRevision: Long?) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var updateOrigin by remember(originRecipe?.id) { mutableStateOf(originRecipe != null) }
     var name by remember(originRecipe?.id, defaultNewName) {
         mutableStateOf(originRecipe?.name?.ifBlank { defaultNewName } ?: defaultNewName)
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(stringResource(R.string.distill_recipe_save)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    ModalBottomSheet(
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = busy, onDismiss = onDismiss),
+        sheetState = sheetState,
+    ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_recipe_save),
+                    style = MaterialTheme.typography.compactSheetTitle,
+                )
                 if (originRecipe != null) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -115,34 +126,42 @@ internal fun DistillRecipeSaveDialog(
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().testTag("distill_recipe_name_input"),
                 )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val trimmed = name.trim().ifBlank { defaultNewName }
-                    if (updateOrigin && originRecipe != null) {
-                        onConfirm(trimmed, originRecipe.id, originRecipe.revision)
-                    } else {
-                        onConfirm(trimmed, null, null)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = AppSpacing.xs),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss, enabled = !busy) {
+                        Text(stringResource(R.string.distill_cancel))
                     }
-                },
-                enabled = !busy && name.isNotBlank(),
-            ) {
-                Text(stringResource(R.string.distill_save))
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val trimmed = name.trim().ifBlank { defaultNewName }
+                            if (updateOrigin && originRecipe != null) {
+                                onConfirm(trimmed, originRecipe.id, originRecipe.revision)
+                            } else {
+                                onConfirm(trimmed, null, null)
+                            }
+                        },
+                        enabled = !busy && name.isNotBlank(),
+                    ) {
+                        Text(stringResource(R.string.distill_save))
+                    }
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
+}
+
+private enum class RecipeInlineAction {
+    RENAME,
+    DUPLICATE,
 }
 
 /**
- * Recipes library sheet: save, update, save-as-new, rename, duplicate, delete (undoable),
- * load into a fresh furnace, and hand off import/export to D's [RecipeFileSheet].
+ * Recipes library sheet: save, update, save-as-new, inline rename/duplicate (no nested dialogs),
+ * delete (undoable), load into a fresh furnace, and hand off import/export to [RecipeFileSheet].
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -160,8 +179,8 @@ internal fun DistillRecipeSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val colors = MaterialTheme.colorScheme
-    var renamingTarget by remember { mutableStateOf<DistillRecipeSummary?>(null) }
-    var duplicatingTarget by remember { mutableStateOf<DistillRecipeSummary?>(null) }
+    var inlineEditTargetId by remember { mutableStateOf<String?>(null) }
+    var inlineEditAction by remember { mutableStateOf<RecipeInlineAction?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -226,15 +245,41 @@ internal fun DistillRecipeSheet(
                         modifier = Modifier
                             .weight(1f, fill = false)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        recipes.forEach { recipe ->
+                        recipes.forEachIndexed { idx, recipe ->
+                            if (idx > 0) {
+                                HorizontalDivider(
+                                    thickness = 0.65.dp,
+                                    color = colors.outlineVariant.copy(alpha = 0.6f),
+                                )
+                            }
                             RecipeSummaryRow(
                                 recipe = recipe,
                                 busy = busy,
+                                inlineAction = if (inlineEditTargetId == recipe.id) inlineEditAction else null,
                                 onLoad = { onLoadRecipe(recipe.id) },
-                                onRename = { renamingTarget = recipe },
-                                onDuplicate = { duplicatingTarget = recipe },
+                                onStartRename = {
+                                    inlineEditTargetId = recipe.id
+                                    inlineEditAction = RecipeInlineAction.RENAME
+                                },
+                                onStartDuplicate = {
+                                    inlineEditTargetId = recipe.id
+                                    inlineEditAction = RecipeInlineAction.DUPLICATE
+                                },
+                                onCancelInline = {
+                                    inlineEditTargetId = null
+                                    inlineEditAction = null
+                                },
+                                onConfirmRename = { trimmed ->
+                                    onRenameRecipe(recipe.id, recipe.revision, trimmed)
+                                    inlineEditTargetId = null
+                                    inlineEditAction = null
+                                },
+                                onConfirmDuplicate = { trimmed ->
+                                    onDuplicateRecipe(recipe.id, trimmed)
+                                    inlineEditTargetId = null
+                                    inlineEditAction = null
+                                },
                                 onExport = {
                                     onDismiss()
                                     onOpenRecipeFile(recipe.id)
@@ -256,96 +301,26 @@ internal fun DistillRecipeSheet(
             }
         }
     }
-
-    renamingTarget?.let { target ->
-        var nextName by remember(target.id) { mutableStateOf(target.name) }
-        AlertDialog(
-            onDismissRequest = { renamingTarget = null },
-            title = { Text(stringResource(R.string.distill_recipe_rename)) },
-            text = {
-                OutlinedTextField(
-                    value = nextName,
-                    onValueChange = { nextName = it },
-                    label = { Text(stringResource(R.string.distill_recipe_name_label)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val trimmed = nextName.trim()
-                        if (trimmed.isNotEmpty()) {
-                            onRenameRecipe(target.id, target.revision, trimmed)
-                            renamingTarget = null
-                        }
-                    },
-                    enabled = nextName.isNotBlank(),
-                ) {
-                    Text(stringResource(R.string.distill_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingTarget = null }) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
-    }
-
-    duplicatingTarget?.let { target ->
-        val defaultCopy = stringResource(R.string.distill_template_duplicate_name, target.name)
-        var copyName by remember(target.id) { mutableStateOf(defaultCopy) }
-        AlertDialog(
-            onDismissRequest = { duplicatingTarget = null },
-            title = { Text(stringResource(R.string.distill_recipe_duplicate)) },
-            text = {
-                OutlinedTextField(
-                    value = copyName,
-                    onValueChange = { copyName = it },
-                    label = { Text(stringResource(R.string.distill_recipe_name_label)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val trimmed = copyName.trim().ifBlank { defaultCopy }
-                        onDuplicateRecipe(target.id, trimmed)
-                        duplicatingTarget = null
-                    },
-                    enabled = copyName.isNotBlank(),
-                ) {
-                    Text(stringResource(R.string.distill_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { duplicatingTarget = null }) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
-    }
 }
 
 @Composable
 private fun RecipeSummaryRow(
     recipe: DistillRecipeSummary,
     busy: Boolean,
+    inlineAction: RecipeInlineAction?,
     onLoad: () -> Unit,
-    onRename: () -> Unit,
-    onDuplicate: () -> Unit,
+    onStartRename: () -> Unit,
+    onStartDuplicate: () -> Unit,
+    onCancelInline: () -> Unit,
+    onConfirmRename: (String) -> Unit,
+    onConfirmDuplicate: (String) -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var menuExpanded by remember { mutableStateOf(false) }
 
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("distill_recipe_row_${recipe.id}"),
@@ -354,7 +329,7 @@ private fun RecipeSummaryRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(enabled = !busy, onClick = onLoad)
-                .padding(horizontal = 10.dp, vertical = 7.dp),
+                .padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -414,7 +389,7 @@ private fun RecipeSummaryRow(
                         leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp)) },
                         onClick = {
                             menuExpanded = false
-                            onRename()
+                            onStartRename()
                         },
                     )
                     DropdownMenuItem(
@@ -422,7 +397,7 @@ private fun RecipeSummaryRow(
                         leadingIcon = { Icon(HugeIcons.Copy01, null, modifier = Modifier.size(16.dp)) },
                         onClick = {
                             menuExpanded = false
-                            onDuplicate()
+                            onStartDuplicate()
                         },
                     )
                     DropdownMenuItem(
@@ -446,6 +421,56 @@ private fun RecipeSummaryRow(
                             onDelete()
                         },
                     )
+                }
+            }
+        }
+
+        if (inlineAction != null) {
+            val defaultCopy = stringResource(R.string.distill_template_duplicate_name, recipe.name)
+            var inputName by remember(recipe.id, inlineAction) {
+                mutableStateOf(if (inlineAction == RecipeInlineAction.RENAME) recipe.name else defaultCopy)
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = inputName,
+                    onValueChange = { inputName = it },
+                    label = {
+                        Text(
+                            stringResource(
+                                if (inlineAction == RecipeInlineAction.RENAME) R.string.distill_recipe_rename
+                                else R.string.distill_recipe_duplicate,
+                            ),
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onCancelInline) {
+                        Text(stringResource(R.string.distill_cancel))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        onClick = {
+                            val trimmed = inputName.trim()
+                            if (trimmed.isNotEmpty()) {
+                                if (inlineAction == RecipeInlineAction.RENAME) onConfirmRename(trimmed)
+                                else onConfirmDuplicate(trimmed)
+                            }
+                        },
+                        enabled = !busy && inputName.isNotBlank(),
+                    ) {
+                        Text(stringResource(R.string.distill_confirm))
+                    }
                 }
             }
         }

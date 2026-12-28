@@ -86,7 +86,7 @@
     <string name="distill_recipe_file_err_newer">这个丹方文件来自更新版本，请升级应用后再导入。</string>
     <string name="distill_recipe_file_err_invalid">文件损坏或格式不符，请选择有效的丹方文件（.rikkirecipe.json）。</string>
     <string name="distill_recipe_file_err_is_style">这是文风文件，请到「文风库 → 更多 → 导入文风」中导入。</string>
-    <string name="distill_recipe_file_err_is_template">这是模板文件，请到「设置 → 写作 → 提炼」的模板管理中导入。</string>
+    <string name="distill_recipe_file_err_is_template">这是模板文件，请到「设置 → 写作 → 炼丹炉」的模板管理中导入。</string>
     <string name="distill_recipe_file_err_not_found">未找到该丹方，可能已被删除。</string>
     <string name="distill_recipe_file_err_save_failed">保存文件失败，你的修改已保留，请重试。</string>
     <string name="distill_recipe_file_err_import_failed">导入丹方失败，请重试。</string>

@@ -86,7 +86,6 @@ import me.rerere.rikkihub.data.distill.DistillMaterialMatches
 import me.rerere.rikkihub.data.distill.DistillMaterialSection
 import me.rerere.rikkihub.data.distill.DistillSampling
 import me.rerere.rikkihub.data.distill.DistillTextRange
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
@@ -416,12 +415,12 @@ private fun BookTocView(
                 {
                     IconButton(
                         onClick = { onSearchQueryChange("") },
-                        modifier = Modifier.size(32.dp),
+                        modifier = Modifier.size(36.dp),
                     ) {
                         Icon(
                             imageVector = HugeIcons.Cancel01,
                             contentDescription = stringResource(R.string.setting_page_search_clear),
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -783,9 +782,18 @@ private fun BookSectionReaderView(
     var exactFieldValue by remember(material.id, sectionIndex) { mutableStateOf(TextFieldValue("")) }
 
     var menuExpanded by remember { mutableStateOf(false) }
-    var showRenameDialog by remember { mutableStateOf(false) }
+    var showRenamePanel by remember { mutableStateOf(false) }
     var actionTarget by remember { mutableStateOf<ReaderParagraph?>(null) }
     var splitTarget by remember { mutableStateOf<ReaderParagraph?>(null) }
+    var splitTitle by remember(splitTarget) { mutableStateOf("") }
+
+    BackHandler(enabled = showRenamePanel || splitTarget != null || actionTarget != null) {
+        when {
+            showRenamePanel -> showRenamePanel = false
+            splitTarget != null -> splitTarget = null
+            actionTarget != null -> actionTarget = null
+        }
+    }
 
     suspend fun loadMoreTo(targetEnd: Int) {
         if (!material.textAvailable || section.start >= section.end) return
@@ -935,7 +943,9 @@ private fun BookSectionReaderView(
                         leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp)) },
                         onClick = {
                             menuExpanded = false
-                            showRenameDialog = true
+                            actionTarget = null
+                            splitTarget = null
+                            showRenamePanel = true
                         },
                     )
                     if (sectionIndex > 0) {
@@ -996,6 +1006,24 @@ private fun BookSectionReaderView(
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        if (showRenamePanel) {
+            BookRenameContent(
+                titleRes = R.string.distill_book_rename_section,
+                labelRes = R.string.distill_book_rename_section_hint,
+                initialValue = section.title,
+                allowBlank = true,
+                onConfirm = { nextTitle ->
+                    showRenamePanel = false
+                    scope.launch {
+                        controller.renameSection(material.id, sectionIndex, nextTitle)
+                    }
+                },
+                onDismiss = { showRenamePanel = false },
+                modifier = Modifier.padding(AppSpacing.md),
+            )
+            return@Column
+        }
 
         // Body paragraphs or exact UTF-16 selection buffer
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -1086,17 +1114,12 @@ private fun BookSectionReaderView(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize().testTag("distill_book_reader_body"),
                     ) {
-                        item(key = "reader_tap_hint") {
-                            Text(
-                                text = stringResource(R.string.distill_mat_reader_tap_hint),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                         itemsIndexed(
                             items = paragraphs,
                             key = { _, p -> p.globalStart },
                         ) { _, paragraph ->
+                            val isSelectedPara = actionTarget?.globalStart == paragraph.globalStart ||
+                                splitTarget?.globalStart == paragraph.globalStart
                             val annotated = remember(
                                 paragraph,
                                 highlight,
@@ -1134,15 +1157,29 @@ private fun BookSectionReaderView(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.extraSmall)
+                                    .background(
+                                        if (isSelectedPara) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
                                     .then(
                                         if (!isBusy) {
                                             Modifier.clickable(
                                                 onClickLabel = stringResource(R.string.distill_mat_reader_para_actions_title),
-                                                onClick = { actionTarget = paragraph },
+                                                onClick = {
+                                                    splitTarget = null
+                                                    actionTarget = if (actionTarget?.globalStart == paragraph.globalStart) {
+                                                        null
+                                                    } else {
+                                                        paragraph
+                                                    }
+                                                },
                                             )
                                         } else Modifier,
                                     )
-                                    .padding(vertical = 2.dp),
+                                    .padding(horizontal = if (isSelectedPara) 6.dp else 0.dp, vertical = 3.dp),
                             ) {
                                 if (annotated != null) {
                                     Text(
@@ -1195,7 +1232,182 @@ private fun BookSectionReaderView(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-        if (exactSelectMode) {
+        val activeSplitTarget = splitTarget
+        val activeActionTarget = actionTarget
+        if (activeSplitTarget != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_book_split_here),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    IconButton(
+                        onClick = { splitTarget = null },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Cancel01,
+                            contentDescription = stringResource(R.string.distill_cancel),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = activeSplitTarget.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                OutlinedTextField(
+                    value = splitTitle,
+                    onValueChange = { splitTitle = it },
+                    label = { Text(stringResource(R.string.distill_book_split_title_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("distill_book_split_title_input"),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { splitTarget = null }) {
+                        Text(stringResource(R.string.distill_cancel))
+                    }
+                    Button(
+                        onClick = {
+                            val targetOffset = activeSplitTarget.globalStart
+                            val newTitle = splitTitle.trim()
+                            splitTarget = null
+                            scope.launch {
+                                val updated = controller.splitSection(material.id, targetOffset, newTitle)
+                                if (updated != null && sectionIndex + 1 in updated.sections.indices) {
+                                    onNavigateSection(sectionIndex + 1)
+                                }
+                            }
+                        },
+                        enabled = !isBusy,
+                        modifier = Modifier
+                            .padding(start = 8.dp)
+                            .testTag("distill_book_split_confirm"),
+                    ) {
+                        Text(stringResource(R.string.distill_book_split_confirm))
+                    }
+                }
+            }
+        } else if (activeActionTarget != null) {
+            val canSplit = activeActionTarget.globalStart > section.start && activeActionTarget.globalStart < section.end
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .padding(horizontal = AppSpacing.md, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = activeActionTarget.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = { actionTarget = null },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Cancel01,
+                            contentDescription = stringResource(R.string.distill_cancel),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val target = activeActionTarget
+                            actionTarget = null
+                            val localStart = (target.globalStart - section.start).coerceIn(0, loadedText.length)
+                            val localEnd = (target.globalEnd - section.start).coerceIn(localStart, loadedText.length)
+                            exactFieldValue = TextFieldValue(
+                                text = loadedText,
+                                selection = TextRange(localStart, localEnd),
+                            )
+                            exactSelectMode = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_para_action_exact"),
+                    ) {
+                        Text(stringResource(R.string.distill_mat_reader_para_exact_select))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val target = activeActionTarget
+                            actionTarget = null
+                            scope.launch {
+                                controller.addManualSampleRange(
+                                    material.id,
+                                    DistillTextRange(target.globalStart, target.globalEnd),
+                                )
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_para_action_sample"),
+                    ) {
+                        Text(stringResource(R.string.distill_mat_reader_para_add_sample))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val target = activeActionTarget
+                            actionTarget = null
+                            scope.launch {
+                                controller.addExcludedRange(
+                                    material.id,
+                                    DistillTextRange(target.globalStart, target.globalEnd),
+                                )
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_para_action_exclude"),
+                    ) {
+                        Text(stringResource(R.string.distill_mat_reader_para_exclude))
+                    }
+                    if (canSplit) {
+                        OutlinedButton(
+                            onClick = {
+                                val target = activeActionTarget
+                                actionTarget = null
+                                splitTarget = target
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("distill_para_action_split"),
+                        ) {
+                            Text(stringResource(R.string.distill_book_split_here))
+                        }
+                    }
+                }
+            }
+        } else if (exactSelectMode) {
             val selLen = if (exactFieldValue.selection.collapsed) 0 else (exactFieldValue.selection.max - exactFieldValue.selection.min)
             Row(
                 modifier = Modifier
@@ -1309,123 +1521,6 @@ private fun BookSectionReaderView(
             }
         }
     }
-
-    if (showRenameDialog) {
-        BookRenameDialog(
-            titleRes = R.string.distill_book_rename_section,
-            labelRes = R.string.distill_book_rename_section_hint,
-            initialValue = section.title,
-            allowBlank = true,
-            onConfirm = { nextTitle ->
-                showRenameDialog = false
-                scope.launch {
-                    controller.renameSection(material.id, sectionIndex, nextTitle)
-                }
-            },
-            onDismiss = { showRenameDialog = false },
-        )
-    }
-
-    actionTarget?.let { target ->
-        val canSplit = target.globalStart > section.start && target.globalStart < section.end
-        AlertDialog(
-            onDismissRequest = { actionTarget = null },
-            title = { Text(stringResource(R.string.distill_mat_reader_para_actions_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = target.text,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(8.dp),
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            actionTarget = null
-                            val localStart = (target.globalStart - section.start).coerceIn(0, loadedText.length)
-                            val localEnd = (target.globalEnd - section.start).coerceIn(localStart, loadedText.length)
-                            exactFieldValue = TextFieldValue(
-                                text = loadedText,
-                                selection = TextRange(localStart, localEnd),
-                            )
-                            exactSelectMode = true
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("distill_para_action_exact"),
-                    ) {
-                        Text(stringResource(R.string.distill_mat_reader_para_exact_select))
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            actionTarget = null
-                            scope.launch {
-                                controller.addManualSampleRange(
-                                    material.id,
-                                    DistillTextRange(target.globalStart, target.globalEnd),
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("distill_para_action_sample"),
-                    ) {
-                        Text(stringResource(R.string.distill_mat_reader_para_add_sample))
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            actionTarget = null
-                            scope.launch {
-                                controller.addExcludedRange(
-                                    material.id,
-                                    DistillTextRange(target.globalStart, target.globalEnd),
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("distill_para_action_exclude"),
-                    ) {
-                        Text(stringResource(R.string.distill_mat_reader_para_exclude))
-                    }
-                    if (canSplit) {
-                        OutlinedButton(
-                            onClick = {
-                                actionTarget = null
-                                splitTarget = target
-                            },
-                            modifier = Modifier.fillMaxWidth().testTag("distill_para_action_split"),
-                        ) {
-                            Text(stringResource(R.string.distill_book_split_here))
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { actionTarget = null }) {
-                    Text(stringResource(R.string.distill_cancel))
-                }
-            },
-        )
-    }
-
-    splitTarget?.let { target ->
-        BookSplitChapterDialog(
-            paragraphPreview = target.text,
-            onConfirm = { newTitle ->
-                splitTarget = null
-                scope.launch {
-                    val updated = controller.splitSection(material.id, target.globalStart, newTitle)
-                    if (updated != null && sectionIndex + 1 in updated.sections.indices) {
-                        onNavigateSection(sectionIndex + 1)
-                    }
-                }
-            },
-            onDismiss = { splitTarget = null },
-        )
-    }
 }
 
 private fun buildParagraphAnnotatedText(
@@ -1460,57 +1555,6 @@ private fun buildParagraphAnnotatedText(
             if (e > s) addStyle(highlightStyle, s, e)
         }
     }
-}
-
-@Composable
-private fun BookSplitChapterDialog(
-    paragraphPreview: String,
-    onConfirm: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var title by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.distill_book_split_here)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = paragraphPreview,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text(stringResource(R.string.distill_book_split_title_hint)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_book_split_title_input"),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(title.trim()) },
-                modifier = Modifier.testTag("distill_book_split_confirm"),
-            ) {
-                Text(stringResource(R.string.distill_book_split_confirm))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
 }
 
 private fun parseReaderParagraphs(text: String, sectionStart: Int): List<ReaderParagraph> {

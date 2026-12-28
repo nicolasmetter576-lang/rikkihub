@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_refine_tab_export">Export Markdown</string>
-    <string name="distill_refine_tab_ai">AI Refine</string>
+    <string name="distill_refine_tab_ai">Clean formatting</string>
     <string name="distill_refine_refined_badge">Refined</string>
     <string name="distill_refine_text_unavailable">Text file is unavailable. Restore a backup with attachments or re-import this book.</string>
 
@@ -51,8 +51,8 @@
     <string name="distill_refine_estimate_nothing_suspects">Local scan found no obvious formatting noise.</string>
     <string name="distill_refine_estimate_switch_full">Switch to full-book pass</string>
     <string name="distill_refine_estimate_nothing_scope">No text to check in this scope. Check your chapter selection or excluded ranges.</string>
-    <string name="distill_refine_start">Start AI refine</string>
-    <string name="distill_refine_start_full">Start full-book refine</string>
+    <string name="distill_refine_start">Start cleaning</string>
+    <string name="distill_refine_start_full">Start full-book cleaning</string>
     <string name="distill_refine_new_pass">New refine</string>
     <string name="distill_refine_back_to_work">Back to run</string>
     <string name="distill_refine_history_label">Refine runs (%1$d)</string>
@@ -72,12 +72,12 @@
     <string name="distill_refine_status_stopped">Stopped</string>
     <string name="distill_refine_status_completed">Refine completed</string>
     <string name="distill_refine_status_failed">Refine failed</string>
-    <string name="distill_refine_status_needs_verification">Needs verification</string>
+    <string name="distill_refine_status_needs_verification">May have been sent</string>
     <string name="distill_refine_progress_batches">%1$d / %2$d batches · %3$s / %4$s</string>
     <string name="distill_refine_pause_note">Will pause safely after the current batch finishes.</string>
     <string name="distill_refine_needs_verification_desc">The app restarted or restored while a request was in flight. Nothing is resent automatically—review status before continuing.</string>
     <string name="distill_refine_resume">Continue</string>
-    <string name="distill_refine_retry_non_stream">Retry non-streaming</string>
+    <string name="distill_refine_retry_non_stream">Retry another way</string>
     <string name="distill_refine_resume_with_model">Switch model &amp; continue</string>
     <string name="distill_refine_batches_toggle">Batches (%1$d / %2$d)</string>
     <string name="distill_refine_batch_stats">%1$d segments · %2$s · %3$d suggestions</string>

@@ -6,10 +6,13 @@ import android.net.Uri
 import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -18,10 +21,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -33,6 +37,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -47,10 +53,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Sparkles
+import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillMarkdownService
 import me.rerere.rikkihub.data.distill.DistillReadingSample
+import me.rerere.rikkihub.data.distill.DistillRecipeFiles
 import me.rerere.rikkihub.data.distill.DistillStyleExport
 import me.rerere.rikkihub.data.distill.DistillStyleFile
 import me.rerere.rikkihub.data.distill.DistillStyleFilePreview
@@ -61,12 +72,14 @@ import me.rerere.rikkihub.data.distill.DistillTrialService
 import me.rerere.rikkihub.data.files.FileUtils
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Checkbox
-import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.components.ui.SwitchSize
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
@@ -110,7 +123,10 @@ internal class StyleFileSession(
                 throw cancel
             } catch (failure: Exception) {
                 error = when (failure) {
-                    is DistillStyleFiles.WrongFileType -> R.string.distill_exchange_err_template_in_style
+                    is DistillStyleFiles.WrongFileType -> when (failure.detectedFormat) {
+                        DistillRecipeFiles.FORMAT -> R.string.distill_file_err_recipe_in_style
+                        else -> R.string.distill_exchange_err_template_in_style
+                    }
                     is DistillStyleFiles.NewerVersion -> R.string.distill_file_newer
                     is DistillStyleFiles.EmptyExport -> R.string.distill_file_empty
                     is DistillStyleFiles.StaleStyle -> R.string.distill_file_stale
@@ -260,7 +276,7 @@ internal fun rememberStyleFilePicker(
                     }
                     buffer.toByteArray()
                 }
-                val decoded = bytes.decodeToString(throwOnInvalidSequence = true)
+                val decoded = DistillStyleFiles.decodeTextBytes(bytes)
                 val preview = DistillStyleFiles.preview(
                     name, decoded,
                     context.getString(R.string.distill_candidate_unassigned_badge),
@@ -340,6 +356,7 @@ internal fun rememberStyleFilePicker(
     return picker
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StyleFileSheet(
     session: StyleFileSession,
@@ -348,6 +365,7 @@ private fun StyleFileSheet(
     onShare: (DistillStyleExport) -> Unit,
     onImport: (DistillStyleFilePreview) -> Unit,
 ) {
+    val toaster = LocalToaster.current
     val source = session.source
     val input = session.input
     val output = session.output
@@ -358,8 +376,10 @@ private fun StyleFileSheet(
     val unnamed = stringResource(R.string.prompt_page_unnamed)
     val defaultBadge = stringResource(R.string.distill_trial_sample_default_badge)
     val unassignedBadge = stringResource(R.string.distill_candidate_unassigned_badge)
+    val emptyContentHint = stringResource(R.string.distill_file_no_content_hint)
+    val blankSampleHint = stringResource(R.string.distill_exchange_sample_empty_error)
     val hasBlankSample = output?.document?.samples?.any { it.text.isBlank() } == true
-    var expanded by remember { mutableStateOf(false) }
+    var pickerExpanded by remember { mutableStateOf(false) }
     if (session.showAiSplit && input != null && input.textOnly) {
         val splitSourceText = session.rawImportText
             ?: (session.originalInput ?: input).document.blocks.joinToString("\n\n") { it.content }
@@ -385,75 +405,173 @@ private fun StyleFileSheet(
         )
         return
     }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
-        onDismissRequest = { if (!session.busy) session.close() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = session.busy, onDismiss = session::close),
+        sheetState = sheetState,
     ) {
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Column(
-                modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.88f)
+                    .navigationBarsPadding()
+                    .imePadding()
                     .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    stringResource(if (source == null) R.string.distill_file_import else R.string.distill_file_export),
-                    style = MaterialTheme.typography.compactSheetTitle,
-                )
-                if (source != null || input != null) {
-                    Box {
-                        val all = "Markdown · " + stringResource(R.string.distill_file_all)
-                        val complete = stringResource(R.string.distill_file_complete)
-                        val label = when {
-                            source == null -> target?.let { stringResource(R.string.distill_file_replace, it.name.ifBlank { untitled }) } ?: newStyle
-                            session.choice.isEmpty() -> all
-                            session.choice == "complete" -> complete
-                            else -> source.blocks.firstOrNull { it.id == session.choice }
-                                ?.let { "Markdown · " + it.title.ifBlank { unnamed } }
-                                ?: all
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        stringResource(if (source == null) R.string.distill_file_import else R.string.distill_file_export),
+                        style = MaterialTheme.typography.compactSheetTitle,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    IconButton(
+                        onClick = { if (!session.busy) session.close() },
+                        enabled = !session.busy,
+                        modifier = Modifier.size(36.dp).testTag("distill_style_file_close"),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Cancel01,
+                            contentDescription = stringResource(R.string.distill_close),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                if (source != null) {
+                    val all = "Markdown · " + stringResource(R.string.distill_file_all)
+                    val complete = stringResource(R.string.distill_file_complete)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CliChoiceChip(
+                            label = all,
+                            selected = session.choice.isEmpty(),
+                            onClick = { if (!session.busy) session.export(source) },
+                        )
+                        CliChoiceChip(
+                            label = complete,
+                            selected = session.choice == "complete",
+                            onClick = { if (!session.busy) session.export(source, "complete") },
+                        )
+                        val contentBlocks = source.blocks.filter { it.hasContent }
+                        if (contentBlocks.isNotEmpty()) {
+                            val selectedBlock = contentBlocks.firstOrNull { it.id == session.choice }
+                            CliChoiceChip(
+                                label = if (selectedBlock != null) {
+                                    "Markdown · ${selectedBlock.title.ifBlank { unnamed }}"
+                                } else {
+                                    stringResource(R.string.distill_adjust_scope_block)
+                                },
+                                selected = selectedBlock != null || pickerExpanded,
+                                onClick = { if (!session.busy) pickerExpanded = !pickerExpanded },
+                            )
                         }
-                        OutlinedButton(onClick = { expanded = true }, enabled = !session.busy) {
-                            Text("$label ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                            if (source != null) {
-                                DropdownMenuItem(text = { Text(all) }, onClick = {
-                                    expanded = false
-                                    session.export(source)
-                                })
-                                DropdownMenuItem(text = { Text(complete) }, onClick = {
-                                    expanded = false
-                                    session.export(source, "complete")
-                                })
-                                source.blocks.forEachIndexed { i, block ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            val badge = if (block.enabled) "" else " · " + stringResource(R.string.distill_editor_disabled_badge)
-                                            Text("Markdown · ${i + 1}. ${block.title.ifBlank { unnamed }}$badge")
-                                        },
-                                        enabled = block.hasContent,
-                                        onClick = {
-                                            expanded = false
+                    }
+                    if (pickerExpanded) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            source.blocks.filter { it.hasContent }.forEach { block ->
+                                val badge = if (block.enabled) "" else " · " + stringResource(R.string.distill_editor_disabled_badge)
+                                CliChoiceChip(
+                                    label = "${block.title.ifBlank { unnamed }}$badge",
+                                    selected = session.choice == block.id,
+                                    onClick = {
+                                        if (!session.busy) {
+                                            pickerExpanded = false
                                             session.export(source, block.id)
-                                        },
-                                    )
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                } else if (input != null) {
+                    val label = target?.let { stringResource(R.string.distill_file_replace, it.name.ifBlank { untitled }) } ?: newStyle
+                    Surface(
+                        onClick = { if (!session.busy) pickerExpanded = !pickerExpanded },
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                imageVector = if (pickerExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (pickerExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .padding(vertical = 2.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !session.busy) {
+                                        pickerExpanded = false
+                                        session.target = null
+                                        session.operationId = Uuid.random().toString()
+                                        session.error = null
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(newStyle, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                if (target == null) {
+                                    Icon(HugeIcons.Tick01, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                                 }
-                            } else {
-                                DropdownMenuItem(text = { Text(newStyle) }, onClick = {
-                                    expanded = false
-                                    session.target = null
-                                    session.operationId = Uuid.random().toString()
-                                    session.error = null
-                                })
-                                styles.forEachIndexed { index, style ->
-                                    DropdownMenuItem(
-                                        text = { Text("${index + 1}. " + stringResource(R.string.distill_file_replace, style.name.ifBlank { untitled })) },
-                                        onClick = {
-                                            expanded = false
+                            }
+                            styles.forEachIndexed { index, style ->
+                                HorizontalDivider(thickness = 0.65.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = !session.busy) {
+                                            pickerExpanded = false
                                             session.target = style
                                             session.operationId = Uuid.random().toString()
                                             session.error = null
-                                        },
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "${index + 1}. " + stringResource(R.string.distill_file_replace, style.name.ifBlank { untitled }),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
                                     )
+                                    if (target?.id == style.id) {
+                                        Icon(HugeIcons.Tick01, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                                    }
                                 }
                             }
                         }
@@ -682,8 +800,22 @@ private fun StyleFileSheet(
                     }
                     if (output != null) {
                         val enabled = !session.busy && output.markdown?.isBlank() != true && !hasBlankSample
-                        TextButton(onClick = { onShare(output) }, enabled = enabled) { Text(stringResource(R.string.share)) }
-                        Button(onClick = { onSave(output) }, enabled = enabled) { Text(stringResource(R.string.distill_save)) }
+                        fun explainBlocked() {
+                            val msg = when {
+                                hasBlankSample -> blankSampleHint
+                                output.markdown?.isBlank() == true -> emptyContentHint
+                                else -> null
+                            }
+                            if (msg != null) toaster.show(msg, type = ToastType.Warning)
+                        }
+                        TextButton(
+                            onClick = { if (enabled) onShare(output) else if (!session.busy) explainBlocked() },
+                            modifier = Modifier.alpha(if (enabled) 1f else 0.45f),
+                        ) { Text(stringResource(R.string.share)) }
+                        Button(
+                            onClick = { if (enabled) onSave(output) else if (!session.busy) explainBlocked() },
+                            modifier = Modifier.alpha(if (enabled) 1f else 0.45f),
+                        ) { Text(stringResource(R.string.distill_save)) }
                     }
                 }
             }

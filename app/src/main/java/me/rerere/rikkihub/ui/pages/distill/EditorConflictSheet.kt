@@ -46,7 +46,6 @@ import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 
 /**
@@ -190,12 +189,15 @@ private fun EditorConflictBlockCard(
     val shape = MaterialTheme.shapes.medium
     val refBlock = conflict.proposedBlock ?: conflict.currentBlock ?: conflict.baseBlock
     val fallback = distillBuiltInBlockLabelRes(refBlock?.key)?.let { stringResource(it) }.orEmpty()
-    val title = refBlock?.title?.ifBlank { fallback } ?: conflict.blockId
+    val unnamed = stringResource(R.string.distill_candidate_unnamed_block)
+    val title = refBlock?.title?.ifBlank { fallback }?.ifBlank { unnamed } ?: unnamed
 
     Surface(
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().amoledOutline(shape),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(0.65.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f), shape),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(10.dp),
@@ -243,14 +245,17 @@ private fun EditorOrderConflictCard(
     onCopyText: (String) -> Unit,
 ) {
     val shape = MaterialTheme.shapes.medium
-    val baseOrderText = conflictState.baseBlocks.joinToString(" · ") { it.title.ifBlank { it.id } }
-    val currentOrderText = conflictState.result.style.blocks.joinToString(" · ") { it.title.ifBlank { it.id } }
-    val proposedOrderText = conflictState.proposedBlocks.joinToString(" · ") { it.title.ifBlank { it.id } }
+    val unnamed = stringResource(R.string.distill_candidate_unnamed_block)
+    val baseOrderText = conflictState.baseBlocks.joinToString(" · ") { it.title.ifBlank { unnamed } }
+    val currentOrderText = conflictState.result.style.blocks.joinToString(" · ") { it.title.ifBlank { unnamed } }
+    val proposedOrderText = conflictState.proposedBlocks.joinToString(" · ") { it.title.ifBlank { unnamed } }
 
     Surface(
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().amoledOutline(shape),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(0.65.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f), shape),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(10.dp),
@@ -305,10 +310,10 @@ private fun ConflictVersionSnippet(
             if (text.isNotEmpty()) {
                 TextButton(
                     onClick = onCopy,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.size(width = 48.dp, height = 24.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.size(width = 52.dp, height = 32.dp),
                 ) {
-                    Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(13.dp))
+                    Icon(HugeIcons.Copy01, stringResource(R.string.copy), modifier = Modifier.size(14.dp))
                 }
             }
         }

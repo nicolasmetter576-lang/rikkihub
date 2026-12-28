@@ -1,8 +1,8 @@
 import {
-  ArrowDown, ArrowUp, BarChart3, BookText, Bot, Brain, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight,
+  ArrowDown, ArrowUp, BarChart3, Bot, Brain, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight,
   CodeXml, Copy, Earth, Ellipsis, Eraser, Feather, File, Flame, Folder, FolderOpen, Highlighter, Image, Languages, Layers, MessageSquareText, Network,
   NotebookPen, NotebookText, Package, PenLine, Pencil, Plug, Plus, Puzzle, RefreshCw, RotateCcw, Server,
-  Shrink, Smartphone, SquareTerminal, Tags, UserRound, UsersRound, WandSparkles, Wrench, Zap, type LucideIcon,
+  Shrink, Smartphone, SquareTerminal, Tags, UserRound, UsersRound, WandSparkles, Wrench, Zap, createLucideIcon, type LucideIcon,
 } from "lucide-react";
 import { useTheme } from "~/components/theme-provider";
 import { cn } from "~/lib/utils";
@@ -14,6 +14,8 @@ const pictures: Record<string, string> = import.meta.env ? import.meta.glob<stri
 const resources = Object.fromEntries(
   Object.entries(pictures).map(([path, url]) => [path.split("/rk_").pop()!.slice(0, -4), url]),
 );
+
+const Furnace = createLucideIcon("Furnace", [["path", { d: "M9 9.75c-.5-.6-.75-1.35-.75-2.15 0-1.7 1.2-2.35 1.65-3.6.7.45 1.1 1 1.25 1.75.6-1.1.75-2.35.35-3.75 2.3 1 4.25 3.1 4.25 5.6 0 .8-.25 1.55-.75 2.15M4 9.75h16M5.6 9.75C4.1 14.8 6.2 18.25 12 18.25s7.9-3.45 6.4-8.5M5 14.25C3.2 14.25 2 13.3 2 12c0-1.1.75-1.85 1.95-2M19 14.25c1.8 0 3-.95 3-2.25 0-1.1-.75-1.85-1.95-2M7.5 17.25 6.5 21.75M16.5 17.25l1 4.5M12 18.25v3.5", key: "furnace" }]]);
 
 // No shrink bitmap in the pack. Emboss the same arrows on the physical key.
 const compressionIcon = [null, Shrink] as const;
@@ -40,7 +42,7 @@ export const settingIcons = {
   tuiqiao_title: ["tuiqiao", "object_pen_line", PenLine],
   zaizao_title: ["zaizao", "object_rotate_ccw", RotateCcw],
   qubagu_title: ["qubagu", "object_highlighter", Highlighter],
-  distill_title: ["distill", "object_book_text", BookText],
+  distill_title: ["distill", "object_furnace", Furnace],
 } as const;
 
 export const actionIcons = {

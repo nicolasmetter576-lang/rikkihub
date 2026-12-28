@@ -63,7 +63,8 @@ import { cn } from "~/lib/utils";
 import { WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import { ModelField } from "@overlay/components/settings/model-field";
-import { SettingsField, SettingsSegmented } from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
+import { DistillSegmented } from "./library-surface";
 import {
   createDistillOperationId,
   distillApi,
@@ -3312,7 +3313,7 @@ export function DistillAiSelectionDialog({
                           <span className="text-xs font-medium text-foreground">
                             {t("setup.reviewPolicyLabel")}
                           </span>
-                          <SettingsSegmented
+                          <DistillSegmented
                             value={reviewCadence}
                             onChange={setReviewCadence}
                             options={[
@@ -3890,7 +3891,7 @@ export function DistillAiSelectionDialog({
 
               {/* Navigation Tabs for Work View */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-                <SettingsSegmented
+                <DistillSegmented
                   value={workTab}
                   onChange={setWorkTab}
                   options={[

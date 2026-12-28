@@ -41,8 +41,15 @@ import {
   type FurnaceNotice,
 } from "@overlay/lib/distill-furnace";
 import {
+  consumeForgeReturnPoint,
+  onForgeAuthReset,
+  getForgeWriteEpoch,
   isForgeMethod,
+  peekForgeReturnPoint,
+  readForgeExtractRecovery,
   readLastDistillSurface,
+  rememberForgeReturnPoint,
+  writeForgeExtractRecovery,
   writeLastDistillSurface,
   type ForgeMethod,
 } from "@overlay/lib/distill-session";
@@ -97,6 +104,7 @@ export default function DistillPage() {
   const { t } = useTranslation("distill");
   const { t: tf } = useTranslation("distillFurnace");
   const chatPath = useChatInputStore((state) => state.chatPath);
+  const navigate = useNavigate();
   const settings = useSettingsStore((state) => state.settings);
   const settingsStatus = useSettingsStore((state) => state.settingsStatus);
   const assistants = useSettingsStore((state) => state.settings?.assistants) ?? NO_ASSISTANTS;
@@ -113,6 +121,7 @@ export default function DistillPage() {
   const methodParam = searchParams.get("method");
   const sessionParam = searchParams.get("session");
   const stepParam = searchParams.get("step");
+  const segmentParam = searchParams.get("segment");
   const rawTabParam = searchParams.get("tab");
   const tabParam: DistillWorkspaceTab =
     rawTabParam === "style" ? "style" : rawTabParam === "trial" ? "trial" : "source";
@@ -237,6 +246,7 @@ export default function DistillPage() {
 
   const [pendingLoadNotices, setPendingLoadNotices] = React.useState<FurnaceNotice[]>([]);
   const [forgeUnsupported, setForgeUnsupported] = React.useState(false);
+  const forgeLoginEpoch = React.useSyncExternalStore(onForgeAuthReset, getForgeWriteEpoch, getForgeWriteEpoch);
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -291,6 +301,90 @@ export default function DistillPage() {
       writeLastDistillSurface({ view: "library" });
     }
   }, [activeForgeMethod, activeForgeSessionId, inForge, inFurnace, inWorkspace, viewParam]);
+
+  // Track in-app transitions from Workspace or Library -> Forge so Back returns to origin.
+  const prevRouteSnapRef = React.useRef<{
+    surface: "forge" | "workspace" | "library" | "furnace";
+    styleId: string | null;
+    tab: DistillWorkspaceTab;
+  } | null>(null);
+  const [hasReturnPoint, setHasReturnPoint] = React.useState<boolean>(() =>
+    Boolean(peekForgeReturnPoint()),
+  );
+
+  React.useEffect(() => {
+    const curSurface: "forge" | "workspace" | "library" | "furnace" = inFurnace
+      ? "furnace"
+      : inWorkspace
+        ? "workspace"
+        : inForge
+          ? "forge"
+          : "library";
+    const prev = prevRouteSnapRef.current;
+    if (prev && curSurface === "forge" && prev.surface === "workspace" && prev.styleId) {
+      rememberForgeReturnPoint({
+        route: "workspace",
+        draftId: prev.styleId,
+        tab: prev.tab,
+      });
+      setHasReturnPoint(true);
+    } else if (
+      prev &&
+      curSurface === "forge" &&
+      prev.surface === "library" &&
+      Boolean(sessionParam)
+    ) {
+      rememberForgeReturnPoint({ route: "library" });
+      setHasReturnPoint(true);
+    } else if (curSurface !== "forge") {
+      setHasReturnPoint(Boolean(peekForgeReturnPoint()));
+    }
+    prevRouteSnapRef.current = {
+      surface: curSurface,
+      styleId: activeStyleId,
+      tab: tabParam,
+    };
+  }, [activeStyleId, inForge, inFurnace, inWorkspace, sessionParam, tabParam]);
+
+  // Embedded Extract source recovery state (resumes last unfinished draft/style/job).
+  const [extractDraftId, setExtractDraftId] = React.useState<string>(() => {
+    const saved = readForgeExtractRecovery();
+    return saved?.draftId || createId();
+  });
+  const [extractStyleIdOverride, setExtractStyleIdOverride] = React.useState<string | null>(() => {
+    const saved = readForgeExtractRecovery();
+    return saved?.styleId ?? null;
+  });
+
+  const resolvedExtractStyleId = React.useMemo(() => {
+    if (extractStyleIdOverride && styles.some((s) => s.id === extractStyleIdOverride)) {
+      return extractStyleIdOverride;
+    }
+    const mapped = getCreatedStyleIdForDraft(extractDraftId);
+    if (mapped && styles.some((s) => s.id === mapped)) return mapped;
+    const activeJob = listActiveJobs.find(
+      (j) => isDistillJobActive(j.status) && styles.some((s) => s.id === j.styleId),
+    );
+    if (activeJob) return activeJob.styleId;
+    return null;
+  }, [extractDraftId, extractStyleIdOverride, listActiveJobs, styles]);
+
+  const extractStyleQuery = useQuery({
+    queryKey: DISTILL_QUERY_KEYS.style(resolvedExtractStyleId ?? ""),
+    queryFn: ({ signal }) => distillApi.getStyle(resolvedExtractStyleId!, { signal }),
+    enabled: canDistill && inForge && activeForgeMethod === "extract" && Boolean(resolvedExtractStyleId),
+    retry: false,
+  });
+  const extractStyleDetail =
+    resolvedExtractStyleId && extractStyleQuery.data?.id === resolvedExtractStyleId
+      ? extractStyleQuery.data
+      : null;
+
+  // Embedded Blend ratio ("按份数混配") state — preserves recipes/weights/locks inside Blend page.
+  const [embeddedFurnaceId, setEmbeddedFurnaceId] = React.useState<string | null>(null);
+  const [embeddedFurnaceRunId, setEmbeddedFurnaceRunId] = React.useState<string | null>(null);
+  const [embeddedFurnaceTab, setEmbeddedFurnaceTab] = React.useState<FurnacePanelTab | null>(null);
+  const activeEmbeddedFurnaceId = embeddedFurnaceId ?? currentFurnace?.id ?? "new";
 
   const activeDraftId = activeStyleId ?? draftParam ?? fallbackDraftIdRef.current;
   const activeTab: DistillWorkspaceTab = tabParam;
@@ -886,6 +980,210 @@ export default function DistillPage() {
     [mergeTarget],
   );
 
+  const handleForgeReturnBack = React.useCallback((): boolean => {
+    const point = consumeForgeReturnPoint();
+    setHasReturnPoint(false);
+    if (!point) return false;
+    if (point.route === "workspace" && point.draftId) {
+      if (styles.some((s) => s.id === point.draftId)) {
+        const targetTab: DistillWorkspaceTab =
+          point.tab === "source" || point.tab === "trial" ? point.tab : "style";
+        openStyleWorkspace(point.draftId, targetTab);
+        return true;
+      }
+      openLibrary();
+      return true;
+    }
+    if (point.route === "library") {
+      openLibrary();
+      return true;
+    }
+    return false;
+  }, [openLibrary, openStyleWorkspace, styles]);
+
+  const handleExtractStyleCreated = React.useCallback(
+    (created: DistillStyleDetail) => {
+      rememberCreatedStyleForDraft(extractDraftId, created.id);
+      setExtractStyleIdOverride(created.id);
+      writeForgeExtractRecovery({
+        styleId: created.id,
+        draftId: null,
+        jobId: created.activeJob?.jobId ?? null,
+        segment: "source",
+        updatedAt: Date.now(),
+      });
+      queryClient.setQueryData<DistillStyleDetail | undefined>(
+        DISTILL_QUERY_KEYS.style(created.id),
+        (prev) => acceptMonotonicStyleDetail(prev, created),
+      );
+      void queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.styles() });
+    },
+    [extractDraftId, queryClient],
+  );
+
+  const handleExtractJobUpdated = React.useCallback(
+    (job: DistillJob) => {
+      setExtractStyleIdOverride(job.styleId);
+      writeForgeExtractRecovery({
+        styleId: job.styleId,
+        draftId: null,
+        jobId: job.id,
+        segment: "source",
+        updatedAt: Date.now(),
+      });
+      handleJobUpdated(job);
+    },
+    [handleJobUpdated],
+  );
+
+  const handleResetExtractToNewDraft = React.useCallback(() => {
+    const freshId = createId();
+    setExtractStyleIdOverride(null);
+    setExtractDraftId(freshId);
+    writeForgeExtractRecovery({
+      styleId: null,
+      draftId: freshId,
+      jobId: null,
+      segment: "source",
+      updatedAt: Date.now(),
+    });
+  }, []);
+
+  const refreshExtractStyle = React.useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: DISTILL_QUERY_KEYS.styles() });
+    if (resolvedExtractStyleId) {
+      await queryClient.invalidateQueries({
+        queryKey: DISTILL_QUERY_KEYS.style(resolvedExtractStyleId),
+      });
+      await queryClient.invalidateQueries({
+        queryKey: DISTILL_QUERY_KEYS.materials(resolvedExtractStyleId),
+      });
+    }
+  }, [queryClient, resolvedExtractStyleId]);
+
+  const renderEmbeddedExtractSource = React.useCallback(() => {
+    const extractBrief =
+      extractStyleDetail?.activeJob ??
+      listActiveJobs.find((j) => j.styleId === resolvedExtractStyleId) ??
+      null;
+    const extractJob =
+      polling.job && resolvedExtractStyleId && polling.job.styleId === resolvedExtractStyleId
+        ? polling.job
+        : null;
+    return (
+      <div className="space-y-3">
+        {extractStyleDetail && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2 text-xs">
+            <span className="truncate text-muted-foreground">
+              {t("library.untitled") && extractStyleDetail.name.trim()
+                ? extractStyleDetail.name.trim()
+                : t("library.newDistill")}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => openStyleWorkspace(extractStyleDetail.id, "style")}
+              >
+                {t("tabs.style")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={handleResetExtractToNewDraft}
+              >
+                {t("library.newDistill")}
+              </Button>
+            </div>
+          </div>
+        )}
+        <DistillSourcePanel
+          style={extractStyleDetail}
+          draftId={resolvedExtractStyleId ?? extractDraftId}
+          templates={templates}
+          config={config}
+          activeJob={extractJob}
+          activeJobBrief={extractJob ? jobToBrief(extractJob) : extractBrief}
+          isPolling={polling.isPolling}
+          reconnecting={polling.reconnecting}
+          onStyleCreated={handleExtractStyleCreated}
+          onStyleUpdated={handleStyleUpdated}
+          onJobStarted={handleExtractJobUpdated}
+          onJobChanged={handleExtractJobUpdated}
+          onOpenStyleTab={() => {
+            if (resolvedExtractStyleId) {
+              openStyleWorkspace(resolvedExtractStyleId, "style");
+            }
+          }}
+          onOpenSettings={() => {
+            void navigate("/settings/distill");
+          }}
+          onOpenStyle={openStyleWorkspace}
+          onRefreshStyle={refreshExtractStyle}
+        />
+      </div>
+    );
+  }, [
+    config,
+    extractDraftId,
+    extractStyleDetail,
+    handleExtractJobUpdated,
+    handleExtractStyleCreated,
+    handleResetExtractToNewDraft,
+    handleStyleUpdated,
+    listActiveJobs,
+    navigate,
+    openStyleWorkspace,
+    polling.isPolling,
+    polling.job,
+    polling.reconnecting,
+    refreshExtractStyle,
+    resolvedExtractStyleId,
+    t,
+    templates,
+  ]);
+
+  const renderEmbeddedBlendRatio = React.useCallback(
+    () => (
+      <FurnacePanel
+        furnaceId={activeEmbeddedFurnaceId}
+        runId={embeddedFurnaceRunId}
+        tab={embeddedFurnaceTab}
+        styles={styles}
+        templates={templates}
+        config={config}
+        initialNotices={pendingLoadNotices}
+        onConsumeInitialNotices={() => setPendingLoadNotices([])}
+        onUrlChange={(next) => {
+          if ("furnaceId" in next && next.furnaceId) setEmbeddedFurnaceId(next.furnaceId);
+          if ("runId" in next) setEmbeddedFurnaceRunId(next.runId ?? null);
+          if ("tab" in next) setEmbeddedFurnaceTab(next.tab ?? null);
+        }}
+        onBackToLibrary={openLibrary}
+        onOpenStyle={openStyleWorkspace}
+        onOpenMerge={handleOpenMerge}
+        onStyleUpdated={handleStyleUpdated}
+        onRefreshLibrary={refreshLibrary}
+      />
+    ),
+    [
+      activeEmbeddedFurnaceId,
+      config,
+      embeddedFurnaceRunId,
+      embeddedFurnaceTab,
+      handleOpenMerge,
+      handleStyleUpdated,
+      openLibrary,
+      openStyleWorkspace,
+      pendingLoadNotices,
+      refreshLibrary,
+      styles,
+      templates,
+    ],
+  );
+
   // Strict capability guard: never issue /api/distill/* requests on legacy Android or Linux desktop hosts.
   if (!settings && settingsStatus !== "ready") {
     return (
@@ -995,6 +1293,7 @@ export default function DistillPage() {
         />
       ) : inForge ? (
         <ForgeShell
+          key={forgeLoginEpoch}
           method={activeForgeMethod}
           sessionId={activeForgeSessionId}
           stepId={stepParam}
@@ -1022,8 +1321,15 @@ export default function DistillPage() {
           onOpenExtract={() => openNewWorkspace("source")}
           onOpenFreeBlend={() => openFurnace()}
           onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
+          onOpenMerge={handleOpenMerge}
           onRefreshStyles={refreshLibrary}
           onUnsupported={() => setForgeUnsupported(true)}
+          extractActiveJobs={listActiveJobs}
+          renderExtractSource={renderEmbeddedExtractSource}
+          renderBlendRatio={renderEmbeddedBlendRatio}
+          initialSegment={segmentParam}
+          onReturnBack={handleForgeReturnBack}
+          hasReturnPoint={hasReturnPoint}
         />
       ) : !inWorkspace ? (
         <LibraryView
@@ -1273,17 +1579,17 @@ function DistillWorkspaceShell({
   return (
     <div className="rk-management flex h-dvh flex-col overflow-hidden">
       <header className="rk-tool-bar shrink-0 border-b">
-        <div className="mx-auto flex min-h-12 w-full max-w-[1160px] flex-wrap items-center gap-2 px-3 py-1 sm:px-4">
-          <Button type="button" variant="ghost" size="sm" onClick={onBack}>
+        <div className="mx-auto flex min-h-12 w-full max-w-[1160px] flex-wrap items-center gap-1.5 px-2.5 py-1 sm:gap-2 sm:px-4">
+          <Button type="button" variant="ghost" size="sm" className="min-h-10 sm:min-h-8" onClick={onBack}>
             <ArrowLeft className="size-4" />
-            <span>{t("nav.backToLibrary")}</span>
+            <span className="hidden sm:inline">{t("nav.backToLibrary")}</span>
           </Button>
 
           {style ? (
             <button
               type="button"
               onClick={onOpenMeta}
-              className="mr-auto flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-sm font-semibold hover:bg-accent"
+              className="mr-auto flex min-h-10 min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-sm font-semibold hover:bg-accent sm:min-h-8"
             >
               <span className="truncate">{title}</span>
               <Pencil className="size-3.5 shrink-0 text-muted-foreground" />
@@ -1314,6 +1620,7 @@ function DistillWorkspaceShell({
               type="button"
               variant="outline"
               size="sm"
+              className="hidden sm:inline-flex"
               onClick={() => onOpenMerge([{ styleId: style.id, versionMode: "current", blockIds: null }])}
             >
               <GitMerge className="size-4" />
@@ -1321,7 +1628,13 @@ function DistillWorkspaceShell({
             </Button>
           )}
 
-          <Button variant="ghost" size="icon-sm" asChild title={t("nav.settings")}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            asChild
+            className="min-h-10 min-w-10 sm:min-h-8 sm:min-w-8"
+            title={t("nav.settings")}
+          >
             <Link to="/settings/distill" aria-label={t("nav.settings")}>
               <Settings className="size-4" />
             </Link>

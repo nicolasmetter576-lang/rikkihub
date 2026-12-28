@@ -36,8 +36,8 @@ import {
 import { Input } from "~/components/ui/input";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
-import { CreateNameDialog } from "@overlay/components/settings/settings-ui";
 import { distillApi } from "@overlay/lib/distill";
+import { PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS } from "./library-surface";
 import type {
   DistillMaterial,
   DistillMaterialMatch,
@@ -1475,6 +1475,47 @@ export function BookContentsDialog({
                   </div>
                 </div>
 
+                {/* Inline chapter rename strip (eliminates nested CreateNameDialog) */}
+                {renameSectionOpen && (
+                  <form
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      const input = event.currentTarget.elements.namedItem(
+                        "rename-section-input",
+                      ) as HTMLInputElement | null;
+                      void handleConfirmRenameSection(input?.value ?? activeSection?.title ?? "");
+                    }}
+                    className="flex flex-wrap items-center gap-2 rounded-md border border-primary/35 bg-primary/5 p-2"
+                  >
+                    <Input
+                      name="rename-section-input"
+                      defaultValue={activeSection?.title ?? ""}
+                      disabled={busyEdit}
+                      placeholder={t("book.renameSectionPlaceholder")}
+                      className="h-9 min-w-[160px] flex-1 bg-background text-xs sm:h-8"
+                      autoFocus
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className={TOUCH_BTN_CLASS}
+                      disabled={busyEdit}
+                      onClick={() => setRenameSectionOpen(false)}
+                    >
+                      {t("common.cancel")}
+                    </Button>
+                    <Button
+                      type="submit"
+                      size="xs"
+                      className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+                      disabled={busyEdit}
+                    >
+                      {t("common.save")}
+                    </Button>
+                  </form>
+                )}
+
                 {readerSelection && (
                   <div
                     role="region"
@@ -1658,17 +1699,6 @@ export function BookContentsDialog({
           )}
         </DialogContent>
       </Dialog>
-
-      <CreateNameDialog
-        open={renameSectionOpen}
-        onOpenChange={setRenameSectionOpen}
-        title={t("book.renameSection")}
-        initialName={activeSection?.title ?? ""}
-        placeholder={t("book.renameSectionPlaceholder")}
-        submitLabel={t("common.save")}
-        loading={busyEdit}
-        onSubmit={handleConfirmRenameSection}
-      />
     </>
   );
 }

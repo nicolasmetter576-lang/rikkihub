@@ -86,7 +86,7 @@
     <string name="distill_recipe_file_err_newer">這個丹方檔案來自更新版本，請升級應用後再匯入。</string>
     <string name="distill_recipe_file_err_invalid">檔案損壞或格式不符，請選擇有效的丹方檔案（.rikkirecipe.json）。</string>
     <string name="distill_recipe_file_err_is_style">這是文風檔案，請到「文風庫 → 更多 → 匯入」中匯入。</string>
-    <string name="distill_recipe_file_err_is_template">這是範本檔案，請到「設定 → 寫作 → 提煉」的範本管理中匯入。</string>
+    <string name="distill_recipe_file_err_is_template">這是範本檔案，請到「設定 → 寫作 → 煉丹爐」的範本管理中匯入。</string>
     <string name="distill_recipe_file_err_not_found">找不到該丹方，可能已被刪除。</string>
     <string name="distill_recipe_file_err_save_failed">儲存檔案失敗，你的修改已保留，請重試。</string>
     <string name="distill_recipe_file_err_import_failed">匯入丹方失敗，請重試。</string>

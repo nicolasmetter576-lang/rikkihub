@@ -1,6 +1,12 @@
 <resources>
     <string name="distill_forge_grid_nav_label">Девять способов ковки</string>
     <string name="distill_forge_grid_cell_a11y">%1$s, %2$s</string>
+    <string name="distill_forge_grid_cell_a11y_status">%1$s, %2$s, %3$s</string>
+    <string name="distill_forge_grid_row_a11y">%1$s, %2$s, %3$s</string>
+    <string name="distill_forge_grid_row_a11y_status">%1$s, %2$s, %3$s, %4$s</string>
+    <string name="distill_forge_grid_switch_method">Сменить</string>
+    <string name="distill_forge_grid_status_running">Выполняется</string>
+    <string name="distill_forge_grid_status_attention">Нужно проверить</string>
 
     <string name="distill_forge_grid_method_extract">Выжимка</string>
     <string name="distill_forge_grid_method_blend">Сплав</string>
@@ -12,13 +18,23 @@
     <string name="distill_forge_grid_method_compare">Сравнение</string>
     <string name="distill_forge_grid_method_temper">Закалка</string>
 
-    <string name="distill_forge_grid_desc_extract">Извлечь приёмы письма из текста</string>
-    <string name="distill_forge_grid_desc_blend">Соединить новые приёмы со стилем</string>
-    <string name="distill_forge_grid_desc_condense">Убрать лишнее и оформить</string>
-    <string name="distill_forge_grid_desc_generalize">Отделить приёмы от сеттинга</string>
-    <string name="distill_forge_grid_desc_heart">Создать стиль из ощущения</string>
-    <string name="distill_forge_grid_desc_branch">Создать ответвление стиля</string>
-    <string name="distill_forge_grid_desc_feedback">Доработать стиль по заметкам</string>
-    <string name="distill_forge_grid_desc_compare">Сравнить несколько стилей</string>
-    <string name="distill_forge_grid_desc_temper">Проверить стиль на разных задачах</string>
+    <string name="distill_forge_grid_short_extract">Из текста</string>
+    <string name="distill_forge_grid_short_blend">Влить приём</string>
+    <string name="distill_forge_grid_short_condense">Убрать лишнее</string>
+    <string name="distill_forge_grid_short_generalize">Без сеттинга</string>
+    <string name="distill_forge_grid_short_heart">По ощущению</string>
+    <string name="distill_forge_grid_short_branch">Ответвление</string>
+    <string name="distill_forge_grid_short_feedback">По правкам</string>
+    <string name="distill_forge_grid_short_compare">Сравнить</string>
+    <string name="distill_forge_grid_short_temper">Проверка</string>
+
+    <string name="distill_forge_grid_desc_extract">Извлечь стиль письма из текста</string>
+    <string name="distill_forge_grid_desc_blend">Вплести другие приёмы в стиль</string>
+    <string name="distill_forge_grid_desc_condense">Убрать повторы и сохранить смысл</string>
+    <string name="distill_forge_grid_desc_generalize">Убрать эпоху и жанр, оставить почерк</string>
+    <string name="distill_forge_grid_desc_heart">Создать стиль из одного ощущения</string>
+    <string name="distill_forge_grid_desc_branch">Сохранить основу и развить ветвь</string>
+    <string name="distill_forge_grid_desc_feedback">Пометить текст и поправить стиль</string>
+    <string name="distill_forge_grid_desc_compare">Сравнить отличия нескольких стилей</string>
+    <string name="distill_forge_grid_desc_temper">Проверить стиль на нескольких задачах</string>
 </resources>

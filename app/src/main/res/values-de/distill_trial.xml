@@ -13,7 +13,7 @@
     <string name="distill_trial_source_candidate">Kandidat</string>
     <string name="distill_trial_source_version">Version</string>
     <string name="distill_trial_source_candidate_named">Kandidat #%1$d</string>
-    <string name="distill_trial_identity_label">Identität &amp; Vorgabe</string>
+    <string name="distill_trial_identity_label">Schreibidentität</string>
     <string name="distill_trial_identity_temp">Temporäre Identität</string>
     <string name="distill_trial_identity_assistant">Assistent wählen</string>
     <string name="distill_trial_identity_hint">Hauptidentität für das Probeschreiben</string>
@@ -36,7 +36,7 @@
     <string name="distill_trial_preview_role_system">System</string>
     <string name="distill_trial_preview_role_user">Nutzer</string>
     <string name="distill_trial_preview_role_assistant">Assistent</string>
-    <string name="distill_trial_bank_global">Global</string>
+    <string name="distill_trial_bank_global">Allgemein</string>
     <string name="distill_trial_bank_style">Dieser Stil</string>
     <string name="distill_trial_mode_all">Alle</string>
     <string name="distill_trial_mode_free">Frei</string>
@@ -48,7 +48,7 @@
     <string name="distill_trial_task_edit_once">Nur für diesen Lauf</string>
     <string name="distill_trial_task_duplicate">Duplizieren</string>
     <string name="distill_trial_task_move_to_style">Zu diesem Stil</string>
-    <string name="distill_trial_task_move_to_global">Nach Global</string>
+    <string name="distill_trial_task_move_to_global">In Allgemein</string>
     <string name="distill_trial_task_reset">Original wiederherstellen</string>
     <string name="distill_trial_task_delete">Löschen</string>
     <string name="distill_trial_task_hide">Ausblenden</string>
@@ -67,7 +67,7 @@
     <string name="distill_trial_task_material_free">Referenztext (optional)</string>
     <string name="distill_trial_task_material_hint">Wird wortwörtlich in dieser Gruppe gespeichert</string>
     <string name="distill_trial_task_focus_label">Beobachtungsfokus (nur für dich)</string>
-    <string name="distill_trial_task_focus_hint">Wird nicht an das Schreibmodell gesendet</string>
+    <string name="distill_trial_task_focus_hint">Wird nicht an die KI gesendet, z. B. ob Handlungen Erklärungen ersetzen</string>
     <string name="distill_trial_task_scope_label">Sammlung</string>
     <string name="distill_trial_task_search_hint">Aufgaben suchen</string>
     <string name="distill_trial_task_empty">Hier sind noch keine Aufgaben.</string>
@@ -84,14 +84,14 @@
     <string name="distill_trial_gen_running">Wird erzeugt…</string>
     <string name="distill_trial_gen_results">Erzeugte Entwürfe (%1$d)</string>
     <string name="distill_trial_gen_use_now">Sofort nutzen</string>
-    <string name="distill_trial_gen_save_global">Global sichern</string>
+    <string name="distill_trial_gen_save_global">Allgemein sichern</string>
     <string name="distill_trial_gen_save_style">Im Stil sichern</string>
     <string name="distill_trial_status_running">Läuft</string>
     <string name="distill_trial_status_ready">Bereit</string>
     <string name="distill_trial_status_review">Änderungen prüfen</string>
     <string name="distill_trial_status_failed">Fehlgeschlagen</string>
     <string name="distill_trial_status_stopped">Gestoppt</string>
-    <string name="distill_trial_status_unconfirmed">Prüfung nötig</string>
+    <string name="distill_trial_status_unconfirmed">Evtl. gesendet</string>
     <string name="distill_trial_piece_queued">Warteschlange</string>
     <string name="distill_trial_piece_running">Schreibt…</string>
     <string name="distill_trial_piece_completed">Fertig</string>
@@ -149,7 +149,7 @@
     <string name="distill_trial_tune_instruction_label">Zusätzliche Anpassungshinweise</string>
     <string name="distill_trial_tune_instruction_hint">Optionaler Gesamthinweis für die Stilanpassung</string>
     <string name="distill_trial_tune_model_label">Anpassungsmodell</string>
-    <string name="distill_trial_tune_confirm_unconfirmed">Anfragen mit unbekanntem Ergebnis erneut senden</string>
+    <string name="distill_trial_tune_confirm_unconfirmed">Erneutes Senden eventuell gesendeter Anfragen bestätigen</string>
     <string name="distill_trial_tune_submit_direct">Anpassen &amp; neu (%1$d)</string>
     <string name="distill_trial_tune_submit_review">Kandidat zur Prüfung erzeugen</string>
     <string name="distill_trial_tune_submit_plain">Unverändert neu (%1$d)</string>
@@ -170,7 +170,7 @@
     <string name="distill_trial_err_not_found">Probeeintrag nicht gefunden.</string>
     <string name="distill_trial_err_revision_conflict">Daten wurden anderswo geändert. Bitte aktualisieren.</string>
     <string name="distill_trial_err_invalid_question">Prüfe Aufgabentext und erforderlichen Ausgangstext.</string>
-    <string name="distill_trial_err_builtin_global">Integrierte Aufgaben bleiben in der globalen Sammlung.</string>
+    <string name="distill_trial_err_builtin_global">Integrierte Aufgaben bleiben in der allgemeinen Sammlung.</string>
     <string name="distill_trial_err_empty_sample">Der Text der Leseprobe darf nicht leer sein.</string>
     <string name="distill_trial_err_busy">Diese Probegruppe läuft gerade.</string>
     <string name="distill_trial_err_note_mismatch">Die Markierung passt nicht zum Text.</string>
@@ -184,6 +184,23 @@
     <string name="distill_trial_err_piece_mismatch">Der gewählte Bewertungstext gehört nicht zu dieser Runde.</string>
     <string name="distill_trial_err_round_missing">Gewählte Runde wurde nicht gefunden.</string>
     <string name="distill_trial_err_empty_feedback">Füge mindestens eine Anmerkung, Bewertung oder Anweisung hinzu.</string>
-    <string name="distill_trial_err_unconfirmed">Ausgewählte Aufgaben enthalten unbestätigte Ergebnisse. Erst bestätigen.</string>
+    <string name="distill_trial_err_unconfirmed">Ausgewählte Aufgaben enthalten eventuell bereits gesendete Anfragen. Erst bestätigen.</string>
     <string name="distill_trial_err_generic">Vorgang fehlgeschlagen. Bitte erneut versuchen.</string>
+
+    <string name="distill_trial_gen_used_badge">Gewählt</string>
+    <string name="distill_trial_gen_stop">Erzeugung stoppen</string>
+    <string name="distill_trial_prompt_bar_prefix">Aufgabe: %1$s</string>
+    <string name="distill_trial_prompt_bar_label">Aufgabe &amp; Vorlage</string>
+    <string name="distill_trial_annotate_hint">Markiere Text zum Anmerken oder um gelungene Stellen zu behalten</string>
+    <string name="distill_trial_version_number">Version %1$d</string>
+    <string name="distill_trial_identity_default_summary">Standard-Schreibpartner</string>
+    <string name="distill_trial_identity_custom_summary">Eigene Identität</string>
+    <string name="distill_trial_model_default_summary">Standardmodell verwenden</string>
+    <string name="distill_trial_need_questions">Wähle zuerst mindestens eine Aufgabe aus</string>
+    <string name="distill_trial_need_style_ready">Stil wird geladen, bitte warten</string>
+    <string name="distill_trial_new_group_restored">Einstellungen der vorherigen Gruppe übernommen</string>
+    <string name="distill_trial_library_load_failed">Probeeinträge konnten nicht geladen werden. Bitte erneut versuchen.</string>
+    <string name="distill_trial_reextract_unavailable">Hier gibt es kein Quellbuch. Kehre zum Editor zurück, um fehlende Blöcke zu ergänzen.</string>
+    <string name="distill_trial_err_style_not_found">Der verknüpfte Stil existiert nicht mehr.</string>
+    <string name="distill_trial_err_sample_order">Reihenfolge der Leseproben hat sich geändert. Bitte aktualisieren.</string>
 </resources>

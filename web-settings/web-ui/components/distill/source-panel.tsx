@@ -42,11 +42,7 @@ import { chatChoice, choiceDetails, isCliModel } from "~/lib/cli-models";
 import { getModelDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
 import { ModelField } from "@overlay/components/settings/model-field";
-import {
-  CreateNameDialog,
-  SettingsField,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
+import { SettingsField } from "@overlay/components/settings/settings-ui";
 import { ApiError } from "~/services/api";
 import { createId } from "@overlay/lib/id";
 import {
@@ -55,7 +51,18 @@ import {
   extractDistillErrorInfo,
 } from "@overlay/lib/distill";
 import { resolveBlockDisplayTitle } from "@overlay/lib/distill-library";
-import { DISTILL_QUERY_KEYS } from "@overlay/lib/distill-state";
+import {
+  DISTILL_QUERY_KEYS,
+  readDistillLocalDraft,
+  useBeforeUnloadGuard,
+  writeDistillLocalDraft,
+} from "@overlay/lib/distill-state";
+import {
+  BlockedActionButton,
+  DistillSegmented,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 import {
   DISTILL_BUILTIN_BRIEF_ID,
   type DistillBatchOptions,
@@ -1326,9 +1333,22 @@ export function DistillSourcePanel({
   const effectiveDraftId = style?.id ?? draftId ?? null;
   const draftKey = effectiveDraftId ? `distill:source:${effectiveDraftId}` : "distill:source:new";
 
-  const [rawSavedDraft, setRawSavedDraft] = usePanelDraft<PersistedSourceDraft>(draftKey, {
+  const [rawSessionDraft, setRawSessionDraft] = usePanelDraft<PersistedSourceDraft>(draftKey, {
     persist: true,
   });
+  const rawSavedDraft = React.useMemo(
+    () => rawSessionDraft ?? readDistillLocalDraft<PersistedSourceDraft>(draftKey),
+    [draftKey, rawSessionDraft],
+  );
+  const draftKeyRef = React.useRef(draftKey);
+  draftKeyRef.current = draftKey;
+  const setRawSavedDraft = React.useCallback(
+    (next: PersistedSourceDraft | undefined, destination?: string) => {
+      setRawSessionDraft(next, destination);
+      writeDistillLocalDraft(destination ?? draftKeyRef.current, next);
+    },
+    [setRawSessionDraft],
+  );
   const savedDraft = isPersistedSourceDraft(rawSavedDraft) ? rawSavedDraft : undefined;
 
   const baselineValues = React.useMemo(
@@ -1344,6 +1364,7 @@ export function DistillSourcePanel({
   const conflictedFields = savedDraft?.conflictedFields ?? [];
   const hasUnresolvedConflict = conflictedFields.length > 0;
   const explicitTemplateChanged = Boolean(savedDraft?.explicitTemplateChanged);
+  useBeforeUnloadGuard(isDirty || hasUnresolvedConflict);
 
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
   const lastSelRef = React.useRef<{ start: number; end: number }>({ start: 0, end: 0 });
@@ -1364,6 +1385,8 @@ export function DistillSourcePanel({
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [submittingJob, setSubmittingJob] = React.useState(false);
   const [saveTemplateOpen, setSaveTemplateOpen] = React.useState(false);
+  const [saveTemplateName, setSaveTemplateName] = React.useState("");
+  const [savingTemplateCopy, setSavingTemplateCopy] = React.useState(false);
 
   // Persisted 1-to-1 template->style block map for the current style even after clean draft clears.
   const styleBlockMapRef = React.useRef<{
@@ -3994,7 +4017,7 @@ export function DistillSourcePanel({
             </div>
           </div>
 
-          <SettingsSegmented<"paste" | "book">
+          <DistillSegmented<"paste" | "book">
             value={sourceInputMode}
             onChange={handleSourceInputModeChange}
             options={[
@@ -4054,7 +4077,7 @@ export function DistillSourcePanel({
                   <span className="text-xs font-medium text-muted-foreground">
                     {t("source.scopeLabel")}
                   </span>
-                  <SettingsSegmented<DistillExtractScopeMode>
+                  <DistillSegmented<DistillExtractScopeMode>
                     value={state.extractScopeMode}
                     onChange={handleScopeChange}
                     options={[
@@ -4153,7 +4176,7 @@ export function DistillSourcePanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium">{t("source.extractModeLabel")}</span>
-            <SettingsSegmented<DistillExtractTargetMode>
+            <DistillSegmented<DistillExtractTargetMode>
               value={state.extractTargetMode}
               onChange={(extractTargetMode) =>
                 updateState((prev) => ({ ...prev, extractTargetMode }), {
@@ -4438,7 +4461,7 @@ export function DistillSourcePanel({
                 </p>
               )}
             </div>
-            <SettingsSegmented<"follow" | "on" | "off">
+            <DistillSegmented<"follow" | "on" | "off">
               value={streamSegValue}
               onChange={(next) => {
                 const nextStream = next === "on" ? true : next === "off" ? false : null;
@@ -4488,12 +4511,68 @@ export function DistillSourcePanel({
         targetBlockIds={effectiveTargetBlockIds}
       />
 
-      {/* Primary actions footer */}
-      <div className="space-y-2 pt-1">
-        <div className="flex flex-wrap items-center gap-2">
+      {/* Inline save-extra-as-template bar (zero centered modal) */}
+      {saveTemplateOpen && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (savingTemplateCopy) return;
+            setSavingTemplateCopy(true);
+            void Promise.resolve(
+              handleSaveExtraAsTemplate(
+                saveTemplateName ||
+                  (selectedRawTemplate
+                    ? t("template.duplicateName", { name: selectedRawTemplate.name })
+                    : ""),
+              ),
+            ).finally(() => setSavingTemplateCopy(false));
+          }}
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-primary/35 bg-primary/5 p-3"
+        >
+          <span className="text-xs font-semibold text-foreground">
+            {t("source.saveExtraAsTemplate")}
+          </span>
+          <Input
+            value={saveTemplateName}
+            disabled={savingTemplateCopy}
+            onChange={(event) => setSaveTemplateName(event.target.value)}
+            placeholder={
+              selectedRawTemplate
+                ? t("template.duplicateName", { name: selectedRawTemplate.name })
+                : t("common.unnamed")
+            }
+            className="h-9 min-w-[180px] flex-1 bg-background text-sm"
+            autoFocus
+          />
           <Button
             type="button"
-            disabled={submittingJob || startDisabledReason !== null}
+            variant="outline"
+            size="sm"
+            className={TOUCH_BTN_CLASS}
+            disabled={savingTemplateCopy}
+            onClick={() => setSaveTemplateOpen(false)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button
+            type="submit"
+            size="sm"
+            className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+            disabled={savingTemplateCopy}
+          >
+            {savingTemplateCopy && <Loader2 className="size-4 motion-safe:animate-spin" />}
+            <span>{t("common.save")}</span>
+          </Button>
+        </form>
+      )}
+
+      {/* Primary actions sticky footer */}
+      <div className="sticky bottom-0 z-10 space-y-1.5 border-t bg-background/95 py-2.5 backdrop-blur">
+        <div className="flex flex-wrap items-center gap-2">
+          <BlockedActionButton
+            type="button"
+            busy={submittingJob}
+            blockedReason={startDisabledReason}
             onClick={() => void handleStartJob()}
           >
             {submittingJob ? (
@@ -4510,12 +4589,13 @@ export function DistillSourcePanel({
                     ? t("source.restart")
                     : t("source.start")}
             </span>
-          </Button>
+          </BlockedActionButton>
 
-          <Button
+          <BlockedActionButton
             type="button"
             variant="outline"
-            disabled={!hasSubstantiveInput || savingDraft}
+            busy={savingDraft}
+            blockedReason={!hasSubstantiveInput ? t("source.emptyInputHint") : null}
             onClick={() => void persistDraftNow()}
           >
             {savingDraft ? (
@@ -4524,9 +4604,14 @@ export function DistillSourcePanel({
               <Save className="size-4" />
             )}
             <span>{savingDraft ? t("source.savingDraft") : t("source.saveDraft")}</span>
-          </Button>
+          </BlockedActionButton>
 
-          <Button type="button" variant="outline" onClick={onOpenStyleTab}>
+          <Button
+            type="button"
+            variant="outline"
+            className={TOUCH_BTN_CLASS}
+            onClick={onOpenStyleTab}
+          >
             <FilePenLine className="size-4" />
             <span>{t("source.goToStyle")}</span>
           </Button>
@@ -4536,20 +4621,6 @@ export function DistillSourcePanel({
           <p className="text-xs text-muted-foreground">{startDisabledReason}</p>
         )}
       </div>
-
-      <CreateNameDialog
-        open={saveTemplateOpen}
-        onOpenChange={setSaveTemplateOpen}
-        title={t("source.saveExtraAsTemplate")}
-        initialName={
-          selectedRawTemplate
-            ? t("template.duplicateName", { name: selectedRawTemplate.name })
-            : ""
-        }
-        placeholder={t("common.unnamed")}
-        submitLabel={t("common.save")}
-        onSubmit={handleSaveExtraAsTemplate}
-      />
 
       {/* Independent Component 3 (Dialog): AI Selection & Autonomous Reading */}
       <DistillAiSelectionDialog

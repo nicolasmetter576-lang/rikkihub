@@ -5,6 +5,7 @@ import type {
   ForgeCommand,
   ForgeDraft,
   ForgeStep,
+  ForgeWorkBindings,
 } from "@overlay/lib/distill-session";
 import {
   BranchWorkspace,
@@ -33,6 +34,7 @@ export interface ForgeWorkbenchProps {
   onFreeBlend: () => void;
   onTrial: (styleId: string) => void;
   zh: boolean;
+  ui: ForgeWorkBindings;
 }
 
 export function ForgeWorkbench({
@@ -47,6 +49,7 @@ export function ForgeWorkbench({
   onFreeBlend,
   onTrial,
   zh,
+  ui,
 }: ForgeWorkbenchProps) {
   const shared = {
     draft,
@@ -59,6 +62,7 @@ export function ForgeWorkbench({
     onExtract,
     onFreeBlend,
     onTrial,
+    ui,
   };
 
   let body: React.ReactNode;
@@ -92,10 +96,10 @@ export function ForgeWorkbench({
       break;
     default:
       body = (
-        <div className="rounded-xl border border-dashed bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
+        <div className="rounded-lg border border-dashed bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
           {tx(
             zh,
-            `暂不支持的炼法标识：${method}`,
+            `暂不支持的炼法：${method}`,
             `Unsupported forge method: ${method}`,
           )}
         </div>

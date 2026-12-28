@@ -4,7 +4,7 @@
     <string name="distill_exchange_samples_count">미리보기 예문 (%1$d편)</string>
     <string name="distill_exchange_samples_append_note">기존 예문 뒤에 추가됩니다. 제목과 본문이 모두 같은 예문은 중복 추가되지 않으며 기존 예문과 기본 예문은 유지됩니다.</string>
     <string name="distill_exchange_sample_empty_error">선택한 예문의 본문은 비워 둘 수 없습니다.</string>
-    <string name="distill_exchange_err_template_in_style">이 파일은 템플릿 파일입니다. 템플릿 설정에서 가져오세요.</string>
+    <string name="distill_exchange_err_template_in_style">이 파일은 템플릿 파일입니다. 설정 → 글쓰기 → 연단로 → 템플릿 관리에서 가져오세요.</string>
     <string name="distill_exchange_template_import">템플릿 가져오기</string>
     <string name="distill_exchange_template_export">템플릿 내보내기</string>
     <string name="distill_exchange_template_privacy">템플릿 이름, 단계, 지침, 블록, 출력 형식만 포함됩니다. 문체, 원문 자료, 모델 설정은 포함되지 않습니다. 여기에서의 수정은 내보내는 사본에만 반영됩니다.</string>

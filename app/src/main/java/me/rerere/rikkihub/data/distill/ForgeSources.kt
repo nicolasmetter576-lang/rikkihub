@@ -117,11 +117,10 @@ internal class ForgeSources(
             val styleRow = dao.getStyle(styleId)?.takeIf { it.deletedAt == null }
                 ?: throw ForgeFailure(DistillErrorCodes.STYLE_NOT_FOUND, 404)
 
-            if (requestedVersionId == null && requestedCandidateId == null &&
-                source.revision > 0L && styleRow.revision != source.revision
-            ) {
-                throw ForgeFailure(DistillErrorCodes.STYLE_REVISION_CONFLICT, 409)
-            }
+            // 当前稿随内容更新，旧选段必须仍能核实原句。固定版本和候选另行校验。
+            if (requestedVersionId == null && requestedCandidateId == null && source.revision > 0L &&
+                styleRow.revision != source.revision && source.ranges.any { it.quote.isEmpty() }
+            ) throw ForgeFailure(DistillErrorCodes.RANGES_NEED_REVIEW, 409)
 
             val liveBlocks = loadStyleBlocksInTx(styleRow.id)
             val styleTemplateSnapshot = loadTemplateBlobInTx(styleRow.templateSnapshotBlobId)
@@ -563,9 +562,6 @@ internal class ForgeSources(
                 }
 
                 else -> {
-                    if (explicitJobId == null && source.revision > 0L && styleRow.revision != source.revision) {
-                        throw ForgeFailure(DistillErrorCodes.STYLE_REVISION_CONFLICT, 409)
-                    }
                     versionRow = null
                     candidateRow = null
                     styleBlockIds = dao.listBlocks(styleRow.id).mapTo(HashSet()) { it.id }

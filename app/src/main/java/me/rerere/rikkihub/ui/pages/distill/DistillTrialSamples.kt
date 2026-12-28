@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.ui.pages.distill
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -19,16 +19,18 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -50,12 +53,14 @@ import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Star
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.distill.DistillReadingSample
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
@@ -64,7 +69,13 @@ import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.ReadingScene
 import me.rerere.rikkihub.ui.theme.ReadingSurface
 import me.rerere.rikkihub.ui.theme.amoledOutline
+import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.composerSurface
+
+private sealed interface SampleEditorTarget {
+    data object Create : SampleEditorTarget
+    data class Edit(val sample: DistillReadingSample) : SampleEditorTarget
+}
 
 @Composable
 internal fun DistillTrialSamplesSection(
@@ -79,6 +90,7 @@ internal fun DistillTrialSamplesSection(
     onCopyText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = MaterialTheme.colorScheme
     val activeSamples = remember(samples) {
         samples.filterNot { it.deleted }.sortedWith(compareBy<DistillReadingSample> { it.orderIndex }.thenBy { it.id })
     }
@@ -90,11 +102,9 @@ internal fun DistillTrialSamplesSection(
     val currentIdx = activeSamples.indexOfFirst { it.id == selectedId }.let { if (it >= 0) it else 0 }
     val currentSample = activeSamples.getOrNull(currentIdx)
 
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var editingSample by remember { mutableStateOf<DistillReadingSample?>(null) }
+    var editorTarget by remember { mutableStateOf<SampleEditorTarget?>(null) }
 
     Column(modifier = modifier.fillMaxSize().testTag("distill_trial_samples_section")) {
-        // Standalone hint & sample selector strip
         if (activeSamples.isEmpty()) {
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(AppSpacing.lg),
@@ -107,15 +117,15 @@ internal fun DistillTrialSamplesSection(
                     Text(
                         text = stringResource(R.string.distill_trial_samples_empty),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
                     )
                     Text(
                         text = stringResource(R.string.distill_trial_sample_hint),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
                     )
                     Button(
-                        onClick = { showCreateDialog = true },
+                        onClick = { editorTarget = SampleEditorTarget.Create },
                         enabled = !busy,
                         modifier = Modifier.testTag("distill_trial_sample_add_empty"),
                     ) {
@@ -130,7 +140,7 @@ internal fun DistillTrialSamplesSection(
                 CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                        contentPadding = PaddingValues(horizontal = AppSpacing.sm),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         itemsIndexed(activeSamples, key = { _, s -> s.id }) { idx, sample ->
@@ -147,109 +157,137 @@ internal fun DistillTrialSamplesSection(
                         }
                     }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
             }
 
             if (currentSample != null) {
-                // Sample header & actions
+                var menuOpen by remember(currentSample.id) { mutableStateOf(false) }
+
+                // Clean sample title row: title + default badge + single overflow menu
                 CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = AppSpacing.sm, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        Text(
+                            text = currentSample.title.ifBlank { "#${currentIdx + 1}" },
+                            style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (currentSample.isDefault) {
+                            TrialCompactBadge(
+                                text = stringResource(R.string.distill_trial_sample_default_badge),
+                                highlighted = true,
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Box {
+                            IconButton(
+                                onClick = { menuOpen = true },
+                                enabled = !busy,
+                                modifier = Modifier.size(32.dp).testTag("distill_trial_sample_more"),
                             ) {
-                                Text(
-                                    text = currentSample.title.ifBlank { "#${currentIdx + 1}" },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
+                                Icon(
+                                    HugeIcons.MoreVertical,
+                                    stringResource(R.string.more_options),
+                                    modifier = Modifier.size(18.dp),
                                 )
-                                if (currentSample.isDefault) {
-                                    TrialCompactBadge(
-                                        text = stringResource(R.string.distill_trial_sample_default_badge),
-                                        highlighted = true,
+                            }
+                            DropdownMenu(
+                                expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false },
+                            ) {
+                                if (!currentSample.isDefault) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.distill_trial_sample_set_default)) },
+                                        leadingIcon = { Icon(HugeIcons.Star, null, modifier = Modifier.size(16.dp)) },
+                                        onClick = {
+                                            menuOpen = false
+                                            onSetDefault(currentSample)
+                                        },
+                                        modifier = Modifier.testTag("distill_trial_sample_set_default"),
                                     )
                                 }
+                                if (activeSamples.size > 1) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.distill_move_up)) },
+                                        leadingIcon = { Icon(HugeIcons.ArrowUp01, null, modifier = Modifier.size(16.dp)) },
+                                        enabled = currentIdx > 0,
+                                        onClick = {
+                                            menuOpen = false
+                                            onMoveSample(currentSample, -1)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.distill_move_down)) },
+                                        leadingIcon = { Icon(HugeIcons.ArrowDown01, null, modifier = Modifier.size(16.dp)) },
+                                        enabled = currentIdx < activeSamples.lastIndex,
+                                        onClick = {
+                                            menuOpen = false
+                                            onMoveSample(currentSample, 1)
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.distill_trial_sample_rename)) },
+                                    leadingIcon = { Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp)) },
+                                    onClick = {
+                                        menuOpen = false
+                                        editorTarget = SampleEditorTarget.Edit(currentSample)
+                                    },
+                                )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.delete), color = colors.error) },
+                                    leadingIcon = {
+                                        Icon(HugeIcons.Delete01, null, tint = colors.error, modifier = Modifier.size(16.dp))
+                                    },
+                                    onClick = {
+                                        menuOpen = false
+                                        onDeleteSample(currentSample)
+                                    },
+                                )
                             }
-                        }
-
-                        if (!currentSample.isDefault) {
-                            TextButton(
-                                onClick = { onSetDefault(currentSample) },
-                                enabled = !busy,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(28.dp).testTag("distill_trial_sample_set_default"),
-                            ) {
-                                Icon(HugeIcons.Star, null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(3.dp))
-                                Text(stringResource(R.string.distill_trial_sample_set_default), style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        if (activeSamples.size > 1) {
-                            IconButton(
-                                onClick = { onMoveSample(currentSample, -1) },
-                                enabled = !busy && currentIdx > 0,
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(HugeIcons.ArrowUp01, stringResource(R.string.distill_move_up), modifier = Modifier.size(15.dp))
-                            }
-                            IconButton(
-                                onClick = { onMoveSample(currentSample, 1) },
-                                enabled = !busy && currentIdx < activeSamples.lastIndex,
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(HugeIcons.ArrowDown01, stringResource(R.string.distill_move_down), modifier = Modifier.size(15.dp))
-                            }
-                        }
-                        IconButton(
-                            onClick = { editingSample = currentSample },
-                            enabled = !busy,
-                            modifier = Modifier.size(28.dp),
-                        ) {
-                            Icon(HugeIcons.PencilEdit01, stringResource(R.string.distill_trial_sample_rename), modifier = Modifier.size(15.dp))
-                        }
-                        IconButton(
-                            onClick = { onDeleteSample(currentSample) },
-                            enabled = !busy,
-                            modifier = Modifier.size(28.dp),
-                        ) {
-                            Icon(HugeIcons.Delete01, stringResource(R.string.delete), tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(15.dp))
                         }
                     }
                 }
 
-                // Reading body
-                ReadingSurface(
-                    scene = ReadingScene.READ,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = AppSpacing.sm)
-                        .clip(MaterialTheme.shapes.medium)
-                        .amoledOutline(MaterialTheme.shapes.medium),
-                ) {
-                    SelectionContainer {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState(initial = 0))
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = currentSample.text,
-                                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 26.sp),
-                                modifier = Modifier.testTag("distill_trial_sample_body"),
-                            )
+                // Reading body keyed per sample ID so switching samples resets scroll independently
+                key(currentSample.id) {
+                    val bodyScroll = rememberScrollState(initial = 0)
+                    ReadingSurface(
+                        scene = ReadingScene.READ,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .clip(MaterialTheme.shapes.medium)
+                            .amoledOutline(MaterialTheme.shapes.medium),
+                    ) {
+                        SelectionContainer {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(bodyScroll)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = currentSample.text,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = FontFamily.Serif,
+                                        fontSize = 16.sp,
+                                        lineHeight = 27.sp,
+                                    ),
+                                    modifier = Modifier.testTag("distill_trial_sample_body"),
+                                )
+                            }
                         }
                     }
                 }
@@ -262,13 +300,13 @@ internal fun DistillTrialSamplesSection(
                         .composerSurface()
                         .navigationBarsPadding(),
                 ) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    HorizontalDivider(thickness = 0.65.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (activeSamples.size > 1) {
                             IconButton(
@@ -276,7 +314,7 @@ internal fun DistillTrialSamplesSection(
                                     if (currentIdx > 0) selectedId = activeSamples[currentIdx - 1].id
                                 },
                                 enabled = currentIdx > 0,
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(HugeIcons.ArrowLeft01, stringResource(R.string.distill_reader_prev), modifier = Modifier.size(17.dp))
                             }
@@ -285,7 +323,7 @@ internal fun DistillTrialSamplesSection(
                                     if (currentIdx < activeSamples.lastIndex) selectedId = activeSamples[currentIdx + 1].id
                                 },
                                 enabled = currentIdx < activeSamples.lastIndex,
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(HugeIcons.ArrowRight01, stringResource(R.string.distill_reader_next), modifier = Modifier.size(17.dp))
                             }
@@ -294,16 +332,17 @@ internal fun DistillTrialSamplesSection(
                         OutlinedButton(
                             onClick = { onCopyText(currentSample.text) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.height(40.dp),
                         ) {
                             Icon(HugeIcons.Copy01, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
                             Text(stringResource(R.string.copy))
                         }
                         Button(
-                            onClick = { showCreateDialog = true },
+                            onClick = { editorTarget = SampleEditorTarget.Create },
                             enabled = !busy,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("distill_trial_sample_add"),
+                            modifier = Modifier.height(40.dp).testTag("distill_trial_sample_add"),
                         ) {
                             Icon(HugeIcons.Add01, null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
@@ -315,88 +354,120 @@ internal fun DistillTrialSamplesSection(
         }
     }
 
-    if (showCreateDialog) {
-        SampleEditorDialog(
-            initialTitle = "",
-            initialText = "",
-            busy = busy,
-            onConfirm = { title, text ->
-                showCreateDialog = false
-                onCreateSample(title, text)
-            },
-            onDismiss = { showCreateDialog = false },
-        )
-    }
-
-    editingSample?.let { target ->
-        SampleEditorDialog(
-            initialTitle = target.title,
-            initialText = target.text,
-            busy = busy,
-            onConfirm = { title, text ->
-                editingSample = null
-                onUpdateSample(target.copy(title = title, text = text))
-            },
-            onDismiss = { editingSample = null },
-        )
+    // Single bottom sheet for creating or editing a reading sample
+    when (val target = editorTarget) {
+        null -> Unit
+        SampleEditorTarget.Create -> {
+            SampleEditorSheet(
+                draftKey = "sample:new:$styleId",
+                initialTitle = "",
+                initialText = "",
+                busy = busy,
+                onConfirm = { title, text ->
+                    editorTarget = null
+                    onCreateSample(title, text)
+                },
+                onDismiss = { editorTarget = null },
+            )
+        }
+        is SampleEditorTarget.Edit -> {
+            SampleEditorSheet(
+                draftKey = "sample:${target.sample.id}",
+                initialTitle = target.sample.title,
+                initialText = target.sample.text,
+                busy = busy,
+                onConfirm = { title, text ->
+                    editorTarget = null
+                    onUpdateSample(target.sample.copy(title = title, text = text))
+                },
+                onDismiss = { editorTarget = null },
+            )
+        }
     }
 }
 
 @Composable
-private fun SampleEditorDialog(
+private fun SampleEditorSheet(
+    draftKey: String,
     initialTitle: String,
     initialText: String,
     busy: Boolean,
     onConfirm: (title: String, text: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
-    var text by remember(initialText) { mutableStateOf(initialText) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val titleDraft = rememberSheetTextDraft("$draftKey:title", initialTitle)
+    val textDraft = rememberSheetTextDraft("$draftKey:text", initialText)
+    var title by titleDraft::value
+    var text by textDraft::value
+
+    ModalBottomSheet(
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = busy, onDismiss = onDismiss),
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Text(
-                stringResource(
+                text = stringResource(
                     if (initialText.isEmpty()) R.string.distill_trial_sample_add
                     else R.string.distill_trial_sample_rename,
                 ),
+                style = MaterialTheme.typography.compactSheetTitle,
             )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text(stringResource(R.string.distill_trial_sample_title_label)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_trial_sample_title_input"),
-                )
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text(stringResource(R.string.distill_trial_sample_text_label)) },
-                    minLines = 4,
-                    maxLines = 10,
-                    modifier = Modifier.fillMaxWidth().testTag("distill_trial_sample_text_input"),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val trimmed = text.trim()
-                    onConfirm(title.trim().ifBlank { trimmed.lineSequence().firstOrNull()?.take(24).orEmpty() }, trimmed)
-                },
-                enabled = !busy && text.isNotBlank(),
-                modifier = Modifier.testTag("distill_trial_sample_save_confirm"),
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it },
+                label = { Text(stringResource(R.string.distill_trial_sample_title_label)) },
+                singleLine = true,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().testTag("distill_trial_sample_title_input"),
+            )
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                label = { Text(stringResource(R.string.distill_trial_sample_text_label)) },
+                minLines = 4,
+                maxLines = 12,
+                enabled = !busy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .testTag("distill_trial_sample_text_input"),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             ) {
-                Text(stringResource(R.string.distill_save))
+                TextButton(
+                    onClick = {
+                        titleDraft.discard()
+                        textDraft.discard()
+                        onDismiss()
+                    },
+                    enabled = !busy,
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
+                }
+                Button(
+                    onClick = {
+                        val trimmed = text.trim()
+                        val finalTitle = title.trim().ifBlank { trimmed.lineSequence().firstOrNull()?.take(24).orEmpty() }
+                        titleDraft.discard()
+                        textDraft.discard()
+                        onConfirm(finalTitle, trimmed)
+                    },
+                    enabled = !busy && text.isNotBlank(),
+                    modifier = Modifier.testTag("distill_trial_sample_save_confirm"),
+                ) {
+                    Text(stringResource(R.string.distill_save))
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.distill_cancel))
-            }
-        },
-    )
+        }
+    }
 }

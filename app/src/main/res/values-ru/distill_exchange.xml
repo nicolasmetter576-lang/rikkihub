@@ -4,7 +4,7 @@
     <string name="distill_exchange_samples_count">Образцы чтения (%1$d)</string>
     <string name="distill_exchange_samples_append_note">Образцы будут добавлены в конец. Совпадающие по названию и тексту пропускаются, существующие образцы и образец по умолчанию не изменяются.</string>
     <string name="distill_exchange_sample_empty_error">Текст выбранного образца не может быть пустым.</string>
-    <string name="distill_exchange_err_template_in_style">Это файл шаблона. Импортируйте его в настройках шаблонов.</string>
+    <string name="distill_exchange_err_template_in_style">Это файл шаблона. Импортируйте его в разделе «Настройки → Письмо → Печь стилей → Шаблоны».</string>
     <string name="distill_exchange_template_import">Импорт шаблона</string>
     <string name="distill_exchange_template_export">Экспорт шаблона</string>
     <string name="distill_exchange_template_privacy">Содержит только название, уровень, инструкции, блоки и формат вывода. Стили, материалы и настройки модели не включаются. Правки здесь затрагивают только экспортируемую копию.</string>

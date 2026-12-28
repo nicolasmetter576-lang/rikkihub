@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -110,6 +112,8 @@ internal fun LibraryReaderSheet(
     onCopyText: (String) -> Unit,
     onEditStyle: (String) -> Unit,
     onReadSamples: (String) -> Unit,
+    onMergeStyle: ((String) -> Unit)? = null,
+    pickingForAssistantName: String? = null,
     onAddSelectionToFurnace: ((List<DistillFurnaceInput>) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -248,11 +252,13 @@ internal fun LibraryReaderSheet(
                             if (browseView != DistillBrowseView.Summary && !fullStyle) {
                                 TextButton(
                                     onClick = { onFullStyleChange(true) },
-                                    modifier = Modifier.height(28.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.heightIn(min = 28.dp),
                                 ) {
                                     Text(
                                         text = stringResource(R.string.distill_reader_all_blocks),
                                         style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -370,7 +376,7 @@ internal fun LibraryReaderSheet(
 
                     Spacer(modifier = Modifier.weight(1f))
 
-                    OutlinedButton(
+                    IconButton(
                         onClick = {
                             val text = collectReadableText(
                                 blocks = currentBlocks,
@@ -380,23 +386,42 @@ internal fun LibraryReaderSheet(
                             )
                             if (text.isNotBlank()) onCopyText(text)
                         },
-                        modifier = Modifier.testTag("distill_reader_copy"),
+                        modifier = Modifier.size(36.dp).testTag("distill_reader_copy"),
                     ) {
-                        Icon(HugeIcons.Copy01, null, modifier = Modifier.size(16.dp))
-                        Text(
-                            text = stringResource(R.string.distill_action_copy_text),
-                            modifier = Modifier.padding(start = 6.dp),
+                        Icon(
+                            HugeIcons.Copy01,
+                            stringResource(R.string.distill_action_copy_text),
+                            modifier = Modifier.size(18.dp),
                         )
+                    }
+
+                    if (onMergeStyle != null) {
+                        OutlinedButton(
+                            onClick = { onMergeStyle(currentItem.id) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("distill_reader_merge"),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (pickingForAssistantName != null) R.string.distill_library_add_to_target
+                                    else R.string.distill_library_use_for_assistant,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
 
                     Button(
                         onClick = { onEditStyle(currentItem.id) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("distill_reader_edit"),
                     ) {
-                        Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(16.dp))
+                        Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(15.dp))
                         Text(
                             text = stringResource(R.string.distill_action_edit),
-                            modifier = Modifier.padding(start = 6.dp),
+                            maxLines = 1,
+                            modifier = Modifier.padding(start = 5.dp),
                         )
                     }
                 }

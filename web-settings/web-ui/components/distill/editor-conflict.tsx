@@ -5,23 +5,19 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { copyTextToClipboard } from "~/lib/clipboard";
-import {
-  SettingsDialogContent,
-  SettingsSegmented,
-} from "@overlay/components/settings/settings-ui";
+import { cn } from "~/lib/utils";
 import type { DistillBlock } from "@overlay/lib/distill-types";
 import type {
   DistillEditorConflictItem,
   DistillEditorConflictState,
 } from "./editor-buffer";
+import {
+  DistillSegmented,
+  DistillSideSheet,
+  PRIMARY_BTN_CLASS,
+  TOUCH_BTN_CLASS,
+} from "./library-surface";
 
 export type ConflictResolutionChoice = "mine" | "latest";
 
@@ -245,75 +241,25 @@ export function DistillConflictDialog({
   };
 
   return (
-    <Dialog open={open && conflict !== null} onOpenChange={onOpenChange}>
-      <SettingsDialogContent className="sm:max-w-4xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <AlertTriangle className="size-4 text-amber-500" />
-            <span>{t("editor.conflictTitle")}</span>
-          </DialogTitle>
-          <DialogDescription>{t("editor.conflictDesc")}</DialogDescription>
-        </DialogHeader>
-
-        {conflict && (
-          <div className="space-y-3">
-            {conflict.conflicts.map((item) => {
-              const selected = choices.get(item.key) ?? "mine";
-              return (
-                <section
-                  key={item.key}
-                  data-distill-conflict-item={item.key}
-                  className="space-y-2 rounded-lg border p-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="truncate text-sm font-semibold">
-                        {item.blockTitle || item.field}
-                      </span>
-                      <Badge variant="outline" className="text-[11px]">
-                        {item.field}
-                      </Badge>
-                    </div>
-
-                    <SettingsSegmented
-                      value={selected}
-                      onChange={(val) => setItemChoice(item, val)}
-                      options={[
-                        { value: "mine", label: t("editor.conflictKeepMine") },
-                        { value: "latest", label: t("editor.conflictKeepLatest") },
-                      ]}
-                    />
-                  </div>
-
-                  <div className="grid gap-2 md:grid-cols-3">
-                    <ConflictSideBox
-                      label={t("editor.conflictBase")}
-                      text={item.baseValue}
-                      tone="base"
-                    />
-                    <ConflictSideBox
-                      label={t("editor.conflictCurrent")}
-                      text={item.currentValue}
-                      tone="current"
-                    />
-                    <ConflictSideBox
-                      label={t("editor.conflictIncoming")}
-                      text={item.incomingValue}
-                      tone="incoming"
-                    />
-                  </div>
-                </section>
-              );
-            })}
-          </div>
-        )}
-
-        <DialogFooter className="flex-wrap gap-2">
+    <DistillSideSheet
+      open={open && conflict !== null}
+      onOpenChange={onOpenChange}
+      size="xl"
+      dismissDisabled={busy}
+      title={
+        <>
+          <AlertTriangle className="size-4 text-amber-500" />
+          <span>{t("editor.conflictTitle")}</span>
+        </>
+      }
+      description={t("editor.conflictDesc")}
+      footer={
+        <>
           <Button
             type="button"
             variant="outline"
             disabled={busy}
-            className="mr-auto"
+            className={cn("mr-auto", TOUCH_BTN_CLASS)}
             onClick={() => void onSaveCopy()}
           >
             <CopyPlus className="size-4" />
@@ -324,11 +270,17 @@ export function DistillConflictDialog({
             type="button"
             variant="outline"
             disabled={busy}
+            className={TOUCH_BTN_CLASS}
             onClick={() => onOpenChange(false)}
           >
             {t("common.cancel")}
           </Button>
-          <Button type="button" disabled={busy || !conflict} onClick={() => void handleConfirm()}>
+          <Button
+            type="button"
+            disabled={busy || !conflict}
+            className={cn(PRIMARY_BTN_CLASS, TOUCH_BTN_CLASS)}
+            onClick={() => void handleConfirm()}
+          >
             {busy ? (
               <Loader2 className="size-4 motion-safe:animate-spin" />
             ) : (
@@ -336,8 +288,61 @@ export function DistillConflictDialog({
             )}
             <span>{t("common.confirm")}</span>
           </Button>
-        </DialogFooter>
-      </SettingsDialogContent>
-    </Dialog>
+        </>
+      }
+    >
+      {conflict && (
+        <div className="space-y-3">
+          {conflict.conflicts.map((item) => {
+            const selected = choices.get(item.key) ?? "mine";
+            return (
+              <section
+                key={item.key}
+                data-distill-conflict-item={item.key}
+                className="space-y-2 rounded-lg border p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate text-sm font-semibold">
+                      {item.blockTitle || item.field}
+                    </span>
+                    <Badge variant="outline" className="text-[11px]">
+                      {item.field}
+                    </Badge>
+                  </div>
+
+                  <DistillSegmented
+                    value={selected}
+                    onChange={(val) => setItemChoice(item, val)}
+                    options={[
+                      { value: "mine", label: t("editor.conflictKeepMine") },
+                      { value: "latest", label: t("editor.conflictKeepLatest") },
+                    ]}
+                  />
+                </div>
+
+                <div className="grid gap-2 md:grid-cols-3">
+                  <ConflictSideBox
+                    label={t("editor.conflictBase")}
+                    text={item.baseValue}
+                    tone="base"
+                  />
+                  <ConflictSideBox
+                    label={t("editor.conflictCurrent")}
+                    text={item.currentValue}
+                    tone="current"
+                  />
+                  <ConflictSideBox
+                    label={t("editor.conflictIncoming")}
+                    text={item.incomingValue}
+                    tone="incoming"
+                  />
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </DistillSideSheet>
   );
 }

@@ -1,45 +1,56 @@
 import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
-  Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
-  Flame,
-  FlaskConical,
   RefreshCw,
-  Scale,
-  Send,
-  ShieldAlert,
 } from "lucide-react";
 
-import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
 import type { DistillStyleSummary } from "@overlay/lib/distill-types";
-import type {
-  ForgeChoice,
-  ForgeDraft,
-  ForgeItem,
-  ForgeStep,
+import {
+  createEmptyForgeDraft,
+  forgeApi,
+  type ForgeChoice,
+  type ForgeDraft,
+  type ForgeEvidence,
+  type ForgeItem,
+  type ForgeSource,
+  type ForgeStep,
+  type ForgeWorkBindings,
 } from "@overlay/lib/distill-session";
+import { assessForgeStep } from "@overlay/lib/distill-session";
 import { SourceMaterialsPanel, TaskBankPanel } from "./forge-work-materials";
 import { ResultEditorPanel } from "./forge-work-results";
 import {
-  ActionBar,
   DetailMapView,
   EvidenceListView,
   findActiveAnalysisStep,
   findActiveResultStep,
+  findLatestAttemptStep,
+  findResultSteps,
+  formatAllowedDetails,
+  FreshnessBanner,
+  getLatestAttemptsByUnit,
+  InlineErrorCard,
   makeForgeChoice,
-  MethodBanner,
+  makeForgeSource,
+  resolveBlockNameById,
+  resolveErrorPresentation,
+  SectionHeader,
+  SegmentSwitch,
+  selectResultStepInWork,
   sourceDisplayName,
   StepPayloadNotice,
   StepRoundBar,
-  translateChoiceValue,
   translateStepStatus,
-  tx,
+  tWork,
+  useMissingTarget,
   type OnForgeCommand,
 } from "./forge-work-shared";
 
@@ -54,22 +65,26 @@ interface SharedMethodProps {
   onExtract: () => void;
   onFreeBlend: () => void;
   onTrial: (styleId: string) => void;
+  ui: ForgeWorkBindings;
+}
+
+function formatShortUpdatedAt(ts: number, zh: boolean): string {
+  if (!ts) return "";
+  try {
+    return new Intl.DateTimeFormat(zh ? "zh-CN" : "en-US", {
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(ts));
+  } catch {
+    return "";
+  }
 }
 
 // ============================================================================
-// 7. BLEND (合炼) — Primary-style blend + conflicts + decisions + Free Blend link
+// 7. BLEND (合炼)
 // ============================================================================
-
-const BLEND_CHOICES: ReadonlyArray<{
-  value: "keep_primary" | "adopt" | "custom" | "skip";
-  zhLabel: string;
-  enLabel: string;
-}> = [
-  { value: "keep_primary", zhLabel: "沿用主稿", enLabel: "Keep primary" },
-  { value: "adopt", zhLabel: "采纳新增", enLabel: "Adopt incoming" },
-  { value: "custom", zhLabel: "自己写取舍", enLabel: "Custom rule" },
-  { value: "skip", zhLabel: "跳过受影响块", enLabel: "Skip block" },
-];
 
 export function BlendWorkspace({
   draft,
@@ -81,29 +96,37 @@ export function BlendWorkspace({
   onCommand,
   onFreeBlend,
   onTrial,
+  ui,
 }: SharedMethodProps) {
   const analysisSteps = React.useMemo(
-    () => steps.filter((s) => s.kind === "analyze_blend"),
+    () => getLatestAttemptsByUnit(steps, ["analyze_blend"]),
     [steps],
   );
-  const resultSteps = React.useMemo(
-    () => steps.filter((s) => Boolean(s.output?.style)),
-    [steps],
-  );
+  const resultSteps = React.useMemo(() => findResultSteps(steps), [steps]);
+  const inputWork = ui.workFor(null);
 
   const [selectedAnalysisId, setSelectedAnalysisId] = React.useState<string | null>(null);
-  const [selectedResultId, setSelectedResultId] = React.useState<string | null>(null);
   const [minorOpen, setMinorOpen] = React.useState(false);
-  const [highlightUnresolved, setHighlightUnresolved] = React.useState(false);
+  const [compatibleOpen, setCompatibleOpen] = React.useState(false);
+  const [highlightedMajorId, setHighlightedMajorId] = React.useState<string | null>(null);
   const majorCardRefs = React.useRef<Map<string, HTMLDivElement>>(new Map());
 
+  const latestAnalysisAttempt = React.useMemo(
+    () => findLatestAttemptStep(steps, ["analyze_blend"], selectedAnalysisId),
+    [selectedAnalysisId, steps],
+  );
   const activeAnalysisStep = React.useMemo(
     () => findActiveAnalysisStep(steps, draft, ["analyze_blend"], selectedAnalysisId),
     [draft, selectedAnalysisId, steps],
   );
   const activeResultStep = React.useMemo(
-    () => findActiveResultStep(steps, draft, selectedResultId),
-    [draft, selectedResultId, steps],
+    () => findActiveResultStep(steps, draft, inputWork.selectedStepId),
+    [draft, inputWork.selectedStepId, steps],
+  );
+
+  const analysisAssessment = React.useMemo(
+    () => assessForgeStep(activeAnalysisStep),
+    [activeAnalysisStep],
   );
 
   const items = activeAnalysisStep?.output?.items ?? [];
@@ -113,7 +136,7 @@ export function BlendWorkspace({
   const unassignedItems = items.filter((it) => it.kind === "unassigned");
 
   const getDecision = (stepId: string, itemId: string): ForgeChoice | undefined =>
-    draft.choices.find((c) => c.stepId === stepId && c.id === itemId);
+    draft.choices.find((c) => (c.stepId ?? "") === stepId && c.id === itemId);
 
   const setDecision = (
     stepId: string,
@@ -123,7 +146,7 @@ export function BlendWorkspace({
   ) => {
     const existing = getDecision(stepId, itemId);
     const others = draft.choices.filter(
-      (c) => !(c.stepId === stepId && c.id === itemId),
+      (c) => !((c.stepId ?? "") === stepId && c.id === itemId),
     );
     const nextChoice = makeForgeChoice({
       id: itemId,
@@ -144,52 +167,78 @@ export function BlendWorkspace({
     });
   }, [activeAnalysisStep, draft.choices, majorItems]);
 
-  const handleCompose = (verb: "runs" | "preview") => {
-    if (!activeAnalysisStep) return;
-    if (unresolvedMajors.length > 0) {
-      setHighlightUnresolved(true);
-      const first = unresolvedMajors[0];
-      const node = majorCardRefs.current.get(first.id);
-      node?.scrollIntoView({ behavior: "smooth", block: "center" });
-      return;
-    }
-    setHighlightUnresolved(false);
-    onCommand(verb, { action: "compose", stepId: activeAnalysisStep.id });
-  };
+  const decidedMajorCount = majorItems.length - unresolvedMajors.length;
 
-  const primarySource = draft.sources[0];
-  const hasPrimary = Boolean(primarySource?.styleId?.trim());
-  const hasIncoming = draft.sources.length >= 2 &&
-    draft.sources.slice(1).some((s) => Boolean(s.styleId?.trim() || s.text?.trim()));
-  const proseCount = draft.sources.filter((s) => s.kind === "prose" && s.text?.trim()).length;
+  // Missing target ("decision", itemId) scrolls directly to that conflict card!
+  React.useEffect(() => {
+    if (ui.missingTarget?.sectionId !== "decision") return;
+    const targetId = ui.missingTarget.itemId || unresolvedMajors[0]?.id || majorItems[0]?.id;
+    if (targetId) {
+      const node = majorCardRefs.current.get(targetId);
+      node?.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedMajorId(targetId);
+      const timer = window.setTimeout(() => setHighlightedMajorId(null), 2000);
+      ui.consumeTarget();
+      return () => window.clearTimeout(timer);
+    }
+    ui.consumeTarget();
+    return undefined;
+  }, [majorItems, ui, unresolvedMajors]);
+
+  const activeRoundIndex = activeAnalysisStep
+    ? analysisSteps.findIndex((s) => s.id === activeAnalysisStep.id)
+    : -1;
+  const showingPreviousRound = Boolean(
+    latestAnalysisAttempt &&
+      activeAnalysisStep &&
+      latestAnalysisAttempt.id !== activeAnalysisStep.id,
+  );
+
+  // Helper: find other items sharing target blocks when user considers/selects "skip".
+  const getAffectedSkipItems = (current: ForgeItem): ForgeItem[] => {
+    const targetSet = new Set(current.targets ?? []);
+    if (targetSet.size === 0) return [];
+    return [...majorItems, ...minorItems].filter(
+      (other) =>
+        other.id !== current.id &&
+        (other.targets ?? []).some((t) => targetSet.has(t)),
+    );
+  };
 
   return (
     <div className="space-y-4">
-      <MethodBanner
-        method="blend"
-        zh={zh}
-        badge={
-          primarySource
-            ? tx(
-                zh,
-                `主稿 · ${sourceDisplayName(primarySource, styles, 0, zh)}`,
-                `Primary · ${sourceDisplayName(primarySource, styles, 0, zh)}`,
-              )
-            : tx(zh, "主文风合炼", "Primary-style blend")
-        }
-        actions={
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="min-h-9 text-xs"
-            onClick={onFreeBlend}
-          >
-            <Flame className="size-3.5 text-amber-700 dark:text-amber-300" />
-            {tx(zh, "切换到自由融合", "Free Blend (legacy)")}
-          </Button>
-        }
+      {/* 同页切换「以一份为主 / 按份数混配」 */}
+      <SegmentSwitch
+        value="primary"
+        onChange={(next) => {
+          if (next === "ratio") onFreeBlend();
+        }}
+        options={[
+          { value: "primary", label: tWork(zh, "blend.segPrimary") },
+          { value: "ratio", label: tWork(zh, "blend.segRatio") },
+        ]}
       />
+
+      {/* Result first if available */}
+      {activeResultStep ? (
+        <ResultEditorPanel
+          method="blend"
+          draft={draft}
+          styles={styles}
+          steps={steps}
+          activeStep={activeResultStep}
+          resultSteps={resultSteps}
+          busy={busy}
+          zh={zh}
+          reportTabLabel={tWork(zh, "result.tabReport")}
+          allowOriginalCompare
+          onSelectResultStep={(id) => selectResultStepInWork(ui, draft.resultId, id)}
+          onChangeDraft={onChange}
+          onCommand={onCommand}
+          onTrial={onTrial}
+          ui={ui}
+        />
+      ) : null}
 
       <SourceMaterialsPanel
         mode="multi"
@@ -202,143 +251,84 @@ export function BlendWorkspace({
         markKinds={["lock"]}
         showMaterialRef
         showTemplatePicker
-        minSourcesHint={tx(
-          zh,
-          "第一份为主稿底稿，其余块在生成时保持完整；可追加多份文风、选段、提示词或小说正文。锁定项优先于所有裁决。",
-          "The first source is the primary draft; additional styles, excerpts, prompts, or prose blend into it. Locks always take priority.",
-        )}
         onChange={onChange}
+        ui={ui}
       />
 
-      <div className="space-y-1.5 rounded-xl border bg-card p-3.5">
-        <label className="block space-y-1 text-xs">
-          <span className="font-medium text-muted-foreground">
-            {tx(zh, "合炼补充要求（可选）", "Blending guidance (optional)")}
-          </span>
-          <Input
-            value={draft.direction ?? ""}
-            disabled={busy}
-            onChange={(e) => onChange({ ...draft, direction: e.target.value })}
-            placeholder={tx(
-              zh,
-              "例如：只吸收新增材料的对白节奏，保留主稿的叙述视角",
-              "e.g. Absorb only dialogue pacing from incoming sources; preserve primary POV",
-            )}
-            className="h-9 text-xs"
-          />
-        </label>
+      <div className="space-y-1.5">
+        <SectionHeader title={tWork(zh, "blend.guidanceHeading")} />
+        <Input
+          value={draft.direction ?? ""}
+          disabled={busy}
+          onChange={(e) => onChange({ ...draft, direction: e.target.value })}
+          placeholder={tWork(zh, "blend.guidancePlaceholder")}
+          className="h-9 bg-muted/50 text-xs"
+        />
       </div>
 
-      {/* Step 1: Analyze blend */}
-      <ActionBar
+      {/* Freshness notice explaining what changed while keeping old analysis usable */}
+      <FreshnessBanner
+        freshness={ui.freshness}
+        blocks={activeResultStep?.original?.blocks}
+        tasks={draft.tasks}
         zh={zh}
-        busy={busy}
-        warning={
-          !hasPrimary
-            ? tx(zh, "请先选择第一份主稿文风。", "Choose a primary style as the first source.")
-            : !hasIncoming
-              ? tx(zh, "请再添加至少一份要融入的文风、提示词或正文材料。", "Add at least one incoming style, prompt, or prose source.")
-              : null
-        }
-        estimateLabel={
-          proseCount > 0
-            ? tx(
-                zh,
-                `预计 ${proseCount} 次正文提炼 + 1 次冲突分析（无重大冲突则自动续生成）`,
-                `Estimated: ${proseCount} prose extraction(s) + 1 conflict analysis (auto-composes if no major conflict)`,
-              )
-            : tx(
-                zh,
-                "预计 1 次冲突分析（若无重大冲突将自动续生成新稿）",
-                "Estimated: 1 conflict analysis (auto-composes if no major conflicts)",
-              )
-        }
-        targetSummary={tx(
-          zh,
-          `参与材料 ${draft.sources.length} 份 · 锁定 ${draft.marks.length} 处`,
-          `${draft.sources.length} source(s) · ${draft.marks.length} lock(s)`,
-        )}
-        primaryLabel={tx(zh, "分析冲突并合炼", "Analyze & blend")}
-        primaryDisabled={!hasPrimary || !hasIncoming}
-        onPrimary={() => onCommand("runs", { action: "analyze_blend" })}
-        onPreview={() => onCommand("preview", { action: "analyze_blend" })}
-        previewDisabled={!hasPrimary || !hasIncoming}
-        leftSlot={
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="min-h-9 px-2 text-xs text-muted-foreground"
-            onClick={onFreeBlend}
-          >
-            {tx(zh, "按权重配比？打开自由融合", "Need weight ratios? Open Free Blend")}
-          </Button>
-        }
       />
 
-      {/* Step 2: Conflict review & decisions */}
+      {/* Finding B: Always show current attempt status if latest attempt failed/stopped/unconfirmed */}
+      {showingPreviousRound && latestAnalysisAttempt ? (
+        <StepPayloadNotice step={latestAnalysisAttempt} dictionary={ui.dictionary} zh={zh} />
+      ) : null}
+
+      {/* Latest attempt failed with no prior usable analysis */}
+      {!activeAnalysisStep && latestAnalysisAttempt ? (
+        <StepPayloadNotice step={latestAnalysisAttempt} dictionary={ui.dictionary} zh={zh} />
+      ) : null}
+
+      {/* Conflict resolution — side-by-side cards */}
       {activeAnalysisStep ? (
-        <div className="space-y-3.5 rounded-xl border bg-card p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <ShieldAlert className="size-4 text-amber-700 dark:text-amber-300" />
-              <h3 className="text-sm font-semibold text-foreground">
-                {tx(zh, "冲突辨别与取舍", "Conflict review & decisions")}
-              </h3>
-              <Badge variant="outline" className="text-[11px]">
-                {tx(
-                  zh,
-                  `重大 ${majorItems.length} · 微小 ${minorItems.length} · 相容 ${compatibleItems.length}`,
-                  `Major ${majorItems.length} · Minor ${minorItems.length} · Compatible ${compatibleItems.length}`,
-                )}
-              </Badge>
-            </div>
-            <Badge variant="outline" className="text-[11px]">
-              {translateStepStatus(activeAnalysisStep.status, zh)}
-            </Badge>
-          </div>
+        <div className="space-y-3 pt-1">
+          <SectionHeader
+            title={tWork(zh, "blend.conflictsHeading")}
+            hint={
+              showingPreviousRound && activeRoundIndex >= 0
+                ? tWork(zh, "common.prevRoundLabel", { n: activeRoundIndex + 1 })
+                : majorItems.length > 0
+                  ? `${decidedMajorCount}/${majorItems.length}`
+                  : undefined
+            }
+          />
 
           <StepRoundBar
             zh={zh}
-            label={tx(zh, "分析轮次", "Analysis rounds")}
             steps={analysisSteps}
             activeStepId={activeAnalysisStep.id}
             onSelect={(id) => setSelectedAnalysisId(id)}
           />
 
-          <StepPayloadNotice step={activeAnalysisStep} zh={zh} />
+          <StepPayloadNotice step={activeAnalysisStep} dictionary={ui.dictionary} zh={zh} />
 
-          {/* Major conflicts requiring explicit user choice */}
           {majorItems.length > 0 ? (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-amber-800 dark:text-amber-300">
-                  {unresolvedMajors.length > 0
-                    ? tx(
-                        zh,
-                        `需要你决定 · 剩余 ${unresolvedMajors.length} / ${majorItems.length} 处重大分歧`,
-                        `Decision required · ${unresolvedMajors.length} / ${majorItems.length} unresolved`,
-                      )
-                    : tx(
-                        zh,
-                        `全部 ${majorItems.length} 处重大分歧已决`,
-                        `All ${majorItems.length} major conflict(s) decided`,
-                      )}
-                </span>
-                <span className="text-[11px] text-muted-foreground">
-                  {tx(
-                    zh,
-                    "未决项不会自动沿用主稿；可明确选择「跳过受影响块」",
-                    "Unresolved items never auto-default; pick Skip block if you want to keep it unchanged",
-                  )}
-                </span>
-              </div>
-
-              {majorItems.map((item, idx) => {
+            <div className="space-y-5">
+              {majorItems.map((item) => {
                 const dec = getDecision(activeAnalysisStep.id, item.id);
-                const isUnresolved =
-                  !dec || (dec.choice === "custom" && !(dec.comment ?? "").trim());
                 const question = item.details?.question || item.title;
+                const evs = item.evidence ?? [];
+
+                // Group evidence by source index (1-based) so each side displays its real sample or verified quote.
+                const bySource = new Map<number, ForgeEvidence[]>();
+                for (const ev of evs) {
+                  const key = ev.source > 0 ? ev.source : 1;
+                  const list = bySource.get(key) ?? [];
+                  list.push(ev);
+                  bySource.set(key, list);
+                }
+                const sourceNumbers = Array.from(bySource.keys()).sort((a, b) => a - b);
+                const incomingSourceNums = sourceNumbers.filter((n) => n !== 1);
+                const isMultiIncoming = incomingSourceNums.length > 1;
+                const affectedOnSkip = getAffectedSkipItems(item);
+                const targetBlockNames = (item.targets ?? [])
+                  .map((tid) => resolveBlockNameById(tid, activeResultStep?.original?.blocks, zh))
+                  .join("、");
 
                 return (
                   <div
@@ -348,44 +338,14 @@ export function BlendWorkspace({
                       else majorCardRefs.current.delete(item.id);
                     }}
                     className={cn(
-                      "space-y-2.5 rounded-xl border p-3.5 transition-colors",
-                      highlightUnresolved && isUnresolved
-                        ? "border-amber-500 bg-amber-500/[0.07] ring-2 ring-amber-500/30"
-                        : dec && !isUnresolved
-                          ? "border-teal-700/35 bg-background"
-                          : "border-amber-600/35 bg-background",
+                      "space-y-2 rounded-lg transition-colors",
+                      highlightedMajorId === item.id &&
+                        "bg-primary/[0.06] ring-1 ring-primary/40 px-2 py-1.5 -mx-2",
                     )}
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge className="bg-[#a94c27] text-[10px] text-white">
-                            {tx(zh, `重大分歧 #${idx + 1}`, `Major #${idx + 1}`)}
-                          </Badge>
-                          {item.targets && item.targets.length > 0 ? (
-                            <span className="text-[11px] text-muted-foreground">
-                              {item.targets.join(", ")}
-                            </span>
-                          ) : null}
-                        </div>
-                        <h4 className="font-serif text-base font-semibold text-foreground">
-                          {question}
-                        </h4>
-                      </div>
-                      {dec && !isUnresolved ? (
-                        <Badge variant="secondary" className="text-[11px]">
-                          <Check className="size-3 text-teal-700 dark:text-teal-300" />
-                          {translateChoiceValue(dec.choice, zh)}
-                        </Badge>
-                      ) : (
-                        <Badge
-                          variant="outline"
-                          className="border-amber-500/50 text-[11px] text-amber-800 dark:text-amber-300"
-                        >
-                          {tx(zh, "待决定", "Pending")}
-                        </Badge>
-                      )}
-                    </div>
+                    <h4 className="text-[15px] leading-[21px] font-semibold text-foreground">
+                      {question}
+                    </h4>
 
                     {item.reason ? (
                       <p className="text-xs leading-relaxed text-muted-foreground">
@@ -393,148 +353,297 @@ export function BlendWorkspace({
                       </p>
                     ) : null}
 
-                    <EvidenceListView
-                      evidence={item.evidence ?? []}
-                      sources={draft.sources}
-                      styles={styles}
-                      zh={zh}
-                      showSampleTag
-                    />
+                    {/* Side-by-side clickable columns matching app.js .two */}
+                    {sourceNumbers.length > 0 ? (
+                      <div
+                        className={cn(
+                          "grid gap-1.5",
+                          sourceNumbers.length === 2
+                            ? "grid-cols-1 sm:grid-cols-2"
+                            : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3",
+                        )}
+                      >
+                        {sourceNumbers.map((srcNum) => {
+                          const srcIdx = srcNum - 1;
+                          const srcObj =
+                            srcIdx >= 0 && srcIdx < draft.sources.length
+                              ? draft.sources[srcIdx]
+                              : null;
+                          const srcName = srcObj
+                            ? sourceDisplayName(srcObj, styles, srcIdx, zh)
+                            : tWork(zh, "common.sourceFallback", { n: srcNum });
+                          const sideEvs = bySource.get(srcNum) ?? [];
+                          const sampleEv = sideEvs.find((e) => Boolean(e.sample?.trim()));
+                          const verifiedQuoteEv = sideEvs.find(
+                            (e) => (e.start ?? -1) >= 0 && Boolean(e.quote?.trim()),
+                          );
+                          const fallbackQuoteEv = sideEvs.find((e) => Boolean(e.quote?.trim()));
+
+                          const displayText =
+                            sampleEv?.sample?.trim() ||
+                            verifiedQuoteEv?.quote?.trim() ||
+                            fallbackQuoteEv?.quote?.trim() ||
+                            sideEvs.find((e) => Boolean(e.finding?.trim()))?.finding?.trim() ||
+                            "";
+                          const isVerifiedQuoteOnly = !sampleEv && Boolean(verifiedQuoteEv);
+                          const isUnverifiedQuoteOnly =
+                            !sampleEv && !verifiedQuoteEv && Boolean(fallbackQuoteEv);
+
+                          const isPrimarySide = srcNum === 1;
+                          const specificCustomValue = `${tWork(zh, "blend.adoptSpecificPrefix", {
+                            source: srcName,
+                          })}${displayText}`;
+
+                          const isSelected = isPrimarySide
+                            ? dec?.choice === "keep_primary"
+                            : !isMultiIncoming
+                              ? dec?.choice === "adopt"
+                              : dec?.choice === "custom" &&
+                                (dec.comment ?? "").startsWith(
+                                  tWork(zh, "blend.adoptSpecificPrefix", { source: srcName }),
+                                );
+
+                          const handleSideClick = () => {
+                            if (busy) return;
+                            const sel = window.getSelection()?.toString();
+                            if (sel && sel.length > 0) return;
+                            if (isPrimarySide) {
+                              setDecision(activeAnalysisStep.id, item.id, "keep_primary");
+                            } else if (!isMultiIncoming) {
+                              setDecision(activeAnalysisStep.id, item.id, "adopt");
+                            } else {
+                              // Design Boundary D #2: multi-source records the chosen side in custom!
+                              setDecision(
+                                activeAnalysisStep.id,
+                                item.id,
+                                "custom",
+                                specificCustomValue,
+                              );
+                            }
+                          };
+
+                          return (
+                            <div
+                              key={srcNum}
+                              role="button"
+                              tabIndex={0}
+                              aria-pressed={isSelected}
+                              onClick={handleSideClick}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  handleSideClick();
+                                }
+                              }}
+                              className={cn(
+                                "flex cursor-pointer flex-col rounded-lg border-t-[2.5px] px-2.5 py-2.5 text-left transition-colors",
+                                isSelected
+                                  ? "border-t-primary bg-primary/[0.08]"
+                                  : "border-t-transparent bg-muted/35 hover:bg-muted/60",
+                              )}
+                            >
+                              <div className="mb-1 flex items-center gap-1.5 text-xs font-medium text-primary">
+                                <span>{srcName}</span>
+                                {isVerifiedQuoteOnly ? (
+                                  <span className="text-[11px] font-normal text-muted-foreground">
+                                    · {tWork(zh, "common.originalQuoteTag")}
+                                  </span>
+                                ) : isUnverifiedQuoteOnly ? (
+                                  <span className="text-[11px] font-normal text-muted-foreground">
+                                    · {tWork(zh, "common.unverifiedQuote")}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <span className="font-serif text-[14.5px] leading-[23px] whitespace-pre-wrap break-words select-text text-foreground">
+                                {displayText || tWork(zh, "common.noText")}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+
+                    {/* Show explicit adoptable proposal card when proposal exists and multi-source or no incoming side */}
+                    {item.proposal?.trim() && (isMultiIncoming || incomingSourceNums.length === 0) ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        aria-pressed={dec?.choice === "adopt"}
+                        onClick={() => setDecision(activeAnalysisStep.id, item.id, "adopt")}
+                        className={cn(
+                          "block w-full rounded-lg border-l-[3px] px-3 py-2 text-left text-xs transition-colors",
+                          dec?.choice === "adopt"
+                            ? "border-l-primary bg-primary/[0.08]"
+                            : "border-l-transparent bg-muted/35 hover:bg-muted/60",
+                        )}
+                      >
+                        <div className="mb-0.5 font-medium text-primary">
+                          {tWork(zh, "blend.adoptProposalLabel")}
+                        </div>
+                        <p className="text-[14px] leading-[22px] whitespace-pre-wrap break-words select-text text-foreground">
+                          {item.proposal}
+                        </p>
+                      </button>
+                    ) : null}
 
                     <DetailMapView
                       details={item.details}
+                      dictionary={ui.dictionary}
+                      method="blend"
+                      stepKind={activeAnalysisStep.kind}
+                      itemKind={item.kind}
                       zh={zh}
-                      omitKeys={new Set(["question"])}
                     />
 
-                    {/* Decision buttons */}
-                    <div className="grid grid-cols-2 gap-1.5 pt-1 sm:grid-cols-4">
-                      {BLEND_CHOICES.map((opt) => {
-                        const active = dec?.choice === opt.value;
-                        return (
-                          <Button
-                            key={opt.value}
-                            type="button"
-                            size="sm"
-                            variant={active ? "default" : "outline"}
-                            disabled={busy}
-                            className={cn(
-                              "min-h-9 text-xs",
-                              active && "bg-[#13645c] text-white hover:bg-[#0e524b]",
-                            )}
-                            onClick={() =>
-                              setDecision(activeAnalysisStep.id, item.id, opt.value)
-                            }
-                          >
-                            {zh ? opt.zhLabel : opt.enLabel}
-                          </Button>
-                        );
-                      })}
+                    {/* Secondary actions matching app.js .pf: 我来写 / 都不要 */}
+                    <div className="flex flex-wrap items-center gap-4 pt-0.5 text-[13px] font-medium">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setDecision(activeAnalysisStep.id, item.id, "custom")}
+                        className={cn(
+                          dec?.choice === "custom"
+                            ? "text-primary"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {tWork(zh, "blend.writeOwn")}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setDecision(activeAnalysisStep.id, item.id, "skip")}
+                        className={cn(
+                          dec?.choice === "skip"
+                            ? "text-primary"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {tWork(zh, "blend.skipBoth")}
+                      </button>
                     </div>
 
                     {dec?.choice === "custom" ? (
-                      <div className="space-y-1">
-                        <Textarea
-                          rows={2}
-                          disabled={busy}
-                          value={dec.comment ?? ""}
-                          onChange={(e) =>
-                            setDecision(
-                              activeAnalysisStep.id,
-                              item.id,
-                              "custom",
-                              e.target.value,
-                            )
-                          }
-                          placeholder={tx(
-                            zh,
-                            "写下你的取舍要求（如需逐字不动请另用选段锁定）…",
-                            "Write your custom resolution (use a span lock for verbatim preservation)…",
-                          )}
-                          className="text-xs"
-                        />
-                      </div>
+                      <Textarea
+                        rows={2}
+                        disabled={busy}
+                        value={dec.comment ?? ""}
+                        onChange={(e) =>
+                          setDecision(
+                            activeAnalysisStep.id,
+                            item.id,
+                            "custom",
+                            e.target.value,
+                          )
+                        }
+                        placeholder={tWork(zh, "blend.customPlaceholder")}
+                        className="bg-muted/50 text-xs leading-relaxed"
+                      />
+                    ) : null}
+
+                    {/* Explicit warning when skip preserves whole block & affects sibling items */}
+                    {dec?.choice === "skip" || affectedOnSkip.length > 0 ? (
+                      dec?.choice === "skip" ? (
+                        <div className="space-y-0.5 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                          <p className="text-foreground">
+                            {tWork(zh, "blend.skipWholeBlockNotice", {
+                              blocks: targetBlockNames || tWork(zh, "common.untitledBlock"),
+                            })}
+                          </p>
+                          {affectedOnSkip.length > 0 ? (
+                            <p>
+                              {tWork(zh, "blend.skipAffectsOthers", {
+                                titles: affectedOnSkip.map((a) => a.title).join("、"),
+                              })}
+                            </p>
+                          ) : null}
+                        </div>
+                      ) : null
                     ) : null}
                   </div>
                 );
               })}
             </div>
           ) : (
-            <p className="rounded-lg border border-teal-700/25 bg-teal-950/[0.04] px-3 py-2 text-xs text-teal-900 dark:bg-teal-900/20 dark:text-teal-200">
-              {tx(
-                zh,
-                "未发现重大分歧，可直接生成或查看已自动生成的新稿。",
-                "No major conflicts detected; ready to compose or review the generated draft below.",
-              )}
+            <p className="text-xs text-muted-foreground">
+              {analysisAssessment.canConcludeEmpty ||
+              (analysisAssessment.canUseAnalysis && !analysisAssessment.incomplete)
+                ? tWork(zh, "blend.noMajorConflicts")
+                : analysisAssessment.incomplete
+                  ? tWork(zh, "common.incompleteAnalysis")
+                  : tWork(zh, "common.noVerifiableConclusion")}
             </p>
           )}
 
-          {/* Minor conflicts (collapsible, overridable) */}
+          {/* Minor nuances (collapsible row) */}
           {minorItems.length > 0 ? (
-            <div className="rounded-lg border bg-muted/20 p-2.5">
+            <div className="border-t border-border/80 pt-1">
               <button
                 type="button"
+                aria-expanded={minorOpen}
                 onClick={() => setMinorOpen((v) => !v)}
-                className="flex w-full items-center justify-between gap-2 text-left text-xs font-semibold text-teal-800 dark:text-teal-300"
+                className="flex min-h-[42px] w-full items-center justify-between gap-2 text-sm"
               >
-                <span>
-                  {tx(
-                    zh,
-                    `模型已暂选的微小差别（${minorItems.length} 处 · 展开可逐项改判）`,
-                    `Model-handled minor nuances (${minorItems.length} · expand to override)`,
-                  )}
+                <span className="text-foreground">
+                  {tWork(zh, "blend.minorHeading", { count: minorItems.length })}
                 </span>
-                {minorOpen ? (
-                  <ChevronUp className="size-4 shrink-0" />
-                ) : (
-                  <ChevronDown className="size-4 shrink-0" />
-                )}
+                <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                  <span>{tWork(zh, "blend.minorHint")}</span>
+                  {minorOpen ? <ChevronUp className="size-4" /> : <ChevronRight className="size-4" />}
+                </span>
               </button>
+
               {minorOpen ? (
-                <div className="mt-2.5 space-y-2.5 border-t pt-2.5">
+                <div className="divide-y divide-border/70 pb-2">
                   {minorItems.map((item) => {
                     const dec = getDecision(activeAnalysisStep.id, item.id);
                     return (
-                      <div
-                        key={item.id}
-                        className="space-y-2 rounded-lg border bg-background p-2.5 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-foreground">{item.title}</span>
-                          {dec ? (
-                            <Badge variant="secondary" className="text-[10px]">
-                              {tx(zh, "已改判：", "Overridden: ")}
-                              {translateChoiceValue(dec.choice, zh)}
-                            </Badge>
-                          ) : (
-                            <Badge variant="outline" className="text-[10px]">
-                              {tx(zh, "沿用模型暂选", "Model default")}
-                            </Badge>
-                          )}
+                      <div key={item.id} className="space-y-1.5 py-2.5 text-xs">
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <span className="text-sm font-semibold text-foreground">
+                            {item.title}
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {dec
+                              ? tWork(zh, "blend.minorOverridden")
+                              : tWork(zh, "blend.minorDefault")}
+                          </span>
                         </div>
                         {item.reason ? (
                           <p className="text-muted-foreground">{item.reason}</p>
                         ) : null}
-                        <DetailMapView details={item.details} zh={zh} />
-                        <div className="flex flex-wrap gap-1.5">
-                          {BLEND_CHOICES.map((opt) => (
-                            <Button
-                              key={opt.value}
+                        <DetailMapView
+                          details={item.details}
+                          dictionary={ui.dictionary}
+                          method="blend"
+                          stepKind={activeAnalysisStep.kind}
+                          itemKind={item.kind}
+                          zh={zh}
+                        />
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {(
+                            [
+                              ["keep_primary", tWork(zh, "materials.primaryTag")],
+                              ["adopt", tWork(zh, "blend.adoptProposalLabel")],
+                              ["custom", tWork(zh, "blend.writeOwn")],
+                              ["skip", tWork(zh, "blend.skipBoth")],
+                            ] as const
+                          ).map(([val, label]) => (
+                            <button
+                              key={val}
                               type="button"
-                              size="sm"
-                              variant={dec?.choice === opt.value ? "default" : "outline"}
                               disabled={busy}
+                              aria-pressed={dec?.choice === val}
+                              onClick={() => setDecision(activeAnalysisStep.id, item.id, val)}
                               className={cn(
-                                "h-7 px-2 text-[11px]",
-                                dec?.choice === opt.value &&
-                                  "bg-[#13645c] text-white hover:bg-[#0e524b]",
+                                "inline-flex h-7 items-center rounded-md px-2 text-xs font-medium transition-colors",
+                                dec?.choice === val
+                                  ? "bg-primary/15 text-primary"
+                                  : "bg-muted text-muted-foreground hover:text-foreground",
                               )}
-                              onClick={() =>
-                                setDecision(activeAnalysisStep.id, item.id, opt.value)
-                              }
                             >
-                              {zh ? opt.zhLabel : opt.enLabel}
-                            </Button>
+                              {label}
+                            </button>
                           ))}
                         </div>
                         {dec?.choice === "custom" ? (
@@ -549,8 +658,8 @@ export function BlendWorkspace({
                                 e.target.value,
                               )
                             }
-                            placeholder={tx(zh, "写下改判意见…", "Custom override…")}
-                            className="h-8 text-xs"
+                            placeholder={tWork(zh, "blend.customPlaceholder")}
+                            className="h-8 bg-muted/50 text-xs"
                           />
                         ) : null}
                       </div>
@@ -561,89 +670,55 @@ export function BlendWorkspace({
             </div>
           ) : null}
 
-          {/* Compatible & unassigned items */}
+          {/* Compatible & unassigned items row matching app.js */}
           {compatibleItems.length > 0 || unassignedItems.length > 0 ? (
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-              {compatibleItems.length > 0 ? (
-                <div className="space-y-1.5 rounded-lg border bg-muted/15 p-2.5 text-xs">
-                  <div className="font-semibold text-teal-800 dark:text-teal-300">
-                    {tx(zh, `可直接吸收的相容项（${compatibleItems.length}）`, `Compatible (${compatibleItems.length})`)}
-                  </div>
+            <div className="border-t border-border/80 pt-1">
+              <button
+                type="button"
+                aria-expanded={compatibleOpen}
+                onClick={() => setCompatibleOpen((v) => !v)}
+                className="flex min-h-[42px] w-full items-center justify-between gap-2 text-sm"
+              >
+                <span className="text-foreground">
+                  {tWork(zh, "blend.compatibleHeading", {
+                    count: compatibleItems.length + unassignedItems.length,
+                  })}
+                </span>
+                <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                  <span>{tWork(zh, "blend.minorHint")}</span>
+                  {compatibleOpen ? (
+                    <ChevronUp className="size-4" />
+                  ) : (
+                    <ChevronRight className="size-4" />
+                  )}
+                </span>
+              </button>
+              {compatibleOpen ? (
+                <div className="space-y-2 pb-2 text-xs">
                   {compatibleItems.map((it) => (
-                    <div key={it.id} className="rounded border bg-background px-2.5 py-1.5">
+                    <div key={it.id} className="space-y-0.5 py-1">
                       <div className="font-medium text-foreground">{it.title}</div>
-                      {it.reason ? (
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">{it.reason}</p>
-                      ) : null}
+                      {it.reason ? <p className="text-muted-foreground">{it.reason}</p> : null}
                     </div>
                   ))}
-                </div>
-              ) : null}
-
-              {unassignedItems.length > 0 ? (
-                <div className="space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.05] p-2.5 text-xs">
-                  <div className="font-semibold text-amber-900 dark:text-amber-300">
-                    {tx(zh, `待归类项（${unassignedItems.length}）`, `Unassigned (${unassignedItems.length})`)}
-                  </div>
                   {unassignedItems.map((it) => (
-                    <div key={it.id} className="rounded border bg-background px-2.5 py-1.5">
+                    <div key={it.id} className="space-y-0.5 border-t border-border/50 pt-1.5">
                       <div className="font-medium text-foreground">{it.title}</div>
-                      {it.reason ? (
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">{it.reason}</p>
-                      ) : null}
+                      {it.reason ? <p className="text-muted-foreground">{it.reason}</p> : null}
                     </div>
                   ))}
                 </div>
               ) : null}
             </div>
           ) : null}
-
-          {/* Compose action bar */}
-          <ActionBar
-            zh={zh}
-            busy={busy}
-            warning={
-              highlightUnresolved && unresolvedMajors.length > 0
-                ? tx(
-                    zh,
-                    `尚有 ${unresolvedMajors.length} 处重大分歧未决定，请先为每处选择方案（或选「跳过受影响块」）。`,
-                    `${unresolvedMajors.length} major conflict(s) still unresolved. Decide each or choose Skip block first.`,
-                  )
-                : null
-            }
-            estimateLabel={tx(zh, "预计 1 次合炼成稿请求（仅修改涉及块）", "Estimated: 1 compose request (affected blocks only)")}
-            primaryLabel={tx(zh, "按已选方案生成新稿", "Compose with decisions")}
-            primaryVariant="ember"
-            onPrimary={() => handleCompose("runs")}
-            onPreview={() => handleCompose("preview")}
-          />
         </div>
-      ) : null}
-
-      {activeResultStep ? (
-        <ResultEditorPanel
-          method="blend"
-          draft={draft}
-          styles={styles}
-          steps={steps}
-          activeStep={activeResultStep}
-          resultSteps={resultSteps}
-          busy={busy}
-          zh={zh}
-          reportTabLabel={tx(zh, "修改说明", "Change notes")}
-          allowOriginalCompare
-          onSelectResultStep={(id) => setSelectedResultId(id)}
-          onChangeDraft={onChange}
-          onCommand={onCommand}
-          onTrial={onTrial}
-        />
       ) : null}
     </div>
   );
 }
 
 // ============================================================================
-// 8. COMPARE (对炼) — Multi-style dimensions + Controlled trial + Transfer to Blend
+// 8. COMPARE (对炼)
 // ============================================================================
 
 export function CompareWorkspace({
@@ -654,9 +729,10 @@ export function CompareWorkspace({
   zh,
   onChange,
   onCommand,
+  ui,
 }: SharedMethodProps) {
   const compareSteps = React.useMemo(
-    () => steps.filter((s) => s.kind === "compare"),
+    () => getLatestAttemptsByUnit(steps, ["compare"]),
     [steps],
   );
   const writeSteps = React.useMemo(
@@ -670,20 +746,32 @@ export function CompareWorkspace({
     [steps],
   );
 
-  const [view, setView] = React.useState<"analysis" | "trial">("analysis");
-  const [selectedCompareId, setSelectedCompareId] = React.useState<string | null>(null);
-  const [activeDimId, setActiveDimId] = React.useState<string | null>(null);
-  const [selectedTaskIds, setSelectedTaskIds] = React.useState<Set<string>>(
-    () => new Set((draft.tasks ?? []).map((t) => t.id)),
-  );
-  const [transferTargetId, setTransferTargetId] = React.useState("");
-  const [transferTargetRev, setTransferTargetRev] = React.useState("");
-  const [showTransferTarget, setShowTransferTarget] = React.useState(false);
+  const inputWork = ui.workFor(null);
+  const activeView: "analysis" | "trial" = inputWork.activeTab === 1 ? "trial" : "analysis";
 
+  const [selectedCompareId, setSelectedCompareId] = React.useState<string | null>(null);
+  const [selectedDimFilter, setSelectedDimFilter] = React.useState<string>("all");
+  const [expandedDimIds, setExpandedDimIds] = React.useState<Set<string>>(() => new Set());
+  const [colPair, setColPair] = React.useState<[number, number]>([0, 1]);
+
+  // Transfer destination state (real Blend sessions, zero manual ID inputs!)
+  const [transferMode, setTransferMode] = React.useState<"new" | "existing">("new");
+  const [selectedPrimaryStyleId, setSelectedPrimaryStyleId] = React.useState<string>("");
+  const [selectedBlendId, setSelectedBlendId] = React.useState<string>("");
+  const [existingBlendPrimaryId, setExistingBlendPrimaryId] = React.useState<string>("");
+
+  const latestCompareAttempt = React.useMemo(
+    () => findLatestAttemptStep(steps, ["compare"], selectedCompareId),
+    [selectedCompareId, steps],
+  );
   const activeCompareStep = React.useMemo(
     () => findActiveAnalysisStep(steps, draft, ["compare"], selectedCompareId),
     [draft, selectedCompareId, steps],
   );
+
+  const compareWork = activeCompareStep ? ui.workFor(activeCompareStep.id) : inputWork;
+  const transferIds = compareWork.transferIds;
+  const transferSet = React.useMemo(() => new Set(transferIds), [transferIds]);
 
   const dimItems: ForgeItem[] = React.useMemo(() => {
     const all = activeCompareStep?.output?.items ?? [];
@@ -691,56 +779,144 @@ export function CompareWorkspace({
     return dims.length > 0 ? dims : all;
   }, [activeCompareStep]);
 
-  const activeDim = React.useMemo(() => {
-    if (dimItems.length === 0) return null;
-    if (activeDimId) {
-      const found = dimItems.find((d) => d.id === activeDimId);
-      if (found) return found;
-    }
-    return dimItems[0];
-  }, [activeDimId, dimItems]);
+  // Keep colPair in bounds if sources shrink.
+  const leftIdx = Math.min(colPair[0], Math.max(0, draft.sources.length - 1));
+  const rightIdx =
+    draft.sources.length > 1
+      ? Math.min(colPair[1], draft.sources.length - 1) === leftIdx
+        ? (leftIdx + 1) % draft.sources.length
+        : Math.min(colPair[1], draft.sources.length - 1)
+      : 0;
 
-  const prevTaskCountRef = React.useRef(draft.tasks.length);
-  React.useEffect(() => {
-    if (draft.tasks.length > prevTaskCountRef.current) {
-      setSelectedTaskIds((prev) => {
-        const next = new Set(prev);
-        for (const t of draft.tasks) next.add(t.id);
-        return next;
-      });
-    }
-    prevTaskCountRef.current = draft.tasks.length;
-  }, [draft.tasks]);
+  // Query real Blend sessions when user checks at least one dimension and picks "existing".
+  const blendSessionsQuery = useQuery({
+    queryKey: ["distill", "forge", "blend-transfer-targets"],
+    queryFn: ({ signal }) => forgeApi.library({ method: "blend" }, { signal }),
+    enabled: transferIds.length > 0 && transferMode === "existing",
+    retry: false,
+    staleTime: 15_000,
+  });
+  const blendSessions = blendSessionsQuery.data?.sessions ?? [];
 
-  const validStyleSources = draft.sources.filter((s) => Boolean(s.styleId?.trim()));
-  const hasEnoughSources = validStyleSources.length >= 2;
-  const activeTaskIds = draft.tasks
-    .filter((t) => selectedTaskIds.has(t.id))
-    .map((t) => t.id);
-  const estimatedTrialCalls = validStyleSources.length * activeTaskIds.length;
+  const targetBlendSessionQuery = useQuery({
+    queryKey: ["distill", "forge", "blend-transfer-detail", selectedBlendId],
+    queryFn: ({ signal }) => forgeApi.get(selectedBlendId, { signal }),
+    enabled: transferIds.length > 0 && transferMode === "existing" && Boolean(selectedBlendId),
+    retry: false,
+    staleTime: 5_000,
+  });
+  const targetBlendSession = targetBlendSessionQuery.data ?? null;
+  const targetBlendNeedsPrimary = Boolean(
+    targetBlendSession &&
+      ((targetBlendSession.draft.sources[0]?.kind ?? "style") !== "style" ||
+        !targetBlendSession.draft.sources[0]?.styleId?.trim()),
+  );
 
-  const triggerTransfer = (itemIds: string[]) => {
-    if (!activeCompareStep || itemIds.length === 0) return;
-    const cmd: {
-      stepId: string;
-      itemIds: string[];
-      targetId?: string;
-      targetRevision?: number;
-    } = {
-      stepId: activeCompareStep.id,
-      itemIds,
-    };
-    if (transferTargetId.trim()) {
-      cmd.targetId = transferTargetId.trim();
-      const parsedRev = Number.parseInt(transferTargetRev.trim(), 10);
-      if (Number.isFinite(parsedRev) && parsedRev >= 0) {
-        cmd.targetRevision = parsedRev;
-      }
+  // Default primary for new Blend = first valid style in sources that still exists in library and isn't cross-session step-bound.
+  const defaultNewPrimarySource = React.useMemo<ForgeSource | null>(() => {
+    for (const src of draft.sources) {
+      if ((src.kind ?? "style") !== "style") continue;
+      const sid = src.styleId?.trim();
+      if (!sid || src.stepId) continue;
+      if (styles.some((s) => s.id === sid)) return src;
     }
-    onCommand("transfer", cmd);
+    return null;
+  }, [draft.sources, styles]);
+
+  const toggleTransferDim = (dimId: string) => {
+    if (!activeCompareStep) return;
+    const next = new Set(transferSet);
+    if (next.has(dimId)) next.delete(dimId);
+    else next.add(dimId);
+    ui.updateWork(activeCompareStep.id, (w) => ({
+      ...w,
+      transferIds: Array.from(next),
+    }));
   };
 
-  // Group write steps by taskId, then by source (1..N)
+  const executeTransfer = () => {
+    if (!activeCompareStep || transferIds.length === 0) return;
+
+    if (transferMode === "existing" && selectedBlendId) {
+      if (!targetBlendSession) return;
+      if (targetBlendNeedsPrimary) {
+        const picked = styles.find((s) => s.id === existingBlendPrimaryId);
+        if (!picked) return;
+        const primarySrc = makeForgeSource({
+          kind: "style",
+          styleId: picked.id,
+          revision: picked.revision,
+          name: picked.name,
+          blockIds: null,
+        });
+        onCommand("transfer", {
+          stepId: activeCompareStep.id,
+          itemIds: transferIds,
+          targetId: targetBlendSession.summary.id,
+          targetRevision: targetBlendSession.summary.revision,
+          draft: createEmptyForgeDraft({ sources: [primarySrc] }),
+        });
+      } else {
+        onCommand("transfer", {
+          stepId: activeCompareStep.id,
+          itemIds: transferIds,
+          targetId: targetBlendSession.summary.id,
+          targetRevision: targetBlendSession.summary.revision,
+        });
+      }
+      return;
+    }
+
+    // New Blend session with explicit primary style (preserving versionId/candidateId/blockIds/ranges!)
+    let primarySource: ForgeSource | null = null;
+    if (selectedPrimaryStyleId) {
+      const fromCompare = draft.sources.find(
+        (s) => (s.kind ?? "style") === "style" && s.styleId === selectedPrimaryStyleId && !s.stepId,
+      );
+      if (fromCompare) {
+        primarySource = fromCompare;
+      } else {
+        const summary = styles.find((s) => s.id === selectedPrimaryStyleId);
+        if (summary) {
+          primarySource = makeForgeSource({
+            kind: "style",
+            styleId: summary.id,
+            revision: summary.revision,
+            name: summary.name,
+            blockIds: null,
+          });
+        }
+      }
+    } else {
+      primarySource = defaultNewPrimarySource;
+    }
+
+    if (!primarySource) return;
+    onCommand("transfer", {
+      stepId: activeCompareStep.id,
+      itemIds: transferIds,
+      draft: createEmptyForgeDraft({ sources: [primarySource] }),
+    });
+  };
+
+  // Trial task selection stored under activeCompareStep (or null) to align with shell activeWork.
+  const compareTaskWorkKey = activeCompareStep?.id ?? null;
+  const compareTaskWork = ui.workFor(compareTaskWorkKey);
+  const selectedTaskIds = React.useMemo<Set<string>>(() => {
+    if (compareTaskWork.retestTaskIds !== null) {
+      return new Set(compareTaskWork.retestTaskIds);
+    }
+    return new Set(draft.tasks.map((t) => t.id));
+  }, [compareTaskWork.retestTaskIds, draft.tasks]);
+
+  const handleSelectedTaskIdsChange = (next: Set<string>) => {
+    const arr = Array.from(next);
+    ui.updateWork(compareTaskWorkKey, (w) => ({ ...w, retestTaskIds: arr }));
+    if (compareTaskWorkKey !== null) {
+      ui.updateWork(null, (w) => ({ ...w, retestTaskIds: arr }));
+    }
+  };
+
   const trialsByTask = React.useMemo(() => {
     const map = new Map<string, ForgeStep[]>();
     for (const ws of writeSteps) {
@@ -752,17 +928,28 @@ export function CompareWorkspace({
     return Array.from(map.entries());
   }, [writeSteps]);
 
+  const visibleDims =
+    selectedDimFilter === "all"
+      ? dimItems
+      : dimItems.filter((d) => d.id === selectedDimFilter);
+
+  const canSendExplicitTransfer =
+    transferIds.length > 0 &&
+    (transferMode === "new"
+      ? Boolean(selectedPrimaryStyleId || defaultNewPrimarySource)
+      : Boolean(
+          targetBlendSession && (!targetBlendNeedsPrimary || Boolean(existingBlendPrimaryId)),
+        ));
+
   return (
     <div className="space-y-4">
-      <MethodBanner
-        method="compare"
-        zh={zh}
-        badge={tx(
-          zh,
-          `${validStyleSources.length} 份文风对读`,
-          `${validStyleSources.length} style(s)`,
-        )}
-      />
+      {/* Latest attempt error card at top (matches app.js case 7 when network drops!) */}
+      {latestCompareAttempt &&
+      (latestCompareAttempt.status === "failed" ||
+        latestCompareAttempt.status === "unconfirmed" ||
+        latestCompareAttempt.status === "stopped") ? (
+        <StepPayloadNotice step={latestCompareAttempt} dictionary={ui.dictionary} zh={zh} />
+      ) : null}
 
       <SourceMaterialsPanel
         mode="multi"
@@ -770,350 +957,449 @@ export function CompareWorkspace({
         styles={styles}
         busy={busy}
         zh={zh}
+        title={tWork(zh, "materials.titleCompare")}
+        addLabel={tWork(zh, "materials.addAnother")}
         allowNonStyleKinds={[]}
         markKinds={[]}
-        minSourcesHint={tx(
-          zh,
-          "请按顺序选择 2 份及以上文风（可分别指定版本、候选与块范围）。仅比较不改稿。",
-          "Select 2 or more styles in order (with optional version, candidate, or block scope). Compare never alters styles.",
-        )}
         onChange={onChange}
+        ui={ui}
       />
 
-      {/* Analysis vs Same-Task Trial view switch (zero requests on switch) */}
-      <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-1 text-xs">
-        <button
-          type="button"
-          onClick={() => setView("analysis")}
-          className={cn(
-            "min-h-9 rounded-md px-3 py-1.5 font-medium transition-colors",
-            view === "analysis"
-              ? "bg-card text-teal-800 shadow-2xs dark:text-teal-300"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {tx(zh, "写法分析（维度报告）", "Style analysis (dimensions)")}
-        </button>
-        <button
-          type="button"
-          onClick={() => setView("trial")}
-          className={cn(
-            "min-h-9 rounded-md px-3 py-1.5 font-medium transition-colors",
-            view === "trial"
-              ? "bg-card text-teal-800 shadow-2xs dark:text-teal-300"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {tx(zh, "同题试写（实证对读）", "Controlled same-task trial")}
-        </button>
+      {/* Compare focus direction */}
+      <div className="space-y-1.5">
+        <SectionHeader title={tWork(zh, "compare.guidanceHeading")} />
+        <Input
+          value={draft.direction ?? ""}
+          disabled={busy}
+          onChange={(e) => onChange({ ...draft, direction: e.target.value })}
+          placeholder={tWork(zh, "compare.guidancePlaceholder")}
+          className="h-9 bg-muted/50 text-xs"
+        />
       </div>
 
-      {view === "analysis" ? (
-        <>
-          <ActionBar
-            zh={zh}
-            busy={busy}
-            warning={
-              !hasEnoughSources
-                ? tx(zh, "请至少添加 2 份文风后再开始对炼。", "Add at least 2 styles to compare.")
-                : null
-            }
-            estimateLabel={tx(
-              zh,
-              `预计 1 次维度对比分析（${validStyleSources.length} 份文风）`,
-              `Estimated: 1 comparison analysis (${validStyleSources.length} styles)`,
-            )}
-            targetSummary={tx(
-              zh,
-              "先看共性、差异、互斥与独有特征，切换维度不消耗请求",
-              "View commonalities, differences, conflicts, and unique traits; switching dimensions uses zero requests",
-            )}
-            primaryLabel={tx(zh, "开始维度对炼", "Run comparison")}
-            primaryDisabled={!hasEnoughSources}
-            onPrimary={() => onCommand("runs", { action: "compare" })}
-            onPreview={() => onCommand("preview", { action: "compare" })}
-            previewDisabled={!hasEnoughSources}
-          />
+      {/* Analysis vs Same-Task Trial segmented switch synced to WorkCopy.activeTab */}
+      <SegmentSwitch
+        value={activeView}
+        onChange={(next) =>
+          ui.updateWork(null, (w) => ({ ...w, activeTab: next === "trial" ? 1 : 0 }))
+        }
+        options={[
+          { value: "analysis", label: tWork(zh, "compare.segAnalysis") },
+          { value: "trial", label: tWork(zh, "compare.segTrial") },
+        ]}
+      />
 
-          {activeCompareStep ? (
-            <div className="space-y-3 rounded-xl border bg-card p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Scale className="size-4 text-teal-700 dark:text-teal-300" />
-                  <h3 className="text-sm font-semibold text-foreground">
-                    {tx(zh, "维度对照报告", "Comparison report by dimension")}
-                  </h3>
-                </div>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs text-muted-foreground"
-                  onClick={() => setShowTransferTarget((v) => !v)}
+      {activeView === "analysis" ? (
+        activeCompareStep ? (
+          <div className="space-y-3">
+            <SectionHeader
+              title={tWork(zh, "compare.diffHeading")}
+              hint={tWork(zh, "compare.diffHint")}
+            />
+
+            <StepRoundBar
+              zh={zh}
+              steps={compareSteps}
+              activeStepId={activeCompareStep.id}
+              onSelect={(id) => setSelectedCompareId(id)}
+            />
+
+            <StepPayloadNotice step={activeCompareStep} dictionary={ui.dictionary} zh={zh} />
+
+            {/* Column switcher when comparing 3+ styles */}
+            {draft.sources.length > 2 ? (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span>{tWork(zh, "compare.compareColumns")}</span>
+                <select
+                  value={leftIdx}
+                  onChange={(e) => setColPair([Number(e.target.value), rightIdx])}
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                 >
-                  {tx(zh, "指定转交目标合炼", "Target Blend session")}
-                </Button>
+                  {draft.sources.map((src, idx) => (
+                    <option key={idx} value={idx}>
+                      {sourceDisplayName(src, styles, idx, zh)}
+                    </option>
+                  ))}
+                </select>
+                <span>×</span>
+                <select
+                  value={rightIdx}
+                  onChange={(e) => setColPair([leftIdx, Number(e.target.value)])}
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                >
+                  {draft.sources.map((src, idx) => (
+                    <option key={idx} value={idx}>
+                      {sourceDisplayName(src, styles, idx, zh)}
+                    </option>
+                  ))}
+                </select>
               </div>
+            ) : null}
 
-              {showTransferTarget ? (
-                <div className="grid grid-cols-1 gap-2 rounded-lg border bg-muted/20 p-2.5 text-xs sm:grid-cols-2">
-                  <Input
-                    value={transferTargetId}
-                    onChange={(e) => setTransferTargetId(e.target.value)}
-                    placeholder={tx(
-                      zh,
-                      "目标合炼记录 ID（留空则新建合炼记录）",
-                      "Target Blend session ID (blank = new Blend session)",
+            {/* Dimension filter chips (All + each dimension) */}
+            {dimItems.length > 1 ? (
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={selectedDimFilter === "all"}
+                  onClick={() => setSelectedDimFilter("all")}
+                  className={cn(
+                    "inline-flex h-[30px] items-center rounded-lg px-2.5 text-xs font-medium transition-colors",
+                    selectedDimFilter === "all"
+                      ? "bg-primary/15 text-primary"
+                      : "bg-muted text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {tWork(zh, "compare.allDimensions")}
+                </button>
+                {dimItems.map((dim) => (
+                  <button
+                    key={dim.id}
+                    type="button"
+                    aria-pressed={selectedDimFilter === dim.id}
+                    onClick={() => setSelectedDimFilter(dim.id)}
+                    className={cn(
+                      "inline-flex h-[30px] items-center rounded-lg px-2.5 text-xs font-medium transition-colors",
+                      selectedDimFilter === dim.id
+                        ? "bg-primary/15 text-primary"
+                        : "bg-muted text-muted-foreground hover:text-foreground",
                     )}
-                    className="h-8 text-xs"
-                  />
-                  <Input
-                    value={transferTargetRev}
-                    onChange={(e) => setTransferTargetRev(e.target.value)}
-                    placeholder={tx(
-                      zh,
-                      "目标修订号 targetRevision（可选）",
-                      "Target revision (optional)",
-                    )}
-                    className="h-8 text-xs"
-                  />
-                </div>
-              ) : null}
+                  >
+                    {dim.title}
+                  </button>
+                ))}
+              </div>
+            ) : null}
 
-              <StepRoundBar
-                zh={zh}
-                label={tx(zh, "对炼记录", "Comparison runs")}
-                steps={compareSteps}
-                activeStepId={activeCompareStep.id}
-                onSelect={(id) => setSelectedCompareId(id)}
-              />
+            {dimItems.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {activeCompareStep.output?.text || tWork(zh, "compare.noDimensions")}
+              </p>
+            ) : (
+              <div className="divide-y divide-border/80">
+                {visibleDims.map((dim) => {
+                  const checked = transferSet.has(dim.id);
+                  const detailsExpanded = expandedDimIds.has(dim.id);
+                  const pairIndices =
+                    draft.sources.length >= 2 ? [leftIdx, rightIdx] : [0];
 
-              <StepPayloadNotice step={activeCompareStep} zh={zh} />
-
-              {dimItems.length === 0 ? (
-                <p className="text-xs text-muted-foreground">
-                  {activeCompareStep.output?.text ||
-                    tx(zh, "暂无维度报告内容。", "No dimension items returned yet.")}
-                </p>
-              ) : (
-                <>
-                  {/* Dimension switcher chips */}
-                  <div className="flex flex-wrap gap-1.5">
-                    {dimItems.map((dim) => {
-                      const on = dim.id === activeDim?.id;
-                      return (
-                        <Button
-                          key={dim.id}
-                          type="button"
-                          size="sm"
-                          variant={on ? "default" : "outline"}
-                          className={cn(
-                            "h-8 px-3 text-xs",
-                            on && "bg-[#13645c] text-white hover:bg-[#0e524b]",
-                          )}
-                          onClick={() => setActiveDimId(dim.id)}
-                        >
-                          {dim.title}
-                        </Button>
-                      );
-                    })}
-                  </div>
-
-                  {activeDim ? (
-                    <div className="space-y-3 rounded-xl border bg-background p-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h4 className="font-serif text-base font-semibold text-foreground">
-                          {activeDim.title}
-                        </h4>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
+                  return (
+                    <div key={dim.id} className="space-y-1.5 py-3 first:pt-0">
+                      <div className="flex items-start gap-2.5">
+                        <Checkbox
+                          checked={checked}
                           disabled={busy}
-                          className="h-8 border-teal-700/40 px-3 text-xs text-teal-800 dark:text-teal-300"
-                          onClick={() => triggerTransfer([activeDim.id])}
-                        >
-                          <Send className="size-3.5" />
-                          {tx(zh, "把这项送去合炼", "Send to Blend")}
-                        </Button>
-                      </div>
+                          className="mt-0.5"
+                          onCheckedChange={() => toggleTransferDim(dim.id)}
+                        />
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-baseline justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleTransferDim(dim.id)}
+                              className="text-left text-[15px] leading-[21px] font-semibold text-foreground"
+                            >
+                              {dim.title}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedDimIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(dim.id)) next.delete(dim.id);
+                                  else next.add(dim.id);
+                                  return next;
+                                })
+                              }
+                              className="text-xs text-muted-foreground hover:text-primary"
+                            >
+                              {detailsExpanded
+                                ? tWork(zh, "temper.hideDetails")
+                                : tWork(zh, "temper.showDetails")}
+                            </button>
+                          </div>
 
-                      {activeDim.reason ? (
-                        <p className="text-xs leading-relaxed whitespace-pre-wrap break-words select-text text-muted-foreground">
-                          {activeDim.reason}
-                        </p>
-                      ) : null}
+                          {/* Side-by-side quotes matching app.js case 7 */}
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            {pairIndices.map((sIdx) => {
+                              const srcObj = draft.sources[sIdx];
+                              const srcName = srcObj
+                                ? sourceDisplayName(srcObj, styles, sIdx, zh)
+                                : tWork(zh, "common.sourceFallback", { n: sIdx + 1 });
+                              const evs = (dim.evidence ?? []).filter(
+                                (e) => e.source === sIdx + 1,
+                              );
+                              const firstEv = evs[0];
+                              const isUnverified =
+                                Boolean(firstEv) && (firstEv.start ?? -1) < 0;
+                              const snippet =
+                                firstEv?.quote?.trim() || firstEv?.finding?.trim() || "";
 
-                      <DetailMapView details={activeDim.details} zh={zh} />
-
-                      {/* Per-source breakdown so missing coverage is explicitly distinguished from conflict */}
-                      <div className="space-y-2">
-                        <div className="text-xs font-semibold text-muted-foreground">
-                          {tx(zh, "各来源观察与原句", "Per-source observations & quotes")}
-                        </div>
-                        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                          {draft.sources.map((src, idx) => {
-                            const sourceNum = idx + 1;
-                            const matchedEv = (activeDim.evidence ?? []).filter(
-                              (e) => e.source === sourceNum,
-                            );
-                            const name = sourceDisplayName(src, styles, idx, zh);
-                            return (
-                              <div
-                                key={`cmp-src-${idx}`}
-                                className="space-y-2 rounded-lg border bg-muted/15 p-3"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-xs font-semibold text-foreground">
-                                    #{sourceNum} · {name}
-                                  </span>
-                                  {matchedEv.length === 0 ? (
-                                    <Badge variant="outline" className="text-[10px]">
-                                      {tx(zh, "未涉及", "Not covered")}
-                                    </Badge>
-                                  ) : null}
-                                </div>
-                                {matchedEv.length > 0 ? (
-                                  <EvidenceListView
-                                    evidence={matchedEv}
-                                    sources={draft.sources}
-                                    styles={styles}
-                                    zh={zh}
-                                  />
-                                ) : (
-                                  <p className="text-xs text-muted-foreground">
-                                    {tx(
-                                      zh,
-                                      "该来源在此维度未提及（与明确相反区分）。",
-                                      "This source does not address this dimension (distinct from a direct conflict).",
+                              return (
+                                <div key={sIdx} className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                                    <span>{srcName}</span>
+                                    {isUnverified ? (
+                                      <span className="text-[11px]">
+                                        · {tWork(zh, "common.unverifiedQuote")}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <p className="text-[14px] leading-[21px] whitespace-pre-wrap break-words select-text text-foreground">
+                                    {snippet || (
+                                      <span className="text-muted-foreground">
+                                        {tWork(zh, "common.notCovered")}
+                                      </span>
                                     )}
                                   </p>
-                                )}
-                              </div>
-                            );
-                          })}
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {detailsExpanded ? (
+                            <div className="space-y-1.5 pt-1 text-xs">
+                              {dim.reason ? (
+                                <p className="leading-relaxed text-muted-foreground">
+                                  {dim.reason}
+                                </p>
+                              ) : null}
+                              <DetailMapView
+                                details={dim.details}
+                                dictionary={ui.dictionary}
+                                method="compare"
+                                stepKind={activeCompareStep.kind}
+                                itemKind={dim.kind}
+                                zh={zh}
+                              />
+                            </div>
+                          ) : null}
                         </div>
                       </div>
-
-                      <p className="text-[11px] text-muted-foreground">
-                        {tx(
-                          zh,
-                          "点「把这项送去合炼」仅转交本维度对应的笔法快照与来源，试写全文与评语不随行。",
-                          "Sending to Blend transfers only this dimension's craft snapshot and provenance—never trial prose or commentary.",
-                        )}
-                      </p>
                     </div>
-                  ) : null}
-                </>
-              )}
-            </div>
-          ) : null}
-        </>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Real Blend target chooser when items are checked (NO raw ID or revision inputs!) */}
+            {transferIds.length > 0 ? (
+              <div className="space-y-2.5 rounded-lg bg-muted/40 p-3 text-xs">
+                <SectionHeader
+                  title={tWork(zh, "compare.transferHeading")}
+                  className="pt-0"
+                />
+                <SegmentSwitch
+                  value={transferMode}
+                  onChange={setTransferMode}
+                  options={[
+                    { value: "new", label: tWork(zh, "compare.transferNew") },
+                    { value: "existing", label: tWork(zh, "compare.transferExisting") },
+                  ]}
+                />
+
+                {transferMode === "new" ? (
+                  <div className="space-y-1.5">
+                    <label className="block text-muted-foreground">
+                      {defaultNewPrimarySource
+                        ? tWork(zh, "compare.transferPrimaryLabel")
+                        : tWork(zh, "compare.transferNeedPrimary")}
+                    </label>
+                    <select
+                      aria-label={tWork(zh, "compare.transferPrimaryLabel")}
+                      value={selectedPrimaryStyleId || defaultNewPrimarySource?.styleId || ""}
+                      disabled={busy}
+                      onChange={(e) => setSelectedPrimaryStyleId(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+                    >
+                      <option value="">{tWork(zh, "materials.pickStylePlaceholder")}</option>
+                      {styles.map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {blendSessionsQuery.isError ? (
+                      <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                        <span>{tWork(zh, "common.loadFailed")}</span>
+                        <button
+                          type="button"
+                          onClick={() => void blendSessionsQuery.refetch()}
+                          className="font-medium text-primary hover:underline"
+                        >
+                          {tWork(zh, "common.retry")}
+                        </button>
+                      </div>
+                    ) : blendSessionsQuery.isLoading && blendSessions.length === 0 ? (
+                      <p className="text-muted-foreground">{tWork(zh, "common.loading")}</p>
+                    ) : blendSessions.length === 0 ? (
+                      <p className="text-muted-foreground">
+                        {tWork(zh, "compare.transferExistingEmpty")}
+                      </p>
+                    ) : (
+                      <select
+                        aria-label={tWork(zh, "compare.transferPickExisting")}
+                        value={selectedBlendId}
+                        disabled={busy}
+                        onChange={(e) => {
+                          setSelectedBlendId(e.target.value);
+                          setExistingBlendPrimaryId("");
+                        }}
+                        className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+                      >
+                        <option value="">{tWork(zh, "compare.transferPickExisting")}</option>
+                        {blendSessions.map((sess) => {
+                          const time = formatShortUpdatedAt(sess.updatedAt, zh);
+                          return (
+                            <option key={sess.id} value={sess.id}>
+                              {sess.title || tWork(zh, "methods.blend.name")}
+                              {time ? ` · ${time}` : ""}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+
+                    {targetBlendSessionQuery.isError ? (
+                      <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                        <span>{tWork(zh, "common.loadFailed")}</span>
+                        <button
+                          type="button"
+                          onClick={() => void targetBlendSessionQuery.refetch()}
+                          className="font-medium text-primary hover:underline"
+                        >
+                          {tWork(zh, "common.retry")}
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {targetBlendNeedsPrimary ? (
+                      <div className="space-y-1">
+                        <p className="text-muted-foreground">
+                          {tWork(zh, "compare.transferExistingNoPrimary")}
+                        </p>
+                        <select
+                          value={existingBlendPrimaryId}
+                          disabled={busy}
+                          onChange={(e) => setExistingBlendPrimaryId(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground"
+                        >
+                          <option value="">{tWork(zh, "materials.pickStylePlaceholder")}</option>
+                          {styles.map((st) => (
+                            <option key={st.id} value={st.id}>
+                              {st.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-muted-foreground">
+                    {tWork(zh, "compare.transferNote")}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={busy || !canSendExplicitTransfer}
+                    onClick={executeTransfer}
+                    className="h-8 px-3 text-xs font-medium"
+                  >
+                    {tWork(zh, "compare.transferSendNow", { count: transferIds.length })}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null
       ) : (
-        /* Controlled same-task trial write view */
-        <>
+        /* Controlled same-task trial view */
+        <div className="space-y-4">
           <TaskBankPanel
             draft={draft}
             styleId={draft.sources[0]?.styleId ?? null}
             selectedTaskIds={selectedTaskIds}
-            onSelectedTaskIdsChange={setSelectedTaskIds}
+            onSelectedTaskIdsChange={handleSelectedTaskIdsChange}
             busy={busy}
             zh={zh}
-            title={tx(zh, "同题实证试题", "Controlled trial tasks")}
+            title={tWork(zh, "tasks.titleTrial")}
             onChange={onChange}
-          />
-
-          <ActionBar
-            zh={zh}
-            busy={busy}
-            warning={
-              !hasEnoughSources
-                ? tx(zh, "请至少添加 2 份文风。", "Add at least 2 styles.")
-                : activeTaskIds.length === 0
-                  ? tx(zh, "请先选择或添加至少 1 道试题。", "Select or add at least 1 task.")
-                  : null
-            }
-            estimateLabel={tx(
-              zh,
-              `预计最多 ${estimatedTrialCalls} 次写作请求（${validStyleSources.length} 份文风 × ${activeTaskIds.length} 道题，已命中可复用试写会自动跳过）`,
-              `Estimated up to ${estimatedTrialCalls} write request(s) (${validStyleSources.length} styles × ${activeTaskIds.length} tasks; reusable trials skip re-sending)`,
-            )}
-            targetSummary={tx(
-              zh,
-              "题面、写作身份、模型与参数保持一致，仅替换文风槽",
-              "Identical prompt, writer identity, model, and parameters—only the style slot changes",
-            )}
-            primaryLabel={tx(zh, "开始同题试写", "Run same-task trial")}
-            primaryDisabled={!hasEnoughSources || activeTaskIds.length === 0}
-            onPrimary={() =>
-              onCommand("runs", { action: "write", taskIds: activeTaskIds })
-            }
-            onPreview={() =>
-              onCommand("preview", { action: "write", taskIds: activeTaskIds })
-            }
-            previewDisabled={!hasEnoughSources || activeTaskIds.length === 0}
-            extraActions={
-              writeSteps.length > 0 ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy || !hasEnoughSources || activeTaskIds.length === 0}
-                  className="min-h-9 text-xs"
-                  onClick={() =>
-                    onCommand("runs", { action: "rewrite", taskIds: activeTaskIds })
-                  }
-                >
-                  <RefreshCw className="size-3.5" />
-                  {tx(zh, "显式再写", "Force rewrite")}
-                </Button>
-              ) : null
-            }
+            ui={ui}
           />
 
           {trialsByTask.length > 0 ? (
-            <div className="space-y-3">
+            <div className="space-y-4">
               {trialsByTask.map(([tid, taskWrites]) => {
                 const task = draft.tasks.find((t) => t.id === tid);
                 return (
                   <div
                     key={tid}
-                    className="space-y-2.5 rounded-xl border bg-card p-3.5"
+                    className="space-y-2 border-t border-border/70 pt-3 first:border-t-0 first:pt-0"
                   >
-                    <div className="space-y-0.5">
-                      <div className="text-sm font-semibold text-foreground">
-                        {task?.title || tid}
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="text-[14.5px] font-semibold text-foreground">
+                          {task?.title || tWork(zh, "tasks.title")}
+                        </div>
+                        {task?.prompt ? (
+                          <p className="text-xs text-muted-foreground">{task.prompt}</p>
+                        ) : null}
                       </div>
-                      {task?.prompt ? (
-                        <p className="text-xs text-muted-foreground">{task.prompt}</p>
+                      {tid !== "default" ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            onCommand("runs", { action: "rewrite", taskIds: [tid] })
+                          }
+                          className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline disabled:opacity-50"
+                        >
+                          <RefreshCw className="size-3" />
+                          {tWork(zh, "common.rewriteOnce")}
+                        </button>
                       ) : null}
                     </div>
+
                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                       {taskWrites.map((ws) => {
                         const srcIdx = (ws.source ?? 1) - 1;
                         const name =
                           srcIdx >= 0 && srcIdx < draft.sources.length
                             ? sourceDisplayName(draft.sources[srcIdx], styles, srcIdx, zh)
-                            : tx(zh, `文风 #${ws.source ?? 1}`, `Style #${ws.source ?? 1}`);
+                            : tWork(zh, "common.sourceFallback", { n: ws.source ?? 1 });
+                        const isFailed =
+                          ws.status === "failed" ||
+                          ws.status === "unconfirmed" ||
+                          ws.status === "stopped";
+
                         return (
-                          <div
-                            key={ws.id}
-                            className="space-y-1.5 rounded-lg border bg-background p-3"
-                          >
+                          <div key={ws.id} className="space-y-1.5 rounded-lg bg-muted/35 p-3">
                             <div className="flex items-center justify-between gap-2 text-xs">
-                              <span className="font-semibold text-teal-900 dark:text-teal-300">
-                                {name}
-                              </span>
-                              <Badge variant="outline" className="text-[10px]">
+                              <span className="font-semibold text-foreground">{name}</span>
+                              <span className="text-[11px] text-muted-foreground">
                                 {translateStepStatus(ws.status, zh)}
-                              </Badge>
+                              </span>
                             </div>
-                            <div className="max-h-80 overflow-y-auto font-serif text-[15px] leading-relaxed whitespace-pre-wrap break-words select-text text-foreground">
-                              {ws.output?.text ||
-                                (ws.errorCode
-                                  ? `${tx(zh, "错误：", "Error: ")}${ws.errorCode}`
-                                  : tx(zh, "（暂无正文）", "(No text yet)"))}
-                            </div>
+                            {ws.output?.text ? (
+                              <div className="max-h-80 overflow-y-auto font-serif text-[15.5px] leading-[26px] whitespace-pre-wrap break-words select-text text-foreground">
+                                {ws.output.text}
+                              </div>
+                            ) : isFailed ? (
+                              <InlineErrorCard
+                                error={resolveErrorPresentation(ws, ui.dictionary, zh)}
+                                zh={zh}
+                              />
+                            ) : (
+                              <p className="text-xs text-muted-foreground">
+                                {tWork(zh, "common.noText")}
+                              </p>
+                            )}
                           </div>
                         );
                       })}
@@ -1123,14 +1409,14 @@ export function CompareWorkspace({
               })}
             </div>
           ) : null}
-        </>
+        </div>
       )}
     </div>
   );
 }
 
 // ============================================================================
-// 9. TEMPER (淬炼) — Tasks -> Write & Diagnose -> Approve & Retest -> Before/After
+// 9. TEMPER (淬炼)
 // ============================================================================
 
 export function TemperWorkspace({
@@ -1142,60 +1428,113 @@ export function TemperWorkspace({
   onChange,
   onCommand,
   onTrial,
+  ui,
 }: SharedMethodProps) {
   const diagnoseSteps = React.useMemo(
-    () => steps.filter((s) => s.kind === "diagnose"),
+    () => getLatestAttemptsByUnit(steps, ["diagnose"]),
     [steps],
   );
   const writeSteps = React.useMemo(
     () => steps.filter((s) => s.kind === "write" || s.kind === "rewrite"),
     [steps],
   );
-  const resultSteps = React.useMemo(
-    () => steps.filter((s) => Boolean(s.output?.style)),
-    [steps],
-  );
+  const resultSteps = React.useMemo(() => findResultSteps(steps), [steps]);
 
-  const [selectedTaskIds, setSelectedTaskIds] = React.useState<Set<string>>(
-    () => new Set((draft.tasks ?? []).map((t) => t.id)),
-  );
+  const inputWork = ui.workFor(null);
   const [selectedDiagId, setSelectedDiagId] = React.useState<string | null>(null);
-  const [selectedResultId, setSelectedResultId] = React.useState<string | null>(null);
-  const [approvedItemIds, setApprovedItemIds] = React.useState<Set<string>>(() => new Set());
-  const [retestTaskIds, setRetestTaskIds] = React.useState<Set<string>>(() => new Set());
+  const [expandedFindingIds, setExpandedFindingIds] = React.useState<Set<string>>(() => new Set());
+  const findingsRef = React.useRef<HTMLDivElement | null>(null);
+  const syncedGenStepIdsRef = React.useRef<Set<string>>(new Set());
 
+  const findingHighlighted = useMissingTarget(ui, "finding", findingsRef);
+
+  // Auto-load missing tasks from generate_tasks steps without overwriting user edits.
+  React.useEffect(() => {
+    const genSteps = steps.filter(
+      (s) =>
+        s.kind === "generate_tasks" &&
+        (s.status === "done" || s.status === "partial") &&
+        (s.output?.tasks?.length ?? 0) > 0,
+    );
+    const additions = [];
+    const existingIds = new Set(draft.tasks.map((t) => t.id));
+    for (const gs of genSteps) {
+      if (syncedGenStepIdsRef.current.has(gs.id)) continue;
+      syncedGenStepIdsRef.current.add(gs.id);
+      for (const task of gs.output?.tasks ?? []) {
+        if (task.id && !existingIds.has(task.id)) {
+          existingIds.add(task.id);
+          additions.push(task);
+        }
+      }
+    }
+    if (additions.length > 0) {
+      onChange({ ...draft, tasks: [...draft.tasks, ...additions] });
+    }
+  }, [draft, onChange, steps]);
+
+  const latestDiagAttempt = React.useMemo(
+    () => findLatestAttemptStep(steps, ["diagnose"], selectedDiagId),
+    [selectedDiagId, steps],
+  );
   const activeDiagStep = React.useMemo(
     () => findActiveAnalysisStep(steps, draft, ["diagnose"], selectedDiagId),
     [draft, selectedDiagId, steps],
   );
   const activeResultStep = React.useMemo(
-    () => findActiveResultStep(steps, draft, selectedResultId),
-    [draft, selectedResultId, steps],
+    () => findActiveResultStep(steps, draft, inputWork.selectedStepId),
+    [draft, inputWork.selectedStepId, steps],
   );
 
-  // Auto-select newly added/generated tasks.
-  const prevTaskCountRef = React.useRef(draft.tasks.length);
-  React.useEffect(() => {
-    if (draft.tasks.length > prevTaskCountRef.current) {
-      setSelectedTaskIds((prev) => {
-        const next = new Set(prev);
-        for (const t of draft.tasks) next.add(t.id);
-        return next;
-      });
-    }
-    prevTaskCountRef.current = draft.tasks.length;
-  }, [draft.tasks]);
+  const diagAssessment = React.useMemo(
+    () => assessForgeStep(activeDiagStep),
+    [activeDiagStep],
+  );
 
-  // Reset approval selection when switching diagnosis step (never auto-approve findings!).
-  const lastDiagIdRef = React.useRef<string>("");
-  React.useEffect(() => {
-    const id = activeDiagStep?.id ?? "";
-    if (id && id !== lastDiagIdRef.current) {
-      lastDiagIdRef.current = id;
-      setApprovedItemIds(new Set());
-      setRetestTaskIds(new Set(draft.tasks.map((t) => t.id)));
+  const diagWork = activeDiagStep ? ui.workFor(activeDiagStep.id) : inputWork;
+
+  // Task selection for initial stress-test (persisted in inputWork.retestTaskIds).
+  const selectedTaskIds = React.useMemo<Set<string>>(() => {
+    if (inputWork.retestTaskIds !== null) {
+      return new Set(inputWork.retestTaskIds);
     }
-  }, [activeDiagStep?.id, draft.tasks]);
+    return new Set(draft.tasks.map((t) => t.id));
+  }, [draft.tasks, inputWork.retestTaskIds]);
+
+  const handleSelectedTaskIdsChange = (next: Set<string>) => {
+    ui.updateWork(null, (w) => ({ ...w, retestTaskIds: Array.from(next) }));
+  };
+
+  // Approved finding IDs & retest task IDs persisted per diagnosis step in WorkCopy (never auto-approved!).
+  const approvedSet = React.useMemo(
+    () => new Set(diagWork.approvedIds),
+    [diagWork.approvedIds],
+  );
+  const retestSet = React.useMemo<Set<string>>(() => {
+    if (diagWork.retestTaskIds !== null) {
+      return new Set(diagWork.retestTaskIds);
+    }
+    return new Set(draft.tasks.map((t) => t.id));
+  }, [diagWork.retestTaskIds, draft.tasks]);
+
+  const toggleApproved = (findingId: string) => {
+    if (!activeDiagStep) return;
+    const next = new Set(approvedSet);
+    if (next.has(findingId)) next.delete(findingId);
+    else next.add(findingId);
+    ui.updateWork(activeDiagStep.id, (w) => ({
+      ...w,
+      approvedIds: Array.from(next),
+    }));
+  };
+
+  const setRetestTasks = (nextIds: string[]) => {
+    if (!activeDiagStep) return;
+    ui.updateWork(activeDiagStep.id, (w) => ({
+      ...w,
+      retestTaskIds: nextIds,
+    }));
+  };
 
   const findings: ForgeItem[] = React.useMemo(() => {
     const items = activeDiagStep?.output?.items ?? [];
@@ -1203,12 +1542,7 @@ export function TemperWorkspace({
     return list.length > 0 ? list : items;
   }, [activeDiagStep]);
 
-  const hasStyle = Boolean(draft.sources[0]?.styleId?.trim());
-  const activeTaskIds = draft.tasks
-    .filter((t) => selectedTaskIds.has(t.id))
-    .map((t) => t.id);
-
-  // Separate baseline writes (source !== 0 or before revise_and_retest) vs retest writes (source === 0 or after result step).
+  // Pair baseline writes vs retest writes strictly by taskId and result step reference.
   const beforeAfterByTask = React.useMemo(() => {
     const resultIdx = activeResultStep
       ? steps.findIndex((s) => s.id === activeResultStep.id)
@@ -1238,9 +1572,8 @@ export function TemperWorkspace({
 
       for (const { ws, idx } of matching) {
         const isRetest =
-          (resultIdx >= 0 && idx > resultIdx) ||
           (activeResultStep && ws.parentId === activeResultStep.id) ||
-          (ws.source === 0 && resultIdx >= 0 && idx >= resultIdx);
+          (resultIdx >= 0 && idx > resultIdx && ws.source === 0);
         if (isRetest) {
           afterStep = ws;
         } else {
@@ -1251,7 +1584,7 @@ export function TemperWorkspace({
       if (beforeStep || afterStep) {
         rows.push({
           taskId: tid,
-          title: task?.title || tid,
+          title: task?.title || tWork(zh, "tasks.title"),
           prompt: task?.prompt || "",
           beforeStep,
           afterStep,
@@ -1259,7 +1592,7 @@ export function TemperWorkspace({
       }
     }
     return rows;
-  }, [activeResultStep, draft.tasks, steps, writeSteps]);
+  }, [activeResultStep, draft.tasks, steps, writeSteps, zh]);
 
   const completedBaselineCount = beforeAfterByTask.filter(
     (r) => r.beforeStep?.status === "done",
@@ -1268,486 +1601,16 @@ export function TemperWorkspace({
     (r) => r.beforeStep && r.beforeStep.status !== "done",
   ).length;
 
-  const approvedList = Array.from(approvedItemIds);
-  const retestList = draft.tasks
-    .filter((t) => retestTaskIds.has(t.id))
-    .map((t) => t.id);
-
-  const approvalButtonLabel =
-    approvedList.length > 0 && retestList.length > 0
-      ? tx(
-          zh,
-          `批准 ${approvedList.length} 项并复测 ${retestList.length} 题`,
-          `Approve ${approvedList.length} & retest ${retestList.length}`,
-        )
-      : approvedList.length > 0
-        ? tx(
-            zh,
-            `批准 ${approvedList.length} 项（仅生成修订稿，不复测）`,
-            `Approve ${approvedList.length} (revise only, no retest)`,
-          )
-        : retestList.length > 0
-          ? tx(
-              zh,
-              `不改稿 · 仅复测 ${retestList.length} 题`,
-              `Retest ${retestList.length} without revision`,
-            )
-          : tx(zh, "请先勾选建议或复测题目", "Select suggestions or retest tasks");
-
-  const approvalEstimate =
-    (approvedList.length > 0 ? 1 : 0) + retestList.length;
+  const activeDiagIndex = activeDiagStep
+    ? diagnoseSteps.findIndex((s) => s.id === activeDiagStep.id)
+    : -1;
+  const showingPreviousRound = Boolean(
+    latestDiagAttempt && activeDiagStep && latestDiagAttempt.id !== activeDiagStep.id,
+  );
 
   return (
     <div className="space-y-4">
-      <MethodBanner
-        method="temper"
-        zh={zh}
-        badge={tx(zh, "先诊断 · 后审批复测", "Diagnose first · approve before revising")}
-      />
-
-      <SourceMaterialsPanel
-        mode="single"
-        draft={draft}
-        styles={styles}
-        busy={busy}
-        zh={zh}
-        markKinds={["lock"]}
-        minSourcesHint={tx(
-          zh,
-          "淬炼会在诊断建议列表停下，绝不未经批准自动改写文风；锁定文字冲突时优先保留锁。",
-          "Temper always pauses at the diagnostic report—never auto-revising without your approval. Locks are always respected.",
-        )}
-        onChange={onChange}
-      />
-
-      {/* Step 1: Challenge task library + generation */}
-      <TaskBankPanel
-        draft={draft}
-        styleId={draft.sources[0]?.styleId ?? null}
-        selectedTaskIds={selectedTaskIds}
-        onSelectedTaskIdsChange={setSelectedTaskIds}
-        busy={busy}
-        zh={zh}
-        title={tx(zh, "多题检验试题（可增删改）", "Stress-test tasks (editable)")}
-        onChange={onChange}
-        onGenerateTasks={
-          hasStyle
-            ? () => onCommand("runs", { action: "generate_tasks" })
-            : undefined
-        }
-        onPreviewGenerateTasks={
-          hasStyle
-            ? () => onCommand("preview", { action: "generate_tasks" })
-            : undefined
-        }
-      />
-
-      {/* Step 2: Run trials (auto-diagnoses) or run standalone diagnose */}
-      <ActionBar
-        zh={zh}
-        busy={busy}
-        warning={
-          !hasStyle
-            ? tx(zh, "请先选择一份待检验的文风。", "Select a style to stress-test.")
-            : activeTaskIds.length === 0
-              ? tx(zh, "请先勾选或生成至少 1 道试题。", "Select or generate at least 1 test task.")
-              : null
-        }
-        estimateLabel={tx(
-          zh,
-          `预计 ${activeTaskIds.length} 次试写 + 1 次诊断（停在建议列表，不改动文风）`,
-          `Estimated: ${activeTaskIds.length} write(s) + 1 diagnosis (pauses at suggestions; style untouched)`,
-        )}
-        primaryLabel={tx(zh, "开始试写并诊断", "Run trials & diagnose")}
-        primaryDisabled={!hasStyle || activeTaskIds.length === 0}
-        onPrimary={() =>
-          onCommand("runs", { action: "write", taskIds: activeTaskIds })
-        }
-        onPreview={() =>
-          onCommand("preview", { action: "write", taskIds: activeTaskIds })
-        }
-        previewDisabled={!hasStyle || activeTaskIds.length === 0}
-        extraActions={
-          writeSteps.length > 0 ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busy || !hasStyle}
-              className="min-h-9 text-xs"
-              onClick={() =>
-                onCommand("runs", { action: "diagnose", taskIds: activeTaskIds })
-              }
-            >
-              <FlaskConical className="size-3.5" />
-              {tx(zh, "单独补诊断", "Diagnose only")}
-            </Button>
-          ) : null
-        }
-      />
-
-      {/* Step 3: Diagnostic report & explicit approval + retest scope gate */}
-      {activeDiagStep ? (
-        <div className="space-y-3.5 rounded-xl border border-amber-700/25 bg-card p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <FlaskConical className="size-4 text-amber-800 dark:text-amber-300" />
-              <h3 className="text-sm font-semibold text-foreground">
-                {tx(zh, "诊断报告与修订审批", "Diagnostic report & revision approval")}
-              </h3>
-              <Badge variant="outline" className="text-[11px]">
-                {tx(
-                  zh,
-                  `已完成 ${completedBaselineCount} 题${interruptedBaselineCount > 0 ? ` · 另有 ${interruptedBaselineCount} 题未完成` : ""}`,
-                  `${completedBaselineCount} completed${interruptedBaselineCount > 0 ? ` · ${interruptedBaselineCount} interrupted` : ""}`,
-                )}
-              </Badge>
-            </div>
-            <Badge variant="outline" className="text-[11px]">
-              {translateStepStatus(activeDiagStep.status, zh)}
-            </Badge>
-          </div>
-
-          <StepRoundBar
-            zh={zh}
-            label={tx(zh, "诊断轮次", "Diagnostic runs")}
-            steps={diagnoseSteps}
-            activeStepId={activeDiagStep.id}
-            onSelect={(id) => setSelectedDiagId(id)}
-          />
-
-          <StepPayloadNotice step={activeDiagStep} zh={zh} />
-
-          {findings.length === 0 ? (
-            <div className="rounded-lg border border-teal-700/25 bg-teal-950/[0.04] px-3 py-2.5 text-xs text-teal-900 dark:bg-teal-900/20 dark:text-teal-200">
-              {tx(
-                zh,
-                "本轮诊断未发现需要修改的文风问题。你仍可在下方勾选题目进行复测。",
-                "No style defects diagnosed in this round. You may still retest any task below.",
-              )}
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {findings.map((finding) => {
-                const approved = approvedItemIds.has(finding.id);
-                const evs = finding.evidence ?? [];
-                const distinctSources = new Set(
-                  evs.map((e) => e.stepId || `${e.source}:${e.blockId}`),
-                ).size;
-                const matchedTasksNum = Number.parseInt(
-                  finding.details?.matchedTasks ?? "",
-                  10,
-                );
-                const completedTasksNum = Number.parseInt(
-                  finding.details?.completedTasks ?? "",
-                  10,
-                );
-                const interruptedTasksNum = Number.parseInt(
-                  finding.details?.interruptedTasks ?? "",
-                  10,
-                );
-                const effectiveMatched = Number.isFinite(matchedTasksNum)
-                  ? matchedTasksNum
-                  : distinctSources;
-                const isSingle =
-                  finding.details?.observationOnly === "true" ||
-                  finding.details?.observation === "true" ||
-                  finding.details?.single === "true" ||
-                  effectiveMatched === 1;
-                const coverageBadgeText =
-                  finding.details?.coverage ||
-                  (Number.isFinite(matchedTasksNum) && Number.isFinite(completedTasksNum)
-                    ? tx(
-                        zh,
-                        `${matchedTasksNum}/${completedTasksNum} 道已完成题出现${Number.isFinite(interruptedTasksNum) && interruptedTasksNum > 0 ? `（另有 ${interruptedTasksNum} 道中断）` : ""}`,
-                        `${matchedTasksNum}/${completedTasksNum} completed tasks${Number.isFinite(interruptedTasksNum) && interruptedTasksNum > 0 ? ` (${interruptedTasksNum} interrupted)` : ""}`,
-                      )
-                    : isSingle
-                      ? tx(zh, "单次观察项", "Single observation")
-                      : tx(
-                          zh,
-                          `跨 ${Math.max(2, effectiveMatched)} 题出现`,
-                          `Seen in ${Math.max(2, effectiveMatched)} tasks`,
-                        ));
-
-                return (
-                  <div
-                    key={finding.id}
-                    className={cn(
-                      "space-y-2 rounded-xl border p-3 text-xs transition-colors",
-                      approved
-                        ? "border-teal-700/45 bg-teal-950/[0.04] dark:border-teal-400/35 dark:bg-teal-900/15"
-                        : "bg-background",
-                    )}
-                  >
-                    <label className="flex cursor-pointer items-start gap-2.5">
-                      <Checkbox
-                        checked={approved}
-                        disabled={busy}
-                        className="mt-0.5"
-                        onCheckedChange={(v) => {
-                          setApprovedItemIds((prev) => {
-                            const next = new Set(prev);
-                            if (v === true) next.add(finding.id);
-                            else next.delete(finding.id);
-                            return next;
-                          });
-                        }}
-                      />
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-sm font-semibold text-foreground">
-                            {finding.title}
-                          </span>
-                          <Badge
-                            variant="outline"
-                            className={cn(
-                              "text-[10px]",
-                              isSingle
-                                ? "border-amber-500/40 text-amber-800 dark:text-amber-300"
-                                : "border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200",
-                            )}
-                          >
-                            {coverageBadgeText}
-                          </Badge>
-                          {finding.targets && finding.targets.length > 0 ? (
-                            <span className="text-[11px] text-muted-foreground">
-                              {tx(zh, "涉及块：", "Blocks: ")}
-                              {finding.targets.join(", ")}
-                            </span>
-                          ) : null}
-                        </div>
-
-                        {isSingle ? (
-                          <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                            {tx(
-                              zh,
-                              "单次偏离仅作观察项提示，是否纳入修订由你决定。",
-                              "Single-occurrence deviation noted as an observation; approval is optional.",
-                            )}
-                          </p>
-                        ) : null}
-
-                        {finding.reason ? (
-                          <p className="leading-relaxed text-muted-foreground">
-                            {finding.reason}
-                          </p>
-                        ) : null}
-
-                        {finding.proposal ? (
-                          <div className="rounded-md border border-teal-700/25 bg-teal-950/[0.03] px-2.5 py-2 dark:bg-teal-900/15">
-                            <span className="font-semibold text-teal-800 dark:text-teal-300">
-                              {tx(zh, "修订建议：", "Proposed revision: ")}
-                            </span>
-                            <span className="whitespace-pre-wrap break-words select-text text-foreground">
-                              {finding.proposal}
-                            </span>
-                          </div>
-                        ) : null}
-                      </div>
-                    </label>
-
-                    <DetailMapView
-                      details={finding.details}
-                      zh={zh}
-                      omitKeys={new Set(["coverage", "single", "observation"])}
-                    />
-                    <EvidenceListView
-                      evidence={evs}
-                      sources={draft.sources}
-                      styles={styles}
-                      zh={zh}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Retest task scope selector */}
-          <div className="space-y-2 rounded-lg border bg-muted/20 p-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-foreground">
-                {tx(zh, "选择复测范围（可留空，不复测）", "Retest scope (optional; empty = no retest)")}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-[11px]"
-                  onClick={() => setRetestTaskIds(new Set(draft.tasks.map((t) => t.id)))}
-                >
-                  {tx(zh, "全选复测", "All tasks")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-[11px]"
-                  onClick={() => setRetestTaskIds(new Set())}
-                >
-                  {tx(zh, "不复测", "None")}
-                </Button>
-              </div>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {draft.tasks.map((task) => {
-                const checked = retestTaskIds.has(task.id);
-                return (
-                  <label
-                    key={task.id}
-                    className={cn(
-                      "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5",
-                      checked
-                        ? "border-teal-700/40 bg-background text-foreground"
-                        : "bg-muted/30 text-muted-foreground",
-                    )}
-                  >
-                    <Checkbox
-                      checked={checked}
-                      disabled={busy}
-                      onCheckedChange={(v) => {
-                        setRetestTaskIds((prev) => {
-                          const next = new Set(prev);
-                          if (v === true) next.add(task.id);
-                          else next.delete(task.id);
-                          return next;
-                        });
-                      }}
-                    />
-                    <span>{task.title || task.id}</span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-
-          <ActionBar
-            zh={zh}
-            busy={busy}
-            estimateLabel={tx(
-              zh,
-              `预计 ${approvalEstimate} 次请求（${approvedList.length > 0 ? "1 次修订" : "不修订"}${retestList.length > 0 ? ` + ${retestList.length} 题复测` : "，不复测"}）`,
-              `Estimated: ${approvalEstimate} request(s) (${approvedList.length > 0 ? "1 revision" : "no revision"}${retestList.length > 0 ? ` + ${retestList.length} retest(s)` : ", no retest"})`,
-            )}
-            targetSummary={tx(
-              zh,
-              "仅修改已批准的范围，未选复测题标为「未复测」，不自动循环修改",
-              "Touches only approved findings; unselected tasks are marked Not retested; never loops automatically",
-            )}
-            primaryLabel={approvalButtonLabel}
-            primaryVariant="ember"
-            primaryDisabled={approvedList.length === 0 && retestList.length === 0}
-            onPrimary={() =>
-              onCommand("runs", {
-                action: "revise_and_retest",
-                stepId: activeDiagStep.id,
-                itemIds: approvedList,
-                taskIds: retestList,
-              })
-            }
-            onPreview={() =>
-              onCommand("preview", {
-                action: "revise_and_retest",
-                stepId: activeDiagStep.id,
-                itemIds: approvedList,
-                taskIds: retestList,
-              })
-            }
-            previewDisabled={approvedList.length === 0 && retestList.length === 0}
-          />
-        </div>
-      ) : null}
-
-      {/* Step 4: Before / After retest comparison */}
-      {beforeAfterByTask.length > 0 ? (
-        <div className="space-y-3 rounded-xl border bg-card p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-foreground">
-              {tx(zh, "试写与复测前后对照", "Before & after trial comparison")}
-            </h3>
-            <span className="text-[11px] text-muted-foreground">
-              {tx(
-                zh,
-                "未参加复测的题目如实标为「未复测」，绝不以旧文冒充新结果",
-                "Tasks excluded from retest are marked Not retested—old text is never shown as new",
-              )}
-            </span>
-          </div>
-
-          <div className="space-y-3">
-            {beforeAfterByTask.map((row) => (
-              <div
-                key={row.taskId}
-                className="space-y-2 rounded-lg border bg-background p-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-foreground">{row.title}</div>
-                  {row.afterStep ? (
-                    <Badge className="bg-[#13645c] text-[10px] text-white">
-                      {tx(zh, "已复测", "Retested")}
-                    </Badge>
-                  ) : activeResultStep ? (
-                    <Badge variant="outline" className="text-[10px] text-muted-foreground">
-                      {tx(zh, "未复测", "Not retested")}
-                    </Badge>
-                  ) : null}
-                </div>
-                {row.prompt ? (
-                  <p className="text-[11px] text-muted-foreground">{row.prompt}</p>
-                ) : null}
-
-                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                  <div className="space-y-1 rounded-lg border bg-muted/20 p-3">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span className="font-medium text-foreground/80">
-                        {tx(zh, "修订前试写", "Before revision")}
-                      </span>
-                      {row.beforeStep ? (
-                        <span>{translateStepStatus(row.beforeStep.status, zh)}</span>
-                      ) : null}
-                    </div>
-                    <div className="max-h-72 overflow-y-auto font-serif text-sm leading-relaxed whitespace-pre-wrap break-words select-text">
-                      {row.beforeStep?.output?.text ||
-                        (row.beforeStep?.errorCode
-                          ? `${tx(zh, "错误：", "Error: ")}${row.beforeStep.errorCode}`
-                          : tx(zh, "（暂无正文）", "(No text)"))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1 rounded-lg border border-teal-700/25 bg-teal-950/[0.03] p-3 dark:bg-teal-900/15">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span className="font-medium text-teal-800 dark:text-teal-300">
-                        {tx(zh, "复测结果", "After retest")}
-                      </span>
-                      {row.afterStep ? (
-                        <span>{translateStepStatus(row.afterStep.status, zh)}</span>
-                      ) : null}
-                    </div>
-                    {row.afterStep ? (
-                      <div className="max-h-72 overflow-y-auto font-serif text-sm leading-relaxed whitespace-pre-wrap break-words select-text">
-                        {row.afterStep.output?.text ||
-                          (row.afterStep.errorCode
-                            ? `${tx(zh, "错误：", "Error: ")}${row.afterStep.errorCode}`
-                            : tx(zh, "（暂无正文）", "(No text)"))}
-                      </div>
-                    ) : (
-                      <div className="flex min-h-20 items-center justify-center text-xs text-muted-foreground">
-                        {activeResultStep
-                          ? tx(zh, "本题未复测（保留修订前稿作对照）", "Not retested (baseline kept for reference)")
-                          : tx(zh, "批准建议并勾选本题复测后显示", "Shown after approving suggestions and retesting")}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
-      {/* Step 5: Revised candidate style editor & save */}
+      {/* Revised candidate style first when present (with original vs new block diff inside) */}
       {activeResultStep ? (
         <ResultEditorPanel
           method="temper"
@@ -1758,13 +1621,403 @@ export function TemperWorkspace({
           resultSteps={resultSteps}
           busy={busy}
           zh={zh}
-          trialTabLabel={tx(zh, "补充试写", "Extra trial")}
+          trialTabLabel={tWork(zh, "result.tabTrial")}
           allowOriginalCompare
-          onSelectResultStep={(id) => setSelectedResultId(id)}
+          onSelectResultStep={(id) => selectResultStepInWork(ui, draft.resultId, id)}
           onChangeDraft={onChange}
           onCommand={onCommand}
           onTrial={onTrial}
+          ui={ui}
         />
+      ) : null}
+
+      <SourceMaterialsPanel
+        mode="single"
+        draft={draft}
+        styles={styles}
+        busy={busy}
+        zh={zh}
+        markKinds={["lock"]}
+        onChange={onChange}
+        ui={ui}
+      />
+
+      <TaskBankPanel
+        draft={draft}
+        styleId={draft.sources[0]?.styleId ?? null}
+        selectedTaskIds={selectedTaskIds}
+        onSelectedTaskIdsChange={handleSelectedTaskIdsChange}
+        busy={busy}
+        zh={zh}
+        title={tWork(zh, "tasks.title")}
+        onChange={onChange}
+        ui={ui}
+      />
+
+      {/* Freshness banner */}
+      <FreshnessBanner
+        freshness={ui.freshness}
+        blocks={activeResultStep?.original?.blocks}
+        tasks={draft.tasks}
+        zh={zh}
+      />
+
+      {/* Finding B: Latest attempt status if failed/stopped/unconfirmed */}
+      {showingPreviousRound && latestDiagAttempt ? (
+        <StepPayloadNotice step={latestDiagAttempt} dictionary={ui.dictionary} zh={zh} />
+      ) : null}
+      {!activeDiagStep && latestDiagAttempt ? (
+        <StepPayloadNotice step={latestDiagAttempt} dictionary={ui.dictionary} zh={zh} />
+      ) : null}
+
+      {/* Clean diagnosis findings (Problem + Quote + Proposal + 1-line plain reason) */}
+      {activeDiagStep ? (
+        <div
+          ref={findingsRef}
+          className={cn(
+            "space-y-3 rounded-lg pt-1 transition-colors",
+            findingHighlighted && "bg-primary/[0.06] ring-1 ring-primary/40 px-2 py-1.5 -mx-2",
+          )}
+        >
+          <SectionHeader
+            title={
+              completedBaselineCount > 0
+                ? tWork(zh, "temper.findingsHeading", {
+                    tested: completedBaselineCount,
+                    count: findings.length,
+                  })
+                : tWork(zh, "temper.findingsHeadingPlain", { count: findings.length })
+            }
+            hint={
+              showingPreviousRound && activeDiagIndex >= 0
+                ? tWork(zh, "common.prevRoundLabel", { n: activeDiagIndex + 1 })
+                : interruptedBaselineCount > 0
+                  ? tWork(zh, "temper.interruptedNote", { count: interruptedBaselineCount })
+                  : undefined
+            }
+          />
+
+          <StepRoundBar
+            zh={zh}
+            steps={diagnoseSteps}
+            activeStepId={activeDiagStep.id}
+            onSelect={(id) => setSelectedDiagId(id)}
+          />
+
+          <StepPayloadNotice step={activeDiagStep} dictionary={ui.dictionary} zh={zh} />
+
+          {/* Only announce zero findings when assessment confirms complete empty conclusion AND tasks were tested! */}
+          {findings.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {diagAssessment.canConcludeEmpty && completedBaselineCount > 0
+                ? tWork(zh, "temper.noFindingsTested", { count: completedBaselineCount })
+                : diagAssessment.incomplete
+                  ? tWork(zh, "common.incompleteAnalysis")
+                  : tWork(zh, "common.noVerifiableConclusion")}
+            </p>
+          ) : (
+            <div className="divide-y divide-border/80">
+              {findings.map((finding) => {
+                const approved = approvedSet.has(finding.id);
+                const expanded = expandedFindingIds.has(finding.id);
+                const evs = finding.evidence ?? [];
+                const firstVerified = evs.find(
+                  (e) => (e.start ?? -1) >= 0 && Boolean(e.quote?.trim()),
+                );
+                const firstAnyQuote = firstVerified ?? evs.find((e) => Boolean(e.quote?.trim()));
+
+                // Concise human-readable meta line from the dictionary whitelist
+                const allowedDetails = formatAllowedDetails(
+                  finding.details,
+                  ui.dictionary,
+                  "temper",
+                  activeDiagStep.kind,
+                  finding.kind,
+                  zh,
+                );
+                const summaryLine = allowedDetails.map((d) => d.value).join(" · ");
+
+                return (
+                  <div key={finding.id} className="space-y-1.5 py-3 first:pt-0">
+                    <div className="flex items-start gap-2.5">
+                      <Checkbox
+                        checked={approved}
+                        disabled={busy}
+                        className="mt-0.5"
+                        onCheckedChange={() => toggleApproved(finding.id)}
+                      />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedFindingIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(finding.id)) next.delete(finding.id);
+                                else next.add(finding.id);
+                                return next;
+                              })
+                            }
+                            className="text-left text-[15px] leading-[21px] font-semibold text-foreground hover:text-primary"
+                          >
+                            {finding.title}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedFindingIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(finding.id)) next.delete(finding.id);
+                                else next.add(finding.id);
+                                return next;
+                              })
+                            }
+                            className="inline-flex items-center gap-0.5 text-xs text-muted-foreground hover:text-foreground"
+                          >
+                            <span>
+                              {expanded
+                                ? tWork(zh, "temper.hideDetails")
+                                : tWork(zh, "temper.showDetails")}
+                            </span>
+                            {expanded ? (
+                              <ChevronUp className="size-3.5" />
+                            ) : (
+                              <ChevronDown className="size-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        {firstAnyQuote?.quote ? (
+                          <p className="font-serif text-[14.5px] leading-[23px] whitespace-pre-wrap break-words select-text text-muted-foreground">
+                            「{firstAnyQuote.quote}」
+                            {!firstVerified ? (
+                              <span className="ml-1.5 font-sans text-[11px]">
+                                ({tWork(zh, "common.unverifiedQuote")})
+                              </span>
+                            ) : null}
+                          </p>
+                        ) : null}
+
+                        {finding.proposal ? (
+                          <p className="text-[14px] leading-[21px] whitespace-pre-wrap break-words select-text text-foreground">
+                            {finding.proposal}
+                          </p>
+                        ) : null}
+
+                        {summaryLine ? (
+                          <p className="text-[12.5px] text-muted-foreground">{summaryLine}</p>
+                        ) : null}
+
+                        {expanded ? (
+                          <div className="space-y-2 pt-1.5">
+                            {finding.reason ? (
+                              <p className="text-xs leading-relaxed text-muted-foreground">
+                                {finding.reason}
+                              </p>
+                            ) : null}
+                            <DetailMapView
+                              details={finding.details}
+                              dictionary={ui.dictionary}
+                              method="temper"
+                              stepKind={activeDiagStep.kind}
+                              itemKind={finding.kind}
+                              zh={zh}
+                            />
+                            {evs.length > 1 ? (
+                              <EvidenceListView
+                                evidence={evs}
+                                sources={draft.sources}
+                                styles={styles}
+                                zh={zh}
+                              />
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Compact retest scope chips persisted in WorkCopy.retestTaskIds */}
+          {draft.tasks.length > 0 ? (
+            <div className="space-y-2 border-t border-border/70 pt-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-muted-foreground">
+                  {tWork(zh, "temper.retestHeading")}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setRetestTasks(draft.tasks.map((t) => t.id))}
+                    className="font-medium text-primary hover:underline"
+                  >
+                    {tWork(zh, "temper.retestAll")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setRetestTasks([])}
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    {tWork(zh, "temper.retestNone")}
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {draft.tasks.map((task) => {
+                  const checked = retestSet.has(task.id);
+                  return (
+                    <button
+                      key={task.id}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={checked}
+                      onClick={() => {
+                        const next = new Set(retestSet);
+                        if (next.has(task.id)) next.delete(task.id);
+                        else next.add(task.id);
+                        setRetestTasks(Array.from(next));
+                      }}
+                      className={cn(
+                        "inline-flex h-[30px] items-center rounded-lg px-2.5 text-xs font-medium transition-colors",
+                        checked
+                          ? "bg-primary/15 text-primary"
+                          : "bg-muted text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {task.title || tWork(zh, "tasks.title")}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Before / After trial comparison (strictly paired by taskId & result step) */}
+      {beforeAfterByTask.length > 0 ? (
+        <div className="space-y-3 pt-1">
+          <SectionHeader title={tWork(zh, "temper.beforeAfterHeading")} />
+
+          <div className="space-y-4">
+            {beforeAfterByTask.map((row) => {
+              const beforeFailed =
+                row.beforeStep &&
+                (row.beforeStep.status === "failed" ||
+                  row.beforeStep.status === "unconfirmed" ||
+                  row.beforeStep.status === "stopped");
+              const afterFailed =
+                row.afterStep &&
+                (row.afterStep.status === "failed" ||
+                  row.afterStep.status === "unconfirmed" ||
+                  row.afterStep.status === "stopped");
+
+              return (
+                <div
+                  key={row.taskId}
+                  className="space-y-2 border-t border-border/70 pt-3 first:border-t-0 first:pt-0"
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span className="text-[14.5px] font-semibold text-foreground">
+                        {row.title}
+                      </span>
+                      {row.afterStep ? (
+                        <span className="text-xs font-medium text-primary">
+                          · {tWork(zh, "temper.retestedTag")}
+                        </span>
+                      ) : activeResultStep ? (
+                        <span className="text-xs text-muted-foreground">
+                          · {tWork(zh, "temper.notRetestedTag")}
+                        </span>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        onCommand("runs", { action: "rewrite", taskIds: [row.taskId] })
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline disabled:opacity-50"
+                    >
+                      <RefreshCw className="size-3" />
+                      {tWork(zh, "common.rewriteOnce")}
+                    </button>
+                  </div>
+
+                  {row.prompt ? (
+                    <p className="text-xs text-muted-foreground">{row.prompt}</p>
+                  ) : null}
+
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div className="space-y-1.5 rounded-lg bg-muted/35 p-3">
+                      <div className="flex items-center justify-between text-xs text-muted-foreground">
+                        <span className="font-medium text-foreground">
+                          {tWork(zh, "temper.beforeLabel")}
+                        </span>
+                        {row.beforeStep ? (
+                          <span>{translateStepStatus(row.beforeStep.status, zh)}</span>
+                        ) : null}
+                      </div>
+                      {row.beforeStep?.output?.text ? (
+                        <div className="max-h-72 overflow-y-auto font-serif text-[15.5px] leading-[26px] whitespace-pre-wrap break-words select-text text-foreground">
+                          {row.beforeStep.output.text}
+                        </div>
+                      ) : beforeFailed && row.beforeStep ? (
+                        <InlineErrorCard
+                          error={resolveErrorPresentation(row.beforeStep, ui.dictionary, zh)}
+                          zh={zh}
+                        />
+                      ) : (
+                        <p className="text-xs text-muted-foreground">
+                          {tWork(zh, "common.noText")}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5 rounded-lg bg-primary/[0.06] p-3">
+                      <div className="flex items-center justify-between text-xs text-muted-foreground">
+                        <span className="font-medium text-primary">
+                          {tWork(zh, "temper.afterLabel")}
+                        </span>
+                        {row.afterStep ? (
+                          <span>{translateStepStatus(row.afterStep.status, zh)}</span>
+                        ) : null}
+                      </div>
+                      {row.afterStep ? (
+                        row.afterStep.output?.text ? (
+                          <div className="max-h-72 overflow-y-auto font-serif text-[15.5px] leading-[26px] whitespace-pre-wrap break-words select-text text-foreground">
+                            {row.afterStep.output.text}
+                          </div>
+                        ) : afterFailed ? (
+                          <InlineErrorCard
+                            error={resolveErrorPresentation(row.afterStep, ui.dictionary, zh)}
+                            zh={zh}
+                          />
+                        ) : (
+                          <p className="text-xs text-muted-foreground">
+                            {tWork(zh, "common.noText")}
+                          </p>
+                        )
+                      ) : (
+                        <p className="py-4 text-center text-xs text-muted-foreground">
+                          {activeResultStep
+                            ? tWork(zh, "temper.notRetestedHint")
+                            : tWork(zh, "temper.waitRetestHint")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       ) : null}
     </div>
   );

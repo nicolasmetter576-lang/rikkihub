@@ -4,7 +4,7 @@
     <string name="distill_exchange_samples_count">試し読みサンプル（%1$d件）</string>
     <string name="distill_exchange_samples_append_note">既存のサンプルに追記されます。タイトルと本文が同一の項目は重複追加されず、既存のサンプルと既定項目は変更されません。</string>
     <string name="distill_exchange_sample_empty_error">選択したサンプルの本文は空にできません。</string>
-    <string name="distill_exchange_err_template_in_style">これはテンプレートファイルです。テンプレート設定からインポートしてください。</string>
+    <string name="distill_exchange_err_template_in_style">これはテンプレートファイルです。「設定 → 執筆 → 錬成炉」のテンプレート管理から読み込んでください。</string>
     <string name="distill_exchange_template_import">テンプレートをインポート</string>
     <string name="distill_exchange_template_export">テンプレートをエクスポート</string>
     <string name="distill_exchange_template_privacy">テンプレート名、詳細度、指示文、ブロック、出力形式のみ含まれます。文体、素材、モデル設定は含まれません。ここでの編集は出力コピーのみに反映されます。</string>

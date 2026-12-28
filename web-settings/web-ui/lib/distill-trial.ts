@@ -9,6 +9,7 @@ import { extractErrorMessage } from "~/lib/error";
 import api, { ApiError, WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import { createDistillOperationId } from "@overlay/lib/distill";
+import { readDistillLocalDraft } from "@overlay/lib/distill-state";
 import type {
   DistillBlock,
   DistillCandidate,
@@ -240,9 +241,10 @@ export function readPersistedOverallDraftText(
 }
 
 export function hasPersistedOverallDraft(pieceId: string): boolean {
-  const raw = getPanelDraft<TrialOverallDraftRecord | string>(trialOverallDraftKey(pieceId), {
-    persist: true,
-  });
+  const key = trialOverallDraftKey(pieceId);
+  const raw =
+    getPanelDraft<TrialOverallDraftRecord | string>(key, { persist: true }) ??
+    readDistillLocalDraft<TrialOverallDraftRecord | string>(key);
   if (typeof raw === "string") return raw.length > 0;
   if (raw && typeof raw === "object" && typeof raw.text === "string") {
     return raw.text !== raw.baseOverall;
@@ -319,7 +321,7 @@ export function formatTrialErrorCode(
     const translated = t(`errors.${code}`, { defaultValue: "" });
     if (translated) return translated;
   }
-  return errorCode ?? null;
+  return t("common.actionFailed");
 }
 
 export function formatTrialError(

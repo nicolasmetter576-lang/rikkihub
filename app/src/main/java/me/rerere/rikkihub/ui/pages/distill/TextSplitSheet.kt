@@ -275,7 +275,7 @@ internal fun TextSplitSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = { if (!isRunning) onDismiss() },
+        onDismissRequest = rememberGuardedSheetDismiss(sheetState, locked = isRunning, onDismiss = onDismiss),
         sheetState = sheetState,
     ) {
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
@@ -410,6 +410,7 @@ internal fun TextSplitSheet(
                                         modelOverride = next
                                     },
                                     onOpenProviders = { navController.navigate(Screen.SettingProvider) },
+                                    inlineInSheet = true,
                                 )
                             }
                         }
@@ -976,7 +977,7 @@ internal fun TextSplitSheet(
                                                 onClick = {
                                                     rewriteBlocks = rewriteBlocks.filterIndexed { i, _ -> i != index }
                                                 },
-                                                modifier = Modifier.size(30.dp),
+                                                modifier = Modifier.size(36.dp),
                                             ) {
                                                 Icon(
                                                     HugeIcons.Delete01,
