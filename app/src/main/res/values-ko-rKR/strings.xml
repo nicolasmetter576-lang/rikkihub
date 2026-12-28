@@ -5850,6 +5850,7 @@
     <string name="note_preset_more_content">이 부분을 자세히 설명해 주세요. 구체적인 방법, 다른 방법이 있는지, 각각의 단점도 알려 주세요.</string>
     <string name="note_preset_plain">쉽게</string>
     <string name="note_preset_plain_content">이해하기 어려워요. 쉬운 말로 다시 설명해 주세요.</string>
+    <string name="forge_shell_title">연단로</string>
     <string name="distill_title">문체 추출</string>
     <string name="distill_library_title">문체 라이브러리</string>
     <string name="distill_settings_title">문체 추출 설정</string>

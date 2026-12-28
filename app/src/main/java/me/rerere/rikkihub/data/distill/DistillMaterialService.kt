@@ -2813,15 +2813,7 @@ class DistillMaterialService(
         sections: List<DistillMaterialSection>,
         excluded: List<DistillTextRange>,
         charLength: Int,
-    ): List<DistillTextRange> {
-        val selected = selectedRanges(sections)
-        if (selected.isEmpty() || charLength <= 0) return emptyList()
-        return store.withSurrogateSnapper(textFile) { snap ->
-            val snappedSelected = snapIncludedRanges(selected, charLength, snap)
-            val snappedExcluded = snapExcludedRanges(excluded, charLength, snap)
-            subtractRanges(snappedSelected, snappedExcluded)
-        }
-    }
+    ): List<DistillTextRange> = Companion.allowedRangesOnFile(store, textFile, sections, excluded, charLength)
 
     private fun allowedRangesInMemory(
         sections: List<DistillMaterialSection>,
@@ -2843,14 +2835,7 @@ class DistillMaterialService(
         allowed: List<DistillTextRange>,
         sampling: DistillSampling,
         charLength: Int,
-    ): List<DistillTextRange> = when (sampling.mode) {
-        DistillSampling.MODE_FULL -> allowed
-        DistillSampling.MODE_UNIFORM,
-        DistillSampling.MODE_RANDOM,
-        DistillSampling.MODE_MANUAL,
-        -> snapAndIntersectOnFile(textFile, sampling.ranges, allowed, charLength)
-        else -> allowed
-    }
+    ): List<DistillTextRange> = Companion.effectiveRangesOnFile(store, textFile, allowed, sampling, charLength)
 
     private fun applySamplingEdit(
         textFile: String,
@@ -3003,38 +2988,6 @@ class DistillMaterialService(
         },
     )
 
-    private fun snapIncludedRanges(
-        ranges: List<DistillTextRange>,
-        charLength: Int,
-        snapOffset: (offset: Int, biasForward: Boolean) -> Int,
-    ): List<DistillTextRange> {
-        val clamped = clampRanges(ranges, charLength)
-        if (clamped.isEmpty()) return emptyList()
-        return normalizeRanges(
-            clamped.mapNotNull { range ->
-                val s = snapOffset(range.start, true).coerceIn(0, charLength)
-                val e = snapOffset(range.end, false).coerceIn(0, charLength)
-                if (e > s) DistillTextRange(s, e) else null
-            },
-        )
-    }
-
-    private fun snapExcludedRanges(
-        ranges: List<DistillTextRange>,
-        charLength: Int,
-        snapOffset: (offset: Int, biasForward: Boolean) -> Int,
-    ): List<DistillTextRange> {
-        val clamped = clampRanges(ranges, charLength)
-        if (clamped.isEmpty()) return emptyList()
-        return normalizeRanges(
-            clamped.mapNotNull { range ->
-                val s = snapOffset(range.start, false).coerceIn(0, charLength)
-                val e = snapOffset(range.end, true).coerceIn(0, charLength)
-                if (e > s) DistillTextRange(s, e) else null
-            },
-        )
-    }
-
     private fun snapExcludedOnFile(
         textFile: String,
         ranges: List<DistillTextRange>,
@@ -3051,14 +3004,7 @@ class DistillMaterialService(
         ranges: List<DistillTextRange>,
         allowed: List<DistillTextRange>,
         charLength: Int,
-    ): List<DistillTextRange> {
-        if (ranges.isEmpty() || allowed.isEmpty() || charLength <= 0) return emptyList()
-        return store.withSurrogateSnapper(textFile) { snap ->
-            val snappedRanges = snapIncludedRanges(ranges, charLength, snap)
-            val snappedAllowed = snapIncludedRanges(allowed, charLength, snap)
-            intersectRanges(snappedRanges, snappedAllowed)
-        }
-    }
+    ): List<DistillTextRange> = Companion.snapAndIntersectOnFile(store, textFile, ranges, allowed, charLength)
 
     private fun validateReplacements(replacements: List<DistillTextReplacement>): List<DistillTextReplacement> {
         if (replacements.isEmpty()) return emptyList()
@@ -3426,6 +3372,84 @@ class DistillMaterialService(
                 }
             }
             return result
+        }
+
+        internal fun allowedRangesOnFile(
+            store: DistillMaterialStore,
+            textFile: String,
+            sections: List<DistillMaterialSection>,
+            excluded: List<DistillTextRange>,
+            charLength: Int,
+        ): List<DistillTextRange> {
+            val selected = selectedRanges(sections)
+            if (selected.isEmpty() || charLength <= 0) return emptyList()
+            return store.withSurrogateSnapper(textFile) { snap ->
+                val snappedSelected = snapIncludedRanges(selected, charLength, snap)
+                val snappedExcluded = snapExcludedRanges(excluded, charLength, snap)
+                subtractRanges(snappedSelected, snappedExcluded)
+            }
+        }
+
+        internal fun effectiveRangesOnFile(
+            store: DistillMaterialStore,
+            textFile: String,
+            allowed: List<DistillTextRange>,
+            sampling: DistillSampling,
+            charLength: Int,
+        ): List<DistillTextRange> = when (sampling.mode.trim().lowercase().ifEmpty { DistillSampling.MODE_FULL }) {
+            DistillSampling.MODE_FULL -> allowed
+            DistillSampling.MODE_UNIFORM,
+            DistillSampling.MODE_RANDOM,
+            DistillSampling.MODE_MANUAL,
+            -> snapAndIntersectOnFile(store, textFile, sampling.ranges, allowed, charLength)
+            else -> allowed
+        }
+
+        private fun snapIncludedRanges(
+            ranges: List<DistillTextRange>,
+            charLength: Int,
+            snapOffset: (offset: Int, biasForward: Boolean) -> Int,
+        ): List<DistillTextRange> {
+            val clamped = clampRanges(ranges, charLength)
+            if (clamped.isEmpty()) return emptyList()
+            return normalizeRanges(
+                clamped.mapNotNull { range ->
+                    val s = snapOffset(range.start, true).coerceIn(0, charLength)
+                    val e = snapOffset(range.end, false).coerceIn(0, charLength)
+                    if (e > s) DistillTextRange(s, e) else null
+                },
+            )
+        }
+
+        private fun snapExcludedRanges(
+            ranges: List<DistillTextRange>,
+            charLength: Int,
+            snapOffset: (offset: Int, biasForward: Boolean) -> Int,
+        ): List<DistillTextRange> {
+            val clamped = clampRanges(ranges, charLength)
+            if (clamped.isEmpty()) return emptyList()
+            return normalizeRanges(
+                clamped.mapNotNull { range ->
+                    val s = snapOffset(range.start, false).coerceIn(0, charLength)
+                    val e = snapOffset(range.end, true).coerceIn(0, charLength)
+                    if (e > s) DistillTextRange(s, e) else null
+                },
+            )
+        }
+
+        private fun snapAndIntersectOnFile(
+            store: DistillMaterialStore,
+            textFile: String,
+            ranges: List<DistillTextRange>,
+            allowed: List<DistillTextRange>,
+            charLength: Int,
+        ): List<DistillTextRange> {
+            if (ranges.isEmpty() || allowed.isEmpty() || charLength <= 0) return emptyList()
+            return store.withSurrogateSnapper(textFile) { snap ->
+                val snappedRanges = snapIncludedRanges(ranges, charLength, snap)
+                val snappedAllowed = snapIncludedRanges(allowed, charLength, snap)
+                intersectRanges(snappedRanges, snappedAllowed)
+            }
         }
 
         private fun clampRanges(ranges: List<DistillTextRange>, maxLength: Int): List<DistillTextRange> {

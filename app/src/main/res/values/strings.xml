@@ -5855,6 +5855,7 @@
     <string name="note_preset_more_content">Explain this in more detail: how exactly would it work, are there other ways to do it, and what does each one cost?</string>
     <string name="note_preset_plain">Plain words</string>
     <string name="note_preset_plain_content">This is hard to follow. Say it again in plain words.</string>
+    <string name="forge_shell_title">Style Forge</string>
     <string name="distill_title">Distill</string>
     <string name="distill_library_title">Style library</string>
     <string name="distill_settings_title">Distill settings</string>

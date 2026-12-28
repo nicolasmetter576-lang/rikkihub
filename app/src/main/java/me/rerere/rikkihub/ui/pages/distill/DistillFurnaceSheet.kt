@@ -336,7 +336,7 @@ internal fun DistillFurnaceSheet(
                     title = {
                         Column {
                             Text(
-                                text = stringResource(R.string.distill_furnace_title),
+                                text = stringResource(R.string.forge_shell_free_blend),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )

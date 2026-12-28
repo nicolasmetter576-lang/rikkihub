@@ -9,9 +9,11 @@ import { SettingsSyncNotice } from "~/components/settings-pending";
 import { Button } from "~/components/ui/button";
 import { extractErrorMessage } from "~/lib/error";
 import { isDistillAvailable } from "~/lib/runtime-capabilities";
+import { WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 import { DistillEditorPanel } from "@overlay/components/distill/editor-panel";
+import { ForgeShell } from "@overlay/components/distill/forge-shell";
 import { FurnacePanel, type FurnacePanelTab } from "@overlay/components/distill/furnace-panel";
 import { DistillJobBanner, formatDistillApiError } from "@overlay/components/distill/job-banner";
 import { LibraryMetaDialog } from "@overlay/components/distill/library-meta-dialog";
@@ -38,6 +40,12 @@ import {
   type FurnaceLoaded,
   type FurnaceNotice,
 } from "@overlay/lib/distill-furnace";
+import {
+  isForgeMethod,
+  readLastDistillSurface,
+  writeLastDistillSurface,
+  type ForgeMethod,
+} from "@overlay/lib/distill-session";
 import {
   DISTILL_QUERY_KEYS,
   getCreatedStyleIdForDraft,
@@ -102,6 +110,9 @@ export default function DistillPage() {
   const styleParam = searchParams.get("style");
   const draftParam = searchParams.get("draft");
   const viewParam = searchParams.get("view");
+  const methodParam = searchParams.get("method");
+  const sessionParam = searchParams.get("session");
+  const stepParam = searchParams.get("step");
   const rawTabParam = searchParams.get("tab");
   const tabParam: DistillWorkspaceTab =
     rawTabParam === "style" ? "style" : rawTabParam === "trial" ? "trial" : "source";
@@ -225,54 +236,62 @@ export default function DistillPage() {
   const furnaceItemCount = currentFurnace?.recipe.items.length ?? 0;
 
   const [pendingLoadNotices, setPendingLoadNotices] = React.useState<FurnaceNotice[]>([]);
-
-  // Empty library opens straight to Source on initial entry; non-empty opens Library.
-  const autoOpenedEmptyRef = React.useRef(false);
-  const [explicitLibrary, setExplicitLibrary] = React.useState(false);
+  const [forgeUnsupported, setForgeUnsupported] = React.useState(false);
 
   React.useEffect(() => {
-    if (!canDistill || !stylesQuery.isSuccess) return;
-    if (styles.length > 0) {
-      autoOpenedEmptyRef.current = true;
-      return;
-    }
-    if (
-      !autoOpenedEmptyRef.current &&
-      !furnaceParam &&
-      !styleParam &&
-      !draftParam &&
-      !viewParam &&
-      !explicitLibrary
-    ) {
-      autoOpenedEmptyRef.current = true;
-      const initialDraftId = createId();
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          next.set("view", "new");
-          next.set("draft", initialDraftId);
-          next.set("tab", "source");
-          return next;
-        },
-        { replace: true },
-      );
-    }
-  }, [
-    canDistill,
-    draftParam,
-    explicitLibrary,
-    furnaceParam,
-    setSearchParams,
-    styleParam,
-    styles.length,
-    stylesQuery.isSuccess,
-    viewParam,
-  ]);
+    if (typeof window === "undefined") return;
+    const onSessionChanged = () => setForgeUnsupported(false);
+    window.addEventListener(WEB_SESSION_CHANGED_EVENT, onSessionChanged);
+    return () => window.removeEventListener(WEB_SESSION_CHANGED_EVENT, onSessionChanged);
+  }, []);
+
+  const rememberedSurfaceRef = React.useRef(readLastDistillSurface());
+  const lastSessionByMethodRef = React.useRef<Partial<Record<ForgeMethod, string | null>>>(
+    rememberedSurfaceRef.current?.view === "forge" && rememberedSurfaceRef.current.sessionId
+      ? { [rememberedSurfaceRef.current.method]: rememberedSurfaceRef.current.sessionId }
+      : {},
+  );
 
   const inFurnace = Boolean(furnaceParam);
   const activeStyleId = !inFurnace ? styleParam || mappedStyleFromDraft || null : null;
   const inWorkspace =
     !inFurnace && (Boolean(activeStyleId) || viewParam === "new" || Boolean(draftParam));
+  const hasExplicitForge =
+    !inFurnace && !inWorkspace && (isForgeMethod(methodParam) || Boolean(sessionParam));
+  const hasExplicitLibrary =
+    !inFurnace &&
+    !inWorkspace &&
+    !hasExplicitForge &&
+    (viewParam === "library" || Boolean(assistantIdParam));
+  const inForge =
+    !inFurnace &&
+    !inWorkspace &&
+    !hasExplicitLibrary &&
+    (hasExplicitForge || (!forgeUnsupported && rememberedSurfaceRef.current?.view !== "library"));
+
+  const activeForgeMethod: ForgeMethod = isForgeMethod(methodParam)
+    ? methodParam
+    : hasExplicitForge
+      ? "heart"
+      : rememberedSurfaceRef.current?.view === "forge"
+        ? rememberedSurfaceRef.current.method
+        : "heart";
+
+  const activeForgeSessionId: string | null = hasExplicitForge
+    ? sessionParam || null
+    : rememberedSurfaceRef.current?.view === "forge"
+      ? (rememberedSurfaceRef.current.sessionId ?? null)
+      : null;
+
+  React.useEffect(() => {
+    if (inForge) {
+      lastSessionByMethodRef.current[activeForgeMethod] = activeForgeSessionId;
+    } else if (!inFurnace && !inWorkspace && viewParam === "library") {
+      rememberedSurfaceRef.current = { view: "library" };
+      writeLastDistillSurface({ view: "library" });
+    }
+  }, [activeForgeMethod, activeForgeSessionId, inForge, inFurnace, inWorkspace, viewParam]);
+
   const activeDraftId = activeStyleId ?? draftParam ?? fallbackDraftIdRef.current;
   const activeTab: DistillWorkspaceTab = tabParam;
 
@@ -392,12 +411,16 @@ export default function DistillPage() {
   });
 
   const openLibrary = React.useCallback(() => {
-    setExplicitLibrary(true);
+    rememberedSurfaceRef.current = { view: "library" };
+    writeLastDistillSurface({ view: "library" });
     setTrackedJobHint(null);
     setMetaOpen(false);
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
+        next.delete("method");
+        next.delete("session");
+        next.delete("step");
         next.delete("furnace");
         next.delete("run");
         next.delete("style");
@@ -415,6 +438,112 @@ export default function DistillPage() {
     );
   }, [setSearchParams]);
 
+  const openForge = React.useCallback(
+    (targetMethod?: ForgeMethod, targetSessionId?: string | null) => {
+      setTrackedJobHint(null);
+      setMetaOpen(false);
+      const resolvedMethod: ForgeMethod =
+        targetMethod ??
+        (rememberedSurfaceRef.current?.view === "forge"
+          ? rememberedSurfaceRef.current.method
+          : "heart");
+      const resolvedSession =
+        targetSessionId !== undefined
+          ? targetSessionId
+          : (lastSessionByMethodRef.current[resolvedMethod] ?? null);
+      rememberedSurfaceRef.current = {
+        view: "forge",
+        method: resolvedMethod,
+        sessionId: resolvedSession,
+      };
+      writeLastDistillSurface(rememberedSurfaceRef.current);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("view");
+          next.delete("furnace");
+          next.delete("run");
+          next.delete("style");
+          next.delete("draft");
+          next.delete("tab");
+          next.delete("group");
+          next.delete("round");
+          next.delete("piece");
+          next.delete("trialCandidate");
+          next.delete("trialVersion");
+          next.delete("step");
+          next.set("method", resolvedMethod);
+          if (resolvedSession) next.set("session", resolvedSession);
+          else next.delete("session");
+          return next;
+        },
+        { replace: false },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const handleSelectForgeMethod = React.useCallback(
+    (nextMethod: ForgeMethod) => {
+      lastSessionByMethodRef.current[activeForgeMethod] = activeForgeSessionId;
+      const nextSession = lastSessionByMethodRef.current[nextMethod] ?? null;
+      rememberedSurfaceRef.current = {
+        view: "forge",
+        method: nextMethod,
+        sessionId: nextSession,
+      };
+      writeLastDistillSurface(rememberedSurfaceRef.current);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("view");
+          next.delete("step");
+          next.set("method", nextMethod);
+          if (nextSession) next.set("session", nextSession);
+          else next.delete("session");
+          return next;
+        },
+        { replace: false },
+      );
+    },
+    [activeForgeMethod, activeForgeSessionId, setSearchParams],
+  );
+
+  const handleForgeSessionChange = React.useCallback(
+    (nextState: {
+      sessionId: string | null;
+      stepId?: string | null;
+      method?: ForgeMethod;
+      replace?: boolean;
+    }) => {
+      const targetMethod = nextState.method ?? activeForgeMethod;
+      lastSessionByMethodRef.current[targetMethod] = nextState.sessionId;
+      rememberedSurfaceRef.current = {
+        view: "forge",
+        method: targetMethod,
+        sessionId: nextState.sessionId,
+      };
+      writeLastDistillSurface(rememberedSurfaceRef.current);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("view");
+          next.set("method", targetMethod);
+          if (nextState.sessionId) next.set("session", nextState.sessionId);
+          else next.delete("session");
+          if ("stepId" in nextState) {
+            if (nextState.stepId) next.set("step", nextState.stepId);
+            else next.delete("step");
+          }
+          if (next.toString() === prev.toString()) return prev;
+          return next;
+        },
+        { replace: nextState.replace ?? false },
+      );
+    },
+    [activeForgeMethod, setSearchParams],
+  );
+
   const openFurnace = React.useCallback(
     (
       targetFurnaceId?: string,
@@ -426,6 +555,9 @@ export default function DistillPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
+          next.delete("method");
+          next.delete("session");
+          next.delete("step");
           next.delete("style");
           next.delete("draft");
           next.delete("view");
@@ -577,6 +709,9 @@ export default function DistillPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
+          next.delete("method");
+          next.delete("session");
+          next.delete("step");
           next.delete("furnace");
           next.delete("run");
           next.delete("style");
@@ -603,6 +738,9 @@ export default function DistillPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
+          next.delete("method");
+          next.delete("session");
+          next.delete("step");
           next.delete("furnace");
           next.delete("run");
           next.delete("view");
@@ -855,6 +993,38 @@ export default function DistillPage() {
           onStyleUpdated={handleStyleUpdated}
           onRefreshLibrary={refreshLibrary}
         />
+      ) : inForge ? (
+        <ForgeShell
+          method={activeForgeMethod}
+          sessionId={activeForgeSessionId}
+          stepId={stepParam}
+          styles={styles}
+          config={config}
+          chatPath={chatPath}
+          furnaceItemCount={furnaceItemCount}
+          mergeTarget={mergeTarget}
+          onClearMergeTarget={() => {
+            setMergeTarget(null);
+            setSearchParams(
+              (prev) => {
+                const next = new URLSearchParams(prev);
+                next.delete("assistantId");
+                next.delete("entryId");
+                next.delete("returnTo");
+                return next;
+              },
+              { replace: true },
+            );
+          }}
+          onSelectMethod={handleSelectForgeMethod}
+          onSessionChange={handleForgeSessionChange}
+          onOpenLibrary={openLibrary}
+          onOpenExtract={() => openNewWorkspace("source")}
+          onOpenFreeBlend={() => openFurnace()}
+          onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
+          onRefreshStyles={refreshLibrary}
+          onUnsupported={() => setForgeUnsupported(true)}
+        />
       ) : !inWorkspace ? (
         <LibraryView
           chatPath={chatPath}
@@ -881,6 +1051,7 @@ export default function DistillPage() {
           onCreateNew={(tab) => openNewWorkspace(tab ?? "source")}
           onOpenStyle={(id, tab) => openStyleWorkspace(id, tab ?? "style")}
           onOpenMerge={handleOpenMerge}
+          onOpenForge={forgeUnsupported ? undefined : () => openForge()}
           onOpenFurnace={() => openFurnace()}
           onOpenLoadedFurnace={handleOpenLoadedFurnace}
           onAddToFurnace={handleAddToFurnace}

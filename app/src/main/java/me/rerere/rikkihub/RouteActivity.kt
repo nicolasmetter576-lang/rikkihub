@@ -771,6 +771,8 @@ class RouteActivity : ComponentActivity() {
                                 targetAssistantId = key.targetAssistantId,
                                 targetEntryId = key.targetEntryId,
                                 initialJobId = key.jobId,
+                                initialMethod = key.method,
+                                initialSessionId = key.sessionId,
                             )
                         }
 
@@ -1303,6 +1305,8 @@ sealed interface Screen : NavKey {
         val targetAssistantId: String? = null,
         val targetEntryId: String? = null,
         val jobId: String? = null,
+        val method: String? = null,
+        val sessionId: String? = null,
     ) : Screen
 
     @Serializable

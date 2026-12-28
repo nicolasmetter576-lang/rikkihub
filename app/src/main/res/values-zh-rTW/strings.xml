@@ -5852,6 +5852,7 @@
     <string name="note_preset_more_content">這裡展開講講：具體怎麼做，還有沒有別的做法，各有什麼代價。</string>
     <string name="note_preset_plain">說白話</string>
     <string name="note_preset_plain_content">這裡太繞了，用白話重說一遍。</string>
+    <string name="forge_shell_title">煉丹爐</string>
     <string name="distill_title">提煉</string>
     <string name="distill_library_title">文風庫</string>
     <string name="distill_settings_title">提煉設定</string>

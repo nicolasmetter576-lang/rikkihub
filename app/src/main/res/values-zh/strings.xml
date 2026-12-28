@@ -5852,6 +5852,7 @@
     <string name="note_preset_more_content">这里展开讲讲：具体怎么做，还有没有别的做法，各有什么代价。</string>
     <string name="note_preset_plain">说人话</string>
     <string name="note_preset_plain_content">这里太绕了，用大白话重说一遍。</string>
+    <string name="forge_shell_title">炼丹炉</string>
     <string name="distill_title">提炼</string>
     <string name="distill_library_title">文风库</string>
     <string name="distill_settings_title">提炼设置</string>

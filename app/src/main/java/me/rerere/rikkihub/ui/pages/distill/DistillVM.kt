@@ -160,6 +160,8 @@ class DistillVM(
             readerFullStyle = savedStateHandle.get<Boolean>(KEY_READER_FULL_STYLE) ?: false,
             rememberedTargetAssistantId = savedStateHandle.get<String>(KEY_TARGET_ASSISTANT_ID),
             rememberedTargetEntryId = savedStateHandle.get<String>(KEY_TARGET_ENTRY_ID),
+            returnToForgeFromLibrary = savedStateHandle.get<Boolean>(KEY_RETURN_TO_FORGE_FROM_LIBRARY) ?: false,
+            returnToForgeFromWorkspace = savedStateHandle.get<Boolean>(KEY_RETURN_TO_FORGE_FROM_WORKSPACE) ?: false,
         )
     )
     val uiState: StateFlow<DistillUiState> = _uiState.asStateFlow()
@@ -417,7 +419,7 @@ class DistillVM(
                 val fallback = if (styles.isNotEmpty() || explicitLibraryRequested) {
                     DistillRouteView.Library
                 } else {
-                    newDraftWorkspaceRoute(DistillWorkspaceTab.SOURCE)
+                    lastForgeRoute()
                 }
                 persistRouteToSavedState(fallback)
                 return fallback
@@ -426,15 +428,35 @@ class DistillVM(
         }
         if (current is DistillRouteView.Loading && !initialRouteResolved) {
             initialRouteResolved = true
-            val initial = if (explicitLibraryRequested || styles.isNotEmpty()) {
+            val initial = if (explicitLibraryRequested) {
                 DistillRouteView.Library
             } else {
-                newDraftWorkspaceRoute(DistillWorkspaceTab.SOURCE)
+                lastForgeRoute()
             }
             persistRouteToSavedState(initial)
             return initial
         }
         return current
+    }
+
+    private fun lastForgeRoute(): DistillRouteView.Forge {
+        val method = normalizeForgeMethod(prefs.getString(PREF_FORGE_LAST_METHOD, FORGE_METHOD_HEART))
+        val sessionId = prefs.getString(PREF_FORGE_LAST_SESSION_ID, null)?.takeIf { it.isNotBlank() }
+        return DistillRouteView.Forge(method = method, sessionId = sessionId)
+    }
+
+    private fun persistLastForgeSelection(method: String, sessionId: String?) {
+        val normalized = normalizeForgeMethod(method)
+        prefs.edit()
+            .putString(PREF_FORGE_LAST_METHOD, normalized)
+            .apply {
+                if (sessionId.isNullOrBlank()) {
+                    remove(PREF_FORGE_LAST_SESSION_ID)
+                } else {
+                    putString(PREF_FORGE_LAST_SESSION_ID, sessionId)
+                }
+            }
+            .apply()
     }
 
     // ---- Draft Flush Coordination ----
@@ -455,7 +477,11 @@ class DistillVM(
 
     private fun runAfterFlushingCurrentDraft(onReady: () -> Unit) {
         routeTransitionJob?.cancel()
-        val currentDraftId = (_uiState.value.route as? DistillRouteView.Workspace)?.draftId
+        val currentDraftId = when (val route = _uiState.value.route) {
+            is DistillRouteView.Workspace -> route.draftId
+            is DistillRouteView.Forge -> FORGE_DRAFT_FLUSHER_KEY
+            else -> null
+        }
         val entry = activeDraftFlusher
         if (entry == null || currentDraftId.isNullOrBlank() || entry.first != currentDraftId) {
             onReady()
@@ -484,8 +510,10 @@ class DistillVM(
         targetAssistantId: String? = null,
         targetEntryId: String? = null,
         jobId: String? = null,
+        method: String? = null,
+        sessionId: String? = null,
     ) {
-        val encodedKey = encodeRouteEntryKey(styleId, tab, targetAssistantId, targetEntryId, jobId)
+        val encodedKey = encodeRouteEntryKey(styleId, tab, targetAssistantId, targetEntryId, jobId, method, sessionId)
         if (encodedKey == lastAppliedRouteKey) return
         lastAppliedRouteKey = encodedKey
         savedStateHandle[KEY_APPLIED_ROUTE_KEY] = encodedKey
@@ -505,12 +533,14 @@ class DistillVM(
         if (normalizedTab == "library") {
             explicitLibraryRequested = true
             initialRouteResolved = true
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
             setRoute(DistillRouteView.Library)
             return
         }
 
         if (!jobId.isNullOrBlank()) {
             initialRouteResolved = true
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
             if (!styleId.isNullOrBlank()) {
                 setRoute(
                     DistillRouteView.Workspace(
@@ -537,7 +567,7 @@ class DistillVM(
                     } else if (_uiState.value.loaded) {
                         setRoute(
                             if (_uiState.value.styles.isNotEmpty()) DistillRouteView.Library
-                            else newDraftWorkspaceRoute(DistillWorkspaceTab.SOURCE)
+                            else lastForgeRoute()
                         )
                     }
                 }
@@ -547,6 +577,7 @@ class DistillVM(
 
         if (!styleId.isNullOrBlank()) {
             initialRouteResolved = true
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
             setRoute(
                 DistillRouteView.Workspace(
                     styleId = styleId,
@@ -560,24 +591,85 @@ class DistillVM(
         val explicitWorkspaceTab = DistillWorkspaceTab.fromRoute(tab)
         if (explicitWorkspaceTab != null) {
             initialRouteResolved = true
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
             setRoute(newDraftWorkspaceRoute(explicitWorkspaceTab))
             return
         }
 
-        val snapshot = _uiState.value
-        if (snapshot.loaded && snapshot.route is DistillRouteView.Loading) {
+        if (!method.isNullOrBlank() || !sessionId.isNullOrBlank()) {
             initialRouteResolved = true
-            setRoute(
-                if (snapshot.styles.isNotEmpty()) DistillRouteView.Library
-                else newDraftWorkspaceRoute(DistillWorkspaceTab.SOURCE)
-            )
+            val resolvedMethod = normalizeForgeMethod(method)
+            persistLastForgeSelection(resolvedMethod, sessionId)
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
+            setRoute(DistillRouteView.Forge(method = resolvedMethod, sessionId = sessionId))
+            return
+        }
+
+        if (!targetAssistantId.isNullOrBlank()) {
+            explicitLibraryRequested = true
+            initialRouteResolved = true
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
+            setRoute(DistillRouteView.Library)
+            return
+        }
+
+        val snapshot = _uiState.value
+        if (snapshot.route is DistillRouteView.Loading) {
+            initialRouteResolved = true
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
+            setRoute(lastForgeRoute())
         }
     }
 
-    fun openLibrary() {
+    fun openForge(
+        method: String? = null,
+        sessionId: String? = null,
+        incoming: ForgeIncomingMaterial? = null,
+    ) {
+        initialRouteResolved = true
+        val fallback = lastForgeRoute()
+        val resolvedMethod = method?.let(::normalizeForgeMethod) ?: fallback.method
+        val resolvedSessionId = sessionId ?: if (method == null || resolvedMethod == fallback.method) fallback.sessionId else null
+        runAfterFlushingCurrentDraft {
+            persistLastForgeSelection(resolvedMethod, resolvedSessionId)
+            setReturnToForgeFlags(fromLibrary = false, fromWorkspace = false)
+            if (incoming != null) {
+                _uiState.update { it.copy(pendingForgeMaterial = incoming) }
+            }
+            setRoute(DistillRouteView.Forge(method = resolvedMethod, sessionId = resolvedSessionId))
+        }
+    }
+
+    fun updateForgeSelection(method: String, sessionId: String?) {
+        val normalized = normalizeForgeMethod(method)
+        persistLastForgeSelection(normalized, sessionId)
+        val nextRoute = DistillRouteView.Forge(method = normalized, sessionId = sessionId)
+        _uiState.update { prev ->
+            if (prev.route !is DistillRouteView.Forge) {
+                prev
+            } else if (prev.route == nextRoute) {
+                prev
+            } else {
+                persistRouteToSavedState(nextRoute)
+                prev.copy(route = nextRoute)
+            }
+        }
+    }
+
+    fun consumePendingForgeMaterial(nonce: Long) {
+        _uiState.update { prev ->
+            if (prev.pendingForgeMaterial?.nonce == nonce) prev.copy(pendingForgeMaterial = null) else prev
+        }
+    }
+
+    fun openLibrary(fromForge: Boolean = false) {
         explicitLibraryRequested = true
         initialRouteResolved = true
+        val keepReturnToForge = fromForge ||
+            (_uiState.value.route is DistillRouteView.Forge) ||
+            (_uiState.value.route is DistillRouteView.Workspace && _uiState.value.returnToForgeFromLibrary)
         runAfterFlushingCurrentDraft {
+            setReturnToForgeFlags(fromLibrary = keepReturnToForge, fromWorkspace = false)
             setRoute(DistillRouteView.Library)
         }
     }
@@ -587,9 +679,15 @@ class DistillVM(
         tab: DistillWorkspaceTab = DistillWorkspaceTab.STYLE,
         focusBlockIds: Set<String> = emptySet(),
         jobId: String? = null,
+        fromForge: Boolean = false,
     ) {
         initialRouteResolved = true
+        val cameFromForge = fromForge || _uiState.value.route is DistillRouteView.Forge
         runAfterFlushingCurrentDraft {
+            setReturnToForgeFlags(
+                fromLibrary = _uiState.value.returnToForgeFromLibrary,
+                fromWorkspace = cameFromForge,
+            )
             setRoute(
                 DistillRouteView.Workspace(
                     styleId = styleId,
@@ -602,10 +700,29 @@ class DistillVM(
         }
     }
 
-    fun openNewDraft(tab: DistillWorkspaceTab = DistillWorkspaceTab.SOURCE) {
+    fun openNewDraft(
+        tab: DistillWorkspaceTab = DistillWorkspaceTab.SOURCE,
+        fromForge: Boolean = false,
+    ) {
         initialRouteResolved = true
+        val cameFromForge = fromForge || _uiState.value.route is DistillRouteView.Forge
         runAfterFlushingCurrentDraft {
+            setReturnToForgeFlags(
+                fromLibrary = _uiState.value.returnToForgeFromLibrary,
+                fromWorkspace = cameFromForge,
+            )
             setRoute(newDraftWorkspaceRoute(tab))
+        }
+    }
+
+    private fun setReturnToForgeFlags(fromLibrary: Boolean, fromWorkspace: Boolean) {
+        savedStateHandle[KEY_RETURN_TO_FORGE_FROM_LIBRARY] = fromLibrary
+        savedStateHandle[KEY_RETURN_TO_FORGE_FROM_WORKSPACE] = fromWorkspace
+        _uiState.update {
+            it.copy(
+                returnToForgeFromLibrary = fromLibrary,
+                returnToForgeFromWorkspace = fromWorkspace,
+            )
         }
     }
 
@@ -2717,6 +2834,15 @@ class DistillVM(
     private fun persistRouteToSavedState(route: DistillRouteView) {
         when (route) {
             DistillRouteView.Loading -> Unit
+            is DistillRouteView.Forge -> {
+                savedStateHandle[KEY_ROUTE_MODE] = ROUTE_FORGE
+                savedStateHandle[KEY_FORGE_METHOD] = route.method
+                savedStateHandle[KEY_FORGE_SESSION_ID] = route.sessionId
+                savedStateHandle[KEY_ACTIVE_STYLE_ID] = null
+                savedStateHandle[KEY_DRAFT_ID] = null
+                savedStateHandle[KEY_ACTIVE_TAB] = null
+                savedStateHandle[KEY_ACTIVE_JOB_ID] = null
+            }
             DistillRouteView.Library -> {
                 savedStateHandle[KEY_ROUTE_MODE] = ROUTE_LIBRARY
                 savedStateHandle[KEY_ACTIVE_STYLE_ID] = null
@@ -2736,6 +2862,10 @@ class DistillVM(
 
     private fun restoreRouteFromSavedState(): DistillRouteView? {
         return when (savedStateHandle.get<String>(KEY_ROUTE_MODE)) {
+            ROUTE_FORGE -> DistillRouteView.Forge(
+                method = normalizeForgeMethod(savedStateHandle.get<String>(KEY_FORGE_METHOD)),
+                sessionId = savedStateHandle.get<String>(KEY_FORGE_SESSION_ID)?.takeIf { it.isNotBlank() },
+            )
             ROUTE_LIBRARY -> DistillRouteView.Library
             ROUTE_WORKSPACE -> {
                 val restoredStyleId = savedStateHandle.get<String>(KEY_ACTIVE_STYLE_ID)?.takeIf { it.isNotBlank() }
@@ -2760,7 +2890,9 @@ class DistillVM(
         targetAssistantId: String?,
         targetEntryId: String?,
         jobId: String?,
-    ): String = listOf(styleId, tab, targetAssistantId, targetEntryId, jobId)
+        method: String?,
+        sessionId: String?,
+    ): String = listOf(styleId, tab, targetAssistantId, targetEntryId, jobId, method, sessionId)
         .joinToString("\u001F") { it.orEmpty() }
 
     private fun computeFilteredStyles(
@@ -2836,8 +2968,14 @@ class DistillVM(
         const val PREFS_NAME = "distill_ui_prefs"
         const val PREF_LAYOUT_COLUMNS = "library_columns"
         const val PREF_SORT = "library_sort"
+        const val PREF_FORGE_LAST_METHOD = "forge_last_method"
+        const val PREF_FORGE_LAST_SESSION_ID = "forge_last_session_id"
 
         const val KEY_ROUTE_MODE = "distill_route_mode"
+        const val KEY_FORGE_METHOD = "distill_forge_method"
+        const val KEY_FORGE_SESSION_ID = "distill_forge_session_id"
+        const val KEY_RETURN_TO_FORGE_FROM_LIBRARY = "distill_return_forge_library"
+        const val KEY_RETURN_TO_FORGE_FROM_WORKSPACE = "distill_return_forge_workspace"
         const val KEY_ACTIVE_STYLE_ID = "distill_active_style_id"
         const val KEY_DRAFT_ID = "distill_draft_id"
         const val KEY_ACTIVE_TAB = "distill_active_tab"
@@ -2849,6 +2987,7 @@ class DistillVM(
         const val KEY_READER_EXPANDED = "distill_reader_expanded"
         const val KEY_READER_FULL_STYLE = "distill_reader_full_style"
 
+        const val ROUTE_FORGE = "forge"
         const val ROUTE_LIBRARY = "library"
         const val ROUTE_WORKSPACE = "workspace"
         const val DRAFT_LEAVE_FLUSH_TIMEOUT_MS = 2_000L

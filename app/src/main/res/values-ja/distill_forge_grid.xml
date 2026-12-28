@@ -1,0 +1,24 @@
+<resources>
+    <string name="distill_forge_grid_nav_label">九つの錬法</string>
+    <string name="distill_forge_grid_cell_a11y">%1$s、%2$s</string>
+
+    <string name="distill_forge_grid_method_extract">抽出</string>
+    <string name="distill_forge_grid_method_blend">融合</string>
+    <string name="distill_forge_grid_method_condense">精錬</string>
+    <string name="distill_forge_grid_method_generalize">汎用</string>
+    <string name="distill_forge_grid_method_heart">心錬</string>
+    <string name="distill_forge_grid_method_branch">派生</string>
+    <string name="distill_forge_grid_method_feedback">逆錬</string>
+    <string name="distill_forge_grid_method_compare">対比</string>
+    <string name="distill_forge_grid_method_temper">鍛錬</string>
+
+    <string name="distill_forge_grid_desc_extract">本文から文体の技法を抽出</string>
+    <string name="distill_forge_grid_desc_blend">新しい技法や文体を融合</string>
+    <string name="distill_forge_grid_desc_condense">冗長さを削り書式を整える</string>
+    <string name="distill_forge_grid_desc_generalize">舞台を離れて筆致を残す</string>
+    <string name="distill_forge_grid_desc_heart">感覚から文体を生み出す</string>
+    <string name="distill_forge_grid_desc_branch">母体を保ち新しい分岐を作る</string>
+    <string name="distill_forge_grid_desc_feedback">注釈をもとに文体を調整</string>
+    <string name="distill_forge_grid_desc_compare">複数の文体を並べて比較</string>
+    <string name="distill_forge_grid_desc_temper">複数のお題で検証して磨く</string>
+</resources>

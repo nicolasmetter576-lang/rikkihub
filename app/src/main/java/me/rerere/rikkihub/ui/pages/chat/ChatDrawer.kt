@@ -153,7 +153,7 @@ private class DrawerSelection(val assistantId: Uuid, val filter: DrawerFilter) {
 
 private val DistillDrawerGlyph = Glyph(
     id = "drawer/distill",
-    label = R.string.distill_title,
+    label = R.string.forge_shell_title,
     physical = R.drawable.rk_object_book_text,
     line = R.drawable.rk_line_book_text,
 )
@@ -583,7 +583,7 @@ private fun ChatDrawerBody(
                             GlyphIcon(DistillDrawerGlyph, size = 25.dp)
                         },
                         label = {
-                            Text(stringResource(R.string.distill_title))
+                            Text(stringResource(R.string.forge_shell_title))
                         },
                         onClick = {
                             navController.navigate(Screen.Distill())

@@ -1,0 +1,24 @@
+<resources>
+    <string name="distill_forge_grid_nav_label">아홉 가지 연단법</string>
+    <string name="distill_forge_grid_cell_a11y">%1$s, %2$s</string>
+
+    <string name="distill_forge_grid_method_extract">추출</string>
+    <string name="distill_forge_grid_method_blend">융합</string>
+    <string name="distill_forge_grid_method_condense">정련</string>
+    <string name="distill_forge_grid_method_generalize">범용</string>
+    <string name="distill_forge_grid_method_heart">심련</string>
+    <string name="distill_forge_grid_method_branch">파생</string>
+    <string name="distill_forge_grid_method_feedback">역련</string>
+    <string name="distill_forge_grid_method_compare">대비</string>
+    <string name="distill_forge_grid_method_temper">단련</string>
+
+    <string name="distill_forge_grid_desc_extract">본문에서 문체 기법 추출</string>
+    <string name="distill_forge_grid_desc_blend">새 문체와 기법을 융합</string>
+    <string name="distill_forge_grid_desc_condense">군더더기 정리 및 서식 정돈</string>
+    <string name="distill_forge_grid_desc_generalize">배경을 떼어내고 필법만 남기기</string>
+    <string name="distill_forge_grid_desc_heart">느낌에서 문체 만들기</string>
+    <string name="distill_forge_grid_desc_branch">원본을 유지한 채 문체 분기 생성</string>
+    <string name="distill_forge_grid_desc_feedback">주석과 피드백으로 문체 조율</string>
+    <string name="distill_forge_grid_desc_compare">여러 문체 비교</string>
+    <string name="distill_forge_grid_desc_temper">여러 과제로 검증하고 다듬기</string>
+</resources>

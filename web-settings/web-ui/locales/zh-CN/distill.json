@@ -1,12 +1,12 @@
 {
   "nav": {
-    "title": "提炼",
+    "title": "炼丹炉",
     "library": "文风库",
-    "settings": "提炼设置",
+    "settings": "炼丹炉设置",
     "backToChat": "返回聊天",
     "backToLibrary": "返回文风库",
-    "unavailableTitle": "当前宿主不支持提炼",
-    "unavailableDesc": "提炼功能需要运行在支持文风库的手机端 RikkiHub 上。",
+    "unavailableTitle": "当前宿主不支持炼丹炉",
+    "unavailableDesc": "炼丹炉功能需要运行在支持文风库的手机端 RikkiHub 上。",
     "loading": "正在检查连接状态…"
   },
   "tabs": {
@@ -596,8 +596,8 @@
     "openAssistant": "查看助手设置"
   },
   "settings": {
-    "title": "提炼",
-    "description": "管理文风提炼的默认模型、常用模板和输出格式。与手机「设置 → 写作 → 提炼」共用同一份配置。",
+    "title": "炼丹炉",
+    "description": "管理炼丹炉与文风提炼的默认模型、常用模板和输出格式。与手机「设置 → 写作 → 炼丹炉」共用同一份配置。",
     "defaultModel": "默认提炼模型",
     "defaultModelHint": "未指定时初次提炼沿用当前对话模型；已保存文风重提沿用当时选择。",
     "defaultTemplate": "常用模板",

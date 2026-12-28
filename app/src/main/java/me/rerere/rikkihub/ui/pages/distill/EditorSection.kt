@@ -92,6 +92,7 @@ import me.rerere.rikkihub.data.distill.DistillFinalizeResult
 import me.rerere.rikkihub.data.distill.DistillFormatRenderer
 import me.rerere.rikkihub.data.distill.DistillFurnaceInput
 import me.rerere.rikkihub.data.distill.DistillFurnaceItemKind
+import me.rerere.rikkihub.data.distill.ForgeSource
 import me.rerere.rikkihub.data.distill.DistillOutputFormat
 import me.rerere.rikkihub.data.distill.DistillRestoreResult
 import me.rerere.rikkihub.data.distill.DistillRevisionConflictException
@@ -172,6 +173,7 @@ internal fun DistillEditorSection(
     onOpenInfo: () -> Unit,
     onDraftCreated: (styleId: String) -> Unit,
     onAddToFurnace: ((List<DistillFurnaceInput>) -> Unit)? = null,
+    onOpenInForge: ((ForgeIncomingMaterial) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -955,8 +957,8 @@ internal fun DistillEditorSection(
             controller.workingBlocks.firstOrNull { it.id == fId && it.content.isNotBlank() }
         }
 
-        // Contextual zero-idle-footprint selection bar for sending selected prose to the furnace.
-        if (hasSelection && onAddToFurnace != null) {
+        // Contextual zero-idle-footprint selection bar for sending selected prose to the furnace or nine-method forge.
+        if (hasSelection && (onAddToFurnace != null || onOpenInForge != null)) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             Row(
                 modifier = Modifier
@@ -974,31 +976,71 @@ internal fun DistillEditorSection(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                FilledTonalButton(
-                    onClick = {
-                        val selSnapshot = controller.blockSelection ?: return@FilledTonalButton
-                        runWithPersistedStyle { persisted ->
-                            val inputs = buildFurnaceInputsFromBlockSelection(
-                                styleId = persisted.id,
-                                blocks = persisted.blocks,
-                                selection = selSnapshot,
-                            )
-                            if (inputs.isNotEmpty()) {
-                                onAddToFurnace(inputs)
+                if (onOpenInForge != null) {
+                    TextButton(
+                        onClick = {
+                            val selSnapshot = controller.blockSelection ?: return@TextButton
+                            runWithPersistedStyle { persisted ->
+                                val (blockIds, spans) = buildForgeSpansFromBlockSelection(
+                                    blocks = persisted.blocks,
+                                    selection = selSnapshot,
+                                )
+                                if (spans.isNotEmpty()) {
+                                    onOpenInForge(
+                                        ForgeIncomingMaterial(
+                                            source = ForgeSource(
+                                                styleId = persisted.id,
+                                                revision = persisted.revision,
+                                                versionId = persisted.finalizedVersionId,
+                                                blockIds = blockIds.ifEmpty { null },
+                                                kind = "style",
+                                                name = persisted.name,
+                                                ranges = spans,
+                                            ),
+                                            label = persisted.name.ifBlank { spans.first().quote.take(24) },
+                                        ),
+                                    )
+                                }
                             }
-                        }
-                    },
-                    enabled = !actionBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.testTag("distill_editor_selection_furnace_btn"),
-                ) {
-                    Icon(HugeIcons.Fire, null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.distill_furnace_add_action),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                    )
+                        },
+                        enabled = !actionBusy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("distill_editor_selection_forge_btn"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.forge_shell_send_to_forge),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (onAddToFurnace != null) {
+                    FilledTonalButton(
+                        onClick = {
+                            val selSnapshot = controller.blockSelection ?: return@FilledTonalButton
+                            runWithPersistedStyle { persisted ->
+                                val inputs = buildFurnaceInputsFromBlockSelection(
+                                    styleId = persisted.id,
+                                    blocks = persisted.blocks,
+                                    selection = selSnapshot,
+                                )
+                                if (inputs.isNotEmpty()) {
+                                    onAddToFurnace(inputs)
+                                }
+                            }
+                        },
+                        enabled = !actionBusy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("distill_editor_selection_furnace_btn"),
+                    ) {
+                        Icon(HugeIcons.Fire, null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.distill_furnace_add_action),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -1143,6 +1185,50 @@ internal fun DistillEditorSection(
                                             styleId = persisted.id,
                                             blockId = targetBlockId,
                                         ),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            onOpenWholeInForge = onOpenInForge?.let { send ->
+                {
+                    runWithPersistedStyle { persisted ->
+                        send(
+                            ForgeIncomingMaterial(
+                                source = ForgeSource(
+                                    styleId = persisted.id,
+                                    revision = persisted.revision,
+                                    versionId = persisted.finalizedVersionId,
+                                    blockIds = null,
+                                    kind = "style",
+                                    name = persisted.name,
+                                ),
+                                label = persisted.name,
+                            ),
+                        )
+                    }
+                }
+            },
+            onOpenCurrentBlockInForge = onOpenInForge?.let { send ->
+                {
+                    val targetBlockId = controller.focusedBlockId
+                    if (targetBlockId != null) {
+                        runWithPersistedStyle { persisted ->
+                            val block = persisted.blocks.firstOrNull { it.id == targetBlockId && it.content.isNotBlank() }
+                            if (block != null) {
+                                send(
+                                    ForgeIncomingMaterial(
+                                        source = ForgeSource(
+                                            styleId = persisted.id,
+                                            revision = persisted.revision,
+                                            versionId = persisted.finalizedVersionId,
+                                            blockIds = listOf(block.id),
+                                            kind = "style",
+                                            name = persisted.name,
+                                        ),
+                                        label = "${persisted.name} · ${block.title}",
                                     ),
                                 )
                             }
@@ -2019,6 +2105,8 @@ private fun EditorBottomBar(
     onAddBlock: () -> Unit,
     onAddWholeToFurnace: (() -> Unit)? = null,
     onAddCurrentBlockToFurnace: (() -> Unit)? = null,
+    onOpenWholeInForge: (() -> Unit)? = null,
+    onOpenCurrentBlockInForge: (() -> Unit)? = null,
     onReExtractAll: () -> Unit,
     onOpenInfo: () -> Unit,
 ) {
@@ -2218,6 +2306,27 @@ private fun EditorBottomBar(
                             onClick = {
                                 moreExpanded = false
                                 onAddWholeToFurnace()
+                            },
+                        )
+                    }
+                    if (onOpenWholeInForge != null && hasStyleOrContent) {
+                        HorizontalDivider()
+                        if (onOpenCurrentBlockInForge != null && hasFocusedBlockContent) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.forge_shell_send_block_to_forge)) },
+                                leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
+                                onClick = {
+                                    moreExpanded = false
+                                    onOpenCurrentBlockInForge()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.forge_shell_send_to_forge)) },
+                            leadingIcon = { Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                moreExpanded = false
+                                onOpenWholeInForge()
                             },
                         )
                     }

@@ -143,7 +143,7 @@ class LocalSnapshotServiceConcurrencyTest {
                     "countActiveStyles", "countUserTemplates" -> 0
                     "hasLiveData" -> false
                     "allReferencedCoverIds" -> emptyList<String>()
-                    "pendingPublications" -> emptyList<Nothing>()
+                    "pendingPublications", "sessionsToFreeze" -> emptyList<Nothing>()
                     else -> error("Unexpected DistillDao.${m.name}")
                 }
             } as DistillDao

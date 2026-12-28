@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_furnace_title">Schmelzofen</string>
-    <string name="distill_furnace_entry_count">Ofen %1$d</string>
     <string name="distill_furnace_add_action">In den Ofen</string>
     <string name="distill_furnace_add_whole_action">Ganzen Stil in den Ofen</string>
     <string name="distill_furnace_add_current_block">Aktuellen Block in den Ofen</string>

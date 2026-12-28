@@ -253,6 +253,12 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 Log.w(TAG, "Distill furnace startup reconciliation failed", it)
             }
             runCatching {
+                get<me.rerere.rikkihub.data.distill.DistillSessionService>().reconcile()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                Log.w(TAG, "Distill session startup reconciliation failed", it)
+            }
+            runCatching {
                 get<me.rerere.rikkihub.data.distill.DistillRepository>()
                     .purgeFurnaceTrash(System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(30))
             }.onFailure {

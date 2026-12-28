@@ -62,7 +62,8 @@ interface DistillDao {
             "OR EXISTS(SELECT 1 FROM distill_source WHERE char_length > 0) " +
             "OR EXISTS(SELECT 1 FROM distill_template WHERE deleted_at IS NULL) " +
             "OR EXISTS(SELECT 1 FROM distill_trial_task WHERE deleted = 0) " +
-            "OR EXISTS(SELECT 1 FROM distill_recipe WHERE deleted_at IS NULL)"
+            "OR EXISTS(SELECT 1 FROM distill_recipe WHERE deleted_at IS NULL) " +
+            "OR EXISTS(SELECT 1 FROM distill_session WHERE deleted_at IS NULL)"
     )
     suspend fun hasLiveData(): Boolean
 
@@ -129,7 +130,10 @@ interface DistillDao {
             "OR EXISTS(SELECT 1 FROM distill_trial_piece WHERE output_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_trial_note WHERE payload_blob_id = :blobId) " +
             "OR EXISTS(SELECT 1 FROM distill_work WHERE payload_blob_id = :blobId) " +
-            "OR EXISTS(SELECT 1 FROM distill_recipe WHERE payload_blob_id = :blobId)"
+            "OR EXISTS(SELECT 1 FROM distill_recipe WHERE payload_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_session WHERE state_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_session_step WHERE input_blob_id = :blobId) " +
+            "OR EXISTS(SELECT 1 FROM distill_session_step WHERE output_blob_id = :blobId)"
     )
     suspend fun isBlobReferenced(blobId: String): Boolean
 
@@ -719,16 +723,59 @@ interface DistillDao {
         UNION ALL SELECT payload_blob_id FROM distill_trial_note WHERE piece_id IN (SELECT id FROM pieces_to_remove)
     """)
     suspend fun blobsForStyle(styleId: String): List<String>
+
+    // ---- Forge sessions ----
+
+    @Query("SELECT * FROM distill_session WHERE id = :id LIMIT 1")
+    suspend fun session(id: String): DistillSessionEntity?
+
+    @Query("SELECT * FROM distill_session ORDER BY updated_at DESC, rowid DESC")
+    suspend fun sessions(): List<DistillSessionEntity>
+
+    @Query(
+        """SELECT * FROM distill_session WHERE active_run_id IS NOT NULL OR id IN (
+           SELECT session_id FROM distill_session_step WHERE status IN ('queued', 'running') OR process_token IS NOT NULL
+        )"""
+    )
+    suspend fun sessionsToFreeze(): List<DistillSessionEntity>
+
+    @Query("SELECT * FROM distill_session WHERE deleted_at IS NULL ORDER BY updated_at DESC, rowid DESC")
+    fun observeSessions(): Flow<List<DistillSessionEntity>>
+
+    @Query("SELECT * FROM distill_session_step WHERE id = :id LIMIT 1")
+    suspend fun sessionStep(id: String): DistillSessionStepEntity?
+
+    @Query("SELECT * FROM distill_session_step WHERE session_id = :sessionId ORDER BY created_at ASC, rowid ASC")
+    suspend fun sessionSteps(sessionId: String): List<DistillSessionStepEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertSession(row: DistillSessionEntity)
+
+    @Update
+    suspend fun updateSession(row: DistillSessionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertSessionStep(row: DistillSessionStepEntity)
+
+    @Update
+    suspend fun updateSessionStep(row: DistillSessionStepEntity)
+
+    @Query("DELETE FROM distill_session WHERE id = :id")
+    suspend fun deleteSession(id: String)
+
+    @Query("SELECT referenced_files_json FROM distill_session_step WHERE referenced_files_json != '[]' AND referenced_files_json != ''")
+    suspend fun listSessionStepReferencedFilesJson(): List<String>
 }
 
 /**
  * Complete set of [DistillMaterialStore] filenames referenced anywhere in the database, including
  * live/soft-deleted materials, `.orig` files, pre-refine recovery backups, frozen job sources,
- * unfinished batches, and files pinned by active/pending `distill_work` checkpoints.
+ * unfinished batches, files pinned by active/pending `distill_work` checkpoints, and
+ * `distill_session_step` references (including undoable soft-deleted sessions).
  */
 suspend fun DistillDao.allReferencedMaterialFiles(): Set<String> {
     val result = LinkedHashSet<String>(allMaterialFiles())
-    for (raw in listWorkReferencedFilesJson()) {
+    for (raw in listWorkReferencedFilesJson() + listSessionStepReferencedFilesJson()) {
         val files = runCatching { JsonInstant.decodeFromString<List<String>>(raw) }.getOrNull().orEmpty()
         for (name in files) {
             if (DistillMaterialFiles.isValidName(name)) result.add(name)

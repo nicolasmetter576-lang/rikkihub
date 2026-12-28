@@ -26,7 +26,34 @@ import me.rerere.rikkihub.data.distill.DistillStyleDetail
 import me.rerere.rikkihub.data.distill.DistillStyleSummary
 import me.rerere.rikkihub.data.distill.DistillTemplate
 import me.rerere.rikkihub.data.distill.DistillTemplateBlock
+import me.rerere.rikkihub.data.distill.ForgeSource
+import me.rerere.rikkihub.data.distill.ForgeSpan
 import kotlin.uuid.Uuid
+
+internal const val FORGE_METHOD_HEART = "heart"
+internal const val FORGE_DRAFT_FLUSHER_KEY = "__forge_shell__"
+internal val FORGE_METHODS: List<String> = listOf(
+    "extract",
+    "blend",
+    "condense",
+    "generalize",
+    "heart",
+    "branch",
+    "feedback",
+    "compare",
+    "temper",
+)
+
+internal fun normalizeForgeMethod(method: String?): String =
+    method?.lowercase()?.takeIf { it in FORGE_METHODS } ?: FORGE_METHOD_HEART
+
+/** Material handed off from the style editor or library into the nine-method Forge shell. */
+data class ForgeIncomingMaterial(
+    val source: ForgeSource,
+    val label: String = source.name,
+    val suggestedMethod: String? = null,
+    val nonce: Long = System.nanoTime(),
+)
 
 /** Active workspace sub-tab inside a single style editing page. */
 enum class DistillWorkspaceTab(val routeKey: String) {
@@ -189,6 +216,10 @@ data class DistillCreateConflict(
 /** Top-level destination inside the unified Distill route. */
 sealed interface DistillRouteView {
     data object Loading : DistillRouteView
+    data class Forge(
+        val method: String = FORGE_METHOD_HEART,
+        val sessionId: String? = null,
+    ) : DistillRouteView
     data object Library : DistillRouteView
     data class Workspace(
         val styleId: String?,
@@ -232,6 +263,9 @@ data class DistillUiState(
     val rememberedTargetEntryId: String? = null,
     val scrollAnchor: DistillScrollAnchor? = null,
     val preReaderAnchor: DistillScrollAnchor? = null,
+    val pendingForgeMaterial: ForgeIncomingMaterial? = null,
+    val returnToForgeFromLibrary: Boolean = false,
+    val returnToForgeFromWorkspace: Boolean = false,
 ) {
     val activeStyleSummary: DistillStyleSummary?
         get() = (route as? DistillRouteView.Workspace)?.styleId?.let { id ->
@@ -486,4 +520,56 @@ internal fun buildFurnaceInputsFromBlockSelection(
         }
     }
     return inputs
+}
+
+/**
+ * Converts a single- or multi-block editor selection into verified [ForgeSpan] ranges
+ * against the persisted [blocks], plus the ordered distinct block IDs touched.
+ */
+internal fun buildForgeSpansFromBlockSelection(
+    blocks: List<DistillBlock>,
+    selection: DistillBlockSelection,
+): Pair<List<String>, List<ForgeSpan>> {
+    if (selection.isCollapsed || blocks.isEmpty()) return emptyList<String>() to emptyList()
+    val anchorIdx = blocks.indexOfFirst { it.id == selection.anchor.blockId }
+    val focusIdx = blocks.indexOfFirst { it.id == selection.focus.blockId }
+    if (anchorIdx < 0 || focusIdx < 0) return emptyList<String>() to emptyList()
+
+    val (startIdx, startOff, endIdx, endOff) = when {
+        anchorIdx < focusIdx -> listOf(anchorIdx, selection.anchor.offset, focusIdx, selection.focus.offset)
+        anchorIdx > focusIdx -> listOf(focusIdx, selection.focus.offset, anchorIdx, selection.anchor.offset)
+        selection.anchor.offset <= selection.focus.offset ->
+            listOf(anchorIdx, selection.anchor.offset, focusIdx, selection.focus.offset)
+        else -> listOf(focusIdx, selection.focus.offset, anchorIdx, selection.anchor.offset)
+    }
+
+    val blockIds = ArrayList<String>()
+    val spans = ArrayList<ForgeSpan>()
+    for (i in startIdx..endIdx) {
+        val block = blocks[i]
+        val text = block.content
+        if (text.isEmpty()) continue
+        val rawStart = (if (i == startIdx) startOff else 0).coerceIn(0, text.length)
+        val rawEnd = (if (i == endIdx) endOff else text.length).coerceIn(rawStart, text.length)
+        if (rawStart >= rawEnd) continue
+        val rawSlice = text.substring(rawStart, rawEnd)
+        val trimmed = rawSlice.trim()
+        if (trimmed.isEmpty()) continue
+        val lead = rawSlice.indexOf(trimmed)
+        val s = rawStart + lead
+        val e = s + trimmed.length
+        if (s in 0 until e && e <= text.length && text.substring(s, e) == trimmed) {
+            if (block.id !in blockIds) blockIds.add(block.id)
+            spans.add(
+                ForgeSpan(
+                    blockId = block.id,
+                    start = s,
+                    end = e,
+                    quote = trimmed,
+                    kind = "keep",
+                ),
+            )
+        }
+    }
+    return blockIds to spans
 }

@@ -1777,6 +1777,110 @@ class DistillRepository(
             }
         }
 
+    /**
+     * Save a forge result [style] as an independent library style inside the caller's existing
+     * Room transaction. Rebuilds style and block IDs, rebinds template snapshots, preserves block
+     * format overrides and disabled/untouched blocks, records block provenance without mutating
+     * any mother style, and never copies temporary process materials or assistant bindings.
+     */
+    internal suspend fun saveForgeStyleInTx(style: ForgeStyle, name: String): String {
+        if (style.blocks.isEmpty()) throw ForgeFailure("forge_empty_style", 400)
+        val now = clock()
+        val gen = resolveOperationGeneration()
+        val opId = Uuid.random().toString()
+        val opKey = "$DISTILL_OP_STYLE_CREATE:forge:$opId"
+
+        val motherStyleId = style.styleId?.trim()?.takeIf { it.isNotEmpty() }
+        val motherRow = motherStyleId?.let { dao.getStyle(it)?.takeIf { row -> row.deletedAt == null } }
+        val motherBlocksById = motherRow?.let { row -> dao.listBlocks(row.id).associateBy { it.id } }.orEmpty()
+        val motherName = motherRow?.name?.takeIf { it.isNotBlank() } ?: style.name.trim()
+        val baseTemplate = style.template
+            ?: motherRow?.templateSnapshotBlobId?.let { loadTemplateBlobLocked(it) }
+
+        val blockIdMap = LinkedHashMap<String, String>(style.blocks.size)
+        val templateBlockIds = baseTemplate?.blocks?.mapTo(HashSet()) { it.id }.orEmpty()
+        val freshBlocks = style.blocks.mapIndexed { idx, block ->
+            val newId = Uuid.random().toString()
+            if (block.id.isNotBlank() && block.id !in blockIdMap) blockIdMap[block.id] = newId
+            val origin = when {
+                motherStyleId != null && block.id in motherBlocksById -> {
+                    DistillBlockOrigin(
+                        templateBlockId = block.origin?.templateBlockId
+                            ?: block.id.takeIf { it in templateBlockIds },
+                        sourceStyleId = motherStyleId,
+                        sourceStyleName = motherName,
+                        sourceBlockId = block.id,
+                    )
+                }
+                block.origin?.sourceStyleId != null -> block.origin
+                motherStyleId != null && motherRow == null && block.id.isNotBlank() -> {
+                    DistillBlockOrigin(
+                        templateBlockId = block.origin?.templateBlockId
+                            ?: block.id.takeIf { it in templateBlockIds },
+                        sourceStyleId = motherStyleId,
+                        sourceStyleName = motherName,
+                        sourceBlockId = block.id,
+                    )
+                }
+                block.origin != null -> block.origin
+                block.id in templateBlockIds -> DistillBlockOrigin(templateBlockId = block.id)
+                else -> null
+            }
+            block.copy(
+                id = newId,
+                key = block.key?.takeIf(DistillBlockKey::isBuiltIn),
+                orderIndex = idx,
+                formatOverride = block.formatOverride?.takeUnless { it.isEmpty },
+                origin = origin,
+                revision = 1L,
+                updatedAt = now,
+            )
+        }
+
+        val reboundTemplate = baseTemplate?.let { snap ->
+            val tplToOld = DistillEntityCodec.resolveTemplateToStyleBlockMap(snap, style.blocks)
+            val uniqueOriginTplIds = style.blocks
+                .mapNotNull { b -> b.origin?.templateBlockId?.takeIf { it.isNotBlank() }?.let { it to b.id } }
+                .groupBy({ it.first }, { it.second })
+                .filterValues { it.distinct().size == 1 }
+                .mapValues { it.value.first() }
+            val combinedMap = LinkedHashMap<String, String>(
+                blockIdMap.size + tplToOld.size + uniqueOriginTplIds.size,
+            ).apply {
+                for ((tplId, oldBlockId) in uniqueOriginTplIds) {
+                    blockIdMap[oldBlockId]?.let { put(tplId, it) }
+                }
+                for ((tplId, oldBlockId) in tplToOld) {
+                    blockIdMap[oldBlockId]?.let { put(tplId, it) }
+                }
+                putAll(blockIdMap)
+            }
+            DistillEntityCodec.rebindTemplateBlockIds(snap, combinedMap)
+        }
+        val templateId = baseTemplate?.id?.takeIf { it.isNotBlank() }
+            ?: motherRow?.templateId?.takeIf { it.isNotBlank() }
+            ?: DistillEntityCodec.decodeConfigEntity(dao.getConfig(DEFAULT_CONFIG_KEY))
+                .defaultTemplateId.ifBlank { DistillTemplate.BUILTIN_BRIEF_ID }
+
+        val resolvedName = name.trim().ifEmpty { style.name.trim() }
+        val created = createStyleInTx(
+            request = DistillCreateStyleRequest(
+                operationId = opId,
+                styleId = "",
+                name = resolvedName,
+                blocks = freshBlocks,
+                templateId = templateId,
+                templateSnapshot = reboundTemplate,
+                outputFormat = style.format,
+            ),
+            opKey = opKey,
+            opDomain = DISTILL_OP_STYLE_CREATE,
+            gen = gen,
+            now = now,
+        )
+        return created.id
+    }
+
     /** 只清理放弃的炉、丹方和未入库的稿，不碰文风库里删除的文风。 */
     suspend fun purgeFurnaceTrash(olderThanMs: Long) = withContext(Dispatchers.IO) {
         database.withTransaction {
@@ -3535,9 +3639,16 @@ class DistillRepository(
             val blockIdMap = LinkedHashMap<String, String>()
             val baseBlocksSource = candidate.baseBlocks.ifEmpty { style.blocks }
             val blocks: List<DistillBlock> = if (includeBaseBlocks && baseBlocksSource.isNotEmpty()) {
-                val itemByTargetId = selectedItems
-                    .filter { it.targetBlockId != null }
-                    .associateBy { it.targetBlockId!! }
+                val itemByTargetId = LinkedHashMap<String, DistillCandidateBlockItem>()
+                for (item in selectedItems) {
+                    val targetId = item.targetBlockId ?: continue
+                    val prev = itemByTargetId[targetId]
+                    if (prev == null || (prev.matchKind != DistillCandidateMatchKind.MATCHED &&
+                            item.matchKind == DistillCandidateMatchKind.MATCHED)
+                    ) {
+                        itemByTargetId[targetId] = item
+                    }
+                }
                 val merged = baseBlocksSource.mapIndexed { idx, baseBlock ->
                     val matched = itemByTargetId[baseBlock.id]
                     val newId = Uuid.random().toString()
@@ -3603,8 +3714,19 @@ class DistillRepository(
             }
             if (blocks.isEmpty()) return@withTransaction null
             val baseTemplateSnap = candidate.templateSnapshot ?: style.templateSnapshot
-            val reboundSnapshot = baseTemplateSnap?.let {
-                DistillEntityCodec.rebindTemplateBlockIds(it, blockIdMap)
+            val reboundSnapshot = baseTemplateSnap?.let { snap ->
+                if (includeBaseBlocks) {
+                    val tplToOld = DistillEntityCodec.resolveTemplateToStyleBlockMap(snap, baseBlocksSource)
+                    val combinedMap = LinkedHashMap<String, String>(blockIdMap.size + tplToOld.size).apply {
+                        for ((tplId, oldBlockId) in tplToOld) {
+                            blockIdMap[oldBlockId]?.let { put(tplId, it) }
+                        }
+                        putAll(blockIdMap)
+                    }
+                    DistillEntityCodec.rebindTemplateBlockIds(snap, combinedMap)
+                } else {
+                    DistillEntityCodec.rebindTemplateBlockIds(snap, blockIdMap)
+                }
             }
             createStyleInTx(
                 request = DistillCreateStyleRequest(

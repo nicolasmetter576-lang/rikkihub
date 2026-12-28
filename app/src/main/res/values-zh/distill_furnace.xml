@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_furnace_title">炼丹炉</string>
-    <string name="distill_furnace_entry_count">炼丹炉 %1$d</string>
     <string name="distill_furnace_add_action">放入炼丹炉</string>
     <string name="distill_furnace_add_whole_action">整份放入炼丹炉</string>
     <string name="distill_furnace_add_current_block">将当前类块放入炼丹炉</string>

@@ -1154,7 +1154,9 @@ export function DistillMergeDialog({
         } else {
           toast.success(
             t("merge.mergedToast", {
-              name: result.targetAssistantName || verifiedPreview.targetAssistantName,
+              name:
+                (result.targetAssistantName || verifiedPreview.targetAssistantName).trim() ||
+                t("common.unnamed"),
               count: appliedCount,
             }),
             result.undoOperationId
@@ -1448,9 +1450,10 @@ export function DistillMergeDialog({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/25 px-3 py-2 text-xs">
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span className="font-medium text-foreground">
-                        {activePreview.targetMode === "create_new"
+                        {(activePreview.targetMode === "create_new"
                           ? newName.trim() || activePreview.targetAssistantName
-                          : activePreview.targetAssistantName}
+                          : activePreview.targetAssistantName
+                        ).trim() || t("common.unnamed")}
                       </span>
                       {versionSummary && (
                         <span className="text-muted-foreground">
@@ -1962,7 +1965,7 @@ function MergeReceiptPanel({
               : applyResult.status === "applied_subsequently_modified"
                 ? t("merge.mergedDiverged")
                 : t("merge.mergedToast", {
-                    name: applyResult.targetAssistantName,
+                    name: applyResult.targetAssistantName.trim() || t("common.unnamed"),
                     count: appliedCount,
                   })}
           </span>

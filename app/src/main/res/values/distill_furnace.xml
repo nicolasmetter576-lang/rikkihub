@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_furnace_title">Furnace</string>
-    <string name="distill_furnace_entry_count">Furnace %1$d</string>
     <string name="distill_furnace_add_action">Add to furnace</string>
     <string name="distill_furnace_add_whole_action">Add whole style to furnace</string>
     <string name="distill_furnace_add_current_block">Add current block to furnace</string>

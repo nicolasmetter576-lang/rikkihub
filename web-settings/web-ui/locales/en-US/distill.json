@@ -1,12 +1,12 @@
 {
   "nav": {
-    "title": "Distill",
+    "title": "Forge",
     "library": "Style library",
-    "settings": "Distill settings",
+    "settings": "Forge settings",
     "backToChat": "Back to chat",
     "backToLibrary": "Back to library",
-    "unavailableTitle": "Distill is unavailable on this host",
-    "unavailableDesc": "Style distillation requires a phone-hosted RikkiHub server with Distill support.",
+    "unavailableTitle": "Forge is unavailable on this host",
+    "unavailableDesc": "Style Forge requires a phone-hosted RikkiHub server with Distill support.",
     "loading": "Checking connection…"
   },
   "tabs": {
@@ -596,8 +596,8 @@
     "openAssistant": "Open assistant settings"
   },
   "settings": {
-    "title": "Distill",
-    "description": "Manage the default model, templates, and output format for style distillation. Shared with Settings → Writing → Distill in the app.",
+    "title": "Forge",
+    "description": "Manage the default model, templates, and output format for Style Forge & distillation. Shared with Settings → Writing → Forge in the app.",
     "defaultModel": "Default distill model",
     "defaultModelHint": "When unset, a new style follows the current chat model; re-distilling an existing style keeps its last selection.",
     "defaultTemplate": "Default template",

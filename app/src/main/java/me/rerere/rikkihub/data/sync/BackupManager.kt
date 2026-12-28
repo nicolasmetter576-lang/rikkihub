@@ -36,6 +36,7 @@ import me.rerere.rikkihub.data.db.SQLiteConfiguration
 import me.rerere.rikkihub.data.distill.DistillOperationEntity
 import me.rerere.rikkihub.data.distill.DistillOperationStatus
 import me.rerere.rikkihub.data.distill.DistillRepository
+import me.rerere.rikkihub.data.distill.DistillSessionService
 import me.rerere.rikkihub.data.distill.distillPublicationMutex
 import me.rerere.rikkihub.data.distill.distillStorageRestoreGeneration
 import me.rerere.rikkihub.data.model.detachDistillLinks
@@ -590,6 +591,9 @@ class BackupManager(
             for (table in listOf("reply_tail", "reply_choice", "reply_tail_node", "reply_context_part")) {
                 db.query("PRAGMA foreign_key_check($table)").use { check(!it.moveToFirst()) { "Orphaned reply data" } }
             }
+            db.query("PRAGMA foreign_key_check(distill_session_step)").use {
+                check(!it.moveToFirst()) { "Orphaned distill session steps" }
+            }
             WorkArchive(room).verifyContents()
             detachAgySessions(room, json)
             WorkLedger(room).freezeOnStart()
@@ -641,6 +645,10 @@ class BackupManager(
                 arrayOf(now),
             )
             freezeDistillWorks(room, db, dao, now)
+            val sessions = dao.sessionsToFreeze()
+            if (sessions.isNotEmpty()) {
+                room.withTransaction { DistillSessionService.freezeInTx(dao, now, sessions) }
+            }
         }
 
         private suspend fun freezeDistillWorks(

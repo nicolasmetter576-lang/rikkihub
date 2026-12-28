@@ -70,6 +70,7 @@ const pageTitles: Record<string, string> = {
   "routes/workspaces.index": "workspace:nav.title",
   "routes/workspaces.$id": "web_navigation.workspace_details",
   "routes/translator": "translator:nav.title",
+  "routes/distill": "distill:nav.title",
   "routes/storage": "storage:nav.title",
   "routes/files": "fileManager:title",
 };

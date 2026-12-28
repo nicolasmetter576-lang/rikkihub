@@ -1,0 +1,24 @@
+<resources>
+    <string name="distill_forge_grid_nav_label">Девять способов ковки</string>
+    <string name="distill_forge_grid_cell_a11y">%1$s, %2$s</string>
+
+    <string name="distill_forge_grid_method_extract">Выжимка</string>
+    <string name="distill_forge_grid_method_blend">Сплав</string>
+    <string name="distill_forge_grid_method_condense">Сжатие</string>
+    <string name="distill_forge_grid_method_generalize">Перенос</string>
+    <string name="distill_forge_grid_method_heart">Замысел</string>
+    <string name="distill_forge_grid_method_branch">Ветвь</string>
+    <string name="distill_forge_grid_method_feedback">Правка</string>
+    <string name="distill_forge_grid_method_compare">Сравнение</string>
+    <string name="distill_forge_grid_method_temper">Закалка</string>
+
+    <string name="distill_forge_grid_desc_extract">Извлечь приёмы письма из текста</string>
+    <string name="distill_forge_grid_desc_blend">Соединить новые приёмы со стилем</string>
+    <string name="distill_forge_grid_desc_condense">Убрать лишнее и оформить</string>
+    <string name="distill_forge_grid_desc_generalize">Отделить приёмы от сеттинга</string>
+    <string name="distill_forge_grid_desc_heart">Создать стиль из ощущения</string>
+    <string name="distill_forge_grid_desc_branch">Создать ответвление стиля</string>
+    <string name="distill_forge_grid_desc_feedback">Доработать стиль по заметкам</string>
+    <string name="distill_forge_grid_desc_compare">Сравнить несколько стилей</string>
+    <string name="distill_forge_grid_desc_temper">Проверить стиль на разных задачах</string>
+</resources>

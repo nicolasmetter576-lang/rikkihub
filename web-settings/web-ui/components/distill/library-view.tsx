@@ -6,6 +6,7 @@ import {
   CheckSquare,
   Columns2,
   Flame,
+  LayoutGrid,
   List,
   Loader2,
   MoreHorizontal,
@@ -100,6 +101,7 @@ export interface LibraryViewProps {
   onCreateNew: (tab?: "source" | "style") => void;
   onOpenStyle: (styleId: string, tab?: DistillWorkspaceTab) => void;
   onOpenMerge: (sources: DistillMergeSourceSpec[]) => void;
+  onOpenForge?: () => void;
   onOpenFurnace?: () => void;
   onOpenLoadedFurnace?: (loaded: FurnaceLoaded) => void;
   onAddToFurnace?: (inputs: FurnaceInput[]) => Promise<void> | void;
@@ -119,6 +121,7 @@ export function LibraryView({
   onCreateNew,
   onOpenStyle,
   onOpenMerge,
+  onOpenForge,
   onOpenFurnace,
   onOpenLoadedFurnace,
   onAddToFurnace,
@@ -554,6 +557,13 @@ export function LibraryView({
             </Link>
           </Button>
           <h1 className="mr-auto text-sm font-semibold sm:text-base">{t("nav.library")}</h1>
+
+          {onOpenForge && (
+            <Button type="button" variant="outline" size="sm" onClick={onOpenForge}>
+              <LayoutGrid className="size-4 text-primary" />
+              <span>{t("nav.title")}</span>
+            </Button>
+          )}
 
           {onOpenFurnace && (
             <Button type="button" variant="outline" size="sm" onClick={onOpenFurnace}>

@@ -1,0 +1,24 @@
+<resources>
+    <string name="distill_forge_grid_nav_label">九種煉法</string>
+    <string name="distill_forge_grid_cell_a11y">%1$s，%2$s</string>
+
+    <string name="distill_forge_grid_method_extract">提煉</string>
+    <string name="distill_forge_grid_method_blend">合煉</string>
+    <string name="distill_forge_grid_method_condense">精煉</string>
+    <string name="distill_forge_grid_method_generalize">化煉</string>
+    <string name="distill_forge_grid_method_heart">心煉</string>
+    <string name="distill_forge_grid_method_branch">衍煉</string>
+    <string name="distill_forge_grid_method_feedback">逆煉</string>
+    <string name="distill_forge_grid_method_compare">對煉</string>
+    <string name="distill_forge_grid_method_temper">淬煉</string>
+
+    <string name="distill_forge_grid_desc_extract">讀正文取寫法</string>
+    <string name="distill_forge_grid_desc_blend">融入新寫法</string>
+    <string name="distill_forge_grid_desc_condense">刪繁與排版</string>
+    <string name="distill_forge_grid_desc_generalize">換背景留筆法</string>
+    <string name="distill_forge_grid_desc_heart">從感覺創造文風</string>
+    <string name="distill_forge_grid_desc_branch">創造文風分支</string>
+    <string name="distill_forge_grid_desc_feedback">按批註修改</string>
+    <string name="distill_forge_grid_desc_compare">比較多份文風</string>
+    <string name="distill_forge_grid_desc_temper">多題檢驗</string>
+</resources>

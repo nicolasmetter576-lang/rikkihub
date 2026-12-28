@@ -4,6 +4,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Flame,
+  LayoutGrid,
   Plus,
   Sparkles,
   Trash2,
@@ -44,6 +45,7 @@ export interface DistillBlocksEditorProps {
   onBlockDelete: (blockId: string) => void;
   onAdjustBlock?: (blockId: string) => void;
   onAddBlockToFurnace?: (blockId: string) => void;
+  onSendBlockToForge?: (blockId: string) => void;
   onReExtractBlock: (blockId: string) => void;
   onFinalizeBlock: (blockId: string) => void;
   onSelectionChange: (selection: DistillBlockSelection | null) => void;
@@ -79,6 +81,7 @@ export function DistillBlocksEditor({
   onBlockDelete,
   onAdjustBlock,
   onAddBlockToFurnace,
+  onSendBlockToForge,
   onReExtractBlock,
   onFinalizeBlock,
   onSelectionChange,
@@ -264,6 +267,30 @@ export function DistillBlocksEditor({
                   >
                     <Flame className="size-3.5" />
                     <span className="hidden sm:inline">{tf("entry.addToFurnace")}</span>
+                  </Button>
+                )}
+
+                {onSendBlockToForge && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={readOnly || !block.enabled || block.content.trim().length === 0}
+                    onClick={() => onSendBlockToForge(block.id)}
+                    title={
+                      !block.enabled
+                        ? isZh
+                          ? "请先启用此块后再送入炼法"
+                          : "Enable this block before sending to Forge"
+                        : isZh
+                          ? "送入适用炼法"
+                          : "Send block to Forge"
+                    }
+                  >
+                    <LayoutGrid className="size-3.5" />
+                    <span className="hidden sm:inline">
+                      {isZh ? "送入炼法" : "Send to Forge"}
+                    </span>
                   </Button>
                 )}
 

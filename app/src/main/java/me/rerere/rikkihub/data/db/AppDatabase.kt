@@ -89,6 +89,8 @@ import me.rerere.rikkihub.data.distill.DistillConfigEntity
 import me.rerere.rikkihub.data.distill.DistillDao
 import me.rerere.rikkihub.data.distill.DistillReadingSampleEntity
 import me.rerere.rikkihub.data.distill.DistillRecipeEntity
+import me.rerere.rikkihub.data.distill.DistillSessionEntity
+import me.rerere.rikkihub.data.distill.DistillSessionStepEntity
 import me.rerere.rikkihub.data.distill.DistillTrialTaskEntity
 import me.rerere.rikkihub.data.distill.DistillTrialGroupEntity
 import me.rerere.rikkihub.data.distill.DistillTrialQuestionEntity
@@ -110,7 +112,7 @@ import me.rerere.rikkihub.data.distill.DistillVersionEntity
 import me.rerere.rikkihub.data.distill.DistillWorkEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 68
+internal const val APP_DATABASE_VERSION = 69
 
 @Database(
     entities = [
@@ -188,6 +190,8 @@ internal const val APP_DATABASE_VERSION = 68
         DistillTrialPieceEntity::class,
         DistillTrialNoteEntity::class,
         DistillRecipeEntity::class,
+        DistillSessionEntity::class,
+        DistillSessionStepEntity::class,
     ],
     version = APP_DATABASE_VERSION,
     autoMigrations = [
@@ -250,6 +254,7 @@ internal const val APP_DATABASE_VERSION = 68
         AutoMigration(from = 65, to = 66),
         AutoMigration(from = 66, to = 67),
         AutoMigration(from = 67, to = 68),
+        AutoMigration(from = 68, to = 69),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)

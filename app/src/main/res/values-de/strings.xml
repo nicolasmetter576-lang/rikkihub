@@ -5849,6 +5849,7 @@
     <string name="note_preset_more_content">Bitte ausführlicher: Wie genau funktioniert das, gibt es andere Wege, und welche Nachteile haben sie?</string>
     <string name="note_preset_plain">Einfacher</string>
     <string name="note_preset_plain_content">Das ist schwer zu verstehen. Bitte noch einmal in einfachen Worten.</string>
+    <string name="forge_shell_title">Schmelzofen</string>
     <string name="distill_title">Stil-Extrakt</string>
     <string name="distill_library_title">Stilbibliothek</string>
     <string name="distill_settings_title">Stil-Extrakt-Einstellungen</string>

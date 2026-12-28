@@ -1,7 +1,7 @@
 {
   "entry": {
-    "furnace": "炼丹炉",
-    "furnaceWithCount": "炼丹炉 {{count}}",
+    "furnace": "自由融合",
+    "furnaceWithCount": "自由融合 {{count}}",
     "myRecipes": "我的丹方",
     "addToFurnace": "放入炼丹炉",
     "addSelectionToFurnace": "选段放入炼丹炉",
@@ -47,7 +47,7 @@
     "followDisabled": "已切换为固定副本"
   },
   "nav": {
-    "title": "炼丹炉",
+    "title": "自由融合",
     "backToLibrary": "返回文风库",
     "recipes": "丹方",
     "saveRecipe": "保存丹方",

@@ -42,7 +42,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,6 +101,7 @@ import me.rerere.rikkihub.data.distill.DistillGeneration
 import me.rerere.rikkihub.data.distill.DistillJob
 import me.rerere.rikkihub.data.distill.DistillJobControlResult
 import me.rerere.rikkihub.data.distill.DistillJobService
+import me.rerere.rikkihub.data.distill.DistillJobSnapshot
 import me.rerere.rikkihub.data.distill.DistillJobStartResult
 import me.rerere.rikkihub.data.distill.DistillJobStatus
 import me.rerere.rikkihub.data.distill.DistillMarkdownPlan
@@ -1381,159 +1382,184 @@ internal fun decodeSourceRecoveryPayloadJson(raw: String): SourceDraftRecoveryPa
  * - Job status observation (AGY unverified receipt never masks other statuses or blocks adoption) and
  *   manual Start / Stop / Pause / Retry / Non-stream Retry controls.
  */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun SourcePaneContent(
-    state: DistillUiState,
-    settings: Settings,
-    builtIns: DistillBuiltInTemplates,
-    jobService: DistillJobService,
-    materialService: DistillMaterialService,
-    flushScope: CoroutineScope,
-    styleId: String?,
-    styleDetail: DistillStyleDetail?,
-    focusBlockIds: Set<String>,
-    initialJobId: String?,
-    onCreateStyle: suspend (DistillCreateStyleRequest) -> DistillStyleDetail?,
-    onUpdateStyle: suspend (DistillStyleUpdateRequest) -> DistillStyleUpdateResult,
-    onSaveTemplate: suspend (DistillTemplateSaveRequest) -> DistillTemplateSaveResult,
-    onDeleteTemplate: suspend (templateId: String) -> Boolean,
-    onRestoreDeletedTemplate: suspend (templateId: String) -> Boolean,
-    onSetDefaultTemplate: suspend (base: DistillConfig, templateId: String) -> DistillConfigUpdateResult?,
-    onCopyText: (String) -> Unit,
-    onShowMessage: (text: String, isError: Boolean, undoLabel: String?, onUndo: (() -> Unit)?) -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenProviders: () -> Unit,
-    onSwitchToStyle: () -> Unit,
-    onOpenStyle: (styleId: String, tab: DistillWorkspaceTab, jobId: String?) -> Unit = { _, _, _ -> },
-    onDraftCreated: (String) -> Unit,
-    modifier: Modifier = Modifier,
-    onLoadDraftRecovery: (suspend (styleId: String) -> DistillDraftRecovery?)? = null,
-    onSaveDraftRecovery: (suspend (styleId: String, baseRevision: Long, pendingOpId: String?, payloadJson: String) -> Unit)? = null,
-    onClearDraftRecovery: (suspend (styleId: String) -> Unit)? = null,
+internal data class SourcePaneInput(
+    val state: DistillUiState,
+    val settings: Settings,
+    val styleId: String?,
+    val styleDetail: DistillStyleDetail?,
+    val focusBlockIds: Set<String>,
+    val initialJobId: String?,
+)
+
+internal class SourcePaneServices(
+    val builtIns: DistillBuiltInTemplates,
+    val jobService: DistillJobService,
+    val materialService: DistillMaterialService,
+    val flushScope: CoroutineScope,
+)
+
+internal class SourcePaneCallbacks(
+    val onCreateStyle: suspend (DistillCreateStyleRequest) -> DistillStyleDetail?,
+    val onUpdateStyle: suspend (DistillStyleUpdateRequest) -> DistillStyleUpdateResult,
+    val onSaveTemplate: suspend (DistillTemplateSaveRequest) -> DistillTemplateSaveResult,
+    val onDeleteTemplate: suspend (templateId: String) -> Boolean,
+    val onRestoreDeletedTemplate: suspend (templateId: String) -> Boolean,
+    val onSetDefaultTemplate: suspend (base: DistillConfig, templateId: String) -> DistillConfigUpdateResult?,
+    val onCopyText: (String) -> Unit,
+    val onShowMessage: (text: String, isError: Boolean, undoLabel: String?, onUndo: (() -> Unit)?) -> Unit,
+    val onOpenSettings: () -> Unit,
+    val onOpenProviders: () -> Unit,
+    val onSwitchToStyle: () -> Unit,
+    val onOpenStyle: (styleId: String, tab: DistillWorkspaceTab, jobId: String?) -> Unit = { _, _, _ -> },
+    val onDraftCreated: (String) -> Unit,
+    val onLoadDraftRecovery: (suspend (styleId: String) -> DistillDraftRecovery?)? = null,
+    val onSaveDraftRecovery: (suspend (styleId: String, baseRevision: Long, pendingOpId: String?, payloadJson: String) -> Unit)? = null,
+    val onClearDraftRecovery: (suspend (styleId: String) -> Unit)? = null,
+)
+
+private data class SourcePaneSnapshot(
+    val input: SourcePaneInput,
+    val allTemplates: List<DistillTemplate>,
+    val matchedStyleDetail: DistillStyleDetail?,
+    val observedStyleId: String?,
+    val activeJobSnapshot: DistillJobSnapshot?,
+    val selectedRawTemplate: DistillTemplate,
+    val boundTemplate: DistillTemplate,
+    val modelResolution: DistillModelResolution,
+    val effectiveSelectedBlockIds: List<String>?,
+    val effectiveTargetBlocks: List<DistillTemplateBlock>,
+    val activeMaterials: List<DistillMaterial>,
+    val activeMaterial: DistillMaterial?,
+    val usingBook: Boolean,
+    val isSeparateMode: Boolean,
+    val isAssignedMode: Boolean,
+    val allActiveMaterialsTextAvailable: Boolean,
+    val anyActiveMaterialTextAvailable: Boolean,
+    val anyActiveSamplingMode: Boolean,
+    val anyActiveRangesNeedReview: Boolean,
+    val allActiveRangesNeedReview: Boolean,
+    val participatingMaterials: List<DistillMaterial>,
+    val activeMaterialEffectiveChars: Int,
+    val hasValidAssignedBlocks: Boolean,
+    val hasValidSource: Boolean,
+    val blockedByRangeReview: Boolean,
+    val hasValidScope: Boolean,
+    val hasValidTargetBlocks: Boolean,
+    val hasValidBatchOptions: Boolean,
+    val hasMaterialConflicts: Boolean,
+    val isJobActive: Boolean,
+    val canStart: Boolean,
+    val writingStyleChangedOnExisting: Boolean,
+    val consolidate: Boolean,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val activeJob: DistillJob? get() = activeJobSnapshot?.job
+    val modelReady: Boolean get() = modelResolution is DistillModelResolution.Ready
+}
 
-    val fallbackDraftId = remember(styleId) { styleId ?: Uuid.random().toString() }
-    val draftId = state.draftId.ifBlank { fallbackDraftId }
-    val matchedStyleDetail = styleDetail?.takeIf { it.id == draftId }
+private class SourcePaneHost(
+    val draftId: String,
+    val context: Context,
+    val scope: CoroutineScope,
+    val services: SourcePaneServices,
+    val markdownService: DistillMarkdownService,
+    val session: SourceDraftSession,
+    initialInput: SourcePaneInput,
+    initialCallbacks: SourcePaneCallbacks,
+) {
+    var latestInput: SourcePaneInput = initialInput
+        private set
+    var latestCallbacks: SourcePaneCallbacks = initialCallbacks
+        private set
+    var latestUi: SourcePaneSnapshot? = null
+        private set
+    private var onTrackJobId: (String?) -> Unit = {}
 
-    val allTemplates = remember(builtIns, state.templates) {
-        builtIns.all + state.templates.filterNot {
-            it.builtIn || DistillTemplate.isBuiltInId(it.id)
-        }
-    }
+    var launchBookPicker: () -> Unit = {}
+    var launchMultiBookPicker: () -> Unit = {}
+    var launchPdfOriginalPicker: () -> Unit = {}
+    var launchMarkdownCreate: (String) -> Unit = {}
 
-    val session = remember(draftId) {
-        SourceDraftRegistry.getOrCreate(
-            draftId = draftId,
-            persistedStyleId = styleId?.takeIf { it == draftId },
-            defaultTemplateId = state.config.defaultTemplateId,
-            defaultOutputFormat = state.config.defaultOutputFormat,
-        )
-    }
+    val bookController = BookSourceController(
+        context = context,
+        materialService = services.materialService,
+        scope = scope,
+        flushScope = services.flushScope,
+        onShowMessage = { text, isError, undoLabelArg, onUndoArg ->
+            latestCallbacks.onShowMessage(text, isError, undoLabelArg, onUndoArg)
+        },
+    )
 
-    var trackedJobId by remember(draftId, initialJobId) { mutableStateOf(initialJobId) }
-    val observedStyleId = session.styleId ?: styleId?.takeIf { it == draftId }
-    val activeJobSnapshot = rememberObservedDistillJobSnapshot(
-        jobService = jobService,
-        styleId = observedStyleId,
-        preferredJobId = trackedJobId ?: initialJobId,
-    )?.takeIf { it.job.styleId == draftId }
-    val activeJob = activeJobSnapshot?.job
+    var bookTabSelected by mutableStateOf(bookController.activeMaterial != null)
+    var lastActivatedMaterialId by mutableStateOf<String?>(bookController.activeMaterial?.id)
+    var openContentsMaterialId by mutableStateOf<String?>(null)
+    var openContentsFocusSection by mutableStateOf<Int?>(null)
+    var formatSectionExpanded by mutableStateOf(false)
+    var showPreviewSheet by mutableStateOf(false)
+    var previewInitialTab by mutableStateOf(DistillPreviewTab.TO_MODEL)
+    var showTemplateEditor by mutableStateOf(false)
+    var templateEditorOpenConfig by mutableStateOf(initialInput.state.config)
+    var templateSaving by mutableStateOf(false)
+    var templateConflict by mutableStateOf<DistillTemplateSaveResult.Conflict?>(null)
+    var showSaveAsTemplateDialog by mutableStateOf(false)
+    var jobActionBusy by mutableStateOf(false)
+    var dismissedJobKey by mutableStateOf<String?>(null)
+    var unconfirmedBatchPrompt by mutableStateOf<UnconfirmedBatchPrompt?>(null)
+    var bookAutoName by mutableStateOf<String?>(null)
+    var pendingPdfOriginalCallback by mutableStateOf<((Uri) -> Unit)?>(null)
+    var pendingMarkdownSave by mutableStateOf<PendingMarkdownSave?>(null)
+    var openSamplingSheetTab by mutableStateOf<DistillSamplingSheetTab?>(null)
+    var pdfProofreadRequest by mutableStateOf<DistillPdfProofreadRequest?>(null)
+    var markdownRefineRequest by mutableStateOf<DistillMarkdownRefineRequest?>(null)
+    var aiSelectionRequest by mutableStateOf<DistillAiSelectionRequest?>(null)
+    var separateRunSummary by mutableStateOf<DistillSeparateRunSummary?>(null)
+    var startConflictMessage by mutableStateOf<String?>(null)
+    var pendingSeparateOperationId by mutableStateOf<String?>(null)
+    var recoveryCheckedFor: String? = null
 
-    LaunchedEffect(activeJob?.id, activeJob?.attempt) {
-        session.syncRetryBaseJob(activeJob)
-    }
+    private val latestSelectedRawTemplate: DistillTemplate
+        get() = latestUi?.selectedRawTemplate ?: services.builtIns.brief
 
-    val selectedRawTemplate = remember(
-        session.templateId,
-        session.explicitTemplateChanged,
-        allTemplates,
-        matchedStyleDetail?.templateId,
-        matchedStyleDetail?.templateSnapshot,
-        builtIns,
+    private val latestDefaultOutputFormat: DistillOutputFormat
+        get() = latestInput.state.config.defaultOutputFormat
+
+    private val savedToast: String get() = context.getString(R.string.distill_saved)
+    private val saveFailedToast: String get() = context.getString(R.string.distill_save_failed)
+    private val conflictToast: String get() = context.getString(R.string.distill_conflict_title)
+    private val untitledLabel: String get() = context.getString(R.string.distill_untitled)
+    private val undoLabel: String get() = context.getString(R.string.distill_undo)
+
+    fun syncLatest(
+        input: SourcePaneInput,
+        callbacks: SourcePaneCallbacks,
+        ui: SourcePaneSnapshot,
+        onTrackJobId: (String?) -> Unit,
     ) {
-        val snapshot = matchedStyleDetail?.templateSnapshot
-        if (!session.explicitTemplateChanged &&
-            snapshot != null &&
-            snapshot.id == session.templateId
-        ) {
-            snapshot
-        } else {
-            allTemplates.firstOrNull { it.id == session.templateId }
-                ?: snapshot?.takeIf { it.id == session.templateId }
-                ?: builtIns.brief
-        }
+        latestInput = input
+        latestCallbacks = callbacks
+        latestUi = ui
+        this.onTrackJobId = onTrackJobId
     }
 
-    LaunchedEffect(matchedStyleDetail?.id, matchedStyleDetail?.revision) {
-        if (matchedStyleDetail != null) {
-            session.hydrateFromDetail(
-                detail = matchedStyleDetail,
-                fallbackFormat = state.config.defaultOutputFormat,
-                currentRawTemplate = selectedRawTemplate,
-            )
-        }
+    fun trackJob(jobId: String?) {
+        onTrackJobId(jobId)
     }
 
-    // Pre-focus specific blocks when navigated from Style tab's "重提此块".
-    LaunchedEffect(draftId, focusBlockIds) {
-        if (focusBlockIds.isNotEmpty()) {
-            session.targetMode = DistillExtractTargetMode.PARTIAL
-            session.selectedBlockIds = focusBlockIds
-            session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
-            session.markDirty()
-        }
+    fun openTemplateEditor(config: DistillConfig) {
+        templateConflict = null
+        templateEditorOpenConfig = config
+        showTemplateEditor = true
     }
 
-    // Bind template slots strictly by style block IDs first (using creation ID map if available),
-    // then unique built-in key — never by title.
-    val boundTemplate = remember(selectedRawTemplate, matchedStyleDetail?.blocks, session.templateBlockIdMap) {
-        val styleBlocks = matchedStyleDetail?.blocks
-        if (!styleBlocks.isNullOrEmpty()) {
-            val validIds = styleBlocks.mapTo(HashSet(styleBlocks.size)) { it.id }
-            val aligned = if (session.templateBlockIdMap.isNotEmpty()) {
-                selectedRawTemplate.copy(
-                    blocks = selectedRawTemplate.blocks.map { tb ->
-                        val mappedId = session.templateBlockIdMap[tb.id]
-                        if (mappedId != null && mappedId in validIds) tb.copy(id = mappedId) else tb
-                    },
-                )
-            } else {
-                selectedRawTemplate
-            }
-            DistillPrompt.bindTemplateToStyle(
-                template = aligned,
-                styleBlocks = styleBlocks,
-            )
-        } else {
-            selectedRawTemplate
-        }
-    }
-
-    // Keep partial selection initialized cleanly when entering PARTIAL mode.
-    LaunchedEffect(session.targetMode, boundTemplate.blocks) {
-        if (session.targetMode == DistillExtractTargetMode.PARTIAL && session.selectedBlockIds.isEmpty()) {
-            val valid = focusBlockIds.filter { id -> boundTemplate.blocks.any { it.id == id } }.toSet()
-            session.selectedBlockIds = valid.ifEmpty {
-                boundTemplate.blocks.filter { it.enabled }.map { it.id }.toSet()
-            }
-        }
-    }
-
-    var recoveryCheckedFor by remember(draftId) { mutableStateOf<String?>(null) }
-    LaunchedEffect(draftId, matchedStyleDetail?.id, onLoadDraftRecovery) {
-        val loader = onLoadDraftRecovery ?: return@LaunchedEffect
-        if (recoveryCheckedFor == draftId) return@LaunchedEffect
+    suspend fun runDraftRecoveryIfNeeded(matchedStyleDetail: DistillStyleDetail?) {
+        val loader = latestCallbacks.onLoadDraftRecovery ?: return
+        if (recoveryCheckedFor == draftId) return
         recoveryCheckedFor = draftId
-        if (session.dirty || session.conflictedFields.isNotEmpty()) return@LaunchedEffect
+        if (session.dirty || session.conflictedFields.isNotEmpty()) return
         val seqBeforeLoad = session.editSeq
-        val recovered = runCatching { loader(draftId) }.getOrNull() ?: return@LaunchedEffect
-        val payload = decodeSourceRecoveryPayloadJson(recovered.draftPayloadJson) ?: return@LaunchedEffect
-        if (payload.draftId != draftId) return@LaunchedEffect
-        if (session.editSeq != seqBeforeLoad || session.dirty || session.conflictedFields.isNotEmpty()) return@LaunchedEffect
+        val recovered = runCatching { loader(draftId) }.getOrNull() ?: return
+        val payload = decodeSourceRecoveryPayloadJson(recovered.draftPayloadJson) ?: return
+        if (payload.draftId != draftId) return
+        if (session.editSeq != seqBeforeLoad || session.dirty || session.conflictedFields.isNotEmpty()) return
         val currentText = matchedStyleDetail?.source?.content ?: session.sourceField.text
         val currentName = matchedStyleDetail?.name ?: session.name
         val currentSupplement = matchedStyleDetail?.supplementText ?: session.supplementText
@@ -1544,7 +1570,7 @@ internal fun SourcePaneContent(
         if (differs) {
             session.applyRecoveredDraft(payload)
         } else {
-            onClearDraftRecovery?.let { clear ->
+            latestCallbacks.onClearDraftRecovery?.let { clear ->
                 session.recoveryMutex.withLock {
                     if (session.editSeq == seqBeforeLoad && !session.dirty && session.conflictedFields.isEmpty()) {
                         runCatching { clear(draftId) }
@@ -1554,89 +1580,6 @@ internal fun SourcePaneContent(
         }
     }
 
-    val latestOnCreate by rememberUpdatedState(onCreateStyle)
-    val latestOnUpdate by rememberUpdatedState(onUpdateStyle)
-    val latestOnDraftCreated by rememberUpdatedState(onDraftCreated)
-    val latestOnShowMessage by rememberUpdatedState(onShowMessage)
-    val latestOnSaveRecovery by rememberUpdatedState(onSaveDraftRecovery)
-    val latestOnClearRecovery by rememberUpdatedState(onClearDraftRecovery)
-    val latestSelectedRawTemplate by rememberUpdatedState(selectedRawTemplate)
-    val latestDefaultOutputFormat by rememberUpdatedState(state.config.defaultOutputFormat)
-
-    val bookController = remember(draftId, materialService) {
-        BookSourceController(
-            context = context,
-            materialService = materialService,
-            scope = scope,
-            flushScope = flushScope,
-            onShowMessage = { text, isError, undoLabelArg, onUndoArg ->
-                latestOnShowMessage(text, isError, undoLabelArg, onUndoArg)
-            },
-        )
-    }
-
-    LaunchedEffect(observedStyleId, materialService) {
-        if (observedStyleId == null) {
-            bookController.updateObserved(emptyList())
-            return@LaunchedEffect
-        }
-        materialService.observe(observedStyleId).collect { list ->
-            bookController.updateObserved(list)
-        }
-    }
-
-    val activeMaterial = bookController.activeMaterial
-    var bookTabSelected by remember(draftId) { mutableStateOf(activeMaterial != null) }
-    var lastActivatedMaterialId by remember(draftId) { mutableStateOf<String?>(activeMaterial?.id) }
-    var openContentsMaterialId by remember(draftId) { mutableStateOf<String?>(null) }
-    var openContentsFocusSection by remember(draftId) { mutableStateOf<Int?>(null) }
-
-    LaunchedEffect(activeMaterial?.id) {
-        if (activeMaterial != null) {
-            bookTabSelected = true
-            lastActivatedMaterialId = activeMaterial.id
-        }
-    }
-
-    LaunchedEffect(
-        observedStyleId,
-        activeMaterial?.id,
-        matchedStyleDetail?.revision,
-        session.modelConfig,
-        session.templateId,
-        session.outputFormat,
-        session.supplementText,
-        state.config.defaultModel,
-        settings.providers,
-    ) {
-        val id = observedStyleId
-        if (id == null || activeMaterial == null) {
-            bookController.capacity = null
-            return@LaunchedEffect
-        }
-        bookController.capacity = runCatching {
-            jobService.capacity(id, session.modelConfig)
-        }.getOrNull()
-    }
-
-    var formatSectionExpanded by remember { mutableStateOf(false) }
-    var showPreviewSheet by remember { mutableStateOf(false) }
-    var previewInitialTab by remember { mutableStateOf(DistillPreviewTab.TO_MODEL) }
-    var showTemplateEditor by remember { mutableStateOf(false) }
-    var templateEditorOpenConfig by remember { mutableStateOf(state.config) }
-    var templateSaving by remember { mutableStateOf(false) }
-    var templateConflict by remember { mutableStateOf<DistillTemplateSaveResult.Conflict?>(null) }
-    var showSaveAsTemplateDialog by remember { mutableStateOf(false) }
-    var jobActionBusy by remember { mutableStateOf(false) }
-    var dismissedJobKey by remember(draftId) { mutableStateOf<String?>(null) }
-    var unconfirmedBatchPrompt by remember(draftId) { mutableStateOf<UnconfirmedBatchPrompt?>(null) }
-
-    val savedToast = stringResource(R.string.distill_saved)
-    val saveFailedToast = stringResource(R.string.distill_save_failed)
-    val conflictToast = stringResource(R.string.distill_conflict_title)
-    val untitledLabel = stringResource(R.string.distill_untitled)
-    val undoLabel = stringResource(R.string.distill_undo)
-
     suspend fun persistRecoverySnapshot(
         targetSession: SourceDraftSession,
         snapshotSeq: Long,
@@ -1644,7 +1587,7 @@ internal fun SourcePaneContent(
         snapshotPendingOp: String?,
         snapshotJson: String,
     ) {
-        val saver = latestOnSaveRecovery ?: return
+        val saver = latestCallbacks.onSaveDraftRecovery ?: return
         targetSession.recoveryMutex.withLock {
             if (snapshotSeq < targetSession.lastRecoveryWriteSeq) return@withLock
             if (!targetSession.dirty && targetSession.conflictedFields.isEmpty() && targetSession.editSeq > snapshotSeq) {
@@ -1661,7 +1604,7 @@ internal fun SourcePaneContent(
         targetSession: SourceDraftSession,
         expectedSeq: Long,
     ) {
-        val clearer = latestOnClearRecovery ?: return
+        val clearer = latestCallbacks.onClearDraftRecovery ?: return
         targetSession.recoveryMutex.withLock {
             if (targetSession.editSeq == expectedSeq &&
                 !targetSession.dirty &&
@@ -1673,14 +1616,12 @@ internal fun SourcePaneContent(
     }
 
     suspend fun flushSession(
-        targetSession: SourceDraftSession,
-        resolvedTemplateProvider: () -> DistillTemplate,
+        targetSession: SourceDraftSession = session,
+        resolvedTemplateProvider: () -> DistillTemplate = { latestSelectedRawTemplate },
         forceOverwriteFields: Set<String> = emptySet(),
     ): DistillStyleDetail? {
         return targetSession.saveMutex.withLock {
             if (targetSession.conflictedFields.isNotEmpty() && forceOverwriteFields.isEmpty()) {
-                // Never overwrite unresolved conflicts on passive flush; still allow non-conflicted
-                // fields to commit if any were edited, while returning null to action callers.
                 val nonConflicted = targetSession.buildUpdateRequest(
                     resolvedTemplate = resolvedTemplateProvider(),
                     forceOverwriteFields = emptySet(),
@@ -1689,7 +1630,7 @@ internal fun SourcePaneContent(
                 if (nonConflicted != null) {
                     targetSession.saveState = SourceSaveState.SAVING
                     try {
-                        when (val res = latestOnUpdate(nonConflicted.request)) {
+                        when (val res = latestCallbacks.onUpdateStyle(nonConflicted.request)) {
                             is DistillStyleUpdateResult.Applied -> {
                                 targetSession.onUpdateApplied(
                                     result = res,
@@ -1718,14 +1659,13 @@ internal fun SourcePaneContent(
                 return@withLock null
             }
 
-            // First-time draft creation using shared draftId and 1-to-1 mapped template block IDs.
             if (targetSession.styleId == null) {
                 if (!targetSession.hasPersistableInput()) return@withLock null
                 val templateNow = resolvedTemplateProvider()
                 val preparedCreate = targetSession.buildCreateRequest(templateNow)
                 targetSession.saveState = SourceSaveState.SAVING
                 try {
-                    val created = latestOnCreate(preparedCreate.request)
+                    val created = latestCallbacks.onCreateStyle(preparedCreate.request)
                     if (created == null || created.id != targetSession.draftId) {
                         targetSession.saveState = SourceSaveState.FAILED
                         persistRecoverySnapshot(
@@ -1743,15 +1683,13 @@ internal fun SourcePaneContent(
                         resolvedTemplate = templateNow,
                         fallbackFormat = latestDefaultOutputFormat,
                     )
-                    latestOnDraftCreated(targetSession.draftId)
+                    latestCallbacks.onDraftCreated(targetSession.draftId)
                     if (reflectedOurCreate && !targetSession.dirty && targetSession.conflictedFields.isEmpty()) {
                         clearRecoveryIfStillClean(targetSession, preparedCreate.submittedEditSeq)
                         return@withLock targetSession.confirmedDetailIfClean(
                             created.templateSnapshot ?: templateNow,
                         )
                     }
-                    // Otherwise fall through into the serial update loop to flush subsequent edits
-                    // or Source edits onto a sibling-created style.
                 } catch (cancel: CancellationException) {
                     withContext(NonCancellable) {
                         persistRecoverySnapshot(
@@ -1803,7 +1741,7 @@ internal fun SourcePaneContent(
                 remainingForce = emptySet()
                 targetSession.saveState = SourceSaveState.SAVING
                 try {
-                    when (val result = latestOnUpdate(prepared.request)) {
+                    when (val result = latestCallbacks.onUpdateStyle(prepared.request)) {
                         is DistillStyleUpdateResult.Applied -> {
                             targetSession.onUpdateApplied(
                                 result = result,
@@ -1816,7 +1754,6 @@ internal fun SourcePaneContent(
                                 return@withLock targetSession.confirmedDetailIfClean(templateNow)
                             }
                             if (targetSession.editSeq == prepared.submittedEditSeq) {
-                                // Converged with no further user input; stop without spinning.
                                 break
                             }
                         }
@@ -1874,10 +1811,6 @@ internal fun SourcePaneContent(
         }
     }
 
-    /**
-     * Strict action-precondition flush: returns a matching [DistillStyleDetail] ONLY when the
-     * latest Source edits are confirmed persisted with zero unresolved conflicts or pending diffs.
-     */
     suspend fun flushForAction(): DistillStyleDetail? {
         val confirmed = flushSession(
             targetSession = session,
@@ -1891,21 +1824,7 @@ internal fun SourcePaneContent(
         return confirmed
     }
 
-    // Debounced serial auto-save while editing (never writes blank empty drafts, never overwrites conflicts).
-    LaunchedEffect(session.editSeq, session.draftId) {
-        if (session.editSeq == 0L || !session.dirty || !session.hasPersistableInput()) return@LaunchedEffect
-        if (session.conflictedFields.isNotEmpty()) return@LaunchedEffect
-        delay(650L)
-        flushSession(
-            targetSession = session,
-            resolvedTemplateProvider = { latestSelectedRawTemplate },
-            forceOverwriteFields = emptySet(),
-        )
-    }
-
-    // Persist unconfirmed draft & deliver current snapshot to the original draftId on backgrounding.
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
-        bookController.flushAllPendingOnLeave()
+    fun launchPendingSnapshotFlush() {
         val capturedSession = session
         if ((capturedSession.dirty || capturedSession.conflictedFields.isNotEmpty()) &&
             capturedSession.hasPersistableInput()
@@ -1915,7 +1834,7 @@ internal fun SourcePaneContent(
             val snapshotRev = capturedSession.syncedRevision
             val snapshotOp = capturedSession.pendingUpdateOperationId ?: capturedSession.pendingCreateOperationId
             val snapshotJson = encodeSourceRecoveryPayloadJson(capturedSession.exportRecoveryPayload())
-            flushScope.launch {
+            services.flushScope.launch {
                 withContext(NonCancellable) {
                     persistRecoverySnapshot(capturedSession, snapshotSeq, snapshotRev, snapshotOp, snapshotJson)
                     flushSession(
@@ -1928,58 +1847,38 @@ internal fun SourcePaneContent(
         }
     }
 
-    // Register pre-leave flusher with G1 so tab/style switch and Back deliver snapshot before teardown,
-    // and keep onDispose fallback on flushScope for non-G1 disposal paths.
-    val registerDraftFlusher = LocalRegisterDistillDraftFlusher.current
-    DisposableEffect(registerDraftFlusher, session, bookController) {
+    fun onLifecyclePause() {
+        bookController.flushAllPendingOnLeave()
+        launchPendingSnapshotFlush()
+    }
+
+    suspend fun flushForRegisteredLeave() {
+        bookController.flushAllPendingNow()
         val capturedSession = session
-        val unregister = registerDraftFlusher?.invoke(capturedSession.draftId) {
-            bookController.flushAllPendingNow()
-            if ((capturedSession.dirty || capturedSession.conflictedFields.isNotEmpty()) &&
-                capturedSession.hasPersistableInput()
-            ) {
-                val capturedTemplate = latestSelectedRawTemplate
-                val snapshotSeq = capturedSession.editSeq
-                val snapshotRev = capturedSession.syncedRevision
-                val snapshotOp = capturedSession.pendingUpdateOperationId ?: capturedSession.pendingCreateOperationId
-                val snapshotJson = encodeSourceRecoveryPayloadJson(capturedSession.exportRecoveryPayload())
-                withContext(NonCancellable) {
-                    persistRecoverySnapshot(capturedSession, snapshotSeq, snapshotRev, snapshotOp, snapshotJson)
-                    flushSession(
-                        targetSession = capturedSession,
-                        resolvedTemplateProvider = { capturedTemplate },
-                        forceOverwriteFields = emptySet(),
-                    )
-                }
-            }
-        }
-        onDispose {
-            unregister?.invoke()
-            bookController.cancelImport()
-            bookController.flushAllPendingOnLeave()
-            if ((capturedSession.dirty || capturedSession.conflictedFields.isNotEmpty()) &&
-                capturedSession.hasPersistableInput()
-            ) {
-                val capturedTemplate = latestSelectedRawTemplate
-                val snapshotSeq = capturedSession.editSeq
-                val snapshotRev = capturedSession.syncedRevision
-                val snapshotOp = capturedSession.pendingUpdateOperationId ?: capturedSession.pendingCreateOperationId
-                val snapshotJson = encodeSourceRecoveryPayloadJson(capturedSession.exportRecoveryPayload())
-                flushScope.launch {
-                    withContext(NonCancellable) {
-                        persistRecoverySnapshot(capturedSession, snapshotSeq, snapshotRev, snapshotOp, snapshotJson)
-                        flushSession(
-                            targetSession = capturedSession,
-                            resolvedTemplateProvider = { capturedTemplate },
-                            forceOverwriteFields = emptySet(),
-                        )
-                    }
-                }
+        if ((capturedSession.dirty || capturedSession.conflictedFields.isNotEmpty()) &&
+            capturedSession.hasPersistableInput()
+        ) {
+            val capturedTemplate = latestSelectedRawTemplate
+            val snapshotSeq = capturedSession.editSeq
+            val snapshotRev = capturedSession.syncedRevision
+            val snapshotOp = capturedSession.pendingUpdateOperationId ?: capturedSession.pendingCreateOperationId
+            val snapshotJson = encodeSourceRecoveryPayloadJson(capturedSession.exportRecoveryPayload())
+            withContext(NonCancellable) {
+                persistRecoverySnapshot(capturedSession, snapshotSeq, snapshotRev, snapshotOp, snapshotJson)
+                flushSession(
+                    targetSession = capturedSession,
+                    resolvedTemplateProvider = { capturedTemplate },
+                    forceOverwriteFields = emptySet(),
+                )
             }
         }
     }
 
-    var bookAutoName by remember(draftId) { mutableStateOf<String?>(null) }
+    fun onDisposeCleanup() {
+        bookController.cancelImport()
+        bookController.flushAllPendingOnLeave()
+        launchPendingSnapshotFlush()
+    }
 
     suspend fun ensureStyleReadyForMaterial(suggestedName: String): Pair<String, Boolean>? {
         val wasNameBlank = session.name.isBlank() || session.name == bookAutoName
@@ -1988,7 +1887,7 @@ internal fun SourcePaneContent(
             bookAutoName = session.name
             session.markDirty()
         }
-        val existingId = session.styleId ?: observedStyleId
+        val existingId = session.styleId ?: latestUi?.observedStyleId
         if (existingId != null) {
             return existingId to wasNameBlank
         }
@@ -2011,11 +1910,7 @@ internal fun SourcePaneContent(
         }
     }
 
-    // Page-level ActivityResult launchers (never registered inside modal sheets).
-    val bookPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun onBookPicked(uri: Uri) {
         bookTabSelected = true
         bookController.startImport(
             uri = uri,
@@ -2025,10 +1920,7 @@ internal fun SourcePaneContent(
         )
     }
 
-    val multiBookPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    fun onMultiBooksPicked(uris: List<Uri>) {
         bookTabSelected = true
         bookController.startMultiImport(
             uris = uris,
@@ -2038,28 +1930,21 @@ internal fun SourcePaneContent(
         )
     }
 
-    var pendingPdfOriginalCallback by remember(draftId) { mutableStateOf<((Uri) -> Unit)?>(null) }
-    val pdfOriginalPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
+    fun onPdfOriginalPicked(uri: Uri?) {
         val cb = pendingPdfOriginalCallback
         pendingPdfOriginalCallback = null
         if (uri != null) cb?.invoke(uri)
     }
 
-    val markdownService: DistillMarkdownService = koinInject()
-    var pendingMarkdownSave by remember(draftId) { mutableStateOf<PendingMarkdownSave?>(null) }
-    val markdownCreateLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument(DistillMarkdownService.MIME_TYPE),
-    ) { uri ->
+    fun onMarkdownDocumentCreated(uri: Uri?) {
         val pending = pendingMarkdownSave
         pendingMarkdownSave = null
-        if (pending == null) return@rememberLauncherForActivityResult
+        if (pending == null) return
         if (uri == null) {
             pending.onResult(false)
-            return@rememberLauncherForActivityResult
+            return
         }
-        flushScope.launch(Dispatchers.IO) {
+        services.flushScope.launch(Dispatchers.IO) {
             withContext(NonCancellable) {
                 val ok = runCatching {
                     val out = context.contentResolver.openOutputStream(uri, "wt")
@@ -2070,7 +1955,6 @@ internal fun SourcePaneContent(
                         stream.flush()
                     }
                     if (counter.bytesWritten <= 0L) return@runCatching false
-                    // Verify the saved document actually contains the streamed UTF-8 bytes.
                     context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                         afd.length < 0 || afd.length == counter.bytesWritten
                     } ?: true
@@ -2078,14 +1962,14 @@ internal fun SourcePaneContent(
                 withContext(Dispatchers.Main) {
                     pending.onResult(ok)
                     if (ok) {
-                        latestOnShowMessage(
+                        latestCallbacks.onShowMessage(
                             context.getString(R.string.distill_mat_export_saved_toast, pending.plan.fileName),
                             false,
                             null,
                             null,
                         )
                     } else {
-                        latestOnShowMessage(
+                        latestCallbacks.onShowMessage(
                             context.getString(R.string.distill_mat_export_failed_toast),
                             true,
                             null,
@@ -2103,11 +1987,11 @@ internal fun SourcePaneContent(
     ) {
         pendingMarkdownSave = PendingMarkdownSave(plan, onResult)
         runCatching {
-            markdownCreateLauncher.launch(plan.fileName)
+            launchMarkdownCreate(plan.fileName)
         }.onFailure {
             pendingMarkdownSave = null
             onResult(false)
-            latestOnShowMessage(
+            latestCallbacks.onShowMessage(
                 context.getString(R.string.distill_mat_export_failed_toast),
                 true,
                 null,
@@ -2120,7 +2004,7 @@ internal fun SourcePaneContent(
         plan: DistillMarkdownPlan,
         onResult: (Boolean) -> Unit,
     ) {
-        flushScope.launch(Dispatchers.IO) {
+        services.flushScope.launch(Dispatchers.IO) {
             withContext(NonCancellable) {
                 val sharedUri = runCatching {
                     val file = markdownService.exportToShareFile(plan)
@@ -2130,7 +2014,7 @@ internal fun SourcePaneContent(
                 withContext(Dispatchers.Main) {
                     if (sharedUri == null) {
                         onResult(false)
-                        latestOnShowMessage(
+                        latestCallbacks.onShowMessage(
                             context.getString(R.string.distill_mat_share_failed_toast),
                             true,
                             null,
@@ -2153,7 +2037,7 @@ internal fun SourcePaneContent(
                         }.getOrDefault(false)
                         onResult(started)
                         if (!started) {
-                            latestOnShowMessage(
+                            latestCallbacks.onShowMessage(
                                 context.getString(R.string.distill_mat_share_failed_toast),
                                 true,
                                 null,
@@ -2166,136 +2050,6 @@ internal fun SourcePaneContent(
         }
     }
 
-    var openSamplingSheetTab by remember(draftId) { mutableStateOf<DistillSamplingSheetTab?>(null) }
-    var pdfProofreadRequest by remember(draftId) { mutableStateOf<DistillPdfProofreadRequest?>(null) }
-    var markdownRefineRequest by remember(draftId) { mutableStateOf<DistillMarkdownRefineRequest?>(null) }
-    var aiSelectionRequest by remember(draftId) { mutableStateOf<DistillAiSelectionRequest?>(null) }
-    var separateRunSummary by remember(draftId) { mutableStateOf<DistillSeparateRunSummary?>(null) }
-    var startConflictMessage by remember(draftId) { mutableStateOf<String?>(null) }
-    var pendingSeparateOperationId by remember(draftId) { mutableStateOf<String?>(null) }
-
-    val modelResolution = remember(settings, session.modelConfig, state.config.defaultModel) {
-        DistillGeneration.resolveTarget(
-            settings = settings,
-            styleSelection = session.modelConfig,
-            configDefaultSelection = state.config.defaultModel,
-        )
-    }
-    val modelReady = modelResolution is DistillModelResolution.Ready
-
-    val effectiveSelectedBlockIds = remember(session.targetMode, session.selectedBlockIds, boundTemplate.blocks) {
-        if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
-            boundTemplate.blocks.filter { it.id in session.selectedBlockIds }.map { it.id }
-        } else {
-            null
-        }
-    }
-    val effectiveTargetBlocks = remember(session.targetMode, effectiveSelectedBlockIds, boundTemplate.blocks) {
-        if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
-            val idSet = effectiveSelectedBlockIds.orEmpty().toSet()
-            boundTemplate.blocks.filter { it.id in idSet }
-        } else {
-            boundTemplate.blocks
-        }
-    }
-    var consolidate by androidx.compose.runtime.saveable.rememberSaveable(session.draftId) { mutableStateOf(true) }
-    val activeMaterials = bookController.activeMaterials
-    val usingBook = activeMaterials.isNotEmpty()
-    val isSeparateMode = activeMaterials.size >= 2 &&
-        bookController.multiMaterialMode == DistillMultiMaterialMode.SEPARATE
-    val isAssignedMode = activeMaterials.size >= 2 &&
-        bookController.multiMaterialMode == DistillMultiMaterialMode.ASSIGNED
-
-    val allActiveMaterialsTextAvailable = remember(activeMaterials) {
-        activeMaterials.all { it.textAvailable }
-    }
-    val anyActiveMaterialTextAvailable = remember(activeMaterials) {
-        activeMaterials.any { it.textAvailable }
-    }
-    val anyActiveSamplingMode = remember(activeMaterials) {
-        isTaskSamplingActive(activeMaterials)
-    }
-    val anyActiveRangesNeedReview = remember(activeMaterials) {
-        activeMaterials.any { it.rangesNeedReview }
-    }
-    val allActiveRangesNeedReview = remember(activeMaterials) {
-        activeMaterials.isNotEmpty() && activeMaterials.all { it.rangesNeedReview }
-    }
-    val participatingMaterials = remember(
-        activeMaterials,
-        isAssignedMode,
-        effectiveTargetBlocks,
-        bookController.selectionRevisionToken,
-    ) {
-        if (isAssignedMode) {
-            activeMaterials.filter { mat ->
-                isMaterialAssignedToTargetBlocks(
-                    bookController.effectiveBlockIdsFor(mat),
-                    effectiveTargetBlocks,
-                )
-            }
-        } else {
-            activeMaterials
-        }
-    }
-    val activeMaterialEffectiveChars = remember(
-        participatingMaterials,
-        anyActiveSamplingMode,
-        bookController.selectionRevisionToken,
-    ) {
-        participatingMaterials.sumOf { mat ->
-            effectiveRangesForMaterial(
-                mat,
-                bookController.selectedSetFor(mat),
-                taskSamplingActive = anyActiveSamplingMode,
-            ).sumOf { it.length }
-        }
-    }
-    val assignedCoveredBlockIds = remember(activeMaterials, bookController.selectionRevisionToken) {
-        activeMaterials.flatMapTo(HashSet()) { bookController.effectiveBlockIdsFor(it) }
-    }
-    val hasValidAssignedBlocks = !isAssignedMode ||
-        effectiveTargetBlocks.any { it.id in assignedCoveredBlockIds }
-
-    val hasValidSource = if (usingBook) {
-        val textOk = if (isSeparateMode) anyActiveMaterialTextAvailable else allActiveMaterialsTextAvailable
-        textOk && activeMaterialEffectiveChars > 0
-    } else {
-        !bookTabSelected && session.sourceField.text.isNotBlank()
-    }
-    val blockedByRangeReview = usingBook && if (isSeparateMode) {
-        allActiveRangesNeedReview
-    } else {
-        anyActiveRangesNeedReview
-    }
-    val hasValidScope = if (usingBook) {
-        true
-    } else {
-        session.scopeMode == DistillExtractScopeMode.FULL ||
-            (session.pinnedSelection != null && !session.pinnedSelection!!.isEmpty)
-    }
-    val hasValidTargetBlocks = session.targetMode == DistillExtractTargetMode.FULL ||
-        !effectiveSelectedBlockIds.isNullOrEmpty()
-    val hasValidBatchOptions = !usingBook || bookController.hasValidBatchOptions()
-    val hasMaterialConflicts = bookController.hasUnresolvedMaterialConflicts()
-
-    val isJobActive = activeJob?.status?.isActive == true
-    val canStart = modelReady &&
-        hasValidSource &&
-        hasValidScope &&
-        hasValidTargetBlocks &&
-        hasValidBatchOptions &&
-        hasValidAssignedBlocks &&
-        !blockedByRangeReview &&
-        !hasMaterialConflicts &&
-        !isJobActive &&
-        !jobActionBusy
-
-    val baselineFormat = matchedStyleDetail?.outputFormat ?: selectedRawTemplate.outputFormat
-    val writingStyleChangedOnExisting = matchedStyleDetail != null &&
-        matchedStyleDetail.blocks.any { it.content.isNotBlank() } &&
-        session.outputFormat.requiresReExtractionComparedTo(baselineFormat)
-
     suspend fun buildConfirmedStartContext(
         opId: String,
         forceNonStream: Boolean,
@@ -2304,6 +2058,8 @@ internal fun SourcePaneContent(
         forAiSelection: Boolean = false,
         allowPartialBookIssues: Boolean = false,
     ): DistillAiSelectionStartContext? {
+        val ui = latestUi ?: return null
+        val onShowMessage = latestCallbacks.onShowMessage
         val confirmedMaterials = if (overrideMaterials != null) {
             overrideMaterials
         } else if (bookController.activeMaterials.isNotEmpty()) {
@@ -2464,7 +2220,7 @@ internal fun SourcePaneContent(
         val confirmedBlockOverrides = session.blockRunOverrides.filterKeys { it in confirmedBlockIdsSet }
         val effectiveModelOverride = if (forceNonStream) {
             (session.modelConfig
-                ?: (modelResolution as? DistillModelResolution.Ready)?.target?.selectionSnapshot
+                ?: (ui.modelResolution as? DistillModelResolution.Ready)?.target?.selectionSnapshot
                 ?: DistillModelSelection()).copy(streamOverride = false)
         } else {
             session.modelConfig
@@ -2486,12 +2242,12 @@ internal fun SourcePaneContent(
                 blockOverrides = confirmedBlockOverrides,
                 supplementOverride = session.supplementText,
                 modelOverride = effectiveModelOverride,
-                defaultConfig = state.config,
+                defaultConfig = latestInput.state.config,
                 baseRevision = persisted.revision,
                 sourceId = firstMat.id,
                 sourceVersion = firstMat.revision,
                 sourceText = null,
-                batchOptions = bookController.effectiveBatchOptions().copy(consolidate = consolidate),
+                batchOptions = bookController.effectiveBatchOptions().copy(consolidate = ui.consolidate),
                 materials = materialRefs,
                 materialMode = wireMaterialMode,
                 selectionWorkId = selectionWorkId,
@@ -2510,12 +2266,12 @@ internal fun SourcePaneContent(
                 blockOverrides = confirmedBlockOverrides,
                 supplementOverride = session.supplementText,
                 modelOverride = effectiveModelOverride,
-                defaultConfig = state.config,
+                defaultConfig = latestInput.state.config,
                 baseRevision = persisted.revision,
                 sourceId = persistedSource!!.id,
                 sourceVersion = persistedSource.version,
                 sourceText = persistedSource.content,
-                batchOptions = DistillBatchOptions(consolidate = consolidate),
+                batchOptions = DistillBatchOptions(consolidate = ui.consolidate),
             )
         }
 
@@ -2536,8 +2292,9 @@ internal fun SourcePaneContent(
     }
 
     fun startNewExtraction(forceNonStream: Boolean = false, selectionWorkId: String? = null) {
-        if (jobActionBusy || isJobActive) return
-        if (selectionWorkId == null && (!hasValidSource || !hasValidScope || !hasValidTargetBlocks || !hasValidBatchOptions || !hasValidAssignedBlocks || blockedByRangeReview || !modelReady)) return
+        val ui = latestUi ?: return
+        if (jobActionBusy || ui.isJobActive) return
+        if (selectionWorkId == null && (!ui.hasValidSource || !ui.hasValidScope || !ui.hasValidTargetBlocks || !ui.hasValidBatchOptions || !ui.hasValidAssignedBlocks || ui.blockedByRangeReview || !ui.modelReady)) return
         val opId = if (forceNonStream || selectionWorkId != null) {
             Uuid.random().toString()
         } else {
@@ -2555,9 +2312,9 @@ internal fun SourcePaneContent(
                     selectionWorkId = selectionWorkId,
                 ) ?: return@launch
 
-                when (val result = jobService.start(startCtx.startJobParams)) {
+                when (val result = services.jobService.start(startCtx.startJobParams)) {
                     is DistillJobStartResult.Accepted -> {
-                        trackedJobId = result.job.id
+                        trackJob(result.job.id)
                         dismissedJobKey = null
                         session.pendingStartOperationId = null
                     }
@@ -2569,7 +2326,7 @@ internal fun SourcePaneContent(
                             startConflictMessage = context.getString(R.string.distill_mat_conflict_start_blocked)
                             bookController.refreshMaterials(startCtx.styleId)
                         } else {
-                            onShowMessage(
+                            latestCallbacks.onShowMessage(
                                 context.getString(distillJobErrorLabelRes(result.errorCode)),
                                 true,
                                 null,
@@ -2581,7 +2338,7 @@ internal fun SourcePaneContent(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                onShowMessage(saveFailedToast, true, null, null)
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
             } finally {
                 jobActionBusy = false
             }
@@ -2628,7 +2385,7 @@ internal fun SourcePaneContent(
                     allowPartialBookIssues = true,
                 ) ?: return@launch
 
-                val results = jobService.startSeparate(startCtx.startJobParams)
+                val results = services.jobService.startSeparate(startCtx.startJobParams)
                 val newItemsByMaterialId = LinkedHashMap<String, DistillSeparateRunItem>()
                 var anyRevisionConflict = false
                 confirmedTargets.forEachIndexed { idx, mat ->
@@ -2683,26 +2440,21 @@ internal fun SourcePaneContent(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                onShowMessage(saveFailedToast, true, null, null)
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
             } finally {
                 jobActionBusy = false
             }
         }
     }
 
-    /**
-     * Explicit user-initiated retry on [priorJob]: forwards ONLY fields actively changed by the
-     * user relative to [priorJob] (plus `streamOverride = false` when [forceNonStream] is true),
-     * letting C's `retry()` preserve the prior job's frozen source version, selection, blocks,
-     * template, supplement, and model verbatim for everything untouched.
-     */
     fun launchRetryPriorJob(
         priorJob: DistillJob,
         forceNonStream: Boolean,
         resendUnconfirmed: Boolean = false,
         useFinishedBatches: Boolean = false,
     ) {
-        if (jobActionBusy || isJobActive) return
+        val ui = latestUi ?: return
+        if (jobActionBusy || ui.isJobActive) return
         val edited = session.retryEditedFields
         val retrySig = "${priorJob.id}:${priorJob.attempt}:$forceNonStream:$resendUnconfirmed:$useFinishedBatches:${session.editSeq}"
         val opId = if (session.pendingRetryOpSignature == retrySig && session.pendingRetryOperationId != null) {
@@ -2721,7 +2473,7 @@ internal fun SourcePaneContent(
         }
         val modelOverride: DistillModelSelection? = if (SourceRetryEditField.MODEL in edited) {
             session.modelConfig?.takeIf { !it.modelId.isNullOrBlank() }
-                ?: (modelResolution as? DistillModelResolution.Ready)?.target?.selectionSnapshot
+                ?: (ui.modelResolution as? DistillModelResolution.Ready)?.target?.selectionSnapshot
         } else {
             null
         }
@@ -2750,7 +2502,7 @@ internal fun SourcePaneContent(
             SourceRetryEditField.TARGET_BLOCKS in edited &&
             session.targetMode == DistillExtractTargetMode.PARTIAL
         ) {
-            effectiveSelectedBlockIds?.takeIf { it.isNotEmpty() }
+            ui.effectiveSelectedBlockIds?.takeIf { it.isNotEmpty() }
         } else {
             null
         }
@@ -2763,7 +2515,7 @@ internal fun SourcePaneContent(
         jobActionBusy = true
         scope.launch {
             try {
-                val result = jobService.retry(
+                val result = services.jobService.retry(
                     DistillRetryJobParams(
                         operationId = opId,
                         jobId = priorJob.id,
@@ -2778,7 +2530,7 @@ internal fun SourcePaneContent(
                 )
                 when (result) {
                     is DistillJobStartResult.Accepted -> {
-                        trackedJobId = result.job.id
+                        trackJob(result.job.id)
                         dismissedJobKey = null
                         session.pendingRetryOperationId = null
                         session.pendingRetryOpSignature = null
@@ -2792,7 +2544,7 @@ internal fun SourcePaneContent(
                                 forceNonStream = forceNonStream,
                             )
                         } else {
-                            onShowMessage(
+                            latestCallbacks.onShowMessage(
                                 context.getString(distillJobErrorLabelRes(result.errorCode)),
                                 true,
                                 null,
@@ -2804,7 +2556,7 @@ internal fun SourcePaneContent(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                onShowMessage(saveFailedToast, true, null, null)
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
             } finally {
                 jobActionBusy = false
             }
@@ -2812,13 +2564,13 @@ internal fun SourcePaneContent(
     }
 
     fun retryPriorJob(priorJob: DistillJob, forceNonStream: Boolean) {
-        if (jobActionBusy || isJobActive) return
+        val ui = latestUi ?: return
+        if (jobActionBusy || ui.isJobActive) return
         val currentActives = bookController.activeMaterials
         if (priorJob.status == DistillJobStatus.NEEDS_VERIFICATION ||
             priorJob.sources.size > 1 ||
             currentActives.size > 1
         ) {
-            // Unconfirmed or multi-material retries strictly stay on the prior job's frozen snapshot.
             launchRetryPriorJob(priorJob, forceNonStream)
             return
         }
@@ -2833,7 +2585,7 @@ internal fun SourcePaneContent(
                     throw cancel
                 } catch (_: Exception) {
                     jobActionBusy = false
-                    onShowMessage(saveFailedToast, true, null, null)
+                    latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
                     return@launch
                 }
                 jobActionBusy = false
@@ -2847,19 +2599,19 @@ internal fun SourcePaneContent(
                         taskSamplingActive = confirmedBook.sampling.mode != DistillSampling.MODE_FULL,
                     ).sumOf { it.length }
                     when {
-                        !confirmedBook.textAvailable -> onShowMessage(
+                        !confirmedBook.textAvailable -> latestCallbacks.onShowMessage(
                             context.getString(R.string.distill_book_text_unavailable),
                             true,
                             null,
                             null,
                         )
-                        confirmedBook.rangesNeedReview -> onShowMessage(
+                        confirmedBook.rangesNeedReview -> latestCallbacks.onShowMessage(
                             context.getString(R.string.distill_mat_sample_range_needs_check),
                             true,
                             null,
                             null,
                         )
-                        effectiveChars <= 0 -> onShowMessage(
+                        effectiveChars <= 0 -> latestCallbacks.onShowMessage(
                             context.getString(
                                 if (confirmedBook.sampling.mode != DistillSampling.MODE_FULL) R.string.distill_mat_sample_empty_start_hint
                                 else R.string.distill_book_no_chapters_selected_hint,
@@ -2868,7 +2620,7 @@ internal fun SourcePaneContent(
                             null,
                             null,
                         )
-                        !bookController.hasValidBatchOptions() -> onShowMessage(
+                        !bookController.hasValidBatchOptions() -> latestCallbacks.onShowMessage(
                             context.getString(R.string.distill_batch_manual_require_one),
                             true,
                             null,
@@ -2879,7 +2631,7 @@ internal fun SourcePaneContent(
                                 confirmedBook.id == priorJob.sourceId &&
                                 priorJob.batches.any { it.level == 0 && it.status == DistillBatchStatus.DONE }
                             ) {
-                                onShowMessage(
+                                latestCallbacks.onShowMessage(
                                     context.getString(R.string.distill_batch_reuse_hint),
                                     false,
                                     null,
@@ -2895,33 +2647,72 @@ internal fun SourcePaneContent(
             }
             return
         }
-        if (bookController.materials.any { it.id == priorJob.sourceId } && hasValidSource) {
+        if (bookController.materials.any { it.id == priorJob.sourceId } && ui.hasValidSource) {
             startNewExtraction(forceNonStream = forceNonStream)
             return
         }
         launchRetryPriorJob(priorJob, forceNonStream)
     }
 
+    fun stopJob(jobId: String) {
+        if (jobActionBusy) return
+        jobActionBusy = true
+        scope.launch {
+            try {
+                services.jobService.stop(jobId)
+            } finally {
+                jobActionBusy = false
+            }
+        }
+    }
+
+    fun pauseJob(snapshotJob: DistillJob) {
+        if (jobActionBusy) return
+        jobActionBusy = true
+        scope.launch {
+            try {
+                val control = services.jobService.pause(snapshotJob.id)
+                if (control is DistillJobControlResult.Updated) {
+                    val pauseNoteRes = if (snapshotJob.batches.isNotEmpty()) {
+                        R.string.distill_batch_pause_note
+                    } else {
+                        R.string.distill_job_pause_single_batch_note
+                    }
+                    latestCallbacks.onShowMessage(
+                        context.getString(pauseNoteRes),
+                        false,
+                        null,
+                        null,
+                    )
+                }
+            } finally {
+                jobActionBusy = false
+            }
+        }
+    }
+
     fun saveDraftAsIndependentCopy(resolveConflictAfterCopy: Boolean) {
+        val rawTemplate = latestSelectedRawTemplate
+        val defaultOutputFormat = latestDefaultOutputFormat
         scope.launch {
             try {
                 val baseName = session.name.trim().ifBlank { untitledLabel }
                 val copyName = context.getString(R.string.distill_template_duplicate_name, baseName)
-                val created = latestOnCreate(
+                val created = latestCallbacks.onCreateStyle(
                     session.buildCopyCreateRequest(
-                        resolvedTemplate = selectedRawTemplate,
+                        resolvedTemplate = rawTemplate,
                         copyName = copyName,
                     ),
                 )
                 if (created != null) {
                     if (resolveConflictAfterCopy && session.conflictedFields.isNotEmpty()) {
                         session.acceptLatestFromConflict(
-                            fallbackFormat = state.config.defaultOutputFormat,
-                            resolvedTemplate = selectedRawTemplate,
+                            fallbackFormat = defaultOutputFormat,
+                            resolvedTemplate = rawTemplate,
                         )
                         clearRecoveryIfStillClean(session, session.editSeq)
                     }
-                    onShowMessage(
+                    latestCallbacks.onShowMessage(
                         context.getString(
                             R.string.distill_duplicated_toast,
                             created.name.ifBlank { untitledLabel },
@@ -2931,19 +2722,686 @@ internal fun SourcePaneContent(
                         null,
                     )
                 } else {
-                    onShowMessage(saveFailedToast, true, null, null)
+                    latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                onShowMessage(saveFailedToast, true, null, null)
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
             }
         }
     }
 
-    val currentJobKey = activeJob?.let { "${it.id}:${it.attempt}:${it.seq}" }
-    val showJobPanel = activeJobSnapshot != null && (activeJobSnapshot.job.status.isActive || currentJobKey != dismissedJobKey)
+    fun pasteFromClipboard() {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipText = clipboard?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+        if (!clipText.isNullOrEmpty()) {
+            val cur = session.sourceField
+            val start = cur.selection.min.coerceIn(0, cur.text.length)
+            val end = cur.selection.max.coerceIn(start, cur.text.length)
+            val replaced = buildString(cur.text.length - (end - start) + clipText.length) {
+                append(cur.text, 0, start)
+                append(clipText)
+                append(cur.text, end, cur.text.length)
+            }
+            val nextCursor = start + clipText.length
+            session.applySourceFieldChange(
+                TextFieldValue(
+                    text = replaced,
+                    selection = TextRange(nextCursor),
+                ),
+            )
+        }
+    }
 
+    fun addLegacyPasteAsMaterial() {
+        val rawText = session.sourceField.text
+        if (rawText.isBlank()) return
+        val suggested = session.name.trim().ifBlank {
+            context.getString(
+                R.string.distill_mat_paste_default_name,
+                bookController.materials.size + 1,
+            )
+        }
+        bookController.pasteAsMaterial(
+            title = suggested,
+            text = rawText,
+            ensureStyleReady = ::ensureStyleReadyForMaterial,
+            onPasted = ::onMaterialImportedOrPasted,
+        )
+    }
+
+    fun saveTemplateFromEditor(draft: DistillTemplate, base: DistillTemplate, forceOverwrite: Boolean) {
+        if (templateSaving) return
+        templateSaving = true
+        scope.launch {
+            try {
+                val req = DistillTemplateSaveRequest(
+                    template = draft,
+                    baseRevision = base.revision,
+                    baseTemplate = base,
+                    forceOverwrite = forceOverwrite,
+                )
+                when (val result = latestCallbacks.onSaveTemplate(req)) {
+                    is DistillTemplateSaveResult.Saved -> {
+                        templateConflict = null
+                        showTemplateEditor = false
+                        session.templateId = result.template.id
+                        session.explicitTemplateChanged = true
+                        session.outputFormat = result.template.outputFormat
+                        session.invalidatePendingCreatePlan()
+                        session.markDirty()
+                        latestCallbacks.onShowMessage(savedToast, false, null, null)
+                    }
+                    is DistillTemplateSaveResult.Conflict -> {
+                        templateConflict = result
+                    }
+                    is DistillTemplateSaveResult.BuiltInReadOnly -> {
+                        latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+            } finally {
+                templateSaving = false
+            }
+        }
+    }
+
+    fun duplicateTemplateFromEditor(duplicated: DistillTemplate) {
+        if (templateSaving) return
+        templateSaving = true
+        scope.launch {
+            try {
+                when (val result = latestCallbacks.onSaveTemplate(DistillTemplateSaveRequest(template = duplicated, baseRevision = null))) {
+                    is DistillTemplateSaveResult.Saved -> {
+                        templateConflict = null
+                        session.templateId = result.template.id
+                        session.explicitTemplateChanged = true
+                        session.outputFormat = result.template.outputFormat
+                        session.invalidatePendingCreatePlan()
+                        session.markDirty()
+                        latestCallbacks.onShowMessage(savedToast, false, null, null)
+                    }
+                    is DistillTemplateSaveResult.Conflict -> {
+                        templateConflict = result
+                    }
+                    is DistillTemplateSaveResult.BuiltInReadOnly -> {
+                        latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+            } finally {
+                templateSaving = false
+            }
+        }
+    }
+
+    fun deleteTemplateFromEditor(toDelete: DistillTemplate) {
+        if (templateSaving) return
+        templateSaving = true
+        scope.launch {
+            try {
+                if (latestCallbacks.onDeleteTemplate(toDelete.id)) {
+                    showTemplateEditor = false
+                    templateConflict = null
+                    if (session.templateId == toDelete.id) {
+                        session.templateId = DistillTemplate.BUILTIN_BRIEF_ID
+                        session.explicitTemplateChanged = true
+                        session.invalidatePendingCreatePlan()
+                        session.markDirty()
+                    }
+                    latestCallbacks.onShowMessage(
+                        context.getString(R.string.distill_deleted_toast, toDelete.name),
+                        false,
+                        undoLabel,
+                    ) {
+                        scope.launch { latestCallbacks.onRestoreDeletedTemplate(toDelete.id) }
+                    }
+                } else {
+                    latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+            } finally {
+                templateSaving = false
+            }
+        }
+    }
+
+    fun setDefaultTemplateFromEditor(id: String) {
+        val baseConfig = templateEditorOpenConfig
+        scope.launch {
+            try {
+                when (val res = latestCallbacks.onSetDefaultTemplate(baseConfig, id)) {
+                    is DistillConfigUpdateResult.Applied -> {
+                        templateEditorOpenConfig = res.config
+                        latestCallbacks.onShowMessage(savedToast, false, null, null)
+                    }
+                    is DistillConfigUpdateResult.PartialConflict -> {
+                        latestCallbacks.onShowMessage(conflictToast, true, null, null)
+                    }
+                    null -> {
+                        latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+            }
+        }
+    }
+
+    fun saveSupplementAsTemplate(boundTemplate: DistillTemplate, newName: String) {
+        showSaveAsTemplateDialog = false
+        scope.launch {
+            var candidate = boundTemplate.duplicateAsUserTemplate(newName = newName.trim())
+                .withOutputFormat(session.outputFormat)
+            if (session.supplementText.isNotBlank()) {
+                val mergedGeneral = buildString {
+                    append(candidate.generalPrompt)
+                    if (isNotEmpty()) append("\n\n")
+                    append(session.supplementText.trim())
+                }
+                candidate = candidate.withGeneralPrompt(mergedGeneral)
+            }
+            session.blockRunOverrides.forEach { (blockId, runOverride) ->
+                runOverride.tierOverride?.let { tier ->
+                    candidate = candidate.withBlockTier(blockId, tier, services.builtIns)
+                }
+                runOverride.promptOverride?.let { prompt ->
+                    candidate = candidate.withBlockPrompt(blockId, prompt)
+                }
+                runOverride.formatOverride?.let { fmt ->
+                    candidate = candidate.withBlockFormatOverride(blockId, fmt)
+                }
+            }
+            when (val res = latestCallbacks.onSaveTemplate(DistillTemplateSaveRequest(template = candidate, baseRevision = null))) {
+                is DistillTemplateSaveResult.Saved -> {
+                    session.templateId = res.template.id
+                    session.explicitTemplateChanged = true
+                    session.supplementText = ""
+                    session.blockRunOverrides = emptyMap()
+                    session.invalidatePendingCreatePlan()
+                    session.markDirty()
+                    latestCallbacks.onShowMessage(savedToast, false, null, null)
+                }
+                else -> latestCallbacks.onShowMessage(saveFailedToast, true, null, null)
+            }
+        }
+    }
+
+    fun switchToManualStyle() {
+        scope.launch {
+            if (session.dirty && session.hasPersistableInput()) {
+                flushSession(
+                    targetSession = session,
+                    resolvedTemplateProvider = { latestSelectedRawTemplate },
+                    forceOverwriteFields = emptySet(),
+                )
+            }
+            latestCallbacks.onSwitchToStyle()
+        }
+    }
+}
+
+@Composable
+internal fun SourcePaneContent(
+    input: SourcePaneInput,
+    services: SourcePaneServices,
+    callbacks: SourcePaneCallbacks,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val markdownService: DistillMarkdownService = koinInject()
+
+    val fallbackDraftId = remember(input.styleId) { input.styleId ?: Uuid.random().toString() }
+    val draftId = input.state.draftId.ifBlank { fallbackDraftId }
+
+    val session = remember(draftId) {
+        SourceDraftRegistry.getOrCreate(
+            draftId = draftId,
+            persistedStyleId = input.styleId?.takeIf { it == draftId },
+            defaultTemplateId = input.state.config.defaultTemplateId,
+            defaultOutputFormat = input.state.config.defaultOutputFormat,
+        )
+    }
+
+    val host = remember(
+        draftId,
+        services.builtIns,
+        services.jobService,
+        services.materialService,
+        services.flushScope,
+    ) {
+        SourcePaneHost(
+            draftId = draftId,
+            context = context,
+            scope = scope,
+            services = services,
+            markdownService = markdownService,
+            session = session,
+            initialInput = input,
+            initialCallbacks = callbacks,
+        )
+    }
+
+    var trackedJobId by remember(draftId, input.initialJobId) { mutableStateOf(input.initialJobId) }
+    var consolidate by rememberSaveable(session.draftId) { mutableStateOf(true) }
+
+    val ui = rememberSourcePaneSnapshot(
+        host = host,
+        input = input,
+        trackedJobId = trackedJobId,
+        consolidate = consolidate,
+    )
+
+    host.syncLatest(
+        input = input,
+        callbacks = callbacks,
+        ui = ui,
+        onTrackJobId = { trackedJobId = it },
+    )
+
+    SourcePaneLaunchers(host = host)
+    SourcePaneEffects(host = host, ui = ui)
+    SourcePaneBody(
+        host = host,
+        ui = ui,
+        onConsolidateChange = { consolidate = it },
+        modifier = modifier,
+    )
+    SourcePaneOverlays(host = host, ui = ui)
+}
+
+@Composable
+private fun rememberSourcePaneSnapshot(
+    host: SourcePaneHost,
+    input: SourcePaneInput,
+    trackedJobId: String?,
+    consolidate: Boolean,
+): SourcePaneSnapshot {
+    val session = host.session
+    val bookController = host.bookController
+    val builtIns = host.services.builtIns
+    val matchedStyleDetail = input.styleDetail?.takeIf { it.id == host.draftId }
+
+    val allTemplates = remember(builtIns, input.state.templates) {
+        builtIns.all + input.state.templates.filterNot {
+            it.builtIn || DistillTemplate.isBuiltInId(it.id)
+        }
+    }
+
+    val observedStyleId = session.styleId ?: input.styleId?.takeIf { it == host.draftId }
+    val activeJobSnapshot = rememberObservedDistillJobSnapshot(
+        jobService = host.services.jobService,
+        styleId = observedStyleId,
+        preferredJobId = trackedJobId ?: input.initialJobId,
+    )?.takeIf { it.job.styleId == host.draftId }
+
+    val selectedRawTemplate = remember(
+        session.templateId,
+        session.explicitTemplateChanged,
+        allTemplates,
+        matchedStyleDetail?.templateId,
+        matchedStyleDetail?.templateSnapshot,
+        builtIns,
+    ) {
+        val snapshot = matchedStyleDetail?.templateSnapshot
+        if (!session.explicitTemplateChanged &&
+            snapshot != null &&
+            snapshot.id == session.templateId
+        ) {
+            snapshot
+        } else {
+            allTemplates.firstOrNull { it.id == session.templateId }
+                ?: snapshot?.takeIf { it.id == session.templateId }
+                ?: builtIns.brief
+        }
+    }
+
+    val boundTemplate = remember(selectedRawTemplate, matchedStyleDetail?.blocks, session.templateBlockIdMap) {
+        val styleBlocks = matchedStyleDetail?.blocks
+        if (!styleBlocks.isNullOrEmpty()) {
+            val validIds = styleBlocks.mapTo(HashSet(styleBlocks.size)) { it.id }
+            val aligned = if (session.templateBlockIdMap.isNotEmpty()) {
+                selectedRawTemplate.copy(
+                    blocks = selectedRawTemplate.blocks.map { tb ->
+                        val mappedId = session.templateBlockIdMap[tb.id]
+                        if (mappedId != null && mappedId in validIds) tb.copy(id = mappedId) else tb
+                    },
+                )
+            } else {
+                selectedRawTemplate
+            }
+            DistillPrompt.bindTemplateToStyle(
+                template = aligned,
+                styleBlocks = styleBlocks,
+            )
+        } else {
+            selectedRawTemplate
+        }
+    }
+
+    val modelResolution = remember(input.settings, session.modelConfig, input.state.config.defaultModel) {
+        DistillGeneration.resolveTarget(
+            settings = input.settings,
+            styleSelection = session.modelConfig,
+            configDefaultSelection = input.state.config.defaultModel,
+        )
+    }
+
+    val effectiveSelectedBlockIds = remember(session.targetMode, session.selectedBlockIds, boundTemplate.blocks) {
+        if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
+            boundTemplate.blocks.filter { it.id in session.selectedBlockIds }.map { it.id }
+        } else {
+            null
+        }
+    }
+    val effectiveTargetBlocks = remember(session.targetMode, effectiveSelectedBlockIds, boundTemplate.blocks) {
+        if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
+            val idSet = effectiveSelectedBlockIds.orEmpty().toSet()
+            boundTemplate.blocks.filter { it.id in idSet }
+        } else {
+            boundTemplate.blocks
+        }
+    }
+
+    val activeMaterials = bookController.activeMaterials
+    val activeMaterial = bookController.activeMaterial
+    val usingBook = activeMaterials.isNotEmpty()
+    val isSeparateMode = activeMaterials.size >= 2 &&
+        bookController.multiMaterialMode == DistillMultiMaterialMode.SEPARATE
+    val isAssignedMode = activeMaterials.size >= 2 &&
+        bookController.multiMaterialMode == DistillMultiMaterialMode.ASSIGNED
+
+    val allActiveMaterialsTextAvailable = remember(activeMaterials) {
+        activeMaterials.all { it.textAvailable }
+    }
+    val anyActiveMaterialTextAvailable = remember(activeMaterials) {
+        activeMaterials.any { it.textAvailable }
+    }
+    val anyActiveSamplingMode = remember(activeMaterials) {
+        isTaskSamplingActive(activeMaterials)
+    }
+    val anyActiveRangesNeedReview = remember(activeMaterials) {
+        activeMaterials.any { it.rangesNeedReview }
+    }
+    val allActiveRangesNeedReview = remember(activeMaterials) {
+        activeMaterials.isNotEmpty() && activeMaterials.all { it.rangesNeedReview }
+    }
+    val participatingMaterials = remember(
+        activeMaterials,
+        isAssignedMode,
+        effectiveTargetBlocks,
+        bookController.selectionRevisionToken,
+    ) {
+        if (isAssignedMode) {
+            activeMaterials.filter { mat ->
+                isMaterialAssignedToTargetBlocks(
+                    bookController.effectiveBlockIdsFor(mat),
+                    effectiveTargetBlocks,
+                )
+            }
+        } else {
+            activeMaterials
+        }
+    }
+    val activeMaterialEffectiveChars = remember(
+        participatingMaterials,
+        anyActiveSamplingMode,
+        bookController.selectionRevisionToken,
+    ) {
+        participatingMaterials.sumOf { mat ->
+            effectiveRangesForMaterial(
+                mat,
+                bookController.selectedSetFor(mat),
+                taskSamplingActive = anyActiveSamplingMode,
+            ).sumOf { it.length }
+        }
+    }
+    val assignedCoveredBlockIds = remember(activeMaterials, bookController.selectionRevisionToken) {
+        activeMaterials.flatMapTo(HashSet()) { bookController.effectiveBlockIdsFor(it) }
+    }
+    val hasValidAssignedBlocks = !isAssignedMode ||
+        effectiveTargetBlocks.any { it.id in assignedCoveredBlockIds }
+
+    val hasValidSource = if (usingBook) {
+        val textOk = if (isSeparateMode) anyActiveMaterialTextAvailable else allActiveMaterialsTextAvailable
+        textOk && activeMaterialEffectiveChars > 0
+    } else {
+        !host.bookTabSelected && session.sourceField.text.isNotBlank()
+    }
+    val blockedByRangeReview = usingBook && if (isSeparateMode) {
+        allActiveRangesNeedReview
+    } else {
+        anyActiveRangesNeedReview
+    }
+    val hasValidScope = if (usingBook) {
+        true
+    } else {
+        session.scopeMode == DistillExtractScopeMode.FULL ||
+            (session.pinnedSelection != null && !session.pinnedSelection!!.isEmpty)
+    }
+    val hasValidTargetBlocks = session.targetMode == DistillExtractTargetMode.FULL ||
+        !effectiveSelectedBlockIds.isNullOrEmpty()
+    val hasValidBatchOptions = !usingBook || bookController.hasValidBatchOptions()
+    val hasMaterialConflicts = bookController.hasUnresolvedMaterialConflicts()
+
+    val isJobActive = activeJobSnapshot?.job?.status?.isActive == true
+    val modelReady = modelResolution is DistillModelResolution.Ready
+    val canStart = modelReady &&
+        hasValidSource &&
+        hasValidScope &&
+        hasValidTargetBlocks &&
+        hasValidBatchOptions &&
+        hasValidAssignedBlocks &&
+        !blockedByRangeReview &&
+        !hasMaterialConflicts &&
+        !isJobActive &&
+        !host.jobActionBusy
+
+    val baselineFormat = matchedStyleDetail?.outputFormat ?: selectedRawTemplate.outputFormat
+    val writingStyleChangedOnExisting = matchedStyleDetail != null &&
+        matchedStyleDetail.blocks.any { it.content.isNotBlank() } &&
+        session.outputFormat.requiresReExtractionComparedTo(baselineFormat)
+
+    return SourcePaneSnapshot(
+        input = input,
+        allTemplates = allTemplates,
+        matchedStyleDetail = matchedStyleDetail,
+        observedStyleId = observedStyleId,
+        activeJobSnapshot = activeJobSnapshot,
+        selectedRawTemplate = selectedRawTemplate,
+        boundTemplate = boundTemplate,
+        modelResolution = modelResolution,
+        effectiveSelectedBlockIds = effectiveSelectedBlockIds,
+        effectiveTargetBlocks = effectiveTargetBlocks,
+        activeMaterials = activeMaterials,
+        activeMaterial = activeMaterial,
+        usingBook = usingBook,
+        isSeparateMode = isSeparateMode,
+        isAssignedMode = isAssignedMode,
+        allActiveMaterialsTextAvailable = allActiveMaterialsTextAvailable,
+        anyActiveMaterialTextAvailable = anyActiveMaterialTextAvailable,
+        anyActiveSamplingMode = anyActiveSamplingMode,
+        anyActiveRangesNeedReview = anyActiveRangesNeedReview,
+        allActiveRangesNeedReview = allActiveRangesNeedReview,
+        participatingMaterials = participatingMaterials,
+        activeMaterialEffectiveChars = activeMaterialEffectiveChars,
+        hasValidAssignedBlocks = hasValidAssignedBlocks,
+        hasValidSource = hasValidSource,
+        blockedByRangeReview = blockedByRangeReview,
+        hasValidScope = hasValidScope,
+        hasValidTargetBlocks = hasValidTargetBlocks,
+        hasValidBatchOptions = hasValidBatchOptions,
+        hasMaterialConflicts = hasMaterialConflicts,
+        isJobActive = isJobActive,
+        canStart = canStart,
+        writingStyleChangedOnExisting = writingStyleChangedOnExisting,
+        consolidate = consolidate,
+    )
+}
+
+@Composable
+private fun SourcePaneLaunchers(host: SourcePaneHost) {
+    val bookPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) host.onBookPicked(uri)
+    }
+    val multiBookPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) host.onMultiBooksPicked(uris)
+    }
+    val pdfOriginalPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        host.onPdfOriginalPicked(uri)
+    }
+    val markdownCreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(DistillMarkdownService.MIME_TYPE),
+    ) { uri ->
+        host.onMarkdownDocumentCreated(uri)
+    }
+
+    host.launchBookPicker = { bookPicker.launch(arrayOf("*/*")) }
+    host.launchMultiBookPicker = { multiBookPicker.launch(arrayOf("*/*")) }
+    host.launchPdfOriginalPicker = { pdfOriginalPicker.launch(arrayOf("application/pdf", "*/*")) }
+    host.launchMarkdownCreate = { fileName -> markdownCreateLauncher.launch(fileName) }
+}
+
+@Composable
+private fun SourcePaneEffects(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    val session = host.session
+    val bookController = host.bookController
+    val activeJob = ui.activeJob
+    val matchedStyleDetail = ui.matchedStyleDetail
+
+    LaunchedEffect(activeJob?.id, activeJob?.attempt) {
+        session.syncRetryBaseJob(activeJob)
+    }
+
+    LaunchedEffect(matchedStyleDetail?.id, matchedStyleDetail?.revision) {
+        if (matchedStyleDetail != null) {
+            session.hydrateFromDetail(
+                detail = matchedStyleDetail,
+                fallbackFormat = ui.input.state.config.defaultOutputFormat,
+                currentRawTemplate = ui.selectedRawTemplate,
+            )
+        }
+    }
+
+    LaunchedEffect(host.draftId, ui.input.focusBlockIds) {
+        if (ui.input.focusBlockIds.isNotEmpty()) {
+            session.targetMode = DistillExtractTargetMode.PARTIAL
+            session.selectedBlockIds = ui.input.focusBlockIds
+            session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
+            session.markDirty()
+        }
+    }
+
+    LaunchedEffect(session.targetMode, ui.boundTemplate.blocks) {
+        if (session.targetMode == DistillExtractTargetMode.PARTIAL && session.selectedBlockIds.isEmpty()) {
+            val valid = ui.input.focusBlockIds.filter { id -> ui.boundTemplate.blocks.any { it.id == id } }.toSet()
+            session.selectedBlockIds = valid.ifEmpty {
+                ui.boundTemplate.blocks.filter { it.enabled }.map { it.id }.toSet()
+            }
+        }
+    }
+
+    val hasRecoveryLoader = host.latestCallbacks.onLoadDraftRecovery != null
+    LaunchedEffect(host.draftId, matchedStyleDetail?.id, hasRecoveryLoader) {
+        host.runDraftRecoveryIfNeeded(matchedStyleDetail)
+    }
+
+    LaunchedEffect(ui.observedStyleId, host.services.materialService) {
+        val styleId = ui.observedStyleId
+        if (styleId == null) {
+            bookController.updateObserved(emptyList())
+            return@LaunchedEffect
+        }
+        host.services.materialService.observe(styleId).collect { list ->
+            bookController.updateObserved(list)
+        }
+    }
+
+    LaunchedEffect(ui.activeMaterial?.id) {
+        val mat = ui.activeMaterial
+        if (mat != null) {
+            host.bookTabSelected = true
+            host.lastActivatedMaterialId = mat.id
+        }
+    }
+
+    LaunchedEffect(
+        ui.observedStyleId,
+        ui.activeMaterial?.id,
+        matchedStyleDetail?.revision,
+        session.modelConfig,
+        session.templateId,
+        session.outputFormat,
+        session.supplementText,
+        ui.input.state.config.defaultModel,
+        ui.input.settings.providers,
+    ) {
+        val id = ui.observedStyleId
+        if (id == null || ui.activeMaterial == null) {
+            bookController.capacity = null
+            return@LaunchedEffect
+        }
+        bookController.capacity = runCatching {
+            host.services.jobService.capacity(id, session.modelConfig)
+        }.getOrNull()
+    }
+
+    LaunchedEffect(session.editSeq, session.draftId) {
+        if (session.editSeq == 0L || !session.dirty || !session.hasPersistableInput()) return@LaunchedEffect
+        if (session.conflictedFields.isNotEmpty()) return@LaunchedEffect
+        delay(650L)
+        host.flushSession()
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        host.onLifecyclePause()
+    }
+
+    val registerDraftFlusher = LocalRegisterDistillDraftFlusher.current
+    DisposableEffect(registerDraftFlusher, host) {
+        val unregister = registerDraftFlusher?.invoke(host.draftId) {
+            host.flushForRegisteredLeave()
+        }
+        onDispose {
+            unregister?.invoke()
+            host.onDisposeCleanup()
+        }
+    }
+}
+
+@Composable
+private fun SourcePaneBody(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+    onConsolidateChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(modifier = modifier.fillMaxSize()) {
             Column(
@@ -2954,1189 +3412,1173 @@ internal fun SourcePaneContent(
                     .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Active / recent job panel at the top when present
-                if (showJobPanel && activeJobSnapshot != null) {
-                    val snapshotJob = activeJobSnapshot.job
-                    val bookChaptersChangedForJob = activeMaterial != null &&
-                        snapshotJob.sources.size <= 1 &&
-                        snapshotJob.batches.isNotEmpty() &&
-                        activeMaterial.id == snapshotJob.sourceId &&
-                        (activeMaterial.revision != snapshotJob.sourceVersion ||
-                            bookController.hasPendingSelection(activeMaterial.id))
-                    val jobBlockTitles = remember(boundTemplate.blocks) {
-                        boundTemplate.blocks.associate { it.id to it.title }
-                    }
-                    JobStatusSnapshotPanel(
-                        snapshot = activeJobSnapshot,
-                        actionBusy = jobActionBusy,
-                        onStop = {
-                            if (jobActionBusy) return@JobStatusSnapshotPanel
-                            jobActionBusy = true
-                            scope.launch {
-                                try {
-                                    jobService.stop(snapshotJob.id)
-                                } finally {
-                                    jobActionBusy = false
-                                }
-                            }
-                        },
-                        onPause = {
-                            if (jobActionBusy) return@JobStatusSnapshotPanel
-                            jobActionBusy = true
-                            scope.launch {
-                                try {
-                                    val control = jobService.pause(snapshotJob.id)
-                                    if (control is DistillJobControlResult.Updated) {
-                                        val pauseNoteRes = if (snapshotJob.batches.isNotEmpty()) {
-                                            R.string.distill_batch_pause_note
-                                        } else {
-                                            R.string.distill_job_pause_single_batch_note
-                                        }
-                                        onShowMessage(
-                                            context.getString(pauseNoteRes),
-                                            false,
-                                            null,
-                                            null,
-                                        )
-                                    }
-                                } finally {
-                                    jobActionBusy = false
-                                }
-                            }
-                        },
-                        bookChaptersChangedForJob = bookChaptersChangedForJob,
-                        isFullTextEligible = snapshotJob.fullTextCompleted,
-                        blockTitles = jobBlockTitles,
-                        onRetry = {
-                            retryPriorJob(snapshotJob, forceNonStream = false)
-                        },
-                        onRetryNonStream = {
-                            retryPriorJob(snapshotJob, forceNonStream = true)
-                        },
-                        onUseFinishedBatches = {
-                            launchRetryPriorJob(
-                                priorJob = snapshotJob,
-                                forceNonStream = false,
-                                resendUnconfirmed = false,
-                                useFinishedBatches = true,
-                            )
-                        },
-                        onOpenCandidate = onSwitchToStyle,
-                        onCopyText = onCopyText,
-                        onDismiss = if (!snapshotJob.status.isActive) {
-                            { dismissedJobKey = currentJobKey }
-                        } else null,
+                SourcePaneBanners(host = host, ui = ui)
+                SourceInputCard(host = host, ui = ui)
+                SourceTargetCard(host = host, ui = ui)
+                SourceTemplateCard(
+                    host = host,
+                    ui = ui,
+                    onConsolidateChange = onConsolidateChange,
+                )
+                SourceModelCard(host = host, ui = ui)
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            SourcePaneBottomBar(host = host, ui = ui)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SourcePaneBanners(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    val session = host.session
+    val bookController = host.bookController
+    val activeJobSnapshot = ui.activeJobSnapshot
+    val currentJobKey = ui.activeJob?.let { "${it.id}:${it.attempt}:${it.seq}" }
+    val showJobPanel = activeJobSnapshot != null &&
+        (activeJobSnapshot.job.status.isActive || currentJobKey != host.dismissedJobKey)
+
+    if (showJobPanel && activeJobSnapshot != null) {
+        val snapshotJob = activeJobSnapshot.job
+        val activeMaterial = ui.activeMaterial
+        val bookChaptersChangedForJob = activeMaterial != null &&
+            snapshotJob.sources.size <= 1 &&
+            snapshotJob.batches.isNotEmpty() &&
+            activeMaterial.id == snapshotJob.sourceId &&
+            (activeMaterial.revision != snapshotJob.sourceVersion ||
+                bookController.hasPendingSelection(activeMaterial.id))
+        val jobBlockTitles = remember(ui.boundTemplate.blocks) {
+            ui.boundTemplate.blocks.associate { it.id to it.title }
+        }
+        JobStatusSnapshotPanel(
+            snapshot = activeJobSnapshot,
+            actionBusy = host.jobActionBusy,
+            onStop = { host.stopJob(snapshotJob.id) },
+            onPause = { host.pauseJob(snapshotJob) },
+            bookChaptersChangedForJob = bookChaptersChangedForJob,
+            isFullTextEligible = snapshotJob.fullTextCompleted,
+            blockTitles = jobBlockTitles,
+            onRetry = { host.retryPriorJob(snapshotJob, forceNonStream = false) },
+            onRetryNonStream = { host.retryPriorJob(snapshotJob, forceNonStream = true) },
+            onUseFinishedBatches = {
+                host.launchRetryPriorJob(
+                    priorJob = snapshotJob,
+                    forceNonStream = false,
+                    resendUnconfirmed = false,
+                    useFinishedBatches = true,
+                )
+            },
+            onOpenCandidate = host.latestCallbacks.onSwitchToStyle,
+            onCopyText = host.latestCallbacks.onCopyText,
+            onDismiss = if (!snapshotJob.status.isActive) {
+                { host.dismissedJobKey = currentJobKey }
+            } else null,
+        )
+    }
+
+    if (ui.observedStyleId != null) {
+        DistillAiSelectionStatusBanner(
+            styleId = ui.observedStyleId,
+            onOpenSelection = { workId ->
+                host.aiSelectionRequest = DistillAiSelectionRequest(initialWorkId = workId)
+            },
+            onStartExtractionWithWork = { workId ->
+                if (ui.isSeparateMode) {
+                    host.startSeparateExtraction(selectionWorkId = workId)
+                } else {
+                    host.startNewExtraction(selectionWorkId = workId)
+                }
+            },
+            onShowMessage = { text, isError -> host.latestCallbacks.onShowMessage(text, isError, null, null) },
+        )
+    }
+
+    host.separateRunSummary?.let { summary ->
+        SeparateExtractionResultsPanel(
+            summary = summary,
+            actionBusy = host.jobActionBusy,
+            onOpenChildStyle = { childStyleId, childJobId ->
+                host.latestCallbacks.onOpenStyle(childStyleId, DistillWorkspaceTab.SOURCE, childJobId)
+            },
+            onRetryFailed = {
+                host.startSeparateExtraction(retryOnlyFailed = summary)
+            },
+            onDismiss = { host.separateRunSummary = null },
+        )
+    }
+
+    host.startConflictMessage?.let { msg ->
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth().testTag("distill_start_conflict_banner"),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.Alert02,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
                     )
                 }
-
-                // AI selection live status & trace banner (direct host integration)
-                if (observedStyleId != null) {
-                    DistillAiSelectionStatusBanner(
-                        styleId = observedStyleId,
-                        onOpenSelection = { workId ->
-                            aiSelectionRequest = DistillAiSelectionRequest(initialWorkId = workId)
-                        },
-                        onStartExtractionWithWork = { workId ->
-                            if (isSeparateMode) {
-                                startSeparateExtraction(selectionWorkId = workId)
-                            } else {
-                                startNewExtraction(selectionWorkId = workId)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_mat_refresh_check),
+                        selected = false,
+                        onClick = {
+                            host.startConflictMessage = null
+                            ui.observedStyleId?.let { id ->
+                                host.scope.launch { bookController.refreshMaterials(id) }
                             }
                         },
-                        onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_close),
+                        selected = false,
+                        onClick = { host.startConflictMessage = null },
                     )
                 }
+            }
+        }
+    }
 
-                // Separate extraction child results & partial retry panel
-                separateRunSummary?.let { summary ->
-                    SeparateExtractionResultsPanel(
-                        summary = summary,
-                        actionBusy = jobActionBusy,
-                        onOpenChildStyle = { childStyleId, childJobId ->
-                            onOpenStyle(childStyleId, DistillWorkspaceTab.SOURCE, childJobId)
-                        },
-                        onRetryFailed = {
-                            startSeparateExtraction(retryOnlyFailed = summary)
-                        },
-                        onDismiss = { separateRunSummary = null },
+    if (session.saveState == SourceSaveState.FAILED) {
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth().testTag("distill_source_save_failed"),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_save_failed),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_retry),
+                        selected = false,
+                        onClick = { host.scope.launch { host.flushSession() } },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_conflict_save_copy),
+                        selected = false,
+                        onClick = { host.saveDraftAsIndependentCopy(resolveConflictAfterCopy = false) },
                     )
                 }
-
-                // Stale page / cross-device start conflict banner (preserves edits, zero extra requests)
-                startConflictMessage?.let { msg ->
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth().testTag("distill_start_conflict_banner"),
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = HugeIcons.Alert02,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = msg,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.weight(1f),
-                                )
+            }
+        }
+    } else if (session.pendingConflict != null && session.conflictedFields.isNotEmpty()) {
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth().testTag("distill_source_conflict_banner"),
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_conflict_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Text(
+                    text = stringResource(R.string.distill_conflict_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_conflict_keep_mine),
+                        selected = false,
+                        onClick = {
+                            val fieldsToForce = session.conflictedFields
+                            host.scope.launch {
+                                host.flushSession(forceOverwriteFields = fieldsToForce)
                             }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_mat_refresh_check),
-                                    selected = false,
-                                    onClick = {
-                                        startConflictMessage = null
-                                        observedStyleId?.let { id ->
-                                            scope.launch { bookController.refreshMaterials(id) }
-                                        }
-                                    },
-                                )
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_close),
-                                    selected = false,
-                                    onClick = { startConflictMessage = null },
-                                )
+                        },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_conflict_keep_latest),
+                        selected = false,
+                        onClick = {
+                            session.acceptLatestFromConflict(
+                                fallbackFormat = ui.input.state.config.defaultOutputFormat,
+                                resolvedTemplate = ui.selectedRawTemplate,
+                            )
+                            host.scope.launch {
+                                host.clearRecoveryIfStillClean(session, session.editSeq)
                             }
-                        }
-                    }
+                        },
+                    )
+                    CliChoiceChip(
+                        label = stringResource(R.string.distill_conflict_save_copy),
+                        selected = false,
+                        onClick = { host.saveDraftAsIndependentCopy(resolveConflictAfterCopy = true) },
+                    )
                 }
+            }
+        }
+    } else if (session.recoveredDraftNotice) {
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+            modifier = Modifier.fillMaxWidth().testTag("distill_source_recovered_banner"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_editor_recovered_draft),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = { host.scope.launch { host.flushSession() } },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text(stringResource(R.string.distill_save))
+                }
+                TextButton(
+                    onClick = { session.recoveredDraftNotice = false },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                ) {
+                    Text(stringResource(R.string.distill_close))
+                }
+            }
+        }
+    }
+}
 
-                // Draft save error or conflict banner
-                if (session.saveState == SourceSaveState.FAILED) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth().testTag("distill_source_save_failed"),
+@Composable
+private fun SourceInputCard(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    val session = host.session
+    val bookController = host.bookController
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = session.name,
+                onValueChange = {
+                    session.name = it
+                    session.markDirty()
+                },
+                label = { Text(stringResource(R.string.distill_meta_name)) },
+                placeholder = { Text(stringResource(R.string.distill_source_name_hint)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("distill_source_name"),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_source_text_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (!host.bookTabSelected) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
+                        if (session.sourceField.text.isNotEmpty()) {
                             Text(
-                                text = stringResource(R.string.distill_save_failed),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_retry),
-                                    selected = false,
-                                    onClick = {
-                                        scope.launch {
-                                            flushSession(
-                                                targetSession = session,
-                                                resolvedTemplateProvider = { latestSelectedRawTemplate },
-                                                forceOverwriteFields = emptySet(),
-                                            )
-                                        }
-                                    },
-                                )
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_conflict_save_copy),
-                                    selected = false,
-                                    onClick = { saveDraftAsIndependentCopy(resolveConflictAfterCopy = false) },
-                                )
-                            }
-                        }
-                    }
-                } else if (session.pendingConflict != null && session.conflictedFields.isNotEmpty()) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth().testTag("distill_source_conflict_banner"),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.distill_conflict_title),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                            Text(
-                                text = stringResource(R.string.distill_conflict_desc),
-                                style = MaterialTheme.typography.bodySmall,
+                                text = stringResource(
+                                    R.string.distill_preview_char_count,
+                                    session.sourceField.text.length,
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_conflict_keep_mine),
-                                    selected = false,
-                                    onClick = {
-                                        val fieldsToForce = session.conflictedFields
-                                        scope.launch {
-                                            flushSession(
-                                                targetSession = session,
-                                                resolvedTemplateProvider = { latestSelectedRawTemplate },
-                                                forceOverwriteFields = fieldsToForce,
-                                            )
-                                        }
-                                    },
-                                )
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_conflict_keep_latest),
-                                    selected = false,
-                                    onClick = {
-                                        session.acceptLatestFromConflict(
-                                            fallbackFormat = state.config.defaultOutputFormat,
-                                            resolvedTemplate = selectedRawTemplate,
-                                        )
-                                        scope.launch {
-                                            clearRecoveryIfStillClean(session, session.editSeq)
-                                        }
-                                    },
-                                )
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_conflict_save_copy),
-                                    selected = false,
-                                    onClick = { saveDraftAsIndependentCopy(resolveConflictAfterCopy = true) },
-                                )
-                            }
                         }
-                    }
-                } else if (session.recoveredDraftNotice) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                        modifier = Modifier.fillMaxWidth().testTag("distill_source_recovered_banner"),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        TextButton(
+                            onClick = host::pasteFromClipboard,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.testTag("distill_source_paste"),
                         ) {
+                            Icon(HugeIcons.Clipboard, null, modifier = Modifier.size(14.dp))
                             Text(
-                                text = stringResource(R.string.distill_editor_recovered_draft),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = {
-                                    scope.launch {
-                                        flushSession(
-                                            targetSession = session,
-                                            resolvedTemplateProvider = { latestSelectedRawTemplate },
-                                            forceOverwriteFields = emptySet(),
-                                        )
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            ) {
-                                Text(stringResource(R.string.distill_save))
-                            }
-                            TextButton(
-                                onClick = { session.recoveredDraftNotice = false },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            ) {
-                                Text(stringResource(R.string.distill_close))
-                            }
-                        }
-                    }
-                }
-
-                // 1. Style Name & Pasted Novel Source
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = session.name,
-                            onValueChange = {
-                                session.name = it
-                                session.markDirty()
-                            },
-                            label = { Text(stringResource(R.string.distill_meta_name)) },
-                            placeholder = { Text(stringResource(R.string.distill_source_name_hint)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("distill_source_name"),
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.distill_source_text_label),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (!bookTabSelected) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    if (session.sourceField.text.isNotEmpty()) {
-                                        Text(
-                                            text = stringResource(
-                                                R.string.distill_preview_char_count,
-                                                session.sourceField.text.length,
-                                            ),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            val clipText = clipboard?.primaryClip
-                                                ?.takeIf { it.itemCount > 0 }
-                                                ?.getItemAt(0)
-                                                ?.coerceToText(context)
-                                                ?.toString()
-                                            if (!clipText.isNullOrEmpty()) {
-                                                val cur = session.sourceField
-                                                val start = cur.selection.min.coerceIn(0, cur.text.length)
-                                                val end = cur.selection.max.coerceIn(start, cur.text.length)
-                                                val replaced = buildString(cur.text.length - (end - start) + clipText.length) {
-                                                    append(cur.text, 0, start)
-                                                    append(clipText)
-                                                    append(cur.text, end, cur.text.length)
-                                                }
-                                                val nextCursor = start + clipText.length
-                                                session.applySourceFieldChange(
-                                                    TextFieldValue(
-                                                        text = replaced,
-                                                        selection = TextRange(nextCursor),
-                                                    ),
-                                                )
-                                            }
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                        modifier = Modifier.testTag("distill_source_paste"),
-                                    ) {
-                                        Icon(HugeIcons.Clipboard, null, modifier = Modifier.size(14.dp))
-                                        Text(
-                                            text = stringResource(R.string.distill_source_paste),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(start = 3.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        SingleChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth().testTag("distill_source_input_mode"),
-                        ) {
-                            SegmentedButton(
-                                selected = !bookTabSelected,
-                                onClick = {
-                                    if (!bookTabSelected) return@SegmentedButton
-                                    bookTabSelected = false
-                                    val id = observedStyleId
-                                    val activeId = bookController.activeMaterial?.id
-                                    if (id != null && activeId != null) {
-                                        lastActivatedMaterialId = activeId
-                                        scope.launch {
-                                            val ok = bookController.activate(id, null)
-                                            if (!ok) bookTabSelected = true
-                                        }
-                                    }
-                                },
-                                shape = segmentShape(0, 2),
-                                modifier = Modifier.testTag("distill_source_mode_paste"),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.distill_book_mode_paste),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            SegmentedButton(
-                                selected = bookTabSelected,
-                                onClick = {
-                                    if (bookTabSelected) return@SegmentedButton
-                                    bookTabSelected = true
-                                    val id = observedStyleId
-                                    val list = bookController.materials
-                                    if (id != null && list.isNotEmpty() && bookController.activeMaterial == null) {
-                                        val targetId = lastActivatedMaterialId?.takeIf { lid ->
-                                            list.any { it.id == lid }
-                                        } ?: list.first().id
-                                        scope.launch {
-                                            bookController.activate(id, targetId)
-                                        }
-                                    }
-                                },
-                                shape = segmentShape(1, 2),
-                                modifier = Modifier.testTag("distill_source_mode_book"),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.distill_book_mode_import),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-
-                        if (bookTabSelected) {
-                            BookSourceSection(
-                                controller = bookController,
-                                targetBlocks = effectiveTargetBlocks,
-                                hasLegacyPastedText = session.sourceField.text.isNotBlank(),
-                                onPickSingleReplaceFile = { bookPicker.launch(arrayOf("*/*")) },
-                                onPickMoreFiles = { multiBookPicker.launch(arrayOf("*/*")) },
-                                onPasteNewMaterial = { pasteTitle, pasteContent ->
-                                    bookController.pasteAsMaterial(
-                                        title = pasteTitle,
-                                        text = pasteContent,
-                                        ensureStyleReady = ::ensureStyleReadyForMaterial,
-                                        onPasted = ::onMaterialImportedOrPasted,
-                                    )
-                                },
-                                onAddLegacyPasteAsMaterial = {
-                                    val rawText = session.sourceField.text
-                                    if (rawText.isNotBlank()) {
-                                        val suggested = session.name.trim().ifBlank {
-                                            context.getString(
-                                                R.string.distill_mat_paste_default_name,
-                                                bookController.materials.size + 1,
-                                            )
-                                        }
-                                        bookController.pasteAsMaterial(
-                                            title = suggested,
-                                            text = rawText,
-                                            ensureStyleReady = ::ensureStyleReadyForMaterial,
-                                            onPasted = ::onMaterialImportedOrPasted,
-                                        )
-                                    }
-                                },
-                                onOpenContents = { materialId, focusSection ->
-                                    openContentsMaterialId = materialId
-                                    openContentsFocusSection = focusSection
-                                },
-                                onRenameBook = { materialId, title ->
-                                    scope.launch {
-                                        bookController.renameBook(materialId, title)
-                                    }
-                                },
-                                onChangeCharset = { materialId, charset ->
-                                    scope.launch {
-                                        bookController.changeCharset(materialId, charset)
-                                    }
-                                },
-                                onOpenPdfProofread = { materialId, initialPage ->
-                                    pdfProofreadRequest = DistillPdfProofreadRequest(materialId, initialPage)
-                                },
-                                onOpenMarkdownRefine = { materialId, mode ->
-                                    scope.launch {
-                                        bookController.flushSelection(materialId)
-                                        markdownRefineRequest = DistillMarkdownRefineRequest(materialId, mode)
-                                    }
-                                },
-                                onOpenSamplingSheet = { tab ->
-                                    openSamplingSheetTab = tab
-                                },
-                                onOpenAiSelection = {
-                                    scope.launch {
-                                        val readyId = observedStyleId ?: run {
-                                            val fallbackName = activeMaterial?.title?.ifBlank { activeMaterial.fileName }
-                                                ?: untitledLabel
-                                            ensureStyleReadyForMaterial(fallbackName)?.first
-                                        }
-                                        if (readyId != null) {
-                                            aiSelectionRequest = DistillAiSelectionRequest(initialWorkId = null)
-                                        }
-                                    }
-                                },
-                                onBatchOptionsChanged = {
-                                    session.pendingStartOperationId = null
-                                    pendingSeparateOperationId = null
-                                },
-                            )
-                        } else {
-                            // BasicTextField preserves exact UTF-16 selection & IME composing ranges without caps or blacklists.
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 140.dp)
-                                    .inputSurface(MaterialTheme.shapes.small)
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                if (session.sourceField.text.isEmpty()) {
-                                    Text(
-                                        text = stringResource(R.string.distill_source_text_placeholder),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                    )
-                                }
-                                BasicTextField(
-                                    value = session.sourceField,
-                                    onValueChange = session::applySourceFieldChange,
-                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    ),
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    minLines = 6,
-                                    maxLines = 14,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("distill_source_input"),
-                                )
-                            }
-
-                            // Explicit action to copy legacy pasted text into multi-material list while keeping the original draft
-                            if (session.sourceField.text.isNotBlank()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End,
-                                ) {
-                                    TextButton(
-                                        onClick = {
-                                            val rawText = session.sourceField.text
-                                            val suggested = session.name.trim().ifBlank {
-                                                context.getString(
-                                                    R.string.distill_mat_paste_default_name,
-                                                    bookController.materials.size + 1,
-                                                )
-                                            }
-                                            bookController.pasteAsMaterial(
-                                                title = suggested,
-                                                text = rawText,
-                                                ensureStyleReady = ::ensureStyleReadyForMaterial,
-                                                onPasted = ::onMaterialImportedOrPasted,
-                                            )
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                        modifier = Modifier.testTag("distill_paste_to_material_btn"),
-                                    ) {
-                                        Icon(HugeIcons.Add01, null, modifier = Modifier.size(14.dp))
-                                        Text(
-                                            text = stringResource(R.string.distill_mat_add_legacy_paste),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(start = 3.dp),
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Scope selector: Full text vs Continuous Selection (independent from block selection)
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = stringResource(R.string.distill_source_scope_label),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                                    SegmentedButton(
-                                        selected = session.scopeMode == DistillExtractScopeMode.FULL,
-                                        onClick = {
-                                            session.scopeMode = DistillExtractScopeMode.FULL
-                                            session.markRetryEdited(SourceRetryEditField.SELECTION)
-                                            session.markDirty()
-                                        },
-                                        shape = segmentShape(0, 2),
-                                        modifier = Modifier.testTag("distill_scope_full"),
-                                    ) {
-                                        Text(stringResource(R.string.distill_source_scope_full))
-                                    }
-                                    SegmentedButton(
-                                        selected = session.scopeMode == DistillExtractScopeMode.SELECTION,
-                                        onClick = {
-                                            session.scopeMode = DistillExtractScopeMode.SELECTION
-                                            if (!session.sourceField.selection.collapsed) {
-                                                session.pinCurrentSelection()
-                                            } else {
-                                                session.markRetryEdited(SourceRetryEditField.SELECTION)
-                                                session.markDirty()
-                                            }
-                                        },
-                                        shape = segmentShape(1, 2),
-                                        modifier = Modifier.testTag("distill_scope_selection"),
-                                    ) {
-                                        Text(stringResource(R.string.distill_source_scope_selection))
-                                    }
-                                }
-
-                                if (session.scopeMode == DistillExtractScopeMode.SELECTION) {
-                                    SourceSelectionRangeBox(
-                                        sourceText = session.sourceField.text,
-                                        liveSelection = session.sourceField.selection,
-                                        pinnedSelection = session.pinnedSelection,
-                                        onPinCurrent = session::pinCurrentSelection,
-                                        onClearSelection = session::clearPinnedSelection,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. Output Target Mode: Full vs Partial (independent from Scope)
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.distill_source_target_label),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            SegmentedButton(
-                                selected = session.targetMode == DistillExtractTargetMode.FULL,
-                                onClick = {
-                                    session.targetMode = DistillExtractTargetMode.FULL
-                                    session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
-                                    session.markDirty()
-                                },
-                                shape = segmentShape(0, 2),
-                                modifier = Modifier.testTag("distill_target_full"),
-                            ) {
-                                Text(stringResource(R.string.distill_source_target_full))
-                            }
-                            SegmentedButton(
-                                selected = session.targetMode == DistillExtractTargetMode.PARTIAL,
-                                onClick = {
-                                    session.targetMode = DistillExtractTargetMode.PARTIAL
-                                    if (session.selectedBlockIds.isEmpty()) {
-                                        session.selectedBlockIds = boundTemplate.blocks
-                                            .filter { it.enabled }
-                                            .map { it.id }
-                                            .toSet()
-                                    }
-                                    session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
-                                    session.markDirty()
-                                },
-                                shape = segmentShape(1, 2),
-                                modifier = Modifier.testTag("distill_target_partial"),
-                            ) {
-                                Text(stringResource(R.string.distill_source_target_partial))
-                            }
-                        }
-
-                        if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = stringResource(
-                                            R.string.distill_source_selected_blocks_count,
-                                            session.selectedBlockIds.count { id -> boundTemplate.blocks.any { it.id == id } },
-                                            boundTemplate.blocks.size,
-                                        ),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        TextButton(
-                                            onClick = {
-                                                session.selectedBlockIds = boundTemplate.blocks.map { it.id }.toSet()
-                                                session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
-                                                session.markDirty()
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                        ) {
-                                            Text(
-                                                stringResource(R.string.distill_multiselect_pick_all),
-                                                style = MaterialTheme.typography.labelSmall,
-                                            )
-                                        }
-                                        TextButton(
-                                            onClick = {
-                                                session.selectedBlockIds = emptySet()
-                                                session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
-                                                session.markDirty()
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                        ) {
-                                            Text(
-                                                stringResource(R.string.distill_multiselect_clear),
-                                                style = MaterialTheme.typography.labelSmall,
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // Strictly keyed by immutable block.id so duplicate titles stay separate
-                                boundTemplate.blocks.forEachIndexed { idx, block ->
-                                    val selected = block.id in session.selectedBlockIds
-                                    val runOverride = session.blockRunOverrides[block.id]
-                                    val effectiveTier = runOverride?.tierOverride
-                                        ?: block.effectiveTier(boundTemplate.tier)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("distill_partial_block_${block.id}"),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        CliChoiceChip(
-                                            label = "${idx + 1}. ${block.title}",
-                                            selected = selected,
-                                            onClick = {
-                                                session.selectedBlockIds = if (selected) {
-                                                    session.selectedBlockIds - block.id
-                                                } else {
-                                                    session.selectedBlockIds + block.id
-                                                }
-                                                session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
-                                                session.markDirty()
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        if (selected) {
-                                            CliChoiceChip(
-                                                label = stringResource(
-                                                    effectiveTier.labelRes,
-                                                ),
-                                                selected = runOverride?.tierOverride != null,
-                                                onClick = {
-                                                    val nextTier = DistillTier.entries[(effectiveTier.ordinal + 1) % DistillTier.entries.size]
-                                                    val nextOverride = (runOverride ?: DistillBlockRunOverride(block.id))
-                                                        .copy(tierOverride = nextTier)
-                                                    session.blockRunOverrides =
-                                                        session.blockRunOverrides + (block.id to nextOverride)
-                                                },
-                                                modifier = Modifier.testTag("distill_partial_block_tier_${block.id}"),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Template, Output Format, Supplement & Dual Preview
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.distill_source_template_label),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(
-                                    onClick = {
-                                        templateConflict = null
-                                        templateEditorOpenConfig = state.config
-                                        showTemplateEditor = true
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                    modifier = Modifier.testTag("distill_source_edit_template"),
-                                ) {
-                                    Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(14.dp))
-                                    Text(
-                                        text = stringResource(R.string.edit),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(start = 3.dp),
-                                    )
-                                }
-                                TextButton(
-                                    onClick = onOpenSettings,
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                    modifier = Modifier.testTag("distill_source_open_settings"),
-                                ) {
-                                    Icon(HugeIcons.Settings02, null, modifier = Modifier.size(14.dp))
-                                    Text(
-                                        text = stringResource(R.string.distill_settings_title),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(start = 3.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            allTemplates.forEach { tmpl ->
-                                val label = when (tmpl.id) {
-                                    DistillTemplate.BUILTIN_BRIEF_ID -> stringResource(R.string.distill_template_brief)
-                                    DistillTemplate.BUILTIN_DETAILED_ID -> stringResource(R.string.distill_template_detailed)
-                                    DistillTemplate.BUILTIN_PROFESSIONAL_ID -> stringResource(R.string.distill_template_professional)
-                                    else -> tmpl.name
-                                }
-                                CliChoiceChip(
-                                    label = label,
-                                    selected = tmpl.id == selectedRawTemplate.id,
-                                    onClick = {
-                                        if (session.styleId == null && tmpl.id != session.templateId) {
-                                            val oldById = selectedRawTemplate.blocks.associateBy { it.id }
-                                            val nextByKey = tmpl.blocks
-                                                .filter { !it.key.isNullOrBlank() }
-                                                .groupBy { it.key!! }
-                                                .filterValues { it.size == 1 }
-                                                .mapValues { it.value.first().id }
-                                            val nextValidIds = tmpl.blocks.mapTo(HashSet()) { it.id }
-                                            session.selectedBlockIds = session.selectedBlockIds.mapNotNullTo(LinkedHashSet()) { oldId ->
-                                                oldId.takeIf { it in nextValidIds }
-                                                    ?: oldById[oldId]?.key?.let { nextByKey[it] }
-                                            }
-                                        }
-                                        session.templateId = tmpl.id
-                                        session.explicitTemplateChanged = true
-                                        session.outputFormat = tmpl.outputFormat
-                                        session.blockRunOverrides = emptyMap()
-                                        session.invalidatePendingCreatePlan()
-                                        session.markDirty()
-                                    },
-                                    modifier = Modifier.testTag("distill_source_template_${tmpl.id}"),
-                                )
-                            }
-                        }
-
-                        if (boundTemplate.tier == DistillTier.PROFESSIONAL) {
-                            val targets = effectiveTargetBlocks.filter { session.targetMode == DistillExtractTargetMode.PARTIAL || it.enabled }
-                            val options = bookController.effectiveBatchOptions()
-                            val requests = remember(
-                                targets, participatingMaterials, isAssignedMode, isSeparateMode, options,
-                                bookController.capacity, bookController.selectionRevisionToken, consolidate,
-                            ) {
-                                val limit = bookController.capacity?.availableTokens?.takeIf { it > 0 }
-                                val counts = participatingMaterials.associateWith { mat ->
-                                    val selected = bookController.selectedSetFor(mat)
-                                    val ranges = effectiveRangesForMaterial(mat, selected, taskSamplingActive = anyActiveSamplingMode)
-                                    val tokens = estimateTokensForRanges(mat, ranges)
-                                    val manual = estimateManualBatchCount(
-                                        mat.sections, selected, options.tokensPerBatch, options.chaptersPerBatch, ranges,
-                                    )
-                                    tokens to (manual ?: 0)
-                                }
-                                val runs = if (isSeparateMode) participatingMaterials.map { listOf(it) } else listOf(participatingMaterials)
-                                runs.sumOf { materials ->
-                                    var covered = 0
-                                    val calls = targets.sumOf { block ->
-                                        val sources = if (isAssignedMode) materials.filter {
-                                            block.id in bookController.effectiveBlockIdsFor(it)
-                                        } else materials
-                                        if (isAssignedMode && sources.isEmpty()) 0 else {
-                                            covered++
-                                            val tokens = sources.sumOf { counts.getValue(it).first.toLong() }
-                                            val batches = when (options.mode) {
-                                                DistillBatchMode.SINGLE -> 0
-                                                DistillBatchMode.MANUAL -> sources.sumOf { counts.getValue(it).second }
-                                                DistillBatchMode.AUTO -> if (limit != null && tokens > limit) {
-                                                    ((tokens + limit - 1) / limit).toInt()
-                                                } else 0
-                                            }
-                                            1 + if (batches > 1) batches else 0
-                                        }
-                                    }
-                                    calls + if (covered > 1 && consolidate) 1 else 0
-                                }
-                            }
-                            if (targets.size > 1) {
-                                CliChoiceChip(
-                                    label = stringResource(R.string.distill_consolidate),
-                                    selected = consolidate,
-                                    onClick = { consolidate = !consolidate },
-                                )
-                            }
-                            Text(stringResource(R.string.distill_request_estimate, requests), style = MaterialTheme.typography.bodySmall)
-                        }
-
-                        // Compact output format toggle (local instant preview; never auto-runs model)
-                        Surface(
-                            onClick = { formatSectionExpanded = !formatSectionExpanded },
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth().testTag("distill_source_toggle_format"),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = stringResource(R.string.distill_template_tab_format),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Text(
-                                        text = distillFormatCompactSummary(session.outputFormat),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Text(
-                                    text = stringResource(
-                                        if (formatSectionExpanded) R.string.distill_collapse_card
-                                        else R.string.distill_expand_card,
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-
-                        if (formatSectionExpanded) {
-                            TemplateFormatEditorSection(
-                                format = session.outputFormat,
-                                onFormatChange = { next ->
-                                    session.outputFormat = next
-                                    session.markDirty()
-                                },
-                                showReExtractionHint = writingStyleChangedOnExisting,
-                                onRequestReExtract = if (canStart) {
-                                    { startNewExtraction() }
-                                } else null,
+                                text = stringResource(R.string.distill_source_paste),
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(start = 3.dp),
                             )
                         }
-
-                        // Temporary supplement requirement + "Save as Template"
-                        OutlinedTextField(
-                            value = session.supplementText,
-                            onValueChange = {
-                                session.supplementText = it
-                                session.markRetryEdited(SourceRetryEditField.SUPPLEMENT)
-                                session.markDirty()
-                            },
-                            label = { Text(stringResource(R.string.distill_source_supplement_label)) },
-                            placeholder = { Text(stringResource(R.string.distill_source_supplement_hint)) },
-                            minLines = 2,
-                            maxLines = 6,
-                            modifier = Modifier.fillMaxWidth().testTag("distill_source_supplement"),
-                        )
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    previewInitialTab = DistillPreviewTab.TO_MODEL
-                                    showPreviewSheet = true
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier.testTag("distill_source_preview_model"),
-                            ) {
-                                Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
-                                Text(
-                                    text = stringResource(R.string.distill_preview_to_distill_model),
-                                    modifier = Modifier.padding(start = 5.dp),
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    previewInitialTab = DistillPreviewTab.TO_ASSISTANT
-                                    showPreviewSheet = true
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier.testTag("distill_source_preview_assistant"),
-                            ) {
-                                Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
-                                Text(
-                                    text = stringResource(R.string.distill_preview_to_assistant),
-                                    modifier = Modifier.padding(start = 5.dp),
-                                )
-                            }
-                            if (session.supplementText.isNotBlank() ||
-                                session.outputFormat != selectedRawTemplate.outputFormat ||
-                                session.blockRunOverrides.isNotEmpty()
-                            ) {
-                                OutlinedButton(
-                                    onClick = { showSaveAsTemplateDialog = true },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                    modifier = Modifier.testTag("distill_source_save_as_template"),
-                                ) {
-                                    Icon(HugeIcons.FloppyDisk, null, modifier = Modifier.size(15.dp))
-                                    Text(
-                                        text = stringResource(R.string.distill_source_save_as_template),
-                                        modifier = Modifier.padding(start = 5.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 4. Model, Provider, Thinking Effort & Stream Override
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.distill_source_model_label),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        SourceModelPickerContent(
-                            settings = settings,
-                            selection = session.modelConfig,
-                            configDefault = state.config.defaultModel,
-                            isSettingsDefaultMode = false,
-                            onSelectionChange = { nextModel ->
-                                val prevModel = session.modelConfig
-                                session.modelConfig = nextModel
-                                if (prevModel?.providerId != nextModel?.providerId ||
-                                    prevModel?.modelId != nextModel?.modelId ||
-                                    prevModel?.thinkingEffort != nextModel?.thinkingEffort
-                                ) {
-                                    session.markRetryEdited(SourceRetryEditField.MODEL)
-                                }
-                                if (prevModel?.streamOverride != nextModel?.streamOverride) {
-                                    session.markRetryEdited(SourceRetryEditField.STREAM)
-                                }
-                                session.markDirty()
-                            },
-                            onOpenProviders = onOpenProviders,
-                        )
                     }
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-            // Bottom action bar: manual style authoring shortcut + primary Start / Re-extract button
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier.fillMaxWidth().testTag("distill_source_input_mode"),
             ) {
-                val blockedHint = when {
-                    hasMaterialConflicts -> stringResource(R.string.distill_mat_conflict_banner_title)
-                    usingBook && (if (isSeparateMode) !anyActiveMaterialTextAvailable else !allActiveMaterialsTextAvailable) ->
-                        stringResource(R.string.distill_book_text_unavailable)
-                    blockedByRangeReview -> stringResource(R.string.distill_mat_sample_range_needs_check)
-                    usingBook && !hasValidAssignedBlocks -> stringResource(R.string.distill_mat_assigned_empty_hint)
-                    usingBook && activeMaterialEffectiveChars <= 0 && anyActiveSamplingMode ->
-                        stringResource(R.string.distill_mat_sample_empty_start_hint)
-                    usingBook && activeMaterialEffectiveChars <= 0 -> stringResource(R.string.distill_book_no_chapters_selected_hint)
-                    usingBook && !hasValidBatchOptions -> stringResource(R.string.distill_batch_manual_require_one)
-                    !usingBook && bookTabSelected && bookController.materials.isNotEmpty() ->
-                        stringResource(R.string.distill_mat_none_active_hint)
-                    !usingBook && bookTabSelected -> stringResource(R.string.distill_book_choose_book_hint)
-                    !hasValidSource -> stringResource(R.string.distill_source_empty_hint)
-                    !hasValidScope -> stringResource(R.string.distill_source_selection_required_hint)
-                    !hasValidTargetBlocks -> stringResource(R.string.distill_job_error_no_target_blocks)
-                    else -> null
-                }
-                if (blockedHint != null && !isJobActive) {
+                SegmentedButton(
+                    selected = !host.bookTabSelected,
+                    onClick = {
+                        if (!host.bookTabSelected) return@SegmentedButton
+                        host.bookTabSelected = false
+                        val id = ui.observedStyleId
+                        val activeId = bookController.activeMaterial?.id
+                        if (id != null && activeId != null) {
+                            host.lastActivatedMaterialId = activeId
+                            host.scope.launch {
+                                val ok = bookController.activate(id, null)
+                                if (!ok) host.bookTabSelected = true
+                            }
+                        }
+                    },
+                    shape = segmentShape(0, 2),
+                    modifier = Modifier.testTag("distill_source_mode_paste"),
+                ) {
                     Text(
-                        text = blockedHint,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        text = stringResource(R.string.distill_book_mode_paste),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                if (session.dirty && session.hasPersistableInput()) {
-                                    flushSession(
-                                        targetSession = session,
-                                        resolvedTemplateProvider = { latestSelectedRawTemplate },
-                                        forceOverwriteFields = emptySet(),
-                                    )
-                                }
-                                onSwitchToStyle()
+                SegmentedButton(
+                    selected = host.bookTabSelected,
+                    onClick = {
+                        if (host.bookTabSelected) return@SegmentedButton
+                        host.bookTabSelected = true
+                        val id = ui.observedStyleId
+                        val list = bookController.materials
+                        if (id != null && list.isNotEmpty() && bookController.activeMaterial == null) {
+                            val targetId = host.lastActivatedMaterialId?.takeIf { lid ->
+                                list.any { it.id == lid }
+                            } ?: list.first().id
+                            host.scope.launch {
+                                bookController.activate(id, targetId)
                             }
-                        },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier.testTag("distill_source_switch_manual"),
+                        }
+                    },
+                    shape = segmentShape(1, 2),
+                    modifier = Modifier.testTag("distill_source_mode_book"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.distill_book_mode_import),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (host.bookTabSelected) {
+                val untitledLabel = stringResource(R.string.distill_untitled)
+                BookSourceSection(
+                    controller = bookController,
+                    targetBlocks = ui.effectiveTargetBlocks,
+                    hasLegacyPastedText = session.sourceField.text.isNotBlank(),
+                    onPickSingleReplaceFile = { host.launchBookPicker() },
+                    onPickMoreFiles = { host.launchMultiBookPicker() },
+                    onPasteNewMaterial = { pasteTitle, pasteContent ->
+                        bookController.pasteAsMaterial(
+                            title = pasteTitle,
+                            text = pasteContent,
+                            ensureStyleReady = host::ensureStyleReadyForMaterial,
+                            onPasted = host::onMaterialImportedOrPasted,
+                        )
+                    },
+                    onAddLegacyPasteAsMaterial = host::addLegacyPasteAsMaterial,
+                    onOpenContents = { materialId, focusSection ->
+                        host.openContentsMaterialId = materialId
+                        host.openContentsFocusSection = focusSection
+                    },
+                    onRenameBook = { materialId, title ->
+                        host.scope.launch { bookController.renameBook(materialId, title) }
+                    },
+                    onChangeCharset = { materialId, charset ->
+                        host.scope.launch { bookController.changeCharset(materialId, charset) }
+                    },
+                    onOpenPdfProofread = { materialId, initialPage ->
+                        host.pdfProofreadRequest = DistillPdfProofreadRequest(materialId, initialPage)
+                    },
+                    onOpenMarkdownRefine = { materialId, mode ->
+                        host.scope.launch {
+                            bookController.flushSelection(materialId)
+                            host.markdownRefineRequest = DistillMarkdownRefineRequest(materialId, mode)
+                        }
+                    },
+                    onOpenSamplingSheet = { tab ->
+                        host.openSamplingSheetTab = tab
+                    },
+                    onOpenAiSelection = {
+                        host.scope.launch {
+                            val readyId = ui.observedStyleId ?: run {
+                                val fallbackName = ui.activeMaterial?.title?.ifBlank { ui.activeMaterial.fileName }
+                                    ?: untitledLabel
+                                host.ensureStyleReadyForMaterial(fallbackName)?.first
+                            }
+                            if (readyId != null) {
+                                host.aiSelectionRequest = DistillAiSelectionRequest(initialWorkId = null)
+                            }
+                        }
+                    },
+                    onBatchOptionsChanged = {
+                        session.pendingStartOperationId = null
+                        host.pendingSeparateOperationId = null
+                    },
+                )
+            } else {
+                SourcePastedTextInput(host = host)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourcePastedTextInput(host: SourcePaneHost) {
+    val session = host.session
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 140.dp)
+            .inputSurface(MaterialTheme.shapes.small)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        if (session.sourceField.text.isEmpty()) {
+            Text(
+                text = stringResource(R.string.distill_source_text_placeholder),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
+        }
+        BasicTextField(
+            value = session.sourceField,
+            onValueChange = session::applySourceFieldChange,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                color = MaterialTheme.colorScheme.onSurface,
+            ),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            minLines = 6,
+            maxLines = 14,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("distill_source_input"),
+        )
+    }
+
+    if (session.sourceField.text.isNotBlank()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            TextButton(
+                onClick = host::addLegacyPasteAsMaterial,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.testTag("distill_paste_to_material_btn"),
+            ) {
+                Icon(HugeIcons.Add01, null, modifier = Modifier.size(14.dp))
+                Text(
+                    text = stringResource(R.string.distill_mat_add_legacy_paste),
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(start = 3.dp),
+                )
+            }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = stringResource(R.string.distill_source_scope_label),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            SegmentedButton(
+                selected = session.scopeMode == DistillExtractScopeMode.FULL,
+                onClick = {
+                    session.scopeMode = DistillExtractScopeMode.FULL
+                    session.markRetryEdited(SourceRetryEditField.SELECTION)
+                    session.markDirty()
+                },
+                shape = segmentShape(0, 2),
+                modifier = Modifier.testTag("distill_scope_full"),
+            ) {
+                Text(stringResource(R.string.distill_source_scope_full))
+            }
+            SegmentedButton(
+                selected = session.scopeMode == DistillExtractScopeMode.SELECTION,
+                onClick = {
+                    session.scopeMode = DistillExtractScopeMode.SELECTION
+                    if (!session.sourceField.selection.collapsed) {
+                        session.pinCurrentSelection()
+                    } else {
+                        session.markRetryEdited(SourceRetryEditField.SELECTION)
+                        session.markDirty()
+                    }
+                },
+                shape = segmentShape(1, 2),
+                modifier = Modifier.testTag("distill_scope_selection"),
+            ) {
+                Text(stringResource(R.string.distill_source_scope_selection))
+            }
+        }
+
+        if (session.scopeMode == DistillExtractScopeMode.SELECTION) {
+            SourceSelectionRangeBox(
+                sourceText = session.sourceField.text,
+                liveSelection = session.sourceField.selection,
+                pinnedSelection = session.pinnedSelection,
+                onPinCurrent = session::pinCurrentSelection,
+                onClearSelection = session::clearPinnedSelection,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SourceTargetCard(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    val session = host.session
+    val boundTemplate = ui.boundTemplate
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_source_target_label),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = session.targetMode == DistillExtractTargetMode.FULL,
+                    onClick = {
+                        session.targetMode = DistillExtractTargetMode.FULL
+                        session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
+                        session.markDirty()
+                    },
+                    shape = segmentShape(0, 2),
+                    modifier = Modifier.testTag("distill_target_full"),
+                ) {
+                    Text(stringResource(R.string.distill_source_target_full))
+                }
+                SegmentedButton(
+                    selected = session.targetMode == DistillExtractTargetMode.PARTIAL,
+                    onClick = {
+                        session.targetMode = DistillExtractTargetMode.PARTIAL
+                        if (session.selectedBlockIds.isEmpty()) {
+                            session.selectedBlockIds = boundTemplate.blocks
+                                .filter { it.enabled }
+                                .map { it.id }
+                                .toSet()
+                        }
+                        session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
+                        session.markDirty()
+                    },
+                    shape = segmentShape(1, 2),
+                    modifier = Modifier.testTag("distill_target_partial"),
+                ) {
+                    Text(stringResource(R.string.distill_source_target_partial))
+                }
+            }
+
+            if (session.targetMode == DistillExtractTargetMode.PARTIAL) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = stringResource(R.string.distill_source_go_manual),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = stringResource(
+                                R.string.distill_source_selected_blocks_count,
+                                session.selectedBlockIds.count { id -> boundTemplate.blocks.any { it.id == id } },
+                                boundTemplate.blocks.size,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    session.selectedBlockIds = boundTemplate.blocks.map { it.id }.toSet()
+                                    session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
+                                    session.markDirty()
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    stringResource(R.string.distill_multiselect_pick_all),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    session.selectedBlockIds = emptySet()
+                                    session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
+                                    session.markDirty()
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    stringResource(R.string.distill_multiselect_clear),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
                     }
 
-                    val isReExtract = matchedStyleDetail?.blocks?.any { it.content.isNotBlank() } == true
-                    Button(
-                        onClick = {
-                            if (isSeparateMode) {
-                                startSeparateExtraction()
-                            } else {
-                                startNewExtraction()
-                            }
-                        },
-                        enabled = canStart,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("distill_source_start"),
-                    ) {
-                        if (isJobActive || jobActionBusy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                            Text(
-                                text = stringResource(R.string.distill_status_running),
-                                modifier = Modifier.padding(start = 6.dp),
-                                maxLines = 1,
-                            )
-                        } else {
-                            Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
-                            Text(
-                                text = when {
-                                    isSeparateMode -> stringResource(
-                                        R.string.distill_mat_start_separate,
-                                        activeMaterials.size,
-                                    )
-                                    isReExtract -> stringResource(R.string.distill_source_restart)
-                                    else -> stringResource(R.string.distill_start)
+                    boundTemplate.blocks.forEachIndexed { idx, block ->
+                        val selected = block.id in session.selectedBlockIds
+                        val runOverride = session.blockRunOverrides[block.id]
+                        val effectiveTier = runOverride?.tierOverride
+                            ?: block.effectiveTier(boundTemplate.tier)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("distill_partial_block_${block.id}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CliChoiceChip(
+                                label = "${idx + 1}. ${block.title}",
+                                selected = selected,
+                                onClick = {
+                                    session.selectedBlockIds = if (selected) {
+                                        session.selectedBlockIds - block.id
+                                    } else {
+                                        session.selectedBlockIds + block.id
+                                    }
+                                    session.markRetryEdited(SourceRetryEditField.TARGET_BLOCKS)
+                                    session.markDirty()
                                 },
-                                modifier = Modifier.padding(start = 6.dp),
-                                maxLines = 1,
+                                modifier = Modifier.weight(1f),
                             )
+                            if (selected) {
+                                CliChoiceChip(
+                                    label = stringResource(effectiveTier.labelRes),
+                                    selected = runOverride?.tierOverride != null,
+                                    onClick = {
+                                        val nextTier = DistillTier.entries[(effectiveTier.ordinal + 1) % DistillTier.entries.size]
+                                        val nextOverride = (runOverride ?: DistillBlockRunOverride(block.id))
+                                            .copy(tierOverride = nextTier)
+                                        session.blockRunOverrides =
+                                            session.blockRunOverrides + (block.id to nextOverride)
+                                    },
+                                    modifier = Modifier.testTag("distill_partial_block_tier_${block.id}"),
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
 
-    var bookPreviewExcerpt by remember(draftId) { mutableStateOf<BookPreviewExcerpt?>(null) }
-    var bookPreviewLoading by remember(draftId) { mutableStateOf(false) }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SourceTemplateCard(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+    onConsolidateChange: (Boolean) -> Unit,
+) {
+    val session = host.session
+    val selectedRawTemplate = ui.selectedRawTemplate
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_source_template_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = { host.openTemplateEditor(ui.input.state.config) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier.testTag("distill_source_edit_template"),
+                    ) {
+                        Icon(HugeIcons.PencilEdit01, null, modifier = Modifier.size(14.dp))
+                        Text(
+                            text = stringResource(R.string.edit),
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(start = 3.dp),
+                        )
+                    }
+                    TextButton(
+                        onClick = host.latestCallbacks.onOpenSettings,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier.testTag("distill_source_open_settings"),
+                    ) {
+                        Icon(HugeIcons.Settings02, null, modifier = Modifier.size(14.dp))
+                        Text(
+                            text = stringResource(R.string.distill_settings_title),
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(start = 3.dp),
+                        )
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ui.allTemplates.forEach { tmpl ->
+                    val label = when (tmpl.id) {
+                        DistillTemplate.BUILTIN_BRIEF_ID -> stringResource(R.string.distill_template_brief)
+                        DistillTemplate.BUILTIN_DETAILED_ID -> stringResource(R.string.distill_template_detailed)
+                        DistillTemplate.BUILTIN_PROFESSIONAL_ID -> stringResource(R.string.distill_template_professional)
+                        else -> tmpl.name
+                    }
+                    CliChoiceChip(
+                        label = label,
+                        selected = tmpl.id == selectedRawTemplate.id,
+                        onClick = {
+                            if (session.styleId == null && tmpl.id != session.templateId) {
+                                val oldById = selectedRawTemplate.blocks.associateBy { it.id }
+                                val nextByKey = tmpl.blocks
+                                    .filter { !it.key.isNullOrBlank() }
+                                    .groupBy { it.key!! }
+                                    .filterValues { it.size == 1 }
+                                    .mapValues { it.value.first().id }
+                                val nextValidIds = tmpl.blocks.mapTo(HashSet()) { it.id }
+                                session.selectedBlockIds = session.selectedBlockIds.mapNotNullTo(LinkedHashSet()) { oldId ->
+                                    oldId.takeIf { it in nextValidIds }
+                                        ?: oldById[oldId]?.key?.let { nextByKey[it] }
+                                }
+                            }
+                            session.templateId = tmpl.id
+                            session.explicitTemplateChanged = true
+                            session.outputFormat = tmpl.outputFormat
+                            session.blockRunOverrides = emptyMap()
+                            session.invalidatePendingCreatePlan()
+                            session.markDirty()
+                        },
+                        modifier = Modifier.testTag("distill_source_template_${tmpl.id}"),
+                    )
+                }
+            }
+
+            if (ui.boundTemplate.tier == DistillTier.PROFESSIONAL) {
+                SourceProfessionalEstimate(
+                    host = host,
+                    ui = ui,
+                    onConsolidateChange = onConsolidateChange,
+                )
+            }
+
+            Surface(
+                onClick = { host.formatSectionExpanded = !host.formatSectionExpanded },
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth().testTag("distill_source_toggle_format"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.distill_template_tab_format),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = distillFormatCompactSummary(session.outputFormat),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = stringResource(
+                            if (host.formatSectionExpanded) R.string.distill_collapse_card
+                            else R.string.distill_expand_card,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            if (host.formatSectionExpanded) {
+                TemplateFormatEditorSection(
+                    format = session.outputFormat,
+                    onFormatChange = { next ->
+                        session.outputFormat = next
+                        session.markDirty()
+                    },
+                    showReExtractionHint = ui.writingStyleChangedOnExisting,
+                    onRequestReExtract = if (ui.canStart) {
+                        { host.startNewExtraction() }
+                    } else null,
+                )
+            }
+
+            OutlinedTextField(
+                value = session.supplementText,
+                onValueChange = {
+                    session.supplementText = it
+                    session.markRetryEdited(SourceRetryEditField.SUPPLEMENT)
+                    session.markDirty()
+                },
+                label = { Text(stringResource(R.string.distill_source_supplement_label)) },
+                placeholder = { Text(stringResource(R.string.distill_source_supplement_hint)) },
+                minLines = 2,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth().testTag("distill_source_supplement"),
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        host.previewInitialTab = DistillPreviewTab.TO_MODEL
+                        host.showPreviewSheet = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("distill_source_preview_model"),
+                ) {
+                    Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
+                    Text(
+                        text = stringResource(R.string.distill_preview_to_distill_model),
+                        modifier = Modifier.padding(start = 5.dp),
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        host.previewInitialTab = DistillPreviewTab.TO_ASSISTANT
+                        host.showPreviewSheet = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("distill_source_preview_assistant"),
+                ) {
+                    Icon(HugeIcons.Eye, null, modifier = Modifier.size(15.dp))
+                    Text(
+                        text = stringResource(R.string.distill_preview_to_assistant),
+                        modifier = Modifier.padding(start = 5.dp),
+                    )
+                }
+                if (session.supplementText.isNotBlank() ||
+                    session.outputFormat != selectedRawTemplate.outputFormat ||
+                    session.blockRunOverrides.isNotEmpty()
+                ) {
+                    OutlinedButton(
+                        onClick = { host.showSaveAsTemplateDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("distill_source_save_as_template"),
+                    ) {
+                        Icon(HugeIcons.FloppyDisk, null, modifier = Modifier.size(15.dp))
+                        Text(
+                            text = stringResource(R.string.distill_source_save_as_template),
+                            modifier = Modifier.padding(start = 5.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceProfessionalEstimate(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+    onConsolidateChange: (Boolean) -> Unit,
+) {
+    val session = host.session
+    val bookController = host.bookController
+    val targets = ui.effectiveTargetBlocks.filter {
+        session.targetMode == DistillExtractTargetMode.PARTIAL || it.enabled
+    }
+    val options = bookController.effectiveBatchOptions()
+    val requests = remember(
+        targets,
+        ui.participatingMaterials,
+        ui.isAssignedMode,
+        ui.isSeparateMode,
+        options,
+        bookController.capacity,
+        bookController.selectionRevisionToken,
+        ui.consolidate,
+    ) {
+        val limit = bookController.capacity?.availableTokens?.takeIf { it > 0 }
+        val counts = ui.participatingMaterials.associateWith { mat ->
+            val selected = bookController.selectedSetFor(mat)
+            val ranges = effectiveRangesForMaterial(mat, selected, taskSamplingActive = ui.anyActiveSamplingMode)
+            val tokens = estimateTokensForRanges(mat, ranges)
+            val manual = estimateManualBatchCount(
+                mat.sections, selected, options.tokensPerBatch, options.chaptersPerBatch, ranges,
+            )
+            tokens to (manual ?: 0)
+        }
+        val runs = if (ui.isSeparateMode) ui.participatingMaterials.map { listOf(it) } else listOf(ui.participatingMaterials)
+        runs.sumOf { materials ->
+            var covered = 0
+            val calls = targets.sumOf { block ->
+                val sources = if (ui.isAssignedMode) materials.filter {
+                    block.id in bookController.effectiveBlockIdsFor(it)
+                } else materials
+                if (ui.isAssignedMode && sources.isEmpty()) 0 else {
+                    covered++
+                    val tokens = sources.sumOf { counts.getValue(it).first.toLong() }
+                    val batches = when (options.mode) {
+                        DistillBatchMode.SINGLE -> 0
+                        DistillBatchMode.MANUAL -> sources.sumOf { counts.getValue(it).second }
+                        DistillBatchMode.AUTO -> if (limit != null && tokens > limit) {
+                            ((tokens + limit - 1) / limit).toInt()
+                        } else 0
+                    }
+                    1 + if (batches > 1) batches else 0
+                }
+            }
+            calls + if (covered > 1 && ui.consolidate) 1 else 0
+        }
+    }
+    if (targets.size > 1) {
+        CliChoiceChip(
+            label = stringResource(R.string.distill_consolidate),
+            selected = ui.consolidate,
+            onClick = { onConsolidateChange(!ui.consolidate) },
+        )
+    }
+    Text(stringResource(R.string.distill_request_estimate, requests), style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun SourceModelCard(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    val session = host.session
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.distill_source_model_label),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            SourceModelPickerContent(
+                settings = ui.input.settings,
+                selection = session.modelConfig,
+                configDefault = ui.input.state.config.defaultModel,
+                isSettingsDefaultMode = false,
+                onSelectionChange = { nextModel ->
+                    val prevModel = session.modelConfig
+                    session.modelConfig = nextModel
+                    if (prevModel?.providerId != nextModel?.providerId ||
+                        prevModel?.modelId != nextModel?.modelId ||
+                        prevModel?.thinkingEffort != nextModel?.thinkingEffort
+                    ) {
+                        session.markRetryEdited(SourceRetryEditField.MODEL)
+                    }
+                    if (prevModel?.streamOverride != nextModel?.streamOverride) {
+                        session.markRetryEdited(SourceRetryEditField.STREAM)
+                    }
+                    session.markDirty()
+                },
+                onOpenProviders = host.latestCallbacks.onOpenProviders,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SourcePaneBottomBar(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val blockedHint = when {
+            ui.hasMaterialConflicts -> stringResource(R.string.distill_mat_conflict_banner_title)
+            ui.usingBook && (if (ui.isSeparateMode) !ui.anyActiveMaterialTextAvailable else !ui.allActiveMaterialsTextAvailable) ->
+                stringResource(R.string.distill_book_text_unavailable)
+            ui.blockedByRangeReview -> stringResource(R.string.distill_mat_sample_range_needs_check)
+            ui.usingBook && !ui.hasValidAssignedBlocks -> stringResource(R.string.distill_mat_assigned_empty_hint)
+            ui.usingBook && ui.activeMaterialEffectiveChars <= 0 && ui.anyActiveSamplingMode ->
+                stringResource(R.string.distill_mat_sample_empty_start_hint)
+            ui.usingBook && ui.activeMaterialEffectiveChars <= 0 -> stringResource(R.string.distill_book_no_chapters_selected_hint)
+            ui.usingBook && !ui.hasValidBatchOptions -> stringResource(R.string.distill_batch_manual_require_one)
+            !ui.usingBook && host.bookTabSelected && host.bookController.materials.isNotEmpty() ->
+                stringResource(R.string.distill_mat_none_active_hint)
+            !ui.usingBook && host.bookTabSelected -> stringResource(R.string.distill_book_choose_book_hint)
+            !ui.hasValidSource -> stringResource(R.string.distill_source_empty_hint)
+            !ui.hasValidScope -> stringResource(R.string.distill_source_selection_required_hint)
+            !ui.hasValidTargetBlocks -> stringResource(R.string.distill_job_error_no_target_blocks)
+            else -> null
+        }
+        if (blockedHint != null && !ui.isJobActive) {
+            Text(
+                text = blockedHint,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = host::switchToManualStyle,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.testTag("distill_source_switch_manual"),
+            ) {
+                Text(
+                    text = stringResource(R.string.distill_source_go_manual),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            val isReExtract = ui.matchedStyleDetail?.blocks?.any { it.content.isNotBlank() } == true
+            Button(
+                onClick = {
+                    if (ui.isSeparateMode) {
+                        host.startSeparateExtraction()
+                    } else {
+                        host.startNewExtraction()
+                    }
+                },
+                enabled = ui.canStart,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("distill_source_start"),
+            ) {
+                if (ui.isJobActive || host.jobActionBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Text(
+                        text = stringResource(R.string.distill_status_running),
+                        modifier = Modifier.padding(start = 6.dp),
+                        maxLines = 1,
+                    )
+                } else {
+                    Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = when {
+                            ui.isSeparateMode -> stringResource(
+                                R.string.distill_mat_start_separate,
+                                ui.activeMaterials.size,
+                            )
+                            isReExtract -> stringResource(R.string.distill_source_restart)
+                            else -> stringResource(R.string.distill_start)
+                        },
+                        modifier = Modifier.padding(start = 6.dp),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourcePaneOverlays(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    SourcePreviewOverlay(host = host, ui = ui)
+    SourceMaterialOverlays(host = host, ui = ui)
+    SourceTemplateEditorOverlay(host = host, ui = ui)
+    SourceUnconfirmedBatchDialog(host = host)
+
+    if (host.showSaveAsTemplateDialog) {
+        val suggestedName = host.context.getString(
+            R.string.distill_template_duplicate_name,
+            ui.selectedRawTemplate.name,
+        )
+        SaveSupplementAsTemplateDialog(
+            initialName = suggestedName,
+            onConfirm = { newName ->
+                host.saveSupplementAsTemplate(ui.boundTemplate, newName)
+            },
+            onDismiss = { host.showSaveAsTemplateDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun SourcePreviewOverlay(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    val session = host.session
+    val bookController = host.bookController
+    var bookPreviewExcerpt by remember(host.draftId) { mutableStateOf<BookPreviewExcerpt?>(null) }
+    var bookPreviewLoading by remember(host.draftId) { mutableStateOf(false) }
+
     LaunchedEffect(
-        showPreviewSheet,
-        participatingMaterials,
-        anyActiveSamplingMode,
+        host.showPreviewSheet,
+        ui.participatingMaterials,
+        ui.anyActiveSamplingMode,
         bookController.selectionRevisionToken,
     ) {
-        if (!showPreviewSheet || participatingMaterials.isEmpty()) {
+        if (!host.showPreviewSheet || ui.participatingMaterials.isEmpty()) {
             bookPreviewExcerpt = null
             bookPreviewLoading = false
             return@LaunchedEffect
@@ -4144,115 +4586,124 @@ internal fun SourcePaneContent(
         bookPreviewLoading = true
         bookPreviewExcerpt = runCatching {
             loadMaterialsPreviewExcerpt(
-                materialService = materialService,
-                activeMaterials = participatingMaterials,
+                materialService = host.services.materialService,
+                activeMaterials = ui.participatingMaterials,
                 selectedByMaterial = { bookController.selectedSetFor(it) },
-                taskSamplingActive = anyActiveSamplingMode,
+                taskSamplingActive = ui.anyActiveSamplingMode,
             )
         }.getOrNull()
         bookPreviewLoading = false
     }
 
-    if (showPreviewSheet) {
-        val previewEffectiveMaterials = participatingMaterials.filter { mat ->
-            effectiveRangesForMaterial(
-                mat,
-                bookController.selectedSetFor(mat),
-                taskSamplingActive = anyActiveSamplingMode,
-            ).isNotEmpty()
-        }
-        val previewIsBookExcerpt = activeMaterials.isNotEmpty() && (
-            anyActiveSamplingMode ||
-                participatingMaterials.any { mat ->
-                    val selSet = bookController.selectedSetFor(mat)
-                    mat.excluded.isNotEmpty() ||
-                        mat.sections.withIndex().any { (idx, sec) ->
-                            idx !in selSet && !sec.supplement && sec.end > sec.start
-                        }
-                }
-            )
-        val previewTitleSources = previewEffectiveMaterials.ifEmpty { participatingMaterials }
-        val previewBookTitle = when {
-            previewTitleSources.size == 1 -> previewTitleSources.first().title.takeIf { it.isNotBlank() }
-                ?: session.name.trim().takeIf { it.isNotEmpty() }
-            previewTitleSources.size > 1 -> previewTitleSources.joinToString(" / ") { it.title.ifBlank { it.fileName } }
-            else -> session.name.trim().takeIf { it.isNotEmpty() }
-        }
-        TemplateDualPreviewSheet(
-            template = boundTemplate,
-            builtIns = builtIns,
-            sourceText = if (activeMaterials.isNotEmpty()) bookPreviewExcerpt?.text.orEmpty() else session.sourceField.text,
-            sourceTitle = previewBookTitle,
-            selection = if (activeMaterials.isEmpty() && session.scopeMode == DistillExtractScopeMode.SELECTION) session.pinnedSelection else null,
-            isSelectionScope = activeMaterials.isEmpty() && session.scopeMode == DistillExtractScopeMode.SELECTION,
-            isExcerpt = previewIsBookExcerpt,
-            sourceBeginningOnly = activeMaterials.isNotEmpty() && bookPreviewExcerpt?.truncated == true,
-            sourceLoading = activeMaterials.isNotEmpty() && bookPreviewLoading,
-            selectedBlockIds = effectiveSelectedBlockIds,
-            outputFormatOverride = session.outputFormat,
-            blockRunOverrides = session.blockRunOverrides,
-            customInstruction = DistillPrompt.instructions(session.supplementText, state.config.enabledHabitReference),
-            currentStyleBlocks = matchedStyleDetail?.blocks?.map { it.toFormatInput() }.orEmpty(),
-            requiresReExtraction = writingStyleChangedOnExisting,
-            onTriggerReExtract = if (canStart) {
-                {
-                    showPreviewSheet = false
-                    if (isSeparateMode) startSeparateExtraction() else startNewExtraction()
-                }
-            } else null,
-            onCopyText = onCopyText,
-            onDismiss = { showPreviewSheet = false },
-            initialTab = previewInitialTab,
-        )
-    }
+    if (!host.showPreviewSheet) return
 
-    val contentsMaterial = openContentsMaterialId?.let { bookController.findMaterial(it) }
+    val previewEffectiveMaterials = ui.participatingMaterials.filter { mat ->
+        effectiveRangesForMaterial(
+            mat,
+            bookController.selectedSetFor(mat),
+            taskSamplingActive = ui.anyActiveSamplingMode,
+        ).isNotEmpty()
+    }
+    val previewIsBookExcerpt = ui.activeMaterials.isNotEmpty() && (
+        ui.anyActiveSamplingMode ||
+            ui.participatingMaterials.any { mat ->
+                val selSet = bookController.selectedSetFor(mat)
+                mat.excluded.isNotEmpty() ||
+                    mat.sections.withIndex().any { (idx, sec) ->
+                        idx !in selSet && !sec.supplement && sec.end > sec.start
+                    }
+            }
+        )
+    val previewTitleSources = previewEffectiveMaterials.ifEmpty { ui.participatingMaterials }
+    val previewBookTitle = when {
+        previewTitleSources.size == 1 -> previewTitleSources.first().title.takeIf { it.isNotBlank() }
+            ?: session.name.trim().takeIf { it.isNotEmpty() }
+        previewTitleSources.size > 1 -> previewTitleSources.joinToString(" / ") { it.title.ifBlank { it.fileName } }
+        else -> session.name.trim().takeIf { it.isNotEmpty() }
+    }
+    TemplateDualPreviewSheet(
+        template = ui.boundTemplate,
+        builtIns = host.services.builtIns,
+        sourceText = if (ui.activeMaterials.isNotEmpty()) bookPreviewExcerpt?.text.orEmpty() else session.sourceField.text,
+        sourceTitle = previewBookTitle,
+        selection = if (ui.activeMaterials.isEmpty() && session.scopeMode == DistillExtractScopeMode.SELECTION) session.pinnedSelection else null,
+        isSelectionScope = ui.activeMaterials.isEmpty() && session.scopeMode == DistillExtractScopeMode.SELECTION,
+        isExcerpt = previewIsBookExcerpt,
+        sourceBeginningOnly = ui.activeMaterials.isNotEmpty() && bookPreviewExcerpt?.truncated == true,
+        sourceLoading = ui.activeMaterials.isNotEmpty() && bookPreviewLoading,
+        selectedBlockIds = ui.effectiveSelectedBlockIds,
+        outputFormatOverride = session.outputFormat,
+        blockRunOverrides = session.blockRunOverrides,
+        customInstruction = DistillPrompt.instructions(session.supplementText, ui.input.state.config.enabledHabitReference),
+        currentStyleBlocks = ui.matchedStyleDetail?.blocks?.map { it.toFormatInput() }.orEmpty(),
+        requiresReExtraction = ui.writingStyleChangedOnExisting,
+        onTriggerReExtract = if (ui.canStart) {
+            {
+                host.showPreviewSheet = false
+                if (ui.isSeparateMode) host.startSeparateExtraction() else host.startNewExtraction()
+            }
+        } else null,
+        onCopyText = host.latestCallbacks.onCopyText,
+        onDismiss = { host.showPreviewSheet = false },
+        initialTab = host.previewInitialTab,
+    )
+}
+
+@Composable
+private fun SourceMaterialOverlays(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    val bookController = host.bookController
+    val session = host.session
+    val callbacks = host.latestCallbacks
+
+    val contentsMaterial = host.openContentsMaterialId?.let { bookController.findMaterial(it) }
     if (contentsMaterial != null) {
         BookContentsSheet(
             material = contentsMaterial,
             controller = bookController,
-            initialFocusSection = openContentsFocusSection,
+            initialFocusSection = host.openContentsFocusSection,
             onOpenPdfProofread = { matId, page ->
-                openContentsMaterialId = null
-                openContentsFocusSection = null
-                pdfProofreadRequest = DistillPdfProofreadRequest(matId, page)
+                host.openContentsMaterialId = null
+                host.openContentsFocusSection = null
+                host.pdfProofreadRequest = DistillPdfProofreadRequest(matId, page)
             },
             onOpenMarkdownRefine = { matId, mode ->
-                openContentsMaterialId = null
-                openContentsFocusSection = null
-                scope.launch {
+                host.openContentsMaterialId = null
+                host.openContentsFocusSection = null
+                host.scope.launch {
                     bookController.flushSelection(matId)
-                    markdownRefineRequest = DistillMarkdownRefineRequest(matId, mode)
+                    host.markdownRefineRequest = DistillMarkdownRefineRequest(matId, mode)
                 }
             },
             onOpenSamplingSheet = { tab ->
-                openContentsMaterialId = null
-                openContentsFocusSection = null
-                openSamplingSheetTab = tab
+                host.openContentsMaterialId = null
+                host.openContentsFocusSection = null
+                host.openSamplingSheetTab = tab
             },
             onDismiss = {
-                openContentsMaterialId = null
-                openContentsFocusSection = null
+                host.openContentsMaterialId = null
+                host.openContentsFocusSection = null
             },
         )
     }
 
-    openSamplingSheetTab?.let { tab ->
+    host.openSamplingSheetTab?.let { tab ->
         DistillSamplingSheet(
-            activeMaterials = activeMaterials,
+            activeMaterials = ui.activeMaterials,
             controller = bookController,
             initialTab = tab,
             onOpenBookForManualPick = { matId ->
-                openSamplingSheetTab = null
-                openContentsMaterialId = matId
-                openContentsFocusSection = null
+                host.openSamplingSheetTab = null
+                host.openContentsMaterialId = matId
+                host.openContentsFocusSection = null
             },
-            onDismiss = { openSamplingSheetTab = null },
+            onDismiss = { host.openSamplingSheetTab = null },
         )
     }
 
-    // Direct host mounts for the three independent feature sheets (see docs/提炼-2026-12-26/手机接入.md)
-    pdfProofreadRequest?.let { req ->
+    host.pdfProofreadRequest?.let { req ->
         val pdfMat = bookController.findMaterial(req.materialId)
         if (pdfMat != null) {
             DistillPdfProofreadSheet(
@@ -4260,60 +4711,60 @@ internal fun SourcePaneContent(
                 initialPage = req.initialPage,
                 onMaterialUpdated = { updated -> bookController.recordExternalUpdate(updated) },
                 onPickOriginalFile = { onPicked ->
-                    pendingPdfOriginalCallback = onPicked
-                    pdfOriginalPicker.launch(arrayOf("application/pdf", "*/*"))
+                    host.pendingPdfOriginalCallback = onPicked
+                    host.launchPdfOriginalPicker()
                 },
-                onCopyText = onCopyText,
-                onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
-                onDismiss = { pdfProofreadRequest = null },
+                onCopyText = callbacks.onCopyText,
+                onShowMessage = { text, isError -> callbacks.onShowMessage(text, isError, null, null) },
+                onDismiss = { host.pdfProofreadRequest = null },
             )
         } else {
-            pdfProofreadRequest = null
+            host.pdfProofreadRequest = null
         }
     }
 
-    markdownRefineRequest?.let { req ->
+    host.markdownRefineRequest?.let { req ->
         val refineMat = bookController.findMaterial(req.materialId)
-        val styleIdForSheet = observedStyleId
+        val styleIdForSheet = ui.observedStyleId
         if (refineMat != null && styleIdForSheet != null) {
             DistillMarkdownRefineSheet(
                 styleId = styleIdForSheet,
                 material = refineMat,
                 selectedSectionIndices = bookController.selectedSetFor(refineMat),
                 initialMode = req.initialMode,
-                settings = settings,
-                defaultModel = session.modelConfig ?: state.config.defaultModel,
-                onSaveMarkdownDocument = ::launchSaveMarkdownDocument,
-                onShareMarkdownDocument = ::launchShareMarkdownDocument,
+                settings = ui.input.settings,
+                defaultModel = session.modelConfig ?: ui.input.state.config.defaultModel,
+                onSaveMarkdownDocument = host::launchSaveMarkdownDocument,
+                onShareMarkdownDocument = host::launchShareMarkdownDocument,
                 onMaterialUpdated = { updated -> bookController.recordExternalUpdate(updated) },
-                onOpenProviders = onOpenProviders,
-                onCopyText = onCopyText,
-                onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
-                onDismiss = { markdownRefineRequest = null },
+                onOpenProviders = callbacks.onOpenProviders,
+                onCopyText = callbacks.onCopyText,
+                onShowMessage = { text, isError -> callbacks.onShowMessage(text, isError, null, null) },
+                onDismiss = { host.markdownRefineRequest = null },
             )
         } else {
-            markdownRefineRequest = null
+            host.markdownRefineRequest = null
         }
     }
 
-    aiSelectionRequest?.let { req ->
-        val styleIdForSheet = observedStyleId
+    host.aiSelectionRequest?.let { req ->
+        val styleIdForSheet = ui.observedStyleId
         if (styleIdForSheet != null) {
-            val hostMode = if (activeMaterials.size >= 2) {
+            val hostMode = if (ui.activeMaterials.size >= 2) {
                 bookController.multiMaterialMode.wireValue
             } else {
                 "combined"
             }
             DistillAiSelectionSheet(
                 styleId = styleIdForSheet,
-                materials = activeMaterials,
+                materials = ui.activeMaterials,
                 materialMode = hostMode,
-                targetBlocks = effectiveTargetBlocks,
-                extractionModel = session.modelConfig ?: state.config.defaultModel,
-                settings = settings,
+                targetBlocks = ui.effectiveTargetBlocks,
+                extractionModel = session.modelConfig ?: ui.input.state.config.defaultModel,
+                settings = ui.input.settings,
                 initialWorkId = req.initialWorkId,
                 onFlushBeforeStart = {
-                    buildConfirmedStartContext(
+                    host.buildConfirmedStartContext(
                         opId = Uuid.random().toString(),
                         forceNonStream = false,
                         selectionWorkId = null,
@@ -4321,316 +4772,159 @@ internal fun SourcePaneContent(
                     )
                 },
                 onStartExtractionWithWork = { selectionWorkId ->
-                    aiSelectionRequest = null
-                    if (isSeparateMode) {
-                        startSeparateExtraction(selectionWorkId = selectionWorkId)
+                    host.aiSelectionRequest = null
+                    if (ui.isSeparateMode) {
+                        host.startSeparateExtraction(selectionWorkId = selectionWorkId)
                     } else {
-                        startNewExtraction(selectionWorkId = selectionWorkId)
+                        host.startNewExtraction(selectionWorkId = selectionWorkId)
                     }
                 },
                 onDownstreamJobStarted = { startedJobId, targetStyleId ->
-                    aiSelectionRequest = null
-                    if (targetStyleId == draftId) {
-                        trackedJobId = startedJobId
-                        dismissedJobKey = null
+                    host.aiSelectionRequest = null
+                    if (targetStyleId == host.draftId) {
+                        host.trackJob(startedJobId)
+                        host.dismissedJobKey = null
                     } else {
-                        onOpenStyle(targetStyleId, DistillWorkspaceTab.SOURCE, startedJobId)
+                        callbacks.onOpenStyle(targetStyleId, DistillWorkspaceTab.SOURCE, startedJobId)
                     }
                 },
-                onOpenProviders = onOpenProviders,
-                onCopyText = onCopyText,
-                onShowMessage = { text, isError -> onShowMessage(text, isError, null, null) },
-                onDismiss = { aiSelectionRequest = null },
+                onOpenProviders = callbacks.onOpenProviders,
+                onCopyText = callbacks.onCopyText,
+                onShowMessage = { text, isError -> callbacks.onShowMessage(text, isError, null, null) },
+                onDismiss = { host.aiSelectionRequest = null },
             )
         } else {
-            aiSelectionRequest = null
+            host.aiSelectionRequest = null
         }
     }
+}
 
-    if (showTemplateEditor) {
-        TemplateEditorSheet(
-            template = selectedRawTemplate,
-            builtIns = builtIns,
-            isDefault = selectedRawTemplate.id == state.config.defaultTemplateId,
-            saving = templateSaving,
-            conflict = templateConflict,
-            sourceTextForPreview = if (session.scopeMode == DistillExtractScopeMode.SELECTION &&
-                session.pinnedSelection != null
-            ) {
-                DistillPrompt.sliceSourceText(session.sourceField.text, session.pinnedSelection)
-            } else {
-                session.sourceField.text
-            },
-            currentStyleBlocksForPreview = matchedStyleDetail?.blocks?.map { it.toFormatInput() }.orEmpty(),
-            onSave = { draft, base, forceOverwrite ->
-                if (templateSaving) return@TemplateEditorSheet
-                templateSaving = true
-                scope.launch {
-                    try {
-                        val req = DistillTemplateSaveRequest(
-                            template = draft,
-                            baseRevision = base.revision,
-                            baseTemplate = base,
-                            forceOverwrite = forceOverwrite,
-                        )
-                        when (val result = onSaveTemplate(req)) {
-                            is DistillTemplateSaveResult.Saved -> {
-                                templateConflict = null
-                                showTemplateEditor = false
-                                session.templateId = result.template.id
-                                session.explicitTemplateChanged = true
-                                session.outputFormat = result.template.outputFormat
-                                session.invalidatePendingCreatePlan()
-                                session.markDirty()
-                                onShowMessage(savedToast, false, null, null)
-                            }
-                            is DistillTemplateSaveResult.Conflict -> {
-                                templateConflict = result
-                            }
-                            is DistillTemplateSaveResult.BuiltInReadOnly -> {
-                                onShowMessage(saveFailedToast, true, null, null)
-                            }
-                        }
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        onShowMessage(saveFailedToast, true, null, null)
-                    } finally {
-                        templateSaving = false
-                    }
-                }
-            },
-            onDuplicate = { duplicated ->
-                if (templateSaving) return@TemplateEditorSheet
-                templateSaving = true
-                scope.launch {
-                    try {
-                        when (val result = onSaveTemplate(DistillTemplateSaveRequest(template = duplicated, baseRevision = null))) {
-                            is DistillTemplateSaveResult.Saved -> {
-                                templateConflict = null
-                                session.templateId = result.template.id
-                                session.explicitTemplateChanged = true
-                                session.outputFormat = result.template.outputFormat
-                                session.invalidatePendingCreatePlan()
-                                session.markDirty()
-                                onShowMessage(savedToast, false, null, null)
-                            }
-                            is DistillTemplateSaveResult.Conflict -> {
-                                templateConflict = result
-                            }
-                            is DistillTemplateSaveResult.BuiltInReadOnly -> {
-                                onShowMessage(saveFailedToast, true, null, null)
-                            }
-                        }
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        onShowMessage(saveFailedToast, true, null, null)
-                    } finally {
-                        templateSaving = false
-                    }
-                }
-            },
-            onDelete = { toDelete ->
-                if (templateSaving) return@TemplateEditorSheet
-                templateSaving = true
-                scope.launch {
-                    try {
-                        if (onDeleteTemplate(toDelete.id)) {
-                            showTemplateEditor = false
-                            templateConflict = null
-                            if (session.templateId == toDelete.id) {
-                                session.templateId = DistillTemplate.BUILTIN_BRIEF_ID
-                                session.explicitTemplateChanged = true
-                                session.invalidatePendingCreatePlan()
-                                session.markDirty()
-                            }
-                            onShowMessage(
-                                context.getString(R.string.distill_deleted_toast, toDelete.name),
-                                false,
-                                undoLabel,
-                            ) {
-                                scope.launch { onRestoreDeletedTemplate(toDelete.id) }
-                            }
-                        } else {
-                            onShowMessage(saveFailedToast, true, null, null)
-                        }
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        onShowMessage(saveFailedToast, true, null, null)
-                    } finally {
-                        templateSaving = false
-                    }
-                }
-            },
-            onSetDefault = { id ->
-                val baseConfig = templateEditorOpenConfig
-                scope.launch {
-                    try {
-                        when (val res = onSetDefaultTemplate(baseConfig, id)) {
-                            is DistillConfigUpdateResult.Applied -> {
-                                templateEditorOpenConfig = res.config
-                                onShowMessage(savedToast, false, null, null)
-                            }
-                            is DistillConfigUpdateResult.PartialConflict -> {
-                                onShowMessage(conflictToast, true, null, null)
-                            }
-                            null -> {
-                                onShowMessage(saveFailedToast, true, null, null)
-                            }
-                        }
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        onShowMessage(saveFailedToast, true, null, null)
-                    }
-                }
-            },
-            onClearConflict = { templateConflict = null },
-            onCopyText = onCopyText,
-            onDismiss = {
-                templateConflict = null
-                showTemplateEditor = false
-            },
+@Composable
+private fun SourceTemplateEditorOverlay(
+    host: SourcePaneHost,
+    ui: SourcePaneSnapshot,
+) {
+    if (!host.showTemplateEditor) return
+    val session = host.session
+    val selectedRawTemplate = ui.selectedRawTemplate
+
+    TemplateEditorSheet(
+        template = selectedRawTemplate,
+        builtIns = host.services.builtIns,
+        isDefault = selectedRawTemplate.id == ui.input.state.config.defaultTemplateId,
+        saving = host.templateSaving,
+        conflict = host.templateConflict,
+        sourceTextForPreview = if (session.scopeMode == DistillExtractScopeMode.SELECTION &&
+            session.pinnedSelection != null
+        ) {
+            DistillPrompt.sliceSourceText(session.sourceField.text, session.pinnedSelection)
+        } else {
+            session.sourceField.text
+        },
+        currentStyleBlocksForPreview = ui.matchedStyleDetail?.blocks?.map { it.toFormatInput() }.orEmpty(),
+        onSave = host::saveTemplateFromEditor,
+        onDuplicate = host::duplicateTemplateFromEditor,
+        onDelete = host::deleteTemplateFromEditor,
+        onSetDefault = host::setDefaultTemplateFromEditor,
+        onClearConflict = { host.templateConflict = null },
+        onCopyText = host.latestCallbacks.onCopyText,
+        onDismiss = {
+            host.templateConflict = null
+            host.showTemplateEditor = false
+        },
+    )
+}
+
+@Composable
+private fun SourceUnconfirmedBatchDialog(host: SourcePaneHost) {
+    val prompt = host.unconfirmedBatchPrompt ?: return
+    val isBatchJob = prompt.job.batches.isNotEmpty()
+    val unconfirmedBatchCount = prompt.job.batches
+        .count { it.status == DistillBatchStatus.UNCONFIRMED || it.status == DistillBatchStatus.RUNNING }
+    val batches = if (prompt.job.templateSnapshot?.tier == DistillTier.PROFESSIONAL) {
+        prompt.job.batches
+    } else {
+        prompt.job.batches.filter { it.level == 0 }
+    }
+    val doneCount = batches.count { it.status == DistillBatchStatus.DONE }
+    val isSynthesisUnconfirmed = isBatchJob && unconfirmedBatchCount == 0
+
+    val dialogTitle = when {
+        !isBatchJob -> stringResource(R.string.distill_mat_job_unconfirmed_single_title)
+        isSynthesisUnconfirmed -> stringResource(R.string.distill_mat_job_unconfirmed_synthesis_title)
+        else -> stringResource(R.string.distill_batch_unconfirmed_title)
+    }
+    val dialogMessage = when {
+        !isBatchJob -> stringResource(R.string.distill_mat_job_unconfirmed_single_message)
+        isSynthesisUnconfirmed -> stringResource(
+            R.string.distill_mat_job_unconfirmed_synthesis_message,
+            doneCount,
+        )
+        else -> stringResource(
+            R.string.distill_batch_unconfirmed_message,
+            unconfirmedBatchCount.coerceAtLeast(1),
         )
     }
+    val confirmButtonLabel = if (!isBatchJob || isSynthesisUnconfirmed) {
+        stringResource(R.string.distill_mat_job_unconfirmed_resend_btn)
+    } else {
+        stringResource(R.string.distill_batch_resend_and_continue)
+    }
 
-    unconfirmedBatchPrompt?.let { prompt ->
-        val isBatchJob = prompt.job.batches.isNotEmpty()
-        val unconfirmedBatchCount = prompt.job.batches
-            .count { it.status == DistillBatchStatus.UNCONFIRMED || it.status == DistillBatchStatus.RUNNING }
-        val batches = if (prompt.job.templateSnapshot?.tier == DistillTier.PROFESSIONAL) {
-            prompt.job.batches
-        } else {
-            prompt.job.batches.filter { it.level == 0 }
-        }
-        val doneCount = batches.count { it.status == DistillBatchStatus.DONE }
-        val isSynthesisUnconfirmed = isBatchJob && unconfirmedBatchCount == 0
-
-        val dialogTitle = when {
-            !isBatchJob -> stringResource(R.string.distill_mat_job_unconfirmed_single_title)
-            isSynthesisUnconfirmed -> stringResource(R.string.distill_mat_job_unconfirmed_synthesis_title)
-            else -> stringResource(R.string.distill_batch_unconfirmed_title)
-        }
-        val dialogMessage = when {
-            !isBatchJob -> stringResource(R.string.distill_mat_job_unconfirmed_single_message)
-            isSynthesisUnconfirmed -> stringResource(
-                R.string.distill_mat_job_unconfirmed_synthesis_message,
-                doneCount,
+    AlertDialog(
+        onDismissRequest = { host.unconfirmedBatchPrompt = null },
+        title = { Text(dialogTitle) },
+        text = {
+            Text(
+                text = dialogMessage,
+                style = MaterialTheme.typography.bodyMedium,
             )
-            else -> stringResource(
-                R.string.distill_batch_unconfirmed_message,
-                unconfirmedBatchCount.coerceAtLeast(1),
-            )
-        }
-        val confirmButtonLabel = if (!isBatchJob || isSynthesisUnconfirmed) {
-            stringResource(R.string.distill_mat_job_unconfirmed_resend_btn)
-        } else {
-            stringResource(R.string.distill_batch_resend_and_continue)
-        }
-
-        AlertDialog(
-            onDismissRequest = { unconfirmedBatchPrompt = null },
-            title = { Text(dialogTitle) },
-            text = {
-                Text(
-                    text = dialogMessage,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            },
-            confirmButton = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+        },
+        confirmButton = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Button(
+                    onClick = {
+                        host.unconfirmedBatchPrompt = null
+                        host.launchRetryPriorJob(
+                            priorJob = prompt.job,
+                            forceNonStream = prompt.forceNonStream,
+                            resendUnconfirmed = true,
+                            useFinishedBatches = false,
+                        )
+                    },
+                    modifier = Modifier.testTag("distill_batch_unconfirmed_resend"),
                 ) {
-                    Button(
+                    Text(confirmButtonLabel)
+                }
+                if (doneCount in 1 until batches.size) {
+                    OutlinedButton(
                         onClick = {
-                            unconfirmedBatchPrompt = null
-                            launchRetryPriorJob(
+                            host.unconfirmedBatchPrompt = null
+                            host.launchRetryPriorJob(
                                 priorJob = prompt.job,
                                 forceNonStream = prompt.forceNonStream,
-                                resendUnconfirmed = true,
-                                useFinishedBatches = false,
+                                resendUnconfirmed = false,
+                                useFinishedBatches = true,
                             )
                         },
-                        modifier = Modifier.testTag("distill_batch_unconfirmed_resend"),
+                        modifier = Modifier.testTag("distill_batch_unconfirmed_use_finished"),
                     ) {
-                        Text(confirmButtonLabel)
-                    }
-                    if (doneCount in 1 until batches.size) {
-                        OutlinedButton(
-                            onClick = {
-                                unconfirmedBatchPrompt = null
-                                launchRetryPriorJob(
-                                    priorJob = prompt.job,
-                                    forceNonStream = prompt.forceNonStream,
-                                    resendUnconfirmed = false,
-                                    useFinishedBatches = true,
-                                )
-                            },
-                            modifier = Modifier.testTag("distill_batch_unconfirmed_use_finished"),
-                        ) {
-                            Text(stringResource(R.string.distill_batch_use_finished))
-                        }
-                    }
-                    TextButton(
-                        onClick = { unconfirmedBatchPrompt = null },
-                        modifier = Modifier.testTag("distill_batch_unconfirmed_cancel"),
-                    ) {
-                        Text(stringResource(R.string.distill_cancel))
+                        Text(stringResource(R.string.distill_batch_use_finished))
                     }
                 }
-            },
-        )
-    }
-
-    if (showSaveAsTemplateDialog) {
-        val suggestedName = context.getString(R.string.distill_template_duplicate_name, selectedRawTemplate.name)
-        SaveSupplementAsTemplateDialog(
-            initialName = suggestedName,
-            onConfirm = { newName ->
-                showSaveAsTemplateDialog = false
-                scope.launch {
-                    var candidate = boundTemplate.duplicateAsUserTemplate(newName = newName.trim())
-                        .withOutputFormat(session.outputFormat)
-                    if (session.supplementText.isNotBlank()) {
-                        val mergedGeneral = buildString {
-                            append(candidate.generalPrompt)
-                            if (isNotEmpty()) append("\n\n")
-                            append(session.supplementText.trim())
-                        }
-                        candidate = candidate.withGeneralPrompt(mergedGeneral)
-                    }
-                    session.blockRunOverrides.forEach { (blockId, runOverride) ->
-                        runOverride.tierOverride?.let { tier ->
-                            candidate = candidate.withBlockTier(blockId, tier, builtIns)
-                        }
-                        runOverride.promptOverride?.let { prompt ->
-                            candidate = candidate.withBlockPrompt(blockId, prompt)
-                        }
-                        runOverride.formatOverride?.let { fmt ->
-                            candidate = candidate.withBlockFormatOverride(blockId, fmt)
-                        }
-                    }
-                    when (val res = onSaveTemplate(DistillTemplateSaveRequest(template = candidate, baseRevision = null))) {
-                        is DistillTemplateSaveResult.Saved -> {
-                            session.templateId = res.template.id
-                            session.explicitTemplateChanged = true
-                            session.supplementText = ""
-                            session.blockRunOverrides = emptyMap()
-                            session.invalidatePendingCreatePlan()
-                            session.markDirty()
-                            onShowMessage(savedToast, false, null, null)
-                        }
-                        else -> onShowMessage(saveFailedToast, true, null, null)
-                    }
+                TextButton(
+                    onClick = { host.unconfirmedBatchPrompt = null },
+                    modifier = Modifier.testTag("distill_batch_unconfirmed_cancel"),
+                ) {
+                    Text(stringResource(R.string.distill_cancel))
                 }
-            },
-            onDismiss = { showSaveAsTemplateDialog = false },
-        )
-    }
+            }
+        },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

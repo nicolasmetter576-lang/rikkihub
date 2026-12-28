@@ -5850,6 +5850,7 @@
     <string name="note_preset_more_content">ここを詳しく説明してください。具体的なやり方、ほかの方法の有無、それぞれの欠点も教えてください。</string>
     <string name="note_preset_plain">わかりやすく</string>
     <string name="note_preset_plain_content">わかりにくいです。やさしい言葉で言い直してください。</string>
+    <string name="forge_shell_title">錬成炉</string>
     <string name="distill_title">文体抽出</string>
     <string name="distill_library_title">文体ライブラリ</string>
     <string name="distill_settings_title">文体抽出の設定</string>

@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_furnace_title">錬成炉</string>
-    <string name="distill_furnace_entry_count">錬成炉 %1$d</string>
     <string name="distill_furnace_add_action">錬成炉に入れる</string>
     <string name="distill_furnace_add_whole_action">全体を錬成炉に入れる</string>
     <string name="distill_furnace_add_current_block">このブロックを錬成炉に入れる</string>

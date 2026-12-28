@@ -1,7 +1,7 @@
 {
   "entry": {
-    "furnace": "Furnace",
-    "furnaceWithCount": "Furnace {{count}}",
+    "furnace": "Free blend",
+    "furnaceWithCount": "Free blend {{count}}",
     "myRecipes": "My Recipes",
     "addToFurnace": "Add to Furnace",
     "addSelectionToFurnace": "Add Selection to Furnace",
@@ -47,7 +47,7 @@
     "followDisabled": "Switched to fixed copy"
   },
   "nav": {
-    "title": "Furnace",
+    "title": "Free blend",
     "backToLibrary": "Library",
     "recipes": "Recipes",
     "saveRecipe": "Save Recipe",

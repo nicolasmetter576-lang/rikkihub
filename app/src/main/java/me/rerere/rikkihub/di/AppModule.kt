@@ -706,6 +706,30 @@ val appModule = module {
     }
 
     single {
+        me.rerere.rikkihub.data.distill.DistillTrialInputs(
+            context = get(),
+            runtime = get(),
+            templates = get(),
+            engine = get(),
+        )
+    }
+
+    single {
+        me.rerere.rikkihub.data.distill.DistillSessionService(
+            context = get(),
+            appScope = get<AppScope>(),
+            database = get(),
+            repository = get(),
+            settingsStore = get(),
+            providerManager = get(),
+            usageRecorder = get(),
+            templateLoader = get(),
+            trialInputs = get(),
+            materialStore = get(),
+        )
+    }
+
+    single {
         WebServerManager(
             context = get(),
             appScope = get(),
@@ -773,6 +797,7 @@ val appModule = module {
                     adjustmentService = get(),
                     furnaceService = get(),
                     splitService = get(),
+                    sessionService = get(),
                 )
             },
             boardChanges = merge(

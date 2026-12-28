@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -9,6 +10,7 @@ import {
   Flame,
   FlaskConical,
   History,
+  LayoutGrid,
   Loader2,
   Redo2,
   RefreshCw,
@@ -56,9 +58,23 @@ import type {
   DistillCandidateScopeMode,
 } from "@overlay/lib/distill-types";
 import { snapUtf16Boundary, type FurnaceInput } from "@overlay/lib/distill-furnace";
+import {
+  FORGE_QUERY_KEYS,
+  writeLastDistillSurface,
+  type ForgeMethod,
+  type ForgeSource,
+  type ForgeSpan,
+} from "@overlay/lib/distill-session";
 import { DistillAdjustBanner, DistillAdjustDialog } from "./adjust-dialog";
 import { DistillCandidatePanel } from "./candidate-panel";
 import { DistillBlocksEditor } from "./editor-blocks";
+import {
+  DistillEditorForgeDialog,
+  buildEditorForgeTitle,
+  extractSelectionForgeSpans,
+  type EditorForgePrepareResult,
+  type EditorForgeScope,
+} from "./editor-forge-dialog";
 import {
   DistillEditHistory,
   blocksEqual,
@@ -223,6 +239,7 @@ export function DistillEditorPanel({
   const { publish, review } = useDistillPublication();
   const isZh = i18n.language.toLowerCase().startsWith("zh");
   const queryClient = useQueryClient();
+  const [, setSearchParams] = useSearchParams();
 
   const styleId = style?.id ?? null;
   const normalizedDraftId = draftId && draftId.trim().length > 0 ? draftId.trim() : null;
@@ -279,6 +296,19 @@ export function DistillEditorPanel({
   const [dismissedAdjustWorkId, setDismissedAdjustWorkId] = React.useState<string | null>(null);
   const [finalizing, setFinalizing] = React.useState(false);
   const [dismissedPartialKey, setDismissedPartialKey] = React.useState<string | null>(null);
+  const [forgeDialogState, setForgeDialogState] = React.useState<{
+    open: boolean;
+    initialScope: EditorForgeScope;
+    initialBlockIds: string[];
+    capturedSpans: ForgeSpan[];
+    capturedBlocks: DistillBlock[];
+  }>({
+    open: false,
+    initialScope: "style",
+    initialBlockIds: [],
+    capturedSpans: [],
+    capturedBlocks: [],
+  });
 
   const serverBaselineRef = React.useRef<ServerBaseline>({
     styleId,
@@ -396,6 +426,7 @@ export function DistillEditorPanel({
       conflictRef.current = null;
       setConflict(null);
       setConflictDialogOpen(false);
+      setForgeDialogState((prev) => (prev.open ? { ...prev, open: false } : prev));
       setSaveErrorText(null);
 
       const serverBlocks = createInitialBlocks(style, templates, t);
@@ -1825,6 +1856,7 @@ export function DistillEditorPanel({
       conflictRef.current = null;
       setConflict(null);
       setConflictDialogOpen(false);
+      setForgeDialogState((prev) => (prev.open ? { ...prev, open: false } : prev));
       setSaveErrorText(null);
       setPersistedDraft(undefined);
       onStyleCreated(created);
@@ -2142,6 +2174,281 @@ export function DistillEditorPanel({
     () => blocks.some((block) => block.content.trim().length > 0),
     [blocks],
   );
+  const hasEnabledBlockContent = React.useMemo(
+    () => blocks.some((block) => block.enabled && block.content.trim().length > 0),
+    [blocks],
+  );
+  const liveSelectionSpans = React.useMemo(
+    () => extractSelectionForgeSpans(blocks, selection),
+    [blocks, selection],
+  );
+  const hasSendableSelection = liveSelectionSpans.spans.length > 0;
+
+  const openForgeDialogFromToolbar = React.useCallback(() => {
+    const currentBlocks = blocksRef.current;
+    const currentSel = selectionRef.current;
+    const extracted = extractSelectionForgeSpans(currentBlocks, currentSel);
+    const initialScope: EditorForgeScope =
+      extracted.spans.length > 0 ? "selection" : "style";
+    const focusedId = currentSel?.focus.blockId ?? null;
+    const focusedBlock = focusedId
+      ? currentBlocks.find(
+          (b) => b.id === focusedId && b.enabled && b.content.trim().length > 0,
+        )
+      : null;
+    setForgeDialogState({
+      open: true,
+      initialScope,
+      initialBlockIds: focusedBlock ? [focusedBlock.id] : [],
+      capturedSpans: extracted.spans,
+      capturedBlocks: currentBlocks,
+    });
+  }, []);
+
+  const openForgeDialogForBlock = React.useCallback((blockId: string) => {
+    const currentBlocks = blocksRef.current;
+    const target = currentBlocks.find(
+      (b) => b.id === blockId && b.enabled && b.content.trim().length > 0,
+    );
+    if (!target) return;
+    const extracted = extractSelectionForgeSpans(currentBlocks, selectionRef.current);
+    setForgeDialogState({
+      open: true,
+      initialScope: "blocks",
+      initialBlockIds: [target.id],
+      capturedSpans: extracted.spans,
+      capturedBlocks: currentBlocks,
+    });
+  }, []);
+
+  const prepareForgeSource = React.useCallback(
+    async (
+      scope: EditorForgeScope,
+      requestedBlockIds: readonly string[],
+      capturedSpans: readonly ForgeSpan[],
+    ): Promise<EditorForgePrepareResult> => {
+      const capturedEpoch = sessionEpochRef.current;
+      const preFlushBlocks =
+        forgeDialogState.capturedBlocks.length > 0
+          ? forgeDialogState.capturedBlocks
+          : blocksRef.current;
+
+      const outcome = await flushSave();
+      if (sessionEpochRef.current !== capturedEpoch) {
+        return { ok: false, reason: "superseded" };
+      }
+      if (outcome.status === "conflict") {
+        return { ok: false, reason: "conflict" };
+      }
+      if (outcome.status === "failed") {
+        return { ok: false, reason: "error", message: outcome.message };
+      }
+      if (outcome.status === "empty") {
+        return {
+          ok: false,
+          reason: "empty",
+          message: isZh
+            ? "当前文风内容为空，无法送入炼法。"
+            : "Current style is empty and cannot be sent to Forge.",
+        };
+      }
+      if (outcome.status !== "confirmed") {
+        return { ok: false, reason: "superseded" };
+      }
+
+      const confirmedStyle = outcome.style;
+      const confirmedBlocks = outcome.confirmedBlocks;
+      const blockIdMap = new Map<string, string>();
+      if (preFlushBlocks.length === confirmedBlocks.length) {
+        for (let i = 0; i < preFlushBlocks.length; i += 1) {
+          if (preFlushBlocks[i].id !== confirmedBlocks[i].id) {
+            blockIdMap.set(preFlushBlocks[i].id, confirmedBlocks[i].id);
+          }
+        }
+      }
+      if (blockIdMap.size > 0) {
+        setForgeDialogState((prev) => ({
+          ...prev,
+          capturedBlocks: confirmedBlocks,
+          initialBlockIds: prev.initialBlockIds.map((id) => blockIdMap.get(id) ?? id),
+          capturedSpans: prev.capturedSpans.map((span) => ({
+            ...span,
+            blockId: blockIdMap.get(span.blockId) ?? span.blockId,
+          })),
+        }));
+      }
+      const resolveBlock = (oldId: string): DistillBlock | undefined => {
+        const direct = confirmedBlocks.find((b) => b.id === oldId);
+        if (direct) return direct;
+        const mappedId = blockIdMap.get(oldId);
+        return mappedId ? confirmedBlocks.find((b) => b.id === mappedId) : undefined;
+      };
+
+      const baseSource = {
+        kind: "style",
+        styleId: confirmedStyle.id,
+        revision: confirmedStyle.revision,
+        versionId: null,
+        candidateId: null,
+        name: confirmedStyle.name,
+      } as const;
+
+      if (scope === "style") {
+        const enabledNonEmpty = confirmedBlocks.filter(
+          (b) => b.enabled && b.content.trim().length > 0,
+        );
+        if (enabledNonEmpty.length === 0) {
+          return {
+            ok: false,
+            reason: "empty",
+            message: isZh
+              ? "没有已启用且含内容的类块，请先启用或补充内容。"
+              : "No enabled blocks with content to send.",
+          };
+        }
+        const source: ForgeSource = {
+          ...baseSource,
+          blockIds: null,
+          ranges: [],
+        };
+        return {
+          ok: true,
+          material: {
+            source,
+            title: buildEditorForgeTitle(confirmedStyle.name, "style", enabledNonEmpty, [], isZh),
+            blockIdMap: blockIdMap.size > 0 ? blockIdMap : undefined,
+          },
+        };
+      }
+
+      if (scope === "blocks") {
+        const resolved: DistillBlock[] = [];
+        const seen = new Set<string>();
+        for (const rawId of requestedBlockIds) {
+          const blk = resolveBlock(rawId);
+          if (!blk || !blk.enabled || blk.content.trim().length === 0) continue;
+          if (seen.has(blk.id)) continue;
+          seen.add(blk.id);
+          resolved.push(blk);
+        }
+        if (resolved.length === 0) {
+          return {
+            ok: false,
+            reason: "empty",
+            message: isZh
+              ? "请至少选择一个已启用且非空的类块。"
+              : "Select at least one enabled, non-empty block.",
+          };
+        }
+        const source: ForgeSource = {
+          ...baseSource,
+          blockIds: resolved.map((b) => b.id),
+          ranges: [],
+        };
+        return {
+          ok: true,
+          material: {
+            source,
+            title: buildEditorForgeTitle(confirmedStyle.name, "blocks", resolved, [], isZh),
+            blockIdMap: blockIdMap.size > 0 ? blockIdMap : undefined,
+          },
+        };
+      }
+
+      const verifiedSpans: ForgeSpan[] = [];
+      const spanBlockIds: string[] = [];
+      const seenBlockIds = new Set<string>();
+      for (const span of capturedSpans) {
+        const blk = resolveBlock(span.blockId);
+        if (!blk || !blk.enabled) {
+          return {
+            ok: false,
+            reason: "error",
+            message: isZh
+              ? "所选类块状态已变化，请关闭后重新选段。"
+              : "A selected block changed during save; please re-select the passage.",
+          };
+        }
+        if (
+          span.start < 0 ||
+          span.end <= span.start ||
+          span.end > blk.content.length ||
+          blk.content.slice(span.start, span.end) !== span.quote
+        ) {
+          return {
+            ok: false,
+            reason: "error",
+            message: isZh
+              ? "保存同步后选段内容已变化，请关闭后重新框选再送入。"
+              : "The selected text changed after syncing; please re-select before sending.",
+          };
+        }
+        if (!seenBlockIds.has(blk.id)) {
+          seenBlockIds.add(blk.id);
+          spanBlockIds.push(blk.id);
+        }
+        verifiedSpans.push({
+          ...span,
+          blockId: blk.id,
+        });
+      }
+      if (verifiedSpans.length === 0) {
+        return {
+          ok: false,
+          reason: "empty",
+          message: isZh
+            ? "当前选段为空或位于已停用类块中。"
+            : "Selection is empty or inside a disabled block.",
+        };
+      }
+      const source: ForgeSource = {
+        ...baseSource,
+        blockIds: spanBlockIds,
+        ranges: verifiedSpans,
+      };
+      return {
+        ok: true,
+        material: {
+          source,
+          title: buildEditorForgeTitle(confirmedStyle.name, "selection", [], verifiedSpans, isZh),
+          blockIdMap: blockIdMap.size > 0 ? blockIdMap : undefined,
+        },
+      };
+    },
+    [flushSave, forgeDialogState.capturedBlocks, isZh],
+  );
+
+  const handleForgeSessionCreated = React.useCallback(
+    (method: ForgeMethod, sessionId: string) => {
+      setForgeDialogState((prev) => ({ ...prev, open: false }));
+      void queryClient.invalidateQueries({
+        queryKey: FORGE_QUERY_KEYS.library(method, false),
+      });
+      writeLastDistillSurface({ view: "forge", method, sessionId });
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("view");
+          next.delete("furnace");
+          next.delete("run");
+          next.delete("style");
+          next.delete("draft");
+          next.delete("tab");
+          next.delete("group");
+          next.delete("round");
+          next.delete("piece");
+          next.delete("trialCandidate");
+          next.delete("trialVersion");
+          next.delete("step");
+          next.set("method", method);
+          next.set("session", sessionId);
+          return next;
+        },
+        { replace: false },
+      );
+    },
+    [queryClient, setSearchParams],
+  );
 
   return (
     <div className="space-y-3" data-testid="distill-editor-panel">
@@ -2329,6 +2636,35 @@ export function DistillEditorPanel({
                 {hasNonEmptySelection
                   ? tf("entry.addSelectionToFurnace")
                   : tf("entry.addToFurnace")}
+              </span>
+            </Button>
+          )}
+
+          {(hasSendableSelection || hasEnabledBlockContent) && (
+            <Button
+              type="button"
+              variant={hasSendableSelection ? "secondary" : "outline"}
+              size="xs"
+              onClick={openForgeDialogFromToolbar}
+              title={
+                hasSendableSelection
+                  ? isZh
+                    ? "将选中片段送入适用炼法（新建记录）"
+                    : "Send selected passage to a Forge method (new session)"
+                  : isZh
+                    ? "带当前文风或类块进入适用炼法（新建记录）"
+                    : "Send style or blocks to a Forge method (new session)"
+              }
+            >
+              <LayoutGrid className="size-3.5" />
+              <span>
+                {hasSendableSelection
+                  ? isZh
+                    ? "选段送炼法"
+                    : "Selection → Forge"
+                  : isZh
+                    ? "送入炼法"
+                    : "Send to Forge"}
               </span>
             </Button>
           )}
@@ -2568,6 +2904,7 @@ export function DistillEditorPanel({
               ? (blockId) => void handleAddToFurnaceFromEditor("block", blockId)
               : undefined
           }
+          onSendBlockToForge={openForgeDialogForBlock}
           onReExtractBlock={(blockId) => void handleReExtractBlock(blockId)}
           onFinalizeBlock={(blockId) => void handleFinalize([blockId])}
           onSelectionChange={(nextSel) => {
@@ -2604,6 +2941,24 @@ export function DistillEditorPanel({
           </span>
         </div>
       )}
+
+      {/* Send Style / Blocks / Selection to Forge Dialog */}
+      <DistillEditorForgeDialog
+        open={forgeDialogState.open}
+        onOpenChange={(open) => setForgeDialogState((prev) => ({ ...prev, open }))}
+        blocks={blocks}
+        styleName={style?.name ?? styleName}
+        hasUnsavedChanges={dirty}
+        hasActiveConflict={conflict !== null}
+        allowExtract={Boolean(style && !isUnfiled)}
+        initialScope={forgeDialogState.initialScope}
+        initialBlockIds={forgeDialogState.initialBlockIds}
+        capturedSelectionSpans={forgeDialogState.capturedSpans}
+        onOpenConflict={() => setConflictDialogOpen(true)}
+        onRefreshStyle={onRefreshStyle}
+        onPrepareSource={prepareForgeSource}
+        onSessionCreated={handleForgeSessionCreated}
+      />
 
       {/* Conflict Resolution Dialog */}
       <DistillConflictDialog

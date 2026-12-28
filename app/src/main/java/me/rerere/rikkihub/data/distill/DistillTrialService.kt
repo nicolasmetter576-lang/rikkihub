@@ -159,6 +159,14 @@ class DistillTrialService(
         )
     }
 
+    suspend fun publicTasks(): List<DistillTrialTask> = database.withTransaction {
+        val tasks = originals.toMutableMap()
+        dao.tasks("").forEach { row ->
+            if (row.styleId == null) tasks[row.id] = read<DistillTrialTask>(row.bodyBlobId)
+        }
+        tasks.values.toList()
+    }
+
     private fun validateTask(task: DistillTrialTask) {
         if (task.id.isBlank() || task.prompt.isBlank() || task.mode !in setOf("free", "rewrite", "continue") ||
             (task.mode != "free" && task.material.isBlank())

@@ -36,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +64,7 @@ import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Settings02
 import me.rerere.hugeicons.stroke.Sorting01
+import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
@@ -71,6 +74,7 @@ import me.rerere.rikkihub.data.distill.DistillHabitService
 import me.rerere.rikkihub.data.distill.DistillLibrarySort
 import me.rerere.rikkihub.data.distill.DistillPublicationConflict
 import me.rerere.rikkihub.data.distill.DistillPublicationPreview
+import me.rerere.rikkihub.data.distill.DistillSessionService
 import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
@@ -105,17 +109,43 @@ internal fun DistillPage(
     targetAssistantId: String? = null,
     targetEntryId: String? = null,
     initialJobId: String? = null,
+    initialMethod: String? = null,
+    initialSessionId: String? = null,
     vm: DistillVM = koinViewModel(),
     furnaceVm: DistillFurnaceVM = koinViewModel(),
 ) {
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
+    val context = LocalContext.current
+    val sessionService: DistillSessionService = koinInject()
     val state by vm.uiState.collectAsStateWithLifecycle()
     val furnaceState by furnaceVm.uiState.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val versions by vm.activeStyleVersions.collectAsStateWithLifecycle()
     val candidates by vm.activeStyleCandidates.collectAsStateWithLifecycle()
     val adjustmentWorks by vm.activeStyleAdjustmentWorks.collectAsStateWithLifecycle()
+    val forgeController = rememberForgeShellController(
+        service = sessionService,
+        flushScope = vm.flushScope,
+        context = context,
+        onOpenStyle = { styleId -> vm.openStyle(styleId, DistillWorkspaceTab.STYLE, fromForge = true) },
+        onShowMessage = vm::showMessage,
+        onSelectionChanged = vm::updateForgeSelection,
+    )
+    val forgeUiState by forgeController.state.collectAsStateWithLifecycle()
+    var forgeGridExpanded by rememberSaveable { mutableStateOf(true) }
+    var forgeIsWide by remember { mutableStateOf(false) }
+
+    DisposableEffect(state.route is DistillRouteView.Forge, forgeController) {
+        if (state.route is DistillRouteView.Forge) {
+            val unregister = vm.registerDraftFlusher(FORGE_DRAFT_FLUSHER_KEY) {
+                forgeController.flushActiveDraftForLeave()
+            }
+            onDispose { unregister() }
+        } else {
+            onDispose { }
+        }
+    }
     val stylePicker = rememberStyleFilePicker(vm, state.styles)
     val recipeFileHost = rememberRecipeFileHost(
         onMessage = { text, isError -> vm.showMessage(text, isError = isError) },
@@ -179,13 +209,15 @@ internal fun DistillPage(
         )
     }
 
-    LaunchedEffect(initialStyleId, initialTab, targetAssistantId, targetEntryId, initialJobId) {
+    LaunchedEffect(initialStyleId, initialTab, targetAssistantId, targetEntryId, initialJobId, initialMethod, initialSessionId) {
         vm.applyRouteEntry(
             styleId = initialStyleId,
             tab = initialTab,
             targetAssistantId = targetAssistantId,
             targetEntryId = targetEntryId,
             jobId = initialJobId,
+            method = initialMethod,
+            sessionId = initialSessionId,
         )
     }
 
@@ -271,9 +303,11 @@ internal fun DistillPage(
             trialRequest != null -> trialRequest = null
             state.mergeRequest != null -> vm.dismissMerge()
             furnaceState.isOpen -> furnaceVm.closeFurnace()
+            state.route is DistillRouteView.Forge && forgeController.dismissTopOverlay() -> Unit
             state.createConflict != null -> vm.dismissCreateConflict()
             state.metadataDraft != null -> vm.dismissMetadataDraft()
             state.readerStyleId != null -> vm.closeReader()
+            state.route is DistillRouteView.Workspace && state.returnToForgeFromWorkspace -> vm.openForge()
             state.route is DistillRouteView.Workspace && state.styles.isNotEmpty() -> vm.openLibrary()
             state.route is DistillRouteView.Workspace -> vm.leaveWorkspace { navController.popBackStack() }
             state.route is DistillRouteView.Library && state.multiSelectActive -> vm.setMultiSelectActive(false)
@@ -281,18 +315,25 @@ internal fun DistillPage(
                 vm.setSearchQuery("")
                 vm.setSearchOpen(false)
             }
+            state.route is DistillRouteView.Library && state.returnToForgeFromLibrary -> vm.openForge()
+            state.route is DistillRouteView.Forge -> {
+                forgeController.flushBeforeLeave { navController.popBackStack() }
+            }
             else -> navController.popBackStack()
         }
     }
 
+    val hasForgeOverlay = state.route is DistillRouteView.Forge && forgeController.hasOpenOverlay()
     val interceptBack = trialRequest != null ||
         state.mergeRequest != null ||
         furnaceState.isOpen ||
+        hasForgeOverlay ||
         state.createConflict != null ||
         state.metadataDraft != null ||
         state.readerStyleId != null ||
         state.route is DistillRouteView.Workspace ||
-        (state.route is DistillRouteView.Library && (state.multiSelectActive || state.searchOpen))
+        (state.route is DistillRouteView.Library && (state.multiSelectActive || state.searchOpen || state.returnToForgeFromLibrary)) ||
+        (state.route is DistillRouteView.Forge && forgeUiState.buffers.values.any { it.dirty || it.saving })
     BackHandler(enabled = interceptBack, onBack = navigateBack)
 
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -306,6 +347,20 @@ internal fun DistillPage(
             Scaffold(
                 topBar = {
                     when (val route = state.route) {
+                        is DistillRouteView.Forge -> {
+                            ForgeShellTopBar(
+                                controller = forgeController,
+                                styleCount = state.styles.size,
+                                furnaceItemCount = furnaceState.itemCount,
+                                gridExpanded = forgeGridExpanded,
+                                showGridToggle = !forgeIsWide,
+                                onToggleGrid = { forgeGridExpanded = !forgeGridExpanded },
+                                onOpenLibrary = { vm.openLibrary(fromForge = true) },
+                                onOpenFreeBlend = { furnaceVm.openFurnace() },
+                                onOpenSettings = { navController.navigate(Screen.SettingDistill) },
+                                onBack = navigateBack,
+                            )
+                        }
                         DistillRouteView.Loading, DistillRouteView.Library -> {
                             AppTopBar(
                                 navigationIcon = { BackButton(onClick = navigateBack) },
@@ -337,6 +392,21 @@ internal fun DistillPage(
                                     }
                                 },
                                 actions = {
+                                    if (!state.searchOpen) {
+                                        TextButton(
+                                            onClick = { vm.openForge() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.testTag("distill_library_open_forge"),
+                                        ) {
+                                            Icon(HugeIcons.Sparkles, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(
+                                                text = stringResource(R.string.forge_shell_open_forge),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
                                     IconButton(
                                         onClick = {
                                             when {
@@ -483,9 +553,9 @@ internal fun DistillPage(
                                     // Visible on first-entry empty library (route.styleId == null) and whenever items exist.
                                     if (route.styleId == null || furnaceState.itemCount > 0) {
                                         val furnaceLabel = if (furnaceState.itemCount > 0) {
-                                            stringResource(R.string.distill_furnace_entry_count, furnaceState.itemCount)
+                                            stringResource(R.string.forge_shell_free_blend_count, furnaceState.itemCount)
                                         } else {
-                                            stringResource(R.string.distill_furnace_title)
+                                            stringResource(R.string.forge_shell_free_blend)
                                         }
                                         TextButton(
                                             onClick = { furnaceVm.openFurnace() },
@@ -543,6 +613,33 @@ internal fun DistillPage(
                         }
                     } else when (val route = state.route) {
                         DistillRouteView.Loading -> Unit
+                        is DistillRouteView.Forge -> {
+                            ForgeShellBody(
+                                controller = forgeController,
+                                route = route,
+                                styles = state.styles,
+                                settings = settings,
+                                configDefaultModel = state.config.defaultModel,
+                                furnaceItemCount = furnaceState.itemCount,
+                                pendingIncoming = state.pendingForgeMaterial,
+                                gridExpanded = forgeGridExpanded,
+                                onGridExpandedChange = { forgeGridExpanded = it },
+                                onWideLayoutChanged = { forgeIsWide = it },
+                                onConsumeIncoming = vm::consumePendingForgeMaterial,
+                                onCopyText = vm::copyPlainText,
+                                onExtract = { vm.openNewDraft(DistillWorkspaceTab.SOURCE, fromForge = true) },
+                                onFreeBlend = { furnaceVm.openFurnace() },
+                                onTrial = { styleId ->
+                                    trialRequest = DistillTrialLaunchRequest(
+                                        styleId = styleId,
+                                        initialSection = DistillTrialSection.TRIALS,
+                                    )
+                                },
+                                onOpenLibrary = { vm.openLibrary(fromForge = true) },
+                                onOpenProviders = { navController.navigate(Screen.SettingProvider) },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                         DistillRouteView.Library -> {
                             LibrarySection(
                                 state = state,
@@ -674,41 +771,53 @@ internal fun DistillPage(
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 when (route.tab) {
                                     DistillWorkspaceTab.SOURCE -> {
+                                        val sourceServices = remember(vm) {
+                                            SourcePaneServices(
+                                                builtIns = vm.builtInTemplates,
+                                                jobService = vm.jobService,
+                                                materialService = vm.materialService,
+                                                flushScope = vm.flushScope,
+                                            )
+                                        }
+                                        val sourceCallbacks = remember(vm, navController) {
+                                            SourcePaneCallbacks(
+                                                onCreateStyle = vm::createStyle,
+                                                onUpdateStyle = vm::updateStyle,
+                                                onSaveTemplate = vm::saveTemplate,
+                                                onDeleteTemplate = vm::deleteTemplate,
+                                                onRestoreDeletedTemplate = vm::restoreDeletedTemplate,
+                                                onSetDefaultTemplate = vm::setDefaultTemplate,
+                                                onCopyText = vm::copyPlainText,
+                                                onShowMessage = vm::showMessage,
+                                                onOpenSettings = { navController.navigate(Screen.SettingDistill) },
+                                                onOpenProviders = { navController.navigate(Screen.SettingProvider) },
+                                                onSwitchToStyle = { vm.switchWorkspaceTab(DistillWorkspaceTab.STYLE) },
+                                                onOpenStyle = { targetId, targetTab, targetJobId ->
+                                                    vm.openStyle(targetId, targetTab, jobId = targetJobId)
+                                                },
+                                                onDraftCreated = vm::onDraftCreated,
+                                                onLoadDraftRecovery = { id ->
+                                                    vm.loadDraftRecovery(id, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
+                                                },
+                                                onSaveDraftRecovery = { id, baseRev, opId, payload ->
+                                                    vm.saveDraftRecovery(id, baseRev, opId, payload, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
+                                                },
+                                                onClearDraftRecovery = { id ->
+                                                    vm.clearDraftRecovery(id, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
+                                                },
+                                            )
+                                        }
                                         SourcePaneContent(
-                                            state = state,
-                                            settings = settings,
-                                            builtIns = vm.builtInTemplates,
-                                            jobService = vm.jobService,
-                                            materialService = vm.materialService,
-                                            flushScope = vm.flushScope,
-                                            styleId = route.styleId,
-                                            styleDetail = activeDetail,
-                                            focusBlockIds = route.focusBlockIds,
-                                            initialJobId = route.jobId,
-                                            onCreateStyle = vm::createStyle,
-                                            onUpdateStyle = vm::updateStyle,
-                                            onSaveTemplate = vm::saveTemplate,
-                                            onDeleteTemplate = vm::deleteTemplate,
-                                            onRestoreDeletedTemplate = vm::restoreDeletedTemplate,
-                                            onSetDefaultTemplate = vm::setDefaultTemplate,
-                                            onCopyText = vm::copyPlainText,
-                                            onShowMessage = vm::showMessage,
-                                            onOpenSettings = { navController.navigate(Screen.SettingDistill) },
-                                            onOpenProviders = { navController.navigate(Screen.SettingProvider) },
-                                            onSwitchToStyle = { vm.switchWorkspaceTab(DistillWorkspaceTab.STYLE) },
-                                            onOpenStyle = { targetId, targetTab, targetJobId ->
-                                                vm.openStyle(targetId, targetTab, jobId = targetJobId)
-                                            },
-                                            onDraftCreated = vm::onDraftCreated,
-                                            onLoadDraftRecovery = { id ->
-                                                vm.loadDraftRecovery(id, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
-                                            },
-                                            onSaveDraftRecovery = { id, baseRev, opId, payload ->
-                                                vm.saveDraftRecovery(id, baseRev, opId, payload, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
-                                            },
-                                            onClearDraftRecovery = { id ->
-                                                vm.clearDraftRecovery(id, DISTILL_MOBILE_SOURCE_CLIENT_KEY)
-                                            },
+                                            input = SourcePaneInput(
+                                                state = state,
+                                                settings = settings,
+                                                styleId = route.styleId,
+                                                styleDetail = activeDetail,
+                                                focusBlockIds = route.focusBlockIds,
+                                                initialJobId = route.jobId,
+                                            ),
+                                            services = sourceServices,
+                                            callbacks = sourceCallbacks,
                                             modifier = Modifier.fillMaxSize(),
                                         )
                                     }
@@ -768,6 +877,12 @@ internal fun DistillPage(
                                             onDraftCreated = vm::onDraftCreated,
                                             onAddToFurnace = { inputs ->
                                                 furnaceVm.addInputs(inputs, showFloatingNotice = true)
+                                            },
+                                            onOpenInForge = { incoming ->
+                                                vm.openForge(
+                                                    method = incoming.suggestedMethod,
+                                                    incoming = incoming,
+                                                )
                                             },
                                             modifier = Modifier.fillMaxSize(),
                                         )

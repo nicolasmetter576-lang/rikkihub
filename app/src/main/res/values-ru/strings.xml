@@ -5850,6 +5850,7 @@
     <string name="note_preset_more_content">Объясните подробнее: как именно это сделать, есть ли другие способы и какие у них недостатки.</string>
     <string name="note_preset_plain">Проще</string>
     <string name="note_preset_plain_content">Сложно понять. Повторите простыми словами.</string>
+    <string name="forge_shell_title">Печь стилей</string>
     <string name="distill_title">Стиль</string>
     <string name="distill_library_title">Библиотека стилей</string>
     <string name="distill_settings_title">Настройки стиля</string>

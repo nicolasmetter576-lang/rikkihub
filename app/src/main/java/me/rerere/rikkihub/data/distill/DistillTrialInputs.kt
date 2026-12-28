@@ -20,6 +20,7 @@ import me.rerere.rikkihub.data.model.defaultDistillInsertBeforeIdentifier
 import me.rerere.rikkihub.data.model.newPromptTextEntry
 import me.rerere.rikkihub.data.model.withEntryAdded
 import me.rerere.rikkihub.data.model.withEntryEnabled
+import me.rerere.rikkihub.data.model.withEntryRemoved
 import me.rerere.rikkihub.data.model.withEntryUpdated
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.tavern.prompt.PromptEntryRange
@@ -183,6 +184,135 @@ internal class DistillTrialInputs(
         ))
     }
 
+    private fun formatTaskPrompt(task: DistillTrialTask): String = when (task.mode) {
+        "free" -> task.prompt
+        "rewrite" -> task.prompt + "\n\n请改写以下底稿。\n\n" + task.material
+        "continue" -> task.prompt + "\n\n请接着以下前文写下去。\n\n" + task.material
+        else -> throw TrialFailure("trial_invalid_mode")
+    }
+
+    suspend fun question(
+        settings: Settings,
+        target: DistillResolvedTarget,
+        assistant: Assistant?,
+        identity: String,
+        task: DistillTrialTask,
+        relatedStyleIds: Set<String> = emptySet(),
+    ): TrialQuestion {
+        if (task.id.isBlank() || task.prompt.isBlank() || (task.mode != "free" && task.material.isBlank())) {
+            throw TrialFailure("trial_invalid_question")
+        }
+        val prompt = formatTaskPrompt(task)
+        if (assistant == null) {
+            val parts = buildList {
+                if (identity.isNotBlank()) add(TrialQuestion.Part(identity + "\n\n"))
+                add(TrialQuestion.Part(blockId = ""))
+            }
+            return TrialQuestion(task, listOf(
+                TrialQuestion.Message(MessageRole.SYSTEM, parts, synthetic = true),
+                TrialQuestion.Message(MessageRole.USER, listOf(TrialQuestion.Part(prompt))),
+            ))
+        }
+        val layoutEntries = assistant.promptPreset.layout().entries.filter { it.marker != true }
+        val enabledLayout = layoutEntries.filter { it.enabled }
+        val relatedEnabledIndices = enabledLayout.indices.filter { index ->
+            val source = assistant.distillEntrySources[enabledLayout[index].identifier]
+            source?.styleId != null && source.styleId in relatedStyleIds
+        }
+        if (relatedEnabledIndices.isNotEmpty()) {
+            val matchedEntries = relatedEnabledIndices.map { enabledLayout[it] }
+            val distinctStyleIds = matchedEntries.mapNotNullTo(HashSet()) {
+                assistant.distillEntrySources[it.identifier]?.styleId
+            }
+            if (distinctStyleIds.size > 1) throw TrialFailure("trial_assistant_incompatible")
+            if (matchedEntries.any { assistant.distillEntrySources[it.identifier]?.literalText != true }) {
+                throw TrialFailure("trial_assistant_incompatible")
+            }
+            val contiguous = relatedEnabledIndices.last() - relatedEnabledIndices.first() + 1 == relatedEnabledIndices.size
+            val first = matchedEntries.first()
+            val sameSlotShape = matchedEntries.all {
+                it.role == first.role &&
+                    it.injectionPosition == first.injectionPosition &&
+                    it.injectionDepth == first.injectionDepth &&
+                    it.injectionTrigger == first.injectionTrigger
+            }
+            if (!contiguous || !sameSlotShape) throw TrialFailure("trial_assistant_incompatible")
+        }
+
+        val slotId = Uuid.random().toString()
+        val placeholder = "__FORGE_STYLE_SLOT_${slotId}__"
+        var preset = assistant.promptPreset
+        val sources = assistant.distillEntrySources.toMutableMap()
+        if (relatedEnabledIndices.isNotEmpty()) {
+            val first = enabledLayout[relatedEnabledIndices.first()]
+            val slotEntry = newPromptTextEntry("style", placeholder, slotId).copy(
+                role = first.role,
+                injectionPosition = first.injectionPosition,
+                injectionDepth = first.injectionDepth,
+                injectionOrder = first.injectionOrder,
+                injectionTrigger = first.injectionTrigger,
+            )
+            preset = preset.withEntryAdded(slotEntry, first.identifier)
+        } else {
+            val anchor = assistant.defaultDistillInsertBeforeIdentifier()
+            preset = preset.withEntryAdded(newPromptTextEntry("style", placeholder, slotId), anchor)
+        }
+        val removeIds = layoutEntries
+            .filter { assistant.distillEntrySources[it.identifier]?.styleId in relatedStyleIds }
+            .map { it.identifier }
+        for (id in removeIds) {
+            preset = preset.withEntryRemoved(id)
+            sources.remove(id)
+        }
+        sources[slotId] = DistillEntrySource(literalText = true)
+
+        val temporary = assistant.copy(promptPreset = preset, distillEntrySources = sources)
+        val history = listOf(UIMessage.user(prompt))
+        val turn = preparation.prepare(TurnRequest(
+            assistant = temporary, settings = settings, model = target.model, conversationId = null,
+            metadata = JsonObject(emptyMap()), conversationLibraryEntryIds = temporary.libraryEntryIds,
+            conversationLorebookIds = temporary.lorebookIds, customSystemPrompt = null, messages = history,
+            dryRun = true, userName = RikkihubMacros.userName(settings), charName = RikkihubMacros.charName(temporary),
+            ownMacros = RikkihubMacros.resolvers(context, settings, target.model, temporary),
+        ))
+        var ranges = emptyList<List<PromptEntryRange>>()
+        val assembled = turn.build(history, "", setOf(slotId)) { ranges = it }
+        val messages = templates.render(engine.getLiteralTemplate(temporary.messageTemplate), assembled)
+        if (ranges.size != messages.size) throw TrialFailure("trial_invalid_layout")
+        var slotCount = 0
+        val frozen = messages.mapIndexed { index, message ->
+            if (message.role == MessageRole.TOOL) throw TrialFailure("trial_invalid_layout")
+            val text = message.toRawText()
+            val parts = buildList {
+                var offset = 0
+                for (range in ranges[index]) {
+                    val identifier = turn.base.layout.entries.getOrNull(range.layoutIndex)?.identifier
+                    if (identifier != slotId) continue
+                    if (range.start < offset || range.end > text.length) throw TrialFailure("trial_invalid_layout")
+                    slotCount += 1
+                    if (slotCount > 1) throw TrialFailure("trial_ambiguous_entry")
+                    if (offset < range.start) add(TrialQuestion.Part(text.substring(offset, range.start)))
+                    val actual = text.substring(range.start, range.end)
+                    if (actual.trim() != placeholder) throw TrialFailure("trial_invalid_layout")
+                    add(TrialQuestion.Part(
+                        blockId = "",
+                        literal = true,
+                        trimStart = actual.length != placeholder.length && !placeholder.startsWith(actual),
+                        trimEnd = actual.length != placeholder.length && !placeholder.endsWith(actual),
+                    ))
+                    offset = range.end
+                }
+                if (offset < text.length) add(TrialQuestion.Part(text.substring(offset)))
+            }
+            TrialQuestion.Message(message.role, parts, message.isSynthetic)
+        }
+        if (slotCount != 1) throw TrialFailure("trial_invalid_layout")
+        if (frozen.count { it.role == MessageRole.USER && !it.synthetic } != 1) {
+            throw TrialFailure("trial_invalid_layout")
+        }
+        return TrialQuestion(task, frozen)
+    }
+
     suspend fun question(
         settings: Settings,
         target: DistillResolvedTarget,
@@ -191,12 +321,7 @@ internal class DistillTrialInputs(
         task: DistillTrialTask,
         style: DistillAssistantPreview,
     ): TrialQuestion {
-        val prompt = when (task.mode) {
-            "free" -> task.prompt
-            "rewrite" -> task.prompt + "\n\n请改写以下底稿。\n\n" + task.material
-            "continue" -> task.prompt + "\n\n请接着以下前文写下去。\n\n" + task.material
-            else -> throw TrialFailure("trial_invalid_mode")
-        }
+        val prompt = formatTaskPrompt(task)
         if (assistant == null) {
             val parts = buildList {
                 if (request.identity.isNotBlank()) add(TrialQuestion.Part(request.identity + "\n\n"))

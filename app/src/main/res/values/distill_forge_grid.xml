@@ -1,0 +1,24 @@
+<resources>
+    <string name="distill_forge_grid_nav_label">Nine forge methods</string>
+    <string name="distill_forge_grid_cell_a11y">%1$s, %2$s</string>
+
+    <string name="distill_forge_grid_method_extract">Extract</string>
+    <string name="distill_forge_grid_method_blend">Blend</string>
+    <string name="distill_forge_grid_method_condense">Condense</string>
+    <string name="distill_forge_grid_method_generalize">Generalize</string>
+    <string name="distill_forge_grid_method_heart">Imagine</string>
+    <string name="distill_forge_grid_method_branch">Branch</string>
+    <string name="distill_forge_grid_method_feedback">Feedback</string>
+    <string name="distill_forge_grid_method_compare">Compare</string>
+    <string name="distill_forge_grid_method_temper">Temper</string>
+
+    <string name="distill_forge_grid_desc_extract">Extract writing craft from prose</string>
+    <string name="distill_forge_grid_desc_blend">Blend new craft into a style</string>
+    <string name="distill_forge_grid_desc_condense">Trim redundancy and format</string>
+    <string name="distill_forge_grid_desc_generalize">Keep the craft across new settings</string>
+    <string name="distill_forge_grid_desc_heart">Create a style from a feeling</string>
+    <string name="distill_forge_grid_desc_branch">Create a style branch while keeping the original</string>
+    <string name="distill_forge_grid_desc_feedback">Revise a style from annotations</string>
+    <string name="distill_forge_grid_desc_compare">Compare multiple styles side by side</string>
+    <string name="distill_forge_grid_desc_temper">Stress-test a style across prompts</string>
+</resources>

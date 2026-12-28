@@ -29,6 +29,30 @@ internal data class DistillFurnaceReading(
     }
 }
 
+/** 跨炼法共享的锁文占位标记协议，调用方须持久化选定的 word，禁止从已拼出的标记字符串反向拆词。 */
+internal object DistillLockMarkers {
+    fun marker(word: String, number: Int): String = "⟦$word$number⟧"
+
+    fun looseMarker(word: String): Regex =
+        Regex("""[⟦\[［【〔\{｛「<＜]{1,2}\s*${Regex.escape(word)}\s*[-—_#：:]?\s*([0-9０-９]{1,4})\s*[⟧\]］】〕\}｝」>＞]{1,2}""")
+
+    fun exactMarker(word: String): Regex =
+        Regex("""⟦${Regex.escape(word)}([0-9]{1,4})⟧""")
+
+    /** 全角数字也按数值读取。 */
+    fun number(match: MatchResult): Int =
+        match.groupValues[1].fold(0) { value, digit -> value * 10 + Character.digit(digit, 10) }
+
+    /** 材料、锁文和要求里已经出现过的写法都要避开，否则分不清哪个是标记。 */
+    fun chooseWord(texts: List<String>): String {
+        val words = sequenceOf("锁定", "定文", "留文", "存文") + generateSequence(2) { it + 1 }.map { "锁定$it" }
+        return words.first { word ->
+            val pattern = looseMarker(word)
+            texts.none(pattern::containsMatchIn)
+        }
+    }
+}
+
 /** 炼丹炉的计算部分，不读数据库、不发请求。 */
 internal object DistillFurnaceEngine {
     const val MIN_WEIGHT = 1
@@ -345,13 +369,6 @@ internal object DistillFurnaceEngine {
 
     // ---- 标记 ----
 
-    private fun marker(word: String, number: Int) = "⟦$word$number⟧"
-
-    private fun looseMarker(word: String) =
-        Regex("""[⟦\[［【〔\{｛「<＜]{1,2}\s*$word\s*[-—_#：:]?\s*([0-9０-９]{1,4})\s*[⟧\]］】〕\}｝」>＞]{1,2}""")
-
-    private fun exactMarker(word: String) = Regex("""⟦$word([0-9]{1,4})⟧""")
-
     /** 材料、锁文和要求里已经出现过的写法都要避开，否则分不清哪个是标记。 */
     fun chooseWord(recipe: DistillFurnaceRecipe): String {
         val texts = buildList<String> {
@@ -363,8 +380,7 @@ internal object DistillFurnaceEngine {
                 item.parts.mapTo(this) { it.text }
             }
         }
-        val words = sequenceOf("锁定", "定文", "留文", "存文") + generateSequence(2) { it + 1 }.map { "锁定$it" }
-        return words.first { word -> looseMarker(word).let { pattern -> texts.none(pattern::containsMatchIn) } }
+        return DistillLockMarkers.chooseWord(texts)
     }
 
     // ---- 请求 ----
@@ -424,7 +440,7 @@ internal object DistillFurnaceEngine {
                 })
             }
             if (markers.isNotEmpty()) {
-                add("标记对应的文字\n" + markers.joinToString("\n\n") { "${marker(word, it.number)}\n${it.text}" })
+                add("标记对应的文字\n" + markers.joinToString("\n\n") { "${DistillLockMarkers.marker(word, it.number)}\n${it.text}" })
             }
         }.joinToString("\n\n")
 
@@ -450,7 +466,7 @@ internal object DistillFurnaceEngine {
         for (lock in part.locks) {
             val entry = DistillFurnaceRequest.Marker(markers.size + 1, targetId, lock.text)
             markers.add(entry)
-            append(part.text, cursor, lock.start).append(marker(word, entry.number))
+            append(part.text, cursor, lock.start).append(DistillLockMarkers.marker(word, entry.number))
             cursor = lock.end
         }
         append(part.text, cursor, part.text.length)
@@ -476,7 +492,7 @@ internal object DistillFurnaceEngine {
             }
             add("每份材料标有参考程度，数值越大，成品越接近那一份的写法。材料附有要求时，按要求保留或舍弃。几种写法互相冲突时，以参考程度高的为准，写成一种明确的做法，不要并列两种说法。")
             if (hasMarkers) {
-                add("形如 ${marker(word, 1)} 的位置是已经确定的文字，请原样保留标记，让前后文字与它衔接。")
+                add("形如 ${DistillLockMarkers.marker(word, 1)} 的位置是已经确定的文字，请原样保留标记，让前后文字与它衔接。")
             }
             val scope = "只写材料中已有的写法和它们融合后的结果。不要提及材料的来源与参考程度，也不要说明使用场合。"
             val order = group.withIndex().joinToString("", prefix = "按下列类块与顺序输出：") { (index, plan) ->
@@ -497,17 +513,19 @@ internal object DistillFurnaceEngine {
 
     fun read(request: DistillFurnaceRequest, raw: String): DistillFurnaceReading {
         // 先统一写法再切类块，否则独占一行的【锁定1】会被当成标题。
-        val canonical = looseMarker(request.word).replace(raw) { match -> marker(request.word, number(match)) }
+        val canonical = DistillLockMarkers.looseMarker(request.word).replace(raw) { match ->
+            DistillLockMarkers.marker(request.word, DistillLockMarkers.number(match))
+        }
         val parsed = DistillPrompt.parseResultForExpectedBlocks(canonical, request.expected)
         val texts = parsed.matched.associate { it.blockId to it.content }
-        val pattern = exactMarker(request.word)
-        val found = texts.mapValues { (_, text) -> pattern.findAll(text).map(::number).toList() }
+        val pattern = DistillLockMarkers.exactMarker(request.word)
+        val found = texts.mapValues { (_, text) -> pattern.findAll(text).map(DistillLockMarkers::number).toList() }
         val counts = found.values.flatten().groupingBy { it }.eachCount()
         val byNumber = request.markers.associateBy { it.number }
         val issues = texts.keys.associateWith { mutableListOf<DistillFurnaceLockIssue>() }
 
         fun report(targetIds: Collection<String>, number: Int, problem: DistillFurnaceLockProblem, text: String) {
-            val issue = DistillFurnaceLockIssue(marker(request.word, number), problem, text)
+            val issue = DistillFurnaceLockIssue(DistillLockMarkers.marker(request.word, number), problem, text)
             targetIds.forEach { issues[it]?.add(issue) }
         }
 
@@ -537,7 +555,7 @@ internal object DistillFurnaceEngine {
             blocks = texts.map { (targetId, text) ->
                 // 只替换这一遍，换回的锁文里即使含有相同写法也不再处理。
                 val restored = pattern.replace(text) { match ->
-                    val value = number(match)
+                    val value = DistillLockMarkers.number(match)
                     byNumber[value]?.text?.takeIf { counts[value] == 1 } ?: match.value
                 }
                 DistillFurnaceReading.Block(targetId, restored, issues.getValue(targetId))
@@ -551,10 +569,6 @@ internal object DistillFurnaceEngine {
     private fun wroteVerbatim(entry: DistillFurnaceRequest.Marker, texts: List<String>): Boolean =
         entry.text.length >= MIN_VERBATIM_LOCK_CHARS &&
             texts.singleOrNull { entry.text in it }?.let { singleOccurrence(it, entry.text) } != null
-
-    /** 全角数字也按数值读取。 */
-    private fun number(match: MatchResult): Int =
-        match.groupValues[1].fold(0) { value, digit -> value * 10 + Character.digit(digit, 10) }
 
     // ---- 状态 ----
 

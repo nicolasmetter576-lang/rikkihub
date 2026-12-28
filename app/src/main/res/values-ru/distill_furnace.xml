@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_furnace_title">Печь</string>
-    <string name="distill_furnace_entry_count">Печь %1$d</string>
     <string name="distill_furnace_add_action">В печь</string>
     <string name="distill_furnace_add_whole_action">Весь стиль в печь</string>
     <string name="distill_furnace_add_current_block">Текущий блок в печь</string>

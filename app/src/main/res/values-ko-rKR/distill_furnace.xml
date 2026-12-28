@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="distill_furnace_title">연단로</string>
-    <string name="distill_furnace_entry_count">연단로 %1$d</string>
     <string name="distill_furnace_add_action">연단로에 넣기</string>
     <string name="distill_furnace_add_whole_action">전체 문체 연단로에 넣기</string>
     <string name="distill_furnace_add_current_block">현재 블록 연단로에 넣기</string>

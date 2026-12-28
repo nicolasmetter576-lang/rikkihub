@@ -1426,9 +1426,9 @@ private fun LibraryBottomBar(
             }
         } else {
             val furnaceLabel = if (furnaceItemCount > 0) {
-                stringResource(R.string.distill_furnace_entry_count, furnaceItemCount)
+                stringResource(R.string.forge_shell_free_blend_count, furnaceItemCount)
             } else {
-                stringResource(R.string.distill_furnace_title)
+                stringResource(R.string.forge_shell_free_blend)
             }
             BoxWithConstraints(
                 modifier = Modifier
@@ -1521,9 +1521,9 @@ private fun LibraryEmptyState(
             }
         } else {
             val furnaceLabel = if (furnaceItemCount > 0) {
-                stringResource(R.string.distill_furnace_entry_count, furnaceItemCount)
+                stringResource(R.string.forge_shell_free_blend_count, furnaceItemCount)
             } else {
-                stringResource(R.string.distill_furnace_title)
+                stringResource(R.string.forge_shell_free_blend)
             }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
