@@ -86,6 +86,118 @@ function formatShortUpdatedAt(ts: number, zh: boolean): string {
 // 7. BLEND (合炼)
 // ============================================================================
 
+function ProseTechnique({ item, zh }: { item: ForgeItem; zh: boolean }) {
+  const category = item.details.targetTitle || tWork(zh, "common.unclassifiedBlock");
+  const quotes = item.evidence.filter((ev) => ev.start >= 0 && ev.quote.trim());
+  return (
+    <div className="space-y-1 text-sm leading-relaxed break-words select-text">
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        {item.title && item.title !== category && item.title !== item.proposal ? (
+          <span className="font-semibold">{item.title}</span>
+        ) : null}
+        <span className="text-xs text-muted-foreground">{category}</span>
+      </div>
+      <p className="whitespace-pre-wrap">{item.proposal}</p>
+      {quotes.length > 0 ? (
+        <p className="font-serif whitespace-pre-wrap text-muted-foreground">「{quotes[0].quote}」</p>
+      ) : null}
+      {quotes.length > 1 ? (
+        <details className="group/quotes">
+          <summary className="cursor-pointer list-none py-1 text-xs text-primary">
+            <span className="group-open/quotes:hidden">
+              {tWork(zh, "blend.proseMore", { count: quotes.length - 1 })}
+            </span>
+            <span className="hidden group-open/quotes:inline">{tWork(zh, "common.collapse")}</span>
+          </summary>
+          {quotes.slice(1).map((ev, i) => (
+            <p key={i} className="font-serif whitespace-pre-wrap text-muted-foreground">「{ev.quote}」</p>
+          ))}
+        </details>
+      ) : null}
+      {quotes.length < item.evidence.length ? (
+        <p className="text-xs text-muted-foreground">{tWork(zh, "common.unverifiedQuote")}</p>
+      ) : null}
+    </div>
+  );
+}
+
+function BlendProseSummary({
+  steps, analysis, latestAnalysis, ui, zh,
+}: Pick<SharedMethodProps, "steps" | "ui" | "zh"> & {
+  analysis: ForgeStep | null;
+  latestAnalysis: ForgeStep | undefined;
+}) {
+  const batches = React.useMemo(() => {
+    const attempts = getLatestAttemptsByUnit(steps, ["extract_prose"]);
+    const latest = attempts.at(-1);
+    const extracting = latest && latest.seq > (latestAnalysis?.seq ?? -1) && analysis?.id === latestAnalysis?.id;
+    const selected = extracting ? null : analysis ?? latestAnalysis;
+    const runId = selected?.runId ?? latest?.runId;
+    const current = attempts.filter((step) => step.runId === runId);
+    const ids = new Set(selected?.proseStepIds?.length
+      ? selected.proseStepIds : current.flatMap((step) => step.proseStepIds ?? []));
+    const batchIndex = (step: ForgeStep) => Number(step.unitKey.match(/:b(\d+)/)?.[1] ?? 0);
+    return attempts.filter((s) => s.runId === runId || ids.has(s.id))
+      .sort((a, b) => (a.source ?? 0) - (b.source ?? 0) || batchIndex(a) - batchIndex(b));
+  }, [steps, analysis, latestAnalysis]);
+  if (batches.length === 0) return null;
+
+  const groups = new Map<number, { step: ForgeStep; item: ForgeItem }[]>();
+  let count = 0;
+  for (const step of batches) {
+    if (step.status !== "done" && step.status !== "partial") continue;
+    for (const item of step.output?.items ?? []) {
+      const source = step.source ?? Number(item.details.source);
+      const group = groups.get(source) ?? [];
+      group.push({ step, item });
+      groups.set(source, group);
+      count++;
+    }
+  }
+  const issue = batches.find((s) => ["partial", "failed", "stopped", "unconfirmed"].includes(s.status));
+  const running = batches.some((s) => ["queued", "running", "stopping"].includes(s.status));
+  const loading = batches.some((s) => ["done", "partial"].includes(s.status) && !s.output);
+  const inspect = issue ?? (!count && !loading && !running ? batches[0] : null);
+  return (
+    <div className="space-y-1">
+      {count > 0 ? (
+        <details key={batches[0].id} className="group/prose border-t">
+          <summary className="flex min-h-10 cursor-pointer items-center gap-2 text-sm font-medium">
+            {tWork(zh, "blend.proseTitle")}
+            <span className="ml-auto text-xs text-muted-foreground">
+              {running ? tWork(zh, "common.status.running") : loading ? tWork(zh, "common.loading") : null}
+            </span>
+            <span className="text-muted-foreground">{tWork(zh, "blend.proseCount", { count })}</span>
+            <ChevronDown className="size-4 group-open/prose:rotate-180" />
+          </summary>
+          {Array.from(groups, ([source, items]) => (
+            <div key={source} className="space-y-3 pb-2">
+              {groups.size > 1 ? (
+                <div className="text-xs font-medium text-primary">
+                  {items[0].item.details.sourceTitle || tWork(zh, "common.sourceFallback", { n: source })}
+                </div>
+              ) : null}
+              {items.map(({ step, item }) => (
+                <ProseTechnique key={`${step.id}:${item.id}`} item={item} zh={zh} />
+              ))}
+            </div>
+          ))}
+        </details>
+      ) : null}
+      {issue && issue.status !== "partial" ? (
+        <StepPayloadNotice step={issue} dictionary={ui.dictionary} zh={zh} />
+      ) : null}
+      {inspect ? (
+        <button type="button" className="flex min-h-9 w-full items-center justify-between gap-2 text-left text-sm"
+          onClick={() => ui.inspectStep(inspect.id)}>
+          {tWork(zh, count ? "common.status.partial" : "blend.proseEmpty")}
+          <span className="shrink-0 text-xs text-primary">{tWork(zh, "blend.proseDetails")}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function BlendWorkspace({
   draft,
   styles,
@@ -265,6 +377,14 @@ export function BlendWorkspace({
           className="h-9 bg-muted/50 text-xs"
         />
       </div>
+
+      <BlendProseSummary
+        steps={steps}
+        analysis={activeAnalysisStep}
+        latestAnalysis={analysisSteps.at(-1)}
+        ui={ui}
+        zh={zh}
+      />
 
       {/* Freshness notice explaining what changed while keeping old analysis usable */}
       <FreshnessBanner

@@ -423,6 +423,7 @@ internal object ForgeReview {
                     evidence = verifiedEvidence,
                     details = buildMap {
                         put("source", sourceNum.toString())
+                        put("sourceTitle", ctx.draft.sources[sourceNum - 1].name)
                         put("targetTitle", targetBlock?.title.orEmpty())
                         put("verified", verifiedCount.toString())
                         put("unverified", unverifiedCount.toString())

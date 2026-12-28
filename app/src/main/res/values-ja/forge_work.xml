@@ -204,7 +204,9 @@
     <string name="forge_work_blend_choice_custom">自分で書く</string>
     <string name="forge_work_blend_choice_skip">どちらも使わない</string>
     <string name="forge_work_blend_custom_hint">折り合いの方針を記入</string>
-    <string name="forge_work_blend_prose_extracted">小説本文から技法を抽出済み</string>
+    <string name="forge_work_blend_prose_extracted">本文から抽出した技法</string>
+    <string name="forge_work_blend_prose_count">%1$d 件</string>
+    <string name="forge_work_blend_prose_empty">回答から技法を読み取れませんでした</string>
     <string name="forge_work_blend_report_tab">変更説明</string>
 
     <string name="forge_work_compare_need_two">比較するには文体を2つ以上選んでください</string>

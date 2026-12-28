@@ -396,6 +396,11 @@
     "branchCount": "已有 {{count}} 份分支"
   },
   "blend": {
+    "proseTitle": "从正文提取的笔法",
+    "proseCount": "{{count}} 条",
+    "proseEmpty": "未能从回复中提取笔法",
+    "proseMore": "展开其余 {{count}} 句",
+    "proseDetails": "查看详情",
     "segPrimary": "以一份为主",
     "segRatio": "按份数混配",
     "guidanceHeading": "合炼要求（可选）",

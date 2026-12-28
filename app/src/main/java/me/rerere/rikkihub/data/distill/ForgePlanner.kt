@@ -764,7 +764,7 @@ internal class ForgePlanner(
         ForgeReviewSupport.validateSourcesAlign(ctx)
         val conditions = frozenConditions ?: freezeAnalysisConditions(ctx)
         val batches = mutableListOf<ForgeRequest>()
-        var reusedProse = 0
+        val proseStepIds = mutableListOf<String>()
         val history = ctx.history.filterTo(mutableListOf()) { it.kind != "extract_prose" }
         if (ctx.draft.sources.any { it.kind == "prose" }) {
             val completed = ctx.history.filter { it.kind == "extract_prose" && it.isCleanDone() && !it.output?.items.isNullOrEmpty() }
@@ -792,7 +792,7 @@ internal class ForgePlanner(
                     val prior = completed[key]
                     if (prior != null) {
                         history.add(prior)
-                        reusedProse++
+                        proseStepIds.add(prior.id)
                     } else {
                         batches.add(request.copy(unitKey = key, source = number, conditions = conditions))
                     }
@@ -801,20 +801,22 @@ internal class ForgePlanner(
         }
         val composeFollowUp = ForgeContext.FollowUp(kind = "compose", count = 1, conditions = conditions)
         if (batches.isNotEmpty()) {
+            // Keep the reused batches visible even if extraction stops before analysis.
+            batches[0] = batches.first().copy(proseStepIds = proseStepIds)
             return Plan(
                 requests = batches,
                 followUps = listOf(
                     ForgeContext.FollowUp(kind = "analyze_blend", count = 1, conditions = conditions),
                     composeFollowUp,
                 ),
-                reusable = reusedProse,
+                reusable = proseStepIds.size,
             )
         }
         val analysis = ForgeReview.request(ctx.copy(history = ForgeBatches.combineProse(history)))
         return Plan(
-            requests = listOf(analysis.copy(conditions = conditions)),
+            requests = listOf(analysis.copy(conditions = conditions, proseStepIds = proseStepIds)),
             followUps = listOf(composeFollowUp),
-            reusable = reusedProse,
+            reusable = proseStepIds.size,
         )
     }
 

@@ -204,7 +204,9 @@
     <string name="forge_work_blend_choice_custom">직접 쓰기</string>
     <string name="forge_work_blend_choice_skip">둘 다 안 씀</string>
     <string name="forge_work_blend_custom_hint">충돌 해결 방식을 적어주세요</string>
-    <string name="forge_work_blend_prose_extracted">본문에서 기법 추출됨</string>
+    <string name="forge_work_blend_prose_extracted">본문에서 추출한 기법</string>
+    <string name="forge_work_blend_prose_count">%1$d개</string>
+    <string name="forge_work_blend_prose_empty">응답에서 기법을 읽을 수 없습니다</string>
     <string name="forge_work_blend_report_tab">변경 설명</string>
 
     <string name="forge_work_compare_need_two">비교하려면 문체를 2개 이상 선택하세요</string>

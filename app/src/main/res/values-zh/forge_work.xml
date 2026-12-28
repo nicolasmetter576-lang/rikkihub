@@ -204,7 +204,9 @@
     <string name="forge_work_blend_choice_custom">我来写</string>
     <string name="forge_work_blend_choice_skip">都不要</string>
     <string name="forge_work_blend_custom_hint">写下你的取舍要求</string>
-    <string name="forge_work_blend_prose_extracted">已从正文提取笔法</string>
+    <string name="forge_work_blend_prose_extracted">从正文提取的笔法</string>
+    <string name="forge_work_blend_prose_count">%1$d 条</string>
+    <string name="forge_work_blend_prose_empty">未能从回复中提取笔法</string>
     <string name="forge_work_blend_report_tab">修改说明</string>
 
     <string name="forge_work_compare_need_two">请至少选择 2 份文风进行比较</string>

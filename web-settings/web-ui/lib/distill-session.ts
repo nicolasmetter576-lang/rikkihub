@@ -278,6 +278,7 @@ export interface ForgeWorkCopy {
 }
 
 export interface ForgeWorkBindings {
+  inspectStep: (stepId: string) => void;
   work: ForgeWorkCopy;
   workFor: (stepId: string | null) => ForgeWorkCopy;
   updateWork: (stepId: string | null, change: (work: ForgeWorkCopy) => ForgeWorkCopy) => void;
@@ -361,6 +362,7 @@ export interface ForgeLibrary {
 }
 
 export interface ForgeStep {
+  proseStepIds?: string[];
   id: string;
   runId: string;
   unitKey: string;
@@ -790,6 +792,7 @@ export function normalizeForgeStep(raw: Partial<ForgeStep> | null | undefined): 
     id: raw?.id ?? "",
     runId: raw?.runId ?? "",
     unitKey: raw?.unitKey ?? "",
+    proseStepIds: raw?.proseStepIds ?? [],
     attempt: typeof raw?.attempt === "number" ? raw.attempt : 1,
     kind: raw?.kind ?? "",
     status: raw?.status ?? "queued",

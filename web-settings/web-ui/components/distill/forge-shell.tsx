@@ -268,6 +268,23 @@ function selectStepsToHydrate(
   if (draft.analysisId) maybeAdd(steps.find((s) => s.id === draft.analysisId));
   if (selectedStepId) maybeAdd(steps.find((s) => s.id === selectedStepId));
 
+  if (method === "blend") {
+    const analyses = steps.filter((s) => s.kind === "analyze_blend" && (s.output || s.id === draft.analysisId));
+    const runs = new Set(analyses.map((s) => s.runId));
+    const prose = steps.filter((s) => s.kind === "extract_prose");
+    const latest = prose.at(-1);
+    if (latest) runs.add(latest.runId);
+    const referenced = new Set(analyses.flatMap((s) => s.proseStepIds ?? []));
+    for (const step of prose) {
+      if (runs.has(step.runId)) step.proseStepIds?.forEach((id) => referenced.add(id));
+    }
+    for (const step of prose) {
+      if ((runs.has(step.runId) || referenced.has(step.id)) && ["done", "partial"].includes(step.status)) {
+        maybeAdd(step);
+      }
+    }
+  }
+
   if (method === "heart") {
     for (const step of steps) {
       if (
@@ -4800,6 +4817,10 @@ export function ForgeShell({
   // Bindings handed to ForgeWorkbench -> method workspaces
   const workBindings = React.useMemo<ForgeWorkBindings>(
     () => ({
+      inspectStep: (id) => {
+        setExpandedStepIds((prev) => new Set(prev).add(id));
+        openRightPane("process");
+      },
       work: activeWork,
       workFor,
       updateWork,
@@ -4816,6 +4837,7 @@ export function ForgeShell({
     }),
     [
       activeWork,
+      openRightPane,
       consumeTarget,
       dictionary,
       freshness,

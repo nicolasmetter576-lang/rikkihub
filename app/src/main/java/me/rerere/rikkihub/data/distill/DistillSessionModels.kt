@@ -191,6 +191,7 @@ data class ForgeStep(
     val assessment: ForgeAssessment? = null,
     val errorHttpStatus: Int? = null,
     val canRetryNonStream: Boolean = false,
+    val proseStepIds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -394,6 +395,7 @@ internal data class ForgeRequest(
     val parts: List<ForgeEvidence> = emptyList(),
     val locks: Map<String, String> = emptyMap(),
     val lockWord: String? = null,
+    val proseStepIds: List<String> = emptyList(),
 )
 
 internal class ForgeFailure(val code: String, val status: Int = 400) : IllegalArgumentException(code)

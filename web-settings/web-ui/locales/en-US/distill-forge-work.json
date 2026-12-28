@@ -396,6 +396,11 @@
     "branchCount": "{{count}} branch(es) ready"
   },
   "blend": {
+    "proseTitle": "Techniques from prose",
+    "proseCount": "{{count}}",
+    "proseEmpty": "No techniques could be read from the reply",
+    "proseMore": "Show {{count}} more",
+    "proseDetails": "View details",
     "segPrimary": "Primary style",
     "segRatio": "Mix by ratio",
     "guidanceHeading": "Blending note (optional)",

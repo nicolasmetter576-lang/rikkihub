@@ -263,6 +263,7 @@ class DistillSessionService internal constructor(
     }
 
     private data class StepMeta(
+        val proseStepIds: List<String>,
         val taskId: String?,
         val source: Int?,
         val parentId: String?,
@@ -493,6 +494,7 @@ class DistillSessionService internal constructor(
             source = input?.source,
             parentId = input?.parentId,
             model = input?.model,
+            proseStepIds = input?.request?.proseStepIds.orEmpty(),
             output = pagedOutput,
             original = if (firstPage) input?.original else null,
             start = actualStart,
@@ -4008,6 +4010,7 @@ class DistillSessionService internal constructor(
         val output = decodeStepOutput(row.outputBlobId)
         val total = output?.output?.text?.length?.takeIf { it > 0 } ?: output?.rawText?.length ?: 0
         val meta = StepMeta(
+            proseStepIds = input?.request?.proseStepIds.orEmpty(),
             taskId = input?.taskId,
             source = input?.source,
             parentId = input?.parentId,
@@ -4039,6 +4042,7 @@ class DistillSessionService internal constructor(
             baseRevision = row.baseRevision,
             seq = row.seq,
             errorCode = row.errorCode,
+            proseStepIds = meta.proseStepIds,
             taskId = meta.taskId,
             source = meta.source,
             parentId = meta.parentId,

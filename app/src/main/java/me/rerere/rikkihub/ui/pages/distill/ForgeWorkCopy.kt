@@ -90,6 +90,7 @@ internal data class ForgeWorkUi(
     val consumeTarget: () -> Unit,
     val onAnchor: (ForgeAnchor) -> Unit,
     val freshness: ForgeFreshness?,
+    val inspectStep: (String) -> Unit,
 )
 
 internal fun newForgeDraftUuid(): String = Uuid.random().toString()

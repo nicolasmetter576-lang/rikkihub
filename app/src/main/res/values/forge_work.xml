@@ -204,7 +204,9 @@
     <string name="forge_work_blend_choice_custom">Write my own</string>
     <string name="forge_work_blend_choice_skip">Neither</string>
     <string name="forge_work_blend_custom_hint">Describe how to reconcile this conflict</string>
-    <string name="forge_work_blend_prose_extracted">Extracted from novel prose</string>
+    <string name="forge_work_blend_prose_extracted">Techniques from prose</string>
+    <string name="forge_work_blend_prose_count">%1$d</string>
+    <string name="forge_work_blend_prose_empty">No techniques could be read</string>
     <string name="forge_work_blend_report_tab">Change log</string>
 
     <string name="forge_work_compare_need_two">Select at least 2 styles to compare</string>

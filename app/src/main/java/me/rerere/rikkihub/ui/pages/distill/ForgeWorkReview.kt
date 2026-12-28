@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,7 +71,6 @@ import me.rerere.rikkihub.data.distill.ForgeSource
 import me.rerere.rikkihub.data.distill.ForgeSpan
 import me.rerere.rikkihub.data.distill.ForgeStep
 import me.rerere.rikkihub.data.distill.ForgeStyle
-import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -447,10 +447,18 @@ internal fun ForgeBlendWork(
         steps.pickActiveAnalysis(draft, usableAnalyses)
     }
 
-    val proseAttempts = remember(steps) { steps.latestUnitAttempts(setOf("extract_prose")) }
-    val latestProseAttempt = proseAttempts.lastOrNull()
-    val latestUsableProse = remember(proseAttempts) {
-        proseAttempts.lastOrNull { it.status in setOf("done", "partial") && it.output != null }
+    val proseSteps = remember(steps, activeAnalysis) {
+        val attempts = steps.latestUnitAttempts(setOf("extract_prose"))
+        val latest = attempts.lastOrNull()
+        val extracting = latest != null && latest.seq > (latestAnalysisAttempt?.seq ?: -1L) &&
+            activeAnalysis?.id == latestAnalysisAttempt?.id
+        val analysis = if (extracting) null else activeAnalysis ?: latestAnalysisAttempt
+        val runId = analysis?.runId ?: latest?.runId
+        val current = attempts.filter { it.runId == runId }
+        val ids = analysis?.proseStepIds.orEmpty().ifEmpty { current.flatMap { it.proseStepIds } }
+        val referenced = ids.toSet()
+        attempts.filter { it.runId == runId || it.id in referenced }
+            .sortedWith(compareBy({ it.source }, { it.unitKey.substringAfter(":b", "").substringBefore(':').toIntOrNull() }))
     }
 
     val activeResult = remember(steps, draft.resultId) {
@@ -618,12 +626,8 @@ internal fun ForgeBlendWork(
             )
         }
 
-        // Extracted prose summary (or failure notice) if novel prose was analyzed
-        if (latestProseAttempt != null && latestProseAttempt.isFailedOrStoppedOrUnconfirmed()) {
-            ForgeReviewErrorBanner(step = latestProseAttempt)
-        }
-        if (latestUsableProse != null) {
-            ForgeBlendProseSummary(step = latestUsableProse)
+        if (proseSteps.isNotEmpty()) {
+            ForgeBlendProseSummary(proseSteps, ui.inspectStep)
         }
 
         // Analysis attempt status & Conflict Review
@@ -696,49 +700,113 @@ internal fun ForgeBlendWork(
 }
 
 @Composable
-private fun ForgeBlendProseSummary(step: ForgeStep) {
-    var expanded by remember(step.id) { mutableStateOf(false) }
+private fun ForgeBlendProseSummary(steps: List<ForgeStep>, inspectStep: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val blockCount = step.output?.style?.blocks?.size
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        ForgeInputSettingRow(
-            title = stringResource(R.string.forge_work_blend_prose_extracted),
-            value = blockCount?.toString().orEmpty(),
-            expandedState = expanded,
-            showTopDivider = true,
-            onClick = { expanded = !expanded },
-        )
-        if (expanded) {
-            SelectionContainer {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp, bottom = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val proseText = step.output?.style?.let { renderForgeStyleText(it) }
-                        ?: step.output?.text.orEmpty()
-                    if (proseText.isNotBlank()) {
-                        MarkdownBlock(
-                            content = proseText,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 14.5.sp,
-                                lineHeight = 23.sp,
-                                color = colors.onSurface,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    step.output?.items.orEmpty().forEach { item ->
-                        Text(
-                            text = "• ${item.title}${if (item.reason.isNotBlank()) "：${item.reason}" else ""}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp, lineHeight = 20.sp),
-                            color = colors.onSurfaceVariant,
-                        )
+    val readable = steps.filter { it.status in setOf("done", "partial") && it.output != null }
+    val count = readable.sumOf { it.output?.items.orEmpty().size }
+    val running = steps.any { it.isRunningOrQueued() }
+    val loading = steps.any { it.status in setOf("done", "partial") && it.output == null }
+    val issue = steps.firstOrNull { it.status == "partial" || it.isFailedOrStoppedOrUnconfirmed() }
+    val status = when {
+        running -> stringResource(R.string.forge_work_status_running)
+        loading -> stringResource(R.string.forge_work_loading)
+        else -> null
+    }
+    var expanded by remember(steps.first().id) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        if (count > 0) {
+            ForgeInputSettingRow(
+                title = stringResource(R.string.forge_work_blend_prose_extracted),
+                value = stringResource(R.string.forge_work_blend_prose_count, count),
+                badge = status,
+                expandedState = expanded,
+                onClick = { expanded = !expanded },
+            )
+            if (expanded) {
+                val groups = readable.filterNot { it.output?.items.isNullOrEmpty() }.groupBy { it.source }
+                SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        groups.forEach { (source, batches) ->
+                            if (groups.size > 1) {
+                                val first = batches.first().output?.items?.first()
+                                Text(
+                                    text = first?.details?.get("sourceTitle").orEmpty().ifBlank {
+                                        source?.let { stringResource(R.string.forge_work_source_index, it) }
+                                            ?: stringResource(R.string.forge_work_kind_prose)
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.primary,
+                                )
+                            }
+                            batches.forEach { batch ->
+                                batch.output?.items.orEmpty().forEach { item ->
+                                    key(batch.id, item.id) { ForgeProseTechnique(item) }
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+        if (issue != null || count == 0 && !running && !loading) {
+            val step = issue ?: steps.first()
+            if (step.isFailedOrStoppedOrUnconfirmed()) {
+                ForgeReviewErrorBanner(step = step)
+            }
+            ForgeInputSettingRow(
+                title = stringResource(
+                    if (count == 0) R.string.forge_work_blend_prose_empty else R.string.forge_work_status_partial,
+                ),
+                value = stringResource(R.string.forge_shell_step_view_detail),
+                onClick = { inspectStep(step.id) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ForgeProseTechnique(item: ForgeItem) {
+    val colors = MaterialTheme.colorScheme
+    val category = item.details["targetTitle"].orEmpty().ifBlank {
+        stringResource(R.string.forge_shell_unclassified_block)
+    }
+    val quotes = item.evidence.filter { it.start >= 0 && it.quote.isNotBlank() }
+    var showAll by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (item.title.isNotBlank() && item.title != category && item.title != item.proposal) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            Text(category, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        Text(item.proposal, style = MaterialTheme.typography.bodyMedium)
+        quotes.take(if (showAll) quotes.size else 1).forEach { evidence ->
+            Text(
+                text = "「${evidence.quote}」",
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Serif),
+                color = colors.onSurfaceVariant,
+            )
+        }
+        if (quotes.size > 1) {
+            Text(
+                text = if (showAll) stringResource(R.string.forge_work_collapse)
+                else stringResource(R.string.forge_edit_feedback_show_more, quotes.size - 1),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.primary,
+                modifier = Modifier.clickable(role = Role.Button) { showAll = !showAll }.padding(vertical = 6.dp),
+            )
+        }
+        if (quotes.size < item.evidence.size) {
+            Text(
+                stringResource(R.string.forge_work_unverified),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
         }
     }
 }

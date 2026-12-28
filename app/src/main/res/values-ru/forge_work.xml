@@ -204,7 +204,9 @@
     <string name="forge_work_blend_choice_custom">Написать свой вариант</string>
     <string name="forge_work_blend_choice_skip">Ни один</string>
     <string name="forge_work_blend_custom_hint">Опишите желаемое решение</string>
-    <string name="forge_work_blend_prose_extracted">Приёмы извлечены из прозы</string>
+    <string name="forge_work_blend_prose_extracted">Приёмы из текста</string>
+    <string name="forge_work_blend_prose_count">%1$d</string>
+    <string name="forge_work_blend_prose_empty">Не удалось извлечь приёмы из ответа</string>
     <string name="forge_work_blend_report_tab">Пояснения</string>
 
     <string name="forge_work_compare_need_two">Выберите минимум 2 стиля для сравнения</string>

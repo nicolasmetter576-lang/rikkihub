@@ -204,7 +204,9 @@
     <string name="forge_work_blend_choice_custom">Selbst schreiben</string>
     <string name="forge_work_blend_choice_skip">Keines davon</string>
     <string name="forge_work_blend_custom_hint">Beschreibe deine gewünschte Lösung</string>
-    <string name="forge_work_blend_prose_extracted">Aus Romantext gewonnen</string>
+    <string name="forge_work_blend_prose_extracted">Techniken aus dem Text</string>
+    <string name="forge_work_blend_prose_count">%1$d</string>
+    <string name="forge_work_blend_prose_empty">Keine Techniken in der Antwort erkannt</string>
     <string name="forge_work_blend_report_tab">Änderungsbericht</string>
 
     <string name="forge_work_compare_need_two">Wähle mindestens 2 Stile zum Vergleichen</string>

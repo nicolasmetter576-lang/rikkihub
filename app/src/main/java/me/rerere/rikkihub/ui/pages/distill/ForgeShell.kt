@@ -328,6 +328,10 @@ internal fun ForgeShellBody(
                 controller.updateAnchor(anchor.copy(offset = buffer.record?.anchor?.offset ?: 0))
             },
             freshness = buffer.freshness,
+            inspectStep = {
+                controller.selectStep(it)
+                controller.setStepsSheetOpen(true)
+            },
         )
     }
 
