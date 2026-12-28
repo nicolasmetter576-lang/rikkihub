@@ -86,6 +86,8 @@ export interface AttachReadingPositionOptions {
 }
 
 export const READING_SCROLL_CAPTURE_DEBOUNCE_MS = 300;
+/** Aligned with use-stick-to-bottom STICK_TO_BOTTOM_OFFSET_PX (70px). */
+export const READING_BOTTOM_THRESHOLD_PX = 70;
 
 const READING_SCROLL_KEYS = new Set([
   "PageUp",
@@ -277,7 +279,9 @@ export function attachReadingPosition(
   };
 
   // The stick library observes message content. The composer changes only the viewport.
-  const atBottom = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 4;
+  const atBottom = () =>
+    Math.max(0, viewport.scrollHeight - 1 - viewport.clientHeight) - viewport.scrollTop <=
+    READING_BOTTOM_THRESHOLD_PX;
   let height = viewport.clientHeight;
 
   const initialPositions = store.getState().readingPositions;

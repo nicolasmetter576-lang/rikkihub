@@ -460,7 +460,8 @@ function createFakeStickState(viewport: FakeViewport): {
       return viewport.scrollTop;
     },
     set scrollTop(value: number) {
-      viewport.scrollTo(value);
+      const max = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      viewport.scrollTop = Math.max(0, Math.min(value, max));
       stickState.ignoreScrollToTop = viewport.scrollTop;
     },
     get calculatedTargetScrollTop() {
@@ -849,6 +850,281 @@ test("E8 user intent: wheel/touchmove/pointerdown/scroll-keys mark user scroll w
     assert.equal(viewport.scrollTop, 1200, `genuine user ${intent} must not be overridden by late draftsReady`);
     assert.equal(store.getState().readingPositions[branch]?.anchorId, "message-anchor-m5");
 
+    controller.destroy();
+  }
+});
+
+test("near-bottom within 70px threshold does not persist stale top anchor on hide/destroy", async () => {
+  const branch = "conv-near-bottom/a1/0/";
+  // 20 messages * 300px = 6000px; clientHeight = 700 -> targetScrollTop = 6000 - 1 - 700 = 5299.
+  {
+    const store = createTestStore({ draftsReady: true });
+    const win = new EventTarget();
+    const doc = new FakeDocument();
+    const viewport = new FakeViewport({ messageCount: 20, messageHeight: 300, clientHeight: 700 });
+    const frames = createManualFrames();
+    const { stickState, stopScroll } = createFakeStickState(viewport);
+
+    viewport.scrollTop = 5255; // 44px above calculatedTargetScrollTop (5299), within 70px threshold.
+    const controller = attachReadingPosition({
+      id: "conv-near-bottom",
+      branch,
+      viewport,
+      stickState,
+      stopScroll,
+      canFollow: () => true,
+      store,
+      previous: { current: null },
+      debounceMs: 20,
+      windowTarget: win,
+      documentTarget: Object.assign(doc, {
+        getElementById: (id: string) => viewport.getElementById(id),
+      }),
+      observeResize: () => () => {},
+      scheduleFrame: frames.scheduleFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+    frames.flushAll();
+
+    doc.visibilityState = "hidden";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(
+      store.getState().readingPositions[branch],
+      undefined,
+      "44px from bottom (within 70px threshold) must not persist a stale top anchor on visibilitychange(hidden)",
+    );
+
+    controller.destroy();
+    assert.equal(
+      store.getState().readingPositions[branch],
+      undefined,
+      "44px from bottom (within 70px threshold) must not persist a stale top anchor on destroy()",
+    );
+  }
+
+  // 71px from bottom (scrollTop = 5228, target = 5299) is outside the 70px threshold and MUST persist.
+  {
+    const store = createTestStore({ draftsReady: true });
+    const win = new EventTarget();
+    const doc = new FakeDocument();
+    const viewport = new FakeViewport({ messageCount: 20, messageHeight: 300, clientHeight: 700 });
+    const frames = createManualFrames();
+    const { stickState, stopScroll } = createFakeStickState(viewport);
+
+    viewport.scrollTop = 5228; // 71px above target (5299)
+    const controller = attachReadingPosition({
+      id: "conv-near-bottom",
+      branch,
+      viewport,
+      stickState,
+      stopScroll,
+      canFollow: () => true,
+      store,
+      previous: { current: null },
+      debounceMs: 20,
+      windowTarget: win,
+      documentTarget: Object.assign(doc, {
+        getElementById: (id: string) => viewport.getElementById(id),
+      }),
+      observeResize: () => () => {},
+      scheduleFrame: frames.scheduleFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+    frames.flushAll();
+
+    doc.visibilityState = "hidden";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    assert.ok(
+      store.getState().readingPositions[branch]?.anchorId,
+      "71px from bottom (outside 70px threshold) must persist mid-thread reading anchor",
+    );
+    controller.destroy();
+  }
+
+  // Micro wheel-up by 30px from bottom (stickState.isAtBottom = false): viewport shrink must NOT pull back to bottom.
+  {
+    const store = createTestStore({ draftsReady: true });
+    const win = new EventTarget();
+    const doc = new FakeDocument();
+    const viewport = new FakeViewport({ messageCount: 20, messageHeight: 300, clientHeight: 700 });
+    const frames = createManualFrames();
+    const { stickState, stopScroll } = createFakeStickState(viewport);
+    let triggerResize: () => void = () => {};
+
+    viewport.scrollTop = 5299;
+    const controller = attachReadingPosition({
+      id: "conv-near-bottom",
+      branch,
+      viewport,
+      stickState,
+      stopScroll,
+      canFollow: () => true,
+      store,
+      previous: { current: null },
+      debounceMs: 20,
+      windowTarget: win,
+      documentTarget: Object.assign(doc, {
+        getElementById: (id: string) => viewport.getElementById(id),
+      }),
+      observeResize: (_vp, cb) => {
+        triggerResize = cb;
+        return () => {
+          triggerResize = () => {};
+        };
+      },
+      scheduleFrame: frames.scheduleFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+    frames.flushAll();
+
+    viewport.dispatchEvent(new Event("wheel"));
+    stickState.isAtBottom = false;
+    viewport.scrollTo(5269); // micro scroll up 30px
+    frames.flushAll();
+
+    viewport.clientHeight = 664;
+    triggerResize();
+    frames.flushAll();
+
+    assert.equal(
+      viewport.scrollTop,
+      5269,
+      "viewport shrink after user micro-scroll-up must not yank back to bottom",
+    );
+    controller.destroy();
+  }
+});
+
+test("SSE reconnect syncing with displaySyncNotice viewport shrink keeps bottom pinned", async () => {
+  const branch = "conv-sse-syncing/a1/0/";
+  // Case A: pinned at bottom, syncing notice shrinks clientHeight by 36px then disappears.
+  {
+    const store = createTestStore({ draftsReady: true });
+    const win = new EventTarget();
+    const doc = new FakeDocument();
+    const viewport = new FakeViewport({ messageCount: 20, messageHeight: 300, clientHeight: 700 });
+    const frames = createManualFrames();
+    const { stickState, stopScroll } = createFakeStickState(viewport);
+    let triggerResize: () => void = () => {};
+
+    const isGenerating = false;
+    const compressRunning = false;
+    // Production contract: canFollow ignores SSE `syncing` and only checks active mutation flags.
+    const canFollow = () => !(isGenerating || compressRunning);
+
+    viewport.scrollTop = stickState.calculatedTargetScrollTop; // 5299
+    const controller = attachReadingPosition({
+      id: "conv-sse-syncing",
+      branch,
+      viewport,
+      stickState,
+      stopScroll,
+      canFollow,
+      store,
+      previous: { current: null },
+      debounceMs: 20,
+      windowTarget: win,
+      documentTarget: Object.assign(doc, {
+        getElementById: (id: string) => viewport.getElementById(id),
+      }),
+      observeResize: (_vp, cb) => {
+        triggerResize = cb;
+        return () => {
+          triggerResize = () => {};
+        };
+      },
+      scheduleFrame: frames.scheduleFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+    frames.flushAll();
+
+    // SSE disconnects -> displaySyncNotice banner shrinks viewport by 36px while canFollow stays true.
+    viewport.clientHeight = 664;
+    triggerResize();
+    viewport.dispatchEvent(new Event("scroll"));
+    frames.flushAll();
+    assert.equal(
+      viewport.scrollTop,
+      stickState.calculatedTargetScrollTop,
+      "viewport shrink from displaySyncNotice must keep scrollTop pinned to calculatedTargetScrollTop",
+    );
+    assert.equal(store.getState().readingPositions[branch], undefined);
+
+    // SSE reconnects -> snapshot arrives (adds a message while userScrolled was true earlier) and notice disappears.
+    viewport.dispatchEvent(new Event("wheel"));
+    viewport.scrollTo(stickState.calculatedTargetScrollTop);
+    frames.flushAll();
+
+    viewport.scrollHeight += 300;
+    viewport.clientHeight = 700;
+    stickState.scrollTop = stickState.calculatedTargetScrollTop;
+    triggerResize();
+    viewport.dispatchEvent(new Event("scroll"));
+    frames.flushAll();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(viewport.scrollTop, stickState.calculatedTargetScrollTop);
+    assert.equal(
+      store.getState().readingPositions[branch],
+      undefined,
+      "receiving snapshot at bottom after syncing must not persist a mid-thread anchor",
+    );
+    controller.destroy();
+  }
+
+  // Case B: mid-thread reader (userScrolled = true) receives SSE snapshot; stays mid-thread.
+  {
+    const store = createTestStore({ draftsReady: true });
+    const win = new EventTarget();
+    const doc = new FakeDocument();
+    const viewport = new FakeViewport({ messageCount: 20, messageHeight: 300, clientHeight: 700 });
+    const frames = createManualFrames();
+    const { stickState, stopScroll } = createFakeStickState(viewport);
+    let triggerResize: () => void = () => {};
+
+    viewport.scrollTop = stickState.calculatedTargetScrollTop;
+    const controller = attachReadingPosition({
+      id: "conv-sse-syncing",
+      branch,
+      viewport,
+      stickState,
+      stopScroll,
+      canFollow: () => true,
+      store,
+      previous: { current: null },
+      debounceMs: 20,
+      windowTarget: win,
+      documentTarget: Object.assign(doc, {
+        getElementById: (id: string) => viewport.getElementById(id),
+      }),
+      observeResize: (_vp, cb) => {
+        triggerResize = cb;
+        return () => {
+          triggerResize = () => {};
+        };
+      },
+      scheduleFrame: frames.scheduleFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+    frames.flushAll();
+
+    viewport.dispatchEvent(new Event("wheel"));
+    stickState.isAtBottom = false;
+    viewport.scrollTo(1800);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(store.getState().readingPositions[branch]?.anchorId, "message-anchor-m7");
+
+    // SSE syncing notice shrinks and restores viewport + snapshot appends new content at bottom.
+    viewport.clientHeight = 664;
+    triggerResize();
+    viewport.scrollHeight += 300;
+    viewport.clientHeight = 700;
+    triggerResize();
+    frames.flushAll();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(viewport.scrollTop, 1800, "mid-thread reader must stay at mid-thread across SSE reconnect & snapshot");
+    assert.equal(store.getState().readingPositions[branch]?.anchorId, "message-anchor-m7");
     controller.destroy();
   }
 });

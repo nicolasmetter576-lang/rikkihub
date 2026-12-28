@@ -6,8 +6,12 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.selection.SelectionState
 import androidx.compose.foundation.text.selection.rememberSelectionState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -38,6 +42,7 @@ internal class SelectionActions(
     val translate: (SelectedText) -> Unit,
     /** 正在编辑旧消息时为 null。 */
     val annotate: ((SelectedText) -> Unit)?,
+    val onSelectingChange: (Any, Boolean) -> Unit = { _, _ -> },
 )
 
 internal val LocalSelectionActions = compositionLocalOf<SelectionActions?> { null }
@@ -55,6 +60,15 @@ internal fun MessageSelectionContainer(content: @Composable () -> Unit) {
     }
     val message = LocalBodyMarks.current?.message
     val state = rememberSelectionState()
+    val hasSelection by remember(state) { derivedStateOf { state.selectedTexts.isNotEmpty() } }
+    DisposableEffect(actions, state, hasSelection) {
+        if (hasSelection) {
+            actions.onSelectingChange(state, true)
+            onDispose { actions.onSelectingChange(state, false) }
+        } else {
+            onDispose {}
+        }
+    }
     val translate = stringResource(R.string.translate)
     val annotate = stringResource(R.string.reply_note)
     SelectionContainer(

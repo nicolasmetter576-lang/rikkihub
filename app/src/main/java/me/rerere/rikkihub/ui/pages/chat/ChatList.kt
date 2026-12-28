@@ -33,6 +33,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -40,9 +41,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -157,6 +160,30 @@ private const val ScrollBottomKey = "ScrollBottomKey"
 
 internal val LocalChatReadingPosition = compositionLocalOf<ChatReadingPosition?> { null }
 
+internal fun isAtChatBottom(
+    canScrollForward: Boolean,
+    totalItemsCount: Int,
+    lastVisibleIndex: Int,
+    lastVisibleBottom: Int,
+    viewportEndOffset: Int,
+): Boolean {
+    if (totalItemsCount <= 0 || lastVisibleIndex < 0) return false
+    return !canScrollForward ||
+        (lastVisibleIndex == totalItemsCount - 1 && lastVisibleBottom <= viewportEndOffset)
+}
+
+internal fun LazyListState.isAtChatBottom(): Boolean {
+    val layout = layoutInfo
+    val last = layout.visibleItemsInfo.lastOrNull() ?: return false
+    return isAtChatBottom(
+        canScrollForward = canScrollForward,
+        totalItemsCount = layout.totalItemsCount,
+        lastVisibleIndex = last.index,
+        lastVisibleBottom = last.offset + last.size,
+        viewportEndOffset = layout.viewportEndOffset,
+    )
+}
+
 internal class SearchLocateRequest(
     val nodeId: Uuid,
     val messageId: Uuid,
@@ -164,7 +191,93 @@ internal class SearchLocateRequest(
     val matchOffset: Int,
 )
 
-internal class ChatReadingPosition(private val state: LazyListState) {
+internal class ChatReadingPosition(
+    private val state: LazyListState,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    internal fun nowMs(): Long = clockMs()
+
+    var pinnedToBottom by mutableStateOf(false)
+        private set
+
+    var settlingToBottom by mutableStateOf(false)
+        private set
+
+    var bottomSettleToken by mutableIntStateOf(0)
+        private set
+
+    var bottomReleaseToken by mutableIntStateOf(0)
+        private set
+
+    internal var settleMinItems by mutableIntStateOf(0)
+        private set
+
+    internal var lastSettleActivityMs: Long = 0L
+        private set
+
+    private val activeSelectionTokens = mutableSetOf<Any>()
+    var hasTextSelection by mutableStateOf(false)
+        private set
+
+    fun requestScrollToBottom(targetIndex: Int, minItems: Int = 0) {
+        cancel()
+        pinnedToBottom = true
+        settlingToBottom = true
+        settleMinItems = minItems.coerceAtLeast(0)
+        lastSettleActivityMs = clockMs()
+        bottomSettleToken++
+        state.requestScrollToItem(targetIndex.coerceAtLeast(0))
+    }
+
+    fun armBottomSettle(minItems: Int = 0) {
+        if (hasTextSelection) return
+        cancel()
+        pinnedToBottom = true
+        settlingToBottom = true
+        settleMinItems = maxOf(settleMinItems, minItems.coerceAtLeast(0))
+        lastSettleActivityMs = clockMs()
+        bottomSettleToken++
+    }
+
+    fun touchSettleActivity() {
+        lastSettleActivityMs = clockMs()
+    }
+
+    fun finishBottomSettle() {
+        settlingToBottom = false
+        settleMinItems = 0
+    }
+
+    /**
+     * suppressCurrentLayout = true：仅用于显式非底编程跳转，防止重测前旧 layoutInfo 的 atBottom=true 误重钉；
+     * suppressCurrentLayout = false：用于用户拖动/滚轮/选字/外部让权，绝不阻塞稍后手动滑回底部重钉。
+     */
+    fun releaseBottomPin(suppressCurrentLayout: Boolean = false) {
+        if (pinnedToBottom || settlingToBottom) {
+            pinnedToBottom = false
+            settlingToBottom = false
+            settleMinItems = 0
+        }
+        if (suppressCurrentLayout) {
+            bottomReleaseToken++
+        }
+    }
+
+    fun syncPinned(value: Boolean) {
+        if (pinnedToBottom != value) pinnedToBottom = value
+    }
+
+    fun setTextSelectionActive(token: Any, active: Boolean) {
+        if (active) {
+            activeSelectionTokens.add(token)
+            hasTextSelection = true
+            releaseBottomPin(suppressCurrentLayout = false)
+        } else {
+            activeSelectionTokens.remove(token)
+            hasTextSelection = activeSelectionTokens.isNotEmpty()
+        }
+    }
+
     val rows = mutableStateMapOf<Uuid, MessageTextLayout>()
 
     var pendingSearchLocate by mutableStateOf<SearchLocateRequest?>(null)
@@ -230,7 +343,7 @@ internal class ChatReadingPosition(private val state: LazyListState) {
         val previous = pending ?: last
         if (previous != null && restoreAfterReflow(previous, nodes, density, first)) return
         cancel()
-        if (!state.canScrollForward) return
+        if (settlingToBottom || state.isAtChatBottom()) return
         val node = nodes.getOrNull(index) ?: return
         val row = rows[node.id] ?: return
         if (node.id != first.key || node.currentMessage.id != row.message) return
@@ -337,6 +450,7 @@ internal fun ChatVolumePaging(state: LazyListState, settings: Settings, id: Uuid
         val listener: (Boolean) -> Boolean = { up ->
             if (display.enableVolumeKeyScroll && (window == null ||
                     window.chatVisible && !window.rightBack && window.activeChatId == id)) {
+                reading?.releaseBottomPin(suppressCurrentLayout = false)
                 reading?.cancel()
                 val distance = state.layoutInfo.viewportSize.height * display.volumeKeyScrollRatio
                 scope.launch { state.scrollBy(if (up) -distance else distance) }
@@ -348,30 +462,241 @@ internal fun ChatVolumePaging(state: LazyListState, settings: Settings, id: Uuid
     }
 }
 
+private data class TailLayoutSignature(
+    val totalItems: Int,
+    val lastIndex: Int,
+    val lastBottom: Int,
+    val viewportWidth: Int,
+    val viewportHeight: Int,
+)
+
+private data class TailSnapshot(
+    val hasItems: Boolean,
+    val atBottom: Boolean,
+    val canScrollForward: Boolean,
+    val scrolling: Boolean,
+    val canFollow: Boolean,
+    val viewportWidth: Int,
+    val viewportHeight: Int,
+    val imeBottom: Int,
+    val totalItems: Int,
+    val lastIndex: Int,
+    val lastBottom: Int,
+    val settleToken: Int,
+    val releaseToken: Int,
+    val settleMinItems: Int,
+    val settling: Boolean,
+    val pinnedExternally: Boolean,
+)
+
+private const val SETTLE_QUIET_MS = 700L
+private const val SETTLE_MAX_MS = 2_500L
+private const val IME_SCROLL_GUARD_MS = 120L
+
 @Composable
 internal fun FollowChatTail(
     state: LazyListState,
     streaming: Boolean,
+    autoScrollStreaming: Boolean = true,
+    reading: ChatReadingPosition? = null,
+    imeBottomProvider: (() -> Int)? = null,
     allowed: () -> Boolean = { true },
 ) {
     val loading by rememberUpdatedState(streaming)
+    val streamFollow by rememberUpdatedState(autoScrollStreaming)
     val canFollow by rememberUpdatedState(allowed)
-    LaunchedEffect(state) {
-        var pinned = false
-        var height = 0
+    val currentReading by rememberUpdatedState(reading)
+    val currentImeBottomProvider by rememberUpdatedState(imeBottomProvider)
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
+    var userDragging by remember(state) { mutableStateOf(false) }
+
+    // 触摸拖拽在首帧即释放贴底与落稳（仅订阅 LazyListState.interactionSource，不碰 PointerEventPass）
+    LaunchedEffect(state, reading) {
+        userDragging = false
+        state.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> {
+                    userDragging = true
+                    reading?.releaseBottomPin(suppressCurrentLayout = false)
+                }
+                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                    userDragging = false
+                }
+            }
+        }
+    }
+
+    // 有界落稳窗口：距末次布局撑高静默 700ms 或总时长满 2500ms 自动收敛
+    if (reading != null) {
+        LaunchedEffect(reading, reading.bottomSettleToken) {
+            if (!reading.settlingToBottom) return@LaunchedEffect
+            val startedAt = reading.nowMs()
+            while (reading.settlingToBottom) {
+                val now = reading.nowMs()
+                val waitMs = minOf(
+                    SETTLE_QUIET_MS - (now - reading.lastSettleActivityMs),
+                    SETTLE_MAX_MS - (now - startedAt),
+                )
+                if (waitMs <= 0L) {
+                    reading.finishBottomSettle()
+                    break
+                }
+                delay(waitMs)
+            }
+        }
+    }
+
+    LaunchedEffect(state, reading) {
+        var pinned = currentReading?.pinnedToBottom ?: false
+        var pendingRemountCatchUp = pinned
+        var prevWidth = 0
+        var prevHeight = 0
+        var prevImeBottom = currentImeBottomProvider?.invoke() ?: ime.getBottom(density)
+        var lastImeChangeMs = Long.MIN_VALUE
+        var prevSettleToken = currentReading?.bottomSettleToken ?: 0
+        var prevReleaseToken = currentReading?.bottomReleaseToken ?: 0
+        var lastRequestedLayout: TailLayoutSignature? = null
+        var suppressedAtBottomLayout: TailLayoutSignature? = null
+
         snapshotFlow {
             val layout = state.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()
-            val atEnd = last != null && (!state.canScrollForward ||
-                last.index == layout.totalItemsCount - 1 && last.offset + last.size <= layout.viewportEndOffset)
-            Triple(atEnd, state.isScrollInProgress, layout.viewportSize.height)
-        }.collect { (atEnd, scrolling, viewport) ->
-            val follow = pinned && (height != viewport || loading)
-            height = viewport
-            pinned = !scrolling && (atEnd || follow && canFollow())
-            if (!atEnd && pinned && !state.isScrollInProgress) {
-                val count = state.layoutInfo.totalItemsCount
-                if (count > 0) state.requestScrollToItem(count - 1)
+            val r = currentReading
+            TailSnapshot(
+                hasItems = layout.totalItemsCount > 0 && last != null,
+                atBottom = state.isAtChatBottom(),
+                canScrollForward = state.canScrollForward,
+                scrolling = state.isScrollInProgress,
+                canFollow = canFollow() && r?.hasTextSelection != true,
+                viewportWidth = layout.viewportSize.width,
+                viewportHeight = layout.viewportSize.height,
+                imeBottom = currentImeBottomProvider?.invoke() ?: ime.getBottom(density),
+                totalItems = layout.totalItemsCount,
+                lastIndex = last?.index ?: -1,
+                lastBottom = last?.let { it.offset + it.size } ?: -1,
+                settleToken = r?.bottomSettleToken ?: 0,
+                releaseToken = r?.bottomReleaseToken ?: 0,
+                settleMinItems = r?.settleMinItems ?: 0,
+                settling = r?.settlingToBottom == true,
+                pinnedExternally = r?.pinnedToBottom == true,
+            )
+        }.collect { snap ->
+            val r = currentReading
+            val nowMs = r?.nowMs() ?: (System.nanoTime() / 1_000_000L)
+            val imeChanged = snap.imeBottom != prevImeBottom
+            if (imeChanged) {
+                prevImeBottom = snap.imeBottom
+                lastImeChangeMs = nowMs
+            }
+            val sig = if (snap.hasItems) {
+                TailLayoutSignature(
+                    snap.totalItems, snap.lastIndex, snap.lastBottom, snap.viewportWidth, snap.viewportHeight,
+                )
+            } else null
+
+            if (snap.scrolling) {
+                val imeAdjusting = !userDragging &&
+                    (imeChanged || (lastImeChangeMs != Long.MIN_VALUE && nowMs - lastImeChangeMs <= IME_SCROLL_GUARD_MS))
+                prevReleaseToken = snap.releaseToken
+                if (!imeAdjusting) {
+                    pinned = false
+                    pendingRemountCatchUp = false
+                    lastRequestedLayout = null
+                    suppressedAtBottomLayout = null
+                    r?.releaseBottomPin(suppressCurrentLayout = false)
+                }
+                if (snap.viewportWidth > 0 && snap.viewportHeight > 0) {
+                    prevWidth = snap.viewportWidth
+                    prevHeight = snap.viewportHeight
+                }
+                return@collect
+            }
+
+            if (snap.releaseToken != prevReleaseToken) {
+                prevReleaseToken = snap.releaseToken
+                pinned = false
+                pendingRemountCatchUp = false
+                lastRequestedLayout = null
+                suppressedAtBottomLayout = sig
+            } else if (suppressedAtBottomLayout != null && sig != suppressedAtBottomLayout) {
+                suppressedAtBottomLayout = null
+            }
+
+            if (!snap.canFollow) {
+                pinned = false
+                pendingRemountCatchUp = false
+                lastRequestedLayout = null
+                suppressedAtBottomLayout = null
+                if (r != null && (r.settlingToBottom || r.pinnedToBottom)) {
+                    r.releaseBottomPin(suppressCurrentLayout = false)
+                }
+                if (snap.viewportWidth > 0 && snap.viewportHeight > 0) {
+                    prevWidth = snap.viewportWidth
+                    prevHeight = snap.viewportHeight
+                }
+                return@collect
+            }
+
+            if (snap.settleToken != prevSettleToken) {
+                prevSettleToken = snap.settleToken
+                lastRequestedLayout = null
+                suppressedAtBottomLayout = null
+                if (snap.settling) pinned = true
+            }
+            if (r != null && !snap.pinnedExternally && !snap.settling && pinned) {
+                pinned = false
+                lastRequestedLayout = null
+            }
+
+            val hasViewport = snap.viewportWidth > 0 && snap.viewportHeight > 0
+            val viewportResized = hasViewport &&
+                ((prevWidth > 0 && prevWidth != snap.viewportWidth) ||
+                    (prevHeight > 0 && prevHeight != snap.viewportHeight))
+            if (hasViewport) {
+                prevWidth = snap.viewportWidth
+                prevHeight = snap.viewportHeight
+            }
+
+            var effectiveSettling = snap.settling
+            if (pendingRemountCatchUp && snap.hasItems) {
+                pendingRemountCatchUp = false
+                if (pinned && !snap.atBottom && r != null) {
+                    r.armBottomSettle()
+                    effectiveSettling = true
+                }
+            }
+
+            val viewportFollowActive = viewportResized && (!loading || streamFollow)
+            if (viewportFollowActive && pinned && r != null && !effectiveSettling) {
+                r.armBottomSettle()
+                effectiveSettling = true
+            }
+
+            val streamFollowActive = loading && streamFollow
+            val followReason = effectiveSettling || (pinned && (viewportFollowActive || streamFollowActive))
+            val needsScroll = if (effectiveSettling) snap.canScrollForward else !snap.atBottom
+
+            if (snap.hasItems && followReason && needsScroll) {
+                if (sig != null && sig != lastRequestedLayout) {
+                    lastRequestedLayout = sig
+                    r?.touchSettleActivity()
+                    state.requestScrollToItem(snap.totalItems - 1)
+                }
+                pinned = true
+                r?.syncPinned(true)
+            } else {
+                if (snap.atBottom) {
+                    lastRequestedLayout = null
+                }
+                val allowRepin = suppressedAtBottomLayout == null
+                pinned = (snap.atBottom && allowRepin) || effectiveSettling
+                r?.syncPinned(pinned)
+                if (effectiveSettling && snap.hasItems && snap.totalItems >= snap.settleMinItems &&
+                    !snap.canScrollForward && loading && !streamFollow
+                ) {
+                    r?.finishBottomSettle()
+                }
             }
         }
     }
@@ -894,6 +1219,10 @@ private fun ChatListNormal(
     // Keep the reader's latest position when the final edit changes the height of the reply.
     val refiningId = progress?.takeIf { it.active }?.messageId
     val reading = LocalChatReadingPosition.current
+    val captureProgress by rememberUpdatedState(LocalScrollCaptureInProgress.current)
+    LaunchedEffect(captureProgress) {
+        if (captureProgress) reading?.releaseBottomPin(suppressCurrentLayout = false)
+    }
     val trackReading = !loading && refiningId == null && findQuery == null
     val nodes by rememberUpdatedState(conversation.messageNodes)
     val density by rememberUpdatedState(LocalDensity.current)
@@ -902,7 +1231,7 @@ private fun ChatListNormal(
     }
     DisposableEffect(state, refiningId) {
         onDispose {
-            if (refiningId != null && !state.isScrollInProgress && state.canScrollForward) {
+            if (refiningId != null && !state.isScrollInProgress && !state.isAtChatBottom()) {
                 state.requestScrollToItem(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
             }
         }
@@ -917,6 +1246,7 @@ private fun ChatListNormal(
         val query = findQuery ?: return@LaunchedEffect
         val hit = activeFindHit ?: return@LaunchedEffect
         val node = conversation.messageNodes.getOrNull(hit.nodeIndex) ?: return@LaunchedEffect
+        reading?.releaseBottomPin(suppressCurrentLayout = true)
         reading?.cancel()
         state.scrollToItem(hit.nodeIndex)
         val anchorIndex = state.firstVisibleItemIndex
@@ -1020,11 +1350,17 @@ private fun ChatListNormal(
         modifier = Modifier
             .fillMaxSize(),
     ) {
-        if (settings.displaySetting.enableAutoScroll) {
-            FollowChatTail(state, loading && progress?.active != true) {
-                val reply = replyMessageIdState
-                findQueryState == null && (reply == null || conversationUpdated.messageNodes.lastOrNull()?.currentMessage?.id == reply)
-            }
+        FollowChatTail(
+            state = state,
+            streaming = loading && progress?.active != true,
+            autoScrollStreaming = settings.displaySetting.enableAutoScroll,
+            reading = reading,
+        ) {
+            val reply = replyMessageIdState
+            !captureProgress &&
+                !selecting &&
+                findQueryState == null &&
+                (reply == null || conversationUpdated.messageNodes.lastOrNull()?.currentMessage?.id == reply)
         }
 
         // 判断最近是否滚动
@@ -1360,8 +1696,6 @@ private fun ChatListNormal(
                 conversation = conversation,
                 selectedMessages = exportMessages
             )
-
-            val captureProgress = LocalScrollCaptureInProgress.current
 
             if (findQuery != null) {
                 FindBar(
@@ -1743,6 +2077,7 @@ private fun BoxScope.MessageJumper(
         ) {
             Surface(
                 onClick = {
+                    reading?.releaseBottomPin(suppressCurrentLayout = true)
                     reading?.cancel()
                     scope.launch {
                         state.scrollToItem(0)
@@ -1762,6 +2097,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    reading?.releaseBottomPin(suppressCurrentLayout = true)
                     reading?.cancel()
                     scope.launch {
                         state.animateScrollToItem(
@@ -1785,6 +2121,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    reading?.releaseBottomPin(suppressCurrentLayout = true)
                     reading?.cancel()
                     scope.launch {
                         state.animateScrollToItem(state.firstVisibleItemIndex + 1)
@@ -1803,9 +2140,13 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
-                    reading?.cancel()
-                    scope.launch {
-                        state.scrollToItem(state.layoutInfo.totalItemsCount - 1)
+                    val lastIndex = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                    if (reading != null) {
+                        reading.requestScrollToBottom(lastIndex)
+                    } else {
+                        scope.launch {
+                            state.scrollToItem(lastIndex)
+                        }
                     }
                 },
                 shape = CircleShape,

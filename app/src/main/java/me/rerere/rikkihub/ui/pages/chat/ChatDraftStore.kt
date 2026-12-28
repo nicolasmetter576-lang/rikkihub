@@ -319,10 +319,17 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
 
     fun savePosition(key: String, index: Int, position: Position) {
         val target = movedAnchor?.takeIf { it.first == key }?.second ?: key
-        anchors[target] = index to position.offset
-        if (target == "main/" && position.atBottom) positions.remove(target)
-        else positions[target] = position
+        if (position.atBottom) {
+            anchors.remove(target)
+            positions[target] = position
+        } else {
+            anchors[target] = index to position.offset
+            positions[target] = position
+        }
     }
+
+    private fun persistedPositions(): Map<String, Position> =
+        positions.filterNot { (key, value) -> key == "main/" && value.atBottom }
 
     private fun moveBranch(previous: String, next: String) {
         if (previous == next || next in branches) return
@@ -417,15 +424,16 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         }.toMap()
         val chats = companions.mapNotNull { (key, value) -> value.draftValue()?.let { key to it } }.toMap()
         val direct = material.input.draftValue()
+        val savedPositions = persistedPositions()
         if (active == null && others.isEmpty() && chats.isEmpty() && direct == null &&
             material.instructions.isBlank() && material.skipped.isEmpty() && withdrawn.isEmpty() &&
-            pending.isEmpty() && nextHistory == null && pendingFork == null && deletions.isEmpty() && positions.isEmpty()
+            pending.isEmpty() && nextHistory == null && pendingFork == null && deletions.isEmpty() && savedPositions.isEmpty()
         ) return null
         return Saved(owner, active?.input, blank, chats, direct, material.instructions, material.skipped,
             material.destination, active?.edit, anchors.toMap(), others, withdrawn.toMap(),
             blankGenericSubagentEnabled = blank?.subagents?.genericToolEnabled, heldEdit = heldEdit,
             pendingBindingSend = pending.toList(), nextHistory = nextHistory,
-            pendingFork = pendingFork, deletions = deletions.toMap(), positions = positions.toMap(),
+            pendingFork = pendingFork, deletions = deletions.toMap(), positions = savedPositions,
             pendingCancellations = pending.filter { it.cancelling || it.unconfirmed == Unconfirmed.CANCELLATION }
                 .mapTo(mutableSetOf()) { it.id },
         )
@@ -450,7 +458,7 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
     }
 
     fun hasContent(): Boolean = nextHistory != null || pending.isNotEmpty() || withdrawn.isNotEmpty() ||
-        pendingFork != null || deletions.isNotEmpty() || positions.isNotEmpty() ||
+        pendingFork != null || deletions.isNotEmpty() || persistedPositions().isNotEmpty() ||
         branches.values.any { it.snapshot != null || it.main.savingSketch } ||
         companions.values.any { it.draftValue() != null } || material.hasContent() || material.busy || material.pickingDocuments
 

@@ -1763,6 +1763,7 @@ const ConversationTimeline = React.memo(
     reversible,
     waiting,
     revisionBusy,
+    compressRunning,
     isCliSession = false,
     attachedSend = null,
     onContinueAttachedSend,
@@ -1803,6 +1804,7 @@ const ConversationTimeline = React.memo(
     reversible: boolean;
     waiting?: MessageQueueDto["wait"];
     revisionBusy: boolean;
+    compressRunning: boolean;
     isCliSession?: boolean;
     attachedSend?: AttachedSendDto | null;
     onContinueAttachedSend?: (state: AttachedSendDto) => void | Promise<void>;
@@ -1998,7 +2000,7 @@ const ConversationTimeline = React.memo(
         </ConversationContent>
 
         {visible && activeId && readingKey && <ReadingPosition id={activeId} branch={readingKey}
-          busy={isGenerating || revisionBusy || !!refine || translatingIds.size > 0}
+          busy={isGenerating || compressRunning || !!refine || translatingIds.size > 0}
           legacy={legacyReadingKey} previous={previousReading} />}
         {visible && refine && <RefineAnchor key={refine.messageId} messageId={getConversationMessageAnchorId(refine.messageId)}
           version={selectedNodeMessages.find(({ message }) => message.id === refine.messageId)?.message} />}
@@ -4858,6 +4860,7 @@ function ConversationsPageInner() {
                 reversible={detail?.replyEpoch != null && (!detail.cliSession || detail.cliSession.agentId === "builtin:agy")}
                 waiting={waitInTimeline ? chatWait : null}
                 revisionBusy={syncing || compressRunning}
+                compressRunning={compressRunning}
                 isCliSession={isCliSession}
                 attachedSend={attachedSend}
                 onContinueAttachedSend={handleContinueAttachedSend}

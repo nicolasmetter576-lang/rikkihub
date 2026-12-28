@@ -407,3 +407,83 @@ test("leaving during queue begin-edit releases the server lock without opening a
     ["conversations/A/queue/q/finish-edit", { parts: null }],
   ]);
 });
+
+test("ReadingPosition busy prop excludes syncing and revisionBusy while preserving active mutation flags", () => {
+  const source = ts.createSourceFile(
+    route,
+    readFileSync(new URL(`../app/${route}`, import.meta.url), "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+
+  const readingBusyExpressions: ts.Expression[] = [];
+  const timelineCompressProps: ts.JsxAttribute[] = [];
+
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningLikeElement(node) && ts.isIdentifier(node.tagName)) {
+      if (node.tagName.text === "ReadingPosition") {
+        for (const prop of node.attributes.properties) {
+          if (
+            ts.isJsxAttribute(prop) &&
+            ts.isIdentifier(prop.name) &&
+            prop.name.text === "busy" &&
+            prop.initializer &&
+            ts.isJsxExpression(prop.initializer) &&
+            prop.initializer.expression
+          ) {
+            readingBusyExpressions.push(prop.initializer.expression);
+          }
+        }
+      } else if (node.tagName.text === "ConversationTimeline") {
+        for (const prop of node.attributes.properties) {
+          if (
+            ts.isJsxAttribute(prop) &&
+            ts.isIdentifier(prop.name) &&
+            prop.name.text === "compressRunning"
+          ) {
+            timelineCompressProps.push(prop);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+
+  assert.equal(readingBusyExpressions.length, 1, "expected exactly one <ReadingPosition busy={...} /> in conversations.tsx");
+  const identifiers = new Set<string>();
+  const collectIdentifiers = (node: ts.Node) => {
+    if (ts.isIdentifier(node)) {
+      // Skip property access RHS (e.g. `size` in `translatingIds.size`)
+      if (!(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        identifiers.add(node.text);
+      }
+    }
+    ts.forEachChild(node, collectIdentifiers);
+  };
+  collectIdentifiers(readingBusyExpressions[0]);
+
+  assert.equal(
+    identifiers.has("syncing"),
+    false,
+    `<ReadingPosition busy> must not include syncing (got: ${readingBusyExpressions[0].getText(source)})`,
+  );
+  assert.equal(
+    identifiers.has("revisionBusy"),
+    false,
+    `<ReadingPosition busy> must not include revisionBusy (got: ${readingBusyExpressions[0].getText(source)})`,
+  );
+  for (const required of ["isGenerating", "compressRunning", "refine", "translatingIds"]) {
+    assert.equal(
+      identifiers.has(required),
+      true,
+      `<ReadingPosition busy> must retain ${required} (got: ${readingBusyExpressions[0].getText(source)})`,
+    );
+  }
+  assert.equal(
+    timelineCompressProps.length,
+    1,
+    "expected <ConversationTimeline> to receive compressRunning prop",
+  );
+});

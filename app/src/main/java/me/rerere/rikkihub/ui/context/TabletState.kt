@@ -91,7 +91,8 @@ internal class TabletSession(app: Application) : AndroidViewModel(app) {
     )
     var jump by mutableStateOf<Jump?>(null)
     var movedChat: Screen.Chat? = null
-    val locations = mutableMapOf<Uuid, Pair<String, Int>>()
+    data class ChatLocation(val key: String, val offset: Int, val atBottom: Boolean)
+    val locations = mutableMapOf<Uuid, ChatLocation>()
     val directories = mutableMapOf<Pair<Uuid?, String>, Pair<WorkspaceStorageArea, String>>()
     val noteLists = mutableMapOf<Uuid, NoteListState>()
     var recovery by mutableStateOf<TabletEditorRecovery?>(null)

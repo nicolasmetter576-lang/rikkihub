@@ -144,6 +144,7 @@ class ChatVM internal constructor(
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
+    internal var lastMainAnchor: String? = null
 
     private var currentDraft by mutableStateOf<ChatDraft?>(null)
     private var localSelection: Uuid? = null

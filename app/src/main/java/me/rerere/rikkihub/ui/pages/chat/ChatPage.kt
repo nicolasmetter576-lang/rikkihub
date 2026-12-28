@@ -249,6 +249,7 @@ import me.rerere.rikkihub.ui.hooks.ReplyNote
 import me.rerere.rikkihub.ui.components.richtext.LocalSelectionActions
 import me.rerere.rikkihub.ui.components.richtext.SelectedText
 import me.rerere.rikkihub.ui.components.richtext.SelectionActions
+import me.rerere.rikkihub.ui.context.TabletSession
 import me.rerere.rikkihub.ui.hooks.EditStateContent
 import me.rerere.rikkihub.ui.hooks.useEditState
 import me.rerere.rikkihub.utils.base64Decode
@@ -283,6 +284,55 @@ private data class PendingMessageEdit(
     val expectedCurrentId: Uuid?,
 )
 
+internal sealed interface ChatResumeAction {
+    data object None : ChatResumeAction
+    data object ScrollToBottom : ChatResumeAction
+    data class RestorePosition(
+        val index: Int,
+        val offset: Int,
+        val restoreTextAnchor: Boolean,
+    ) : ChatResumeAction
+    data class RestoreLegacyAnchor(val index: Int, val offset: Int) : ChatResumeAction
+    data class JumpToIndex(val index: Int) : ChatResumeAction
+}
+
+internal fun resolveChatResumeAction(
+    position: ChatDraft.Position?,
+    anchor: Pair<Int, Int>?,
+    nodes: List<MessageNode>,
+    replyAnchorIds: Set<Uuid>,
+    branchSwitched: Boolean,
+    chatListInitialized: Boolean,
+    nodeId: Uuid?,
+    loading: Boolean,
+): ChatResumeAction {
+    if (nodes.isEmpty()) return ChatResumeAction.None
+    if (position?.atBottom == true) return ChatResumeAction.ScrollToBottom
+    if (position != null) {
+        val index = nodes.indexOfFirst { it.id == position.node && it.currentMessage.id == position.message }
+            .takeIf { it >= 0 } ?: nodes.indexOfFirst { it.id == position.node }
+        if (index >= 0) {
+            val restoreText = position.text != null &&
+                nodes[index].currentMessage.id == position.message &&
+                !loading
+            return ChatResumeAction.RestorePosition(index, position.offset, restoreText)
+        }
+    }
+    if (anchor != null) {
+        return ChatResumeAction.RestoreLegacyAnchor(anchor.first.coerceAtMost(nodes.lastIndex), anchor.second)
+    }
+    if (branchSwitched) {
+        val at = nodes.indexOfLast { it.id in replyAnchorIds }
+        return if (at >= 0) ChatResumeAction.JumpToIndex(at) else ChatResumeAction.None
+    }
+    if (chatListInitialized) {
+        val targetIndex = nodeId?.let { target -> nodes.indexOfFirst { it.id == target } } ?: -1
+        return if (targetIndex >= 0) ChatResumeAction.JumpToIndex(targetIndex)
+        else ChatResumeAction.ScrollToBottom
+    }
+    return ChatResumeAction.None
+}
+
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, characterId: Uuid? = null) {
     val drafts = koinViewModel<ChatDraftStore>(viewModelStoreOwner = LocalContext.current as ComponentActivity)
@@ -292,6 +342,27 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     )
     val draftHost = LocalTablet.current
     if (!vm.ready) return
+    val chatListState = rememberLazyListState()
+    val activeReading = remember(chatListState) { mutableStateOf<ChatReadingPosition?>(null) }
+    DisposableEffect(id, chatListState) {
+        onDispose {
+            if (draftHost?.enabled == true) {
+                val list = chatListState.layoutInfo
+                val first = list.visibleItemsInfo.firstOrNull { it.index == chatListState.firstVisibleItemIndex }
+                val r = activeReading.value
+                val atBottom = chatListState.isAtChatBottom() ||
+                    r?.settlingToBottom == true ||
+                    (list.visibleItemsInfo.isEmpty() && r?.pinnedToBottom == true)
+                if (first != null || atBottom) {
+                    draftHost.session.locations[id] = TabletSession.ChatLocation(
+                        key = first?.key?.toString().orEmpty(),
+                        offset = if (first != null) chatListState.firstVisibleItemScrollOffset else 0,
+                        atBottom = atBottom,
+                    )
+                }
+            }
+        }
+    }
     val filesManager: FilesManager = koinInject()
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
@@ -469,15 +540,18 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         imported = true
     }
 
-    val chatListState = rememberLazyListState()
     val mainAnchor = "main/${conversation.replyPathKey}"
-    val reading = remember(chatListState, draft, mainAnchor) { ChatReadingPosition(chatListState) }
+    val reading = remember(chatListState, draft, mainAnchor) {
+        ChatReadingPosition(chatListState).also { activeReading.value = it }
+    }
+    SideEffect { activeReading.value = reading }
     val pathNodes by key(mainAnchor) { rememberUpdatedState(conversation.messageNodes) }
     val jump = draftHost?.session?.jump?.takeIf { it.chat == id }
     var skipSavedRestoreAnchor by remember(chatListState, draft) { mutableStateOf<String?>(null) }
     LaunchedEffect(jump, nodeId, conversation.messageNodes.size, mainAnchor) {
         val nodes = conversation.messageNodes
         if (jump != null) {
+            reading.releaseBottomPin(suppressCurrentLayout = true)
             reading.cancel()
             skipSavedRestoreAnchor = mainAnchor
             val index = nodes.indexOfFirst {
@@ -498,64 +572,116 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             if (draftHost.session.jump === jump) draftHost.session.jump = null
             vm.chatListInitialized = true
         } else if (!vm.chatListInitialized && nodes.isNotEmpty()) {
-            reading.cancel()
             val location = draftHost?.session?.locations?.get(id)
-            val index = nodes.indexOfFirst { if (nodeId != null) it.id == nodeId else it.id.toString() == location?.first }
-            if (index >= 0) chatListState.scrollToItem(index, if (nodeId == null) location?.second ?: 0 else 0)
-            else if (nodeId == null) chatListState.requestScrollToItem(nodes.size + 5)
+            when {
+                nodeId != null -> {
+                    reading.releaseBottomPin(suppressCurrentLayout = true)
+                    reading.cancel()
+                    val index = nodes.indexOfFirst { it.id == nodeId }
+                    if (index >= 0) chatListState.scrollToItem(index, 0)
+                }
+                location != null && !location.atBottom -> {
+                    val index = nodes.indexOfFirst { it.id.toString() == location.key }
+                    if (index >= 0) {
+                        reading.releaseBottomPin(suppressCurrentLayout = true)
+                        reading.cancel()
+                        chatListState.scrollToItem(index, location.offset)
+                    } else {
+                        reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                    }
+                }
+                else -> {
+                    reading.requestScrollToBottom(nodes.size + 5, minItems = nodes.size + 1)
+                }
+            }
             vm.chatListInitialized = true
         }
     }
     LifecycleResumeEffect(draft, mainAnchor, chatListState) {
-        val anchor = draft.anchors[mainAnchor]
-        val position = draft.positions[mainAnchor]
-        val nodes = conversation.messageNodes
-        val suppressSavedRestore = jump != null || reading.pendingSearchLocate != null || skipSavedRestoreAnchor == mainAnchor
-        if (skipSavedRestoreAnchor == mainAnchor && jump == null && reading.pendingSearchLocate == null) {
-            skipSavedRestoreAnchor = null
-        }
-        if (!suppressSavedRestore && (nodeId == null || vm.chatListInitialized) && nodes.isNotEmpty()) {
-            val index = position?.let { saved ->
-                nodes.indexOfFirst { it.id == saved.node && it.currentMessage.id == saved.message }
-                    .takeIf { it >= 0 } ?: nodes.indexOfFirst { it.id == saved.node }
+        val liveConversation = vm.workspaceView(vm.conversation.value, vm.settings.value)
+        val liveAnchor = "main/${liveConversation.replyPathKey}"
+        val ownerMatches = liveConversation.draftOwner == draft.owner &&
+            liveConversation.draftOwner == conversation.draftOwner &&
+            liveAnchor == mainAnchor
+        val liveNodes = liveConversation.messageNodes
+        val liveLoading = vm.conversationJob.value != null
+        var resumedForOwner = false
+        if (ownerMatches) {
+            resumedForOwner = true
+            val branchSwitched = vm.lastMainAnchor != null && vm.lastMainAnchor != mainAnchor
+            vm.lastMainAnchor = mainAnchor
+            val anchor = draft.anchors[mainAnchor]
+            val position = draft.positions[mainAnchor]
+            val suppressSavedRestore = jump != null || reading.pendingSearchLocate != null || skipSavedRestoreAnchor == mainAnchor
+            if (skipSavedRestoreAnchor == mainAnchor && jump == null && reading.pendingSearchLocate == null) {
+                skipSavedRestoreAnchor = null
             }
-            when {
-                position?.atBottom == true -> chatListState.requestScrollToItem(nodes.size + 5)
-                position != null && index != null && index >= 0 -> {
-                    if (position.text != null && nodes[index].currentMessage.id == position.message && loadingJob == null) {
-                        reading.restore(index, position)
+            if (!suppressSavedRestore && (nodeId == null || vm.chatListInitialized) && liveNodes.isNotEmpty()) {
+                when (
+                    val action = resolveChatResumeAction(
+                        position = position,
+                        anchor = anchor,
+                        nodes = liveNodes,
+                        replyAnchorIds = liveConversation.replyAnchorIds,
+                        branchSwitched = branchSwitched,
+                        chatListInitialized = vm.chatListInitialized,
+                        nodeId = nodeId,
+                        loading = liveLoading,
+                    )
+                ) {
+                    ChatResumeAction.None -> Unit
+                    ChatResumeAction.ScrollToBottom -> {
+                        reading.requestScrollToBottom(liveNodes.size + 5, minItems = liveNodes.size + 1)
                     }
-                    chatListState.requestScrollToItem(index, position.offset)
+                    is ChatResumeAction.RestorePosition -> {
+                        reading.releaseBottomPin(suppressCurrentLayout = true)
+                        if (action.restoreTextAnchor && position != null) {
+                            reading.restore(action.index, position)
+                        } else {
+                            reading.cancel()
+                        }
+                        chatListState.requestScrollToItem(action.index, action.offset)
+                    }
+                    is ChatResumeAction.RestoreLegacyAnchor -> {
+                        reading.releaseBottomPin(suppressCurrentLayout = true)
+                        reading.cancel()
+                        chatListState.requestScrollToItem(action.index, action.offset)
+                    }
+                    is ChatResumeAction.JumpToIndex -> {
+                        reading.releaseBottomPin(suppressCurrentLayout = true)
+                        reading.cancel()
+                        chatListState.requestScrollToItem(action.index)
+                    }
                 }
-                anchor != null -> chatListState.requestScrollToItem(anchor.first.coerceAtMost(nodes.lastIndex), anchor.second)
-                vm.chatListInitialized -> {
-                    val at = nodes.indexOfLast { it.id in conversation.replyAnchorIds }
-                    if (at >= 0) chatListState.requestScrollToItem(at)
-                }
+                if (anchor != null || position != null) vm.chatListInitialized = true
             }
-            if (anchor != null || position != null) vm.chatListInitialized = true
         }
         onPauseOrDispose {
+            if (!resumedForOwner) return@onPauseOrDispose
             val index = chatListState.firstVisibleItemIndex
-            val key = chatListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key
+            val visibleItems = chatListState.layoutInfo.visibleItemsInfo
+            val key = visibleItems.firstOrNull { it.index == index }?.key
             val first = pathNodes.getOrNull(index)
+            val visibleEmpty = visibleItems.isEmpty()
+            val atBottom = chatListState.isAtChatBottom() ||
+                reading.settlingToBottom ||
+                (visibleEmpty && reading.pinnedToBottom)
             if (first != null && first.id == key) {
                 val offset = chatListState.firstVisibleItemScrollOffset
-                val current = ChatDraft.Position(first.id, first.currentMessage.id, offset, !chatListState.canScrollForward)
+                val current = ChatDraft.Position(first.id, first.currentMessage.id, offset, atBottom)
                 draft.savePosition(mainAnchor, index, reading.saved(current))
+                drafts.save(vm.conversation.value, draft)
+            } else if (atBottom && pathNodes.isNotEmpty()) {
+                val last = pathNodes.last()
+                draft.savePosition(
+                    mainAnchor,
+                    pathNodes.lastIndex,
+                    ChatDraft.Position(last.id, last.currentMessage.id, 0, atBottom = true),
+                )
                 drafts.save(vm.conversation.value, draft)
             }
             skipSavedRestoreAnchor = null
             reading.cancel()
-        }
-    }
-    DisposableEffect(id, chatListState) {
-        onDispose {
-            if (draftHost?.enabled == true) {
-                val list = chatListState.layoutInfo
-                val first = list.visibleItemsInfo.firstOrNull { it.index == chatListState.firstVisibleItemIndex }
-                if (first != null) draftHost.session.locations[id] = first.key.toString() to chatListState.firstVisibleItemScrollOffset
-            }
         }
     }
 
@@ -798,8 +924,17 @@ private fun ChatPageContent(
     val scope = rememberCoroutineScope()
     val readingPosition by rememberUpdatedState(LocalChatReadingPosition.current)
     fun requestMainItem(index: Int) {
+        readingPosition?.releaseBottomPin(suppressCurrentLayout = true)
         readingPosition?.cancel()
         chatListState.requestScrollToItem(index)
+    }
+    fun requestMainBottom(index: Int, minItems: Int = 0) {
+        val reading = readingPosition
+        if (reading != null) {
+            reading.requestScrollToBottom(index, minItems = minItems)
+        } else {
+            chatListState.requestScrollToItem(index)
+        }
     }
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -831,6 +966,7 @@ private fun ChatPageContent(
     val draft = vm.draft
     val replies = remember(draft.main, chatListState) {
         ReplySelection(draft.main, chatListState) { index, offset ->
+            readingPosition?.releaseBottomPin(suppressCurrentLayout = true)
             readingPosition?.cancel()
             chatListState.requestScrollToItem(index, offset)
         }
@@ -1465,7 +1601,7 @@ private fun ChatPageContent(
                     }
                 }
                 AssistiveChatCommand.SCROLL_BOTTOM ->
-                    requestMainItem(conversation.messageNodes.size + 5)
+                    requestMainBottom(conversation.messageNodes.size + 5)
                 AssistiveChatCommand.DICTATE -> Unit
                 is AssistiveChatCommand.Context -> {
                     stewardViewActive = false
@@ -1624,7 +1760,7 @@ private fun ChatPageContent(
                         inputState.textContent.edit { replace(0, originalText.length, "") }
                     }
                     vm.drafts.save(vm.conversation.value, draft)
-                    if (binding == null) requestMainItem(conversation.messageNodes.size + 5)
+                    if (binding == null) requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1724,7 +1860,7 @@ private fun ChatPageContent(
                                 vm.handleMessageSend(pendingParts, pendingAnswer, expectedWorkspace = target, binding = null, skip = original)
                             ) {
                                 inputState.clearInput()
-                                requestMainItem(conversation.messageNodes.size + 5)
+                                requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                             }
                         },
                     ) {
@@ -1884,13 +2020,10 @@ private fun ChatPageContent(
             vm.clearTranslationField(message.id)
         }
     }
-    val handleJumpToMessage = remember(scope, chatListState) {
+    val handleJumpToMessage = remember(chatListState) {
         { index: Int ->
             previewMode = false
-            scope.launch {
-                requestMainItem(index)
-            }
-            Unit
+            requestMainItem(index)
         }
     }
     val handleToolApproval = remember(vm) {
@@ -2046,7 +2179,12 @@ private fun ChatPageContent(
         }
     }
     val selectionActions = remember(replies, annotateReply) {
-        SelectionActions(marks = { replies.marks(it) }, translate = replies::translate, annotate = annotateReply)
+        SelectionActions(
+            marks = { replies.marks(it) },
+            translate = replies::translate,
+            annotate = annotateReply,
+            onSelectingChange = { token, active -> readingPosition?.setTextSelectionActive(token, active) },
+        )
     }
     val locateReply: (ReplyNote) -> Unit = { note ->
         val index = conversation.messageNodes.indexOfFirst { it.currentMessage.id == note.message }
@@ -2136,10 +2274,7 @@ private fun ChatPageContent(
                 boardToCompanion -> sendToCompanion(text)
                 else -> {
                     vm.handleMessageSend(listOf(UIMessagePart.Text(text)), fromBoard = true, expectedWorkspace = workspaceTarget)
-                    scope.launch {
-                        delay(100.milliseconds)
-                        requestMainItem(conversation.messageNodes.size + 5)
-                    }
+                    requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                 }
             }
         }
@@ -2580,9 +2715,8 @@ private fun ChatPageContent(
                                     submitEdit()
                                 } else {
                                     if (!vm.handleMessageSend(inputState.getContents(), expectedWorkspace = workspaceTarget)) return@rememberSendAction
-                                    if (draft.pending.none { !it.submitting }) scope.launch {
-                                        delay(100.milliseconds)
-                                        requestMainItem(conversation.messageNodes.size + 5)
+                                    if (draft.pending.none { !it.submitting }) {
+                                        requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                                     }
                                     inputState.clearInput()
                                 }
@@ -2594,8 +2728,8 @@ private fun ChatPageContent(
                                     submitEdit()
                                 } else {
                                     if (!vm.handleMessageSend(inputState.getContents(), answer = false, expectedWorkspace = workspaceTarget)) return@rememberSendAction
-                                    if (draft.pending.none { !it.submitting }) scope.launch {
-                                        requestMainItem(conversation.messageNodes.size + 5)
+                                    if (draft.pending.none { !it.submitting }) {
+                                        requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                                     }
                                     inputState.clearInput()
                                 }
@@ -3116,9 +3250,7 @@ private fun ChatPageContent(
                         previewMode = false
                         val idx = conversation.messageNodes.indexOfFirst { it.id == targetNodeId }
                         if (idx >= 0) {
-                            scope.launch {
-                                requestMainItem(idx)
-                            }
+                            requestMainItem(idx)
                         }
                     }
                 },
@@ -3232,7 +3364,7 @@ private fun ChatPageContent(
                     }
                     inputState.clearInput()
                     showContextBreakdownSheet = false
-                    requestMainItem(conversation.messageNodes.size + 5)
+                    requestMainBottom(conversation.messageNodes.size + 5, minItems = conversation.messageNodes.size + 2)
                 } else null,
                 onDismiss = { showContextBreakdownSheet = false },
                 onOpenCompress = if (inspectorRole == (if (stewardViewActive) "companion" else "main")) ({
